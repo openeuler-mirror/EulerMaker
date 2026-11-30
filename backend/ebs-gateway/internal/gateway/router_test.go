@@ -153,8 +153,8 @@ func TestPersonalCredentialRoutes(t *testing.T) {
 	}{
 		{"POST", "/auth/credentials", pat, `{"name":"derived"}`, 403},
 		{"PUT", "/auth/users/alice/password", pat, `{}`, 403},
-		{"PUT", "/apis/iam.ebs/v1/users/bob", pat, `{}`, 403},
-		{"PATCH", "/apis/iam.ebs/v1/users/bob", pat, `{}`, 403},
+		{"PUT", "/apis/iam.ebs/v1/users/bob", pat, `{"spec":{"quota":{"projects":30}}}`, 403},
+		{"PATCH", "/apis/iam.ebs/v1/users/bob", pat, `{"spec":{"quota":{"projects":30}}}`, 403},
 		{"POST", "/auth/credentials", runner, `{}`, 403},
 		{"GET", "/auth/credentials", service, "", 403},
 		{"DELETE", "/auth/credentials/" + id, runner, "", 403},

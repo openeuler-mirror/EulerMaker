@@ -2,6 +2,7 @@ package policy
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"reflect"
 
@@ -150,8 +151,20 @@ func validateStatusUpdate(who identity.Principal, route Route, old, candidate mu
 func validateAdminUser(old, candidate mutation.Object) error {
 	oldSpec := objectMap(old["spec"])
 	newSpec := objectMap(candidate["spec"])
-	if hasAdminScope(oldSpec["scopes"]) || hasAdminScope(newSpec["scopes"]) {
-		return deny("Admin User cannot be managed through Gateway")
+	if hasAdminScope(oldSpec["scopes"]) {
+		// Compare complete objects so parent replacements and JSON Patch move/copy cannot broaden this exception.
+		oldWithoutQuota, newWithoutQuota := maps.Clone(old), maps.Clone(candidate)
+		oldSpec, newSpec = maps.Clone(oldSpec), maps.Clone(newSpec)
+		delete(oldSpec, "quota")
+		delete(newSpec, "quota")
+		oldWithoutQuota["spec"], newWithoutQuota["spec"] = oldSpec, newSpec
+		if !reflect.DeepEqual(oldWithoutQuota, newWithoutQuota) {
+			return deny("only Admin User quota can be changed")
+		}
+		return nil
+	}
+	if hasAdminScope(newSpec["scopes"]) {
+		return deny("User cannot be promoted to Admin through Gateway")
 	}
 	for key, value := range oldSpec {
 		if !adminUserFieldWritable(key) && !reflect.DeepEqual(value, newSpec[key]) {
@@ -175,7 +188,7 @@ func hasAdminScope(raw any) bool {
 
 func adminUserFieldWritable(key string) bool {
 	switch key {
-	case "enabled", "scopes", "displayName", "email":
+	case "enabled", "scopes", "displayName", "email", "quota":
 		return true
 	default:
 		return false
