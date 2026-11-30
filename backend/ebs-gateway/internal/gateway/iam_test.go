@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -151,5 +152,110 @@ func TestUserDeleteProtection(t *testing.T) {
 				t.Fatalf("status=%d upstream=%v; want status=%d upstream=%s", response.Code, calls, tc.status, wantCalls)
 			}
 		})
+	}
+}
+
+func TestUserQuotaUpdateChain(t *testing.T) {
+	const path = "/apis/iam.ebs/v1/users/target"
+	for _, targetScope := range []string{"ebs:user", "ebs:admin"} {
+		for _, contentType := range []string{"application/json", "application/merge-patch+json", "application/json-patch+json"} {
+			for _, upstreamStatus := range []int{200, 409, 422} {
+				t.Run(fmt.Sprintf("%s/%s/%d", targetScope, contentType, upstreamStatus), func(t *testing.T) {
+					old := `{"apiVersion":"iam.ebs/v1","kind":"User","metadata":{"name":"target","uid":"uid","resourceVersion":"7"},"spec":{"enabled":true,"scopes":["` + targetScope + `"],"quota":{"projects":20}}}`
+					reads, writes := 0, 0
+					api := newTestAPI(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						status, body := 200, old
+						switch {
+						case r.Method == http.MethodGet && r.URL.Path == "/apis/iam.ebs/v1/users/operator":
+							body = `{"metadata":{"name":"operator"},"spec":{"enabled":true,"scopes":["ebs:admin"]}}`
+						case r.Method == http.MethodGet && r.URL.Path == path:
+							reads++
+						case r.Method == http.MethodPut && r.URL.Path == path:
+							writes++
+							var candidate struct {
+								Metadata struct{ UID, ResourceVersion string }
+								Spec     struct {
+									Scopes []string
+									Quota  struct{ Projects int }
+								}
+							}
+							if err := json.NewDecoder(r.Body).Decode(&candidate); err != nil {
+								t.Fatal(err)
+							}
+							if candidate.Metadata.UID != "uid" || candidate.Metadata.ResourceVersion != "7" ||
+								candidate.Spec.Quota.Projects != 30 || len(candidate.Spec.Scopes) != 1 || candidate.Spec.Scopes[0] != targetScope {
+								t.Fatalf("incorrect candidate: %+v", candidate)
+							}
+							status, body = upstreamStatus, `{"kind":"Status","message":"upstream result"}`
+						default:
+							t.Fatalf("unexpected request: %s %s", r.Method, r.URL)
+						}
+						return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+					}))
+					token, err := api.tokens.Issue("operator", identity.UserType, identity.AdminScope, time.Hour, api.now())
+					if err != nil {
+						t.Fatal(err)
+					}
+					method, body := http.MethodPatch, `{"spec":{"quota":{"projects":30}}}`
+					switch contentType {
+					case "application/json":
+						method, body = http.MethodPut, strings.Replace(old, `"projects":20`, `"projects":30`, 1)
+					case "application/json-patch+json":
+						body = `[{"op":"test","path":"/metadata/resourceVersion","value":"7"},{"op":"replace","path":"/spec/quota/projects","value":30}]`
+					}
+					req := httptest.NewRequest(method, path, strings.NewReader(body))
+					req.Header.Set("Authorization", "Bearer "+token)
+					req.Header.Set("Content-Type", contentType)
+					rec := httptest.NewRecorder()
+					api.Router().ServeHTTP(rec, req)
+					if rec.Code != upstreamStatus || reads != 1 || writes != 1 || !strings.Contains(rec.Body.String(), "upstream result") {
+						t.Fatalf("status=%d reads=%d writes=%d body=%s", rec.Code, reads, writes, rec.Body)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestUserQuotaUpdateRequiresAdmin(t *testing.T) {
+	for _, who := range []identity.Principal{
+		{},
+		{Type: identity.UserType, Scope: identity.UserScope},
+		{Type: identity.UserType, Scope: identity.OpsScope},
+		{Type: identity.RunnerType},
+		{Type: identity.ServiceType},
+	} {
+		for _, method := range []string{http.MethodPut, http.MethodPatch} {
+			t.Run(string(who.Type)+"/"+string(who.Scope)+"/"+method, func(t *testing.T) {
+				api := newTestAPI(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					body := ""
+					switch r.URL.Path {
+					case "/apis/iam.ebs/v1/users/operator":
+						body = `{"metadata":{"name":"operator"},"spec":{"enabled":true,"scopes":["` + string(who.Scope) + `"]}}`
+					case "/apis/iam.ebs/v1/machineaccounts/operator":
+						body = `{"metadata":{"name":"operator"},"spec":{"type":"service","projects":["*"],"permissions":["projects:update"]}}`
+					default:
+						t.Fatalf("denied caller accessed User: %s %s", r.Method, r.URL)
+					}
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+				}))
+				req := httptest.NewRequest(method, "/apis/iam.ebs/v1/users/target", strings.NewReader(`{"spec":{"quota":{"projects":30}}}`))
+				req.Header.Set("Content-Type", "application/merge-patch+json")
+				want := http.StatusUnauthorized
+				if who.Type != "" {
+					token, err := api.tokens.Issue("operator", who.Type, who.Scope, time.Hour, api.now())
+					if err != nil {
+						t.Fatal(err)
+					}
+					req.Header.Set("Authorization", "Bearer "+token)
+					want = http.StatusForbidden
+				}
+				rec := httptest.NewRecorder()
+				api.Router().ServeHTTP(rec, req)
+				if rec.Code != want {
+					t.Fatalf("status=%d want=%d body=%s", rec.Code, want, rec.Body)
+				}
+			})
+		}
 	}
 }

@@ -3220,6 +3220,17 @@
         ],
         "type": "object"
       },
+      "ebs-api.iam.v1.UserQuota": {
+        "properties": {
+          "projects": {
+            "description": "Optional project count limit by owner. Missing quota or projects means unlimited; zero prevents new projects. Password and OAuth registration explicitly set 20. Admin login JWT required to edit. This is a soft quota; concurrent creates may exceed the limit.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
       "ebs-api.iam.v1.UserSpec": {
         "properties": {
           "displayName": {
@@ -3230,6 +3241,9 @@
           },
           "enabled": {
             "type": "boolean"
+          },
+          "quota": {
+            "$ref": "#/components/schemas/ebs-api.iam.v1.UserQuota"
           },
           "scopes": {
             "items": {
@@ -9218,7 +9232,7 @@
     },
     "/apis/iam.ebs/v1/machineaccounts": {
       "get": {
-        "description": "Admin only. User reads include Admin accounts; updating or deleting Admin accounts and promoting users to Admin are forbidden. User updates may change permitted profile/scope fields; credentials are managed through /auth. Both runner and service MachineAccounts allow spec.tokenTTLSeconds updates (300–86400 seconds); service accounts also allow spec.projects and spec.permissions updates. Type, metadata and credentials cannot be changed. Updates require the current resourceVersion; stale writes return 409. Token lifetime changes apply only to newly issued tokens; existing token expiry is unchanged. Updated grants apply to subsequent requests, including requests using existing tokens, without cancelling operations already accepted.",
+        "description": "Admin only. User reads include Admin accounts. Ordinary User updates may change permitted profile/scope fields and spec.quota. Admin User updates may change only spec.quota; all other fields must remain unchanged. Deleting Admin accounts and promoting users to Admin are forbidden. Missing quota or projects means unlimited, zero prevents new projects, and registration explicitly sets 20. Quota values are validated by apiserver. Credentials are managed through /auth. Both runner and service MachineAccounts allow spec.tokenTTLSeconds updates (300–86400 seconds); service accounts also allow spec.projects and spec.permissions updates. Type, metadata and credentials cannot be changed. Updates require the current resourceVersion; stale writes return 409. Token lifetime changes apply only to newly issued tokens; existing token expiry is unchanged. Updated grants apply to subsequent requests, including requests using existing tokens, without cancelling operations already accepted.",
         "operationId": "getMachineAccountList",
         "parameters": [
           {
@@ -9337,7 +9351,7 @@
     },
     "/apis/iam.ebs/v1/machineaccounts/{name}": {
       "delete": {
-        "description": "Admin only. User reads include Admin accounts; updating or deleting Admin accounts and promoting users to Admin are forbidden. User updates may change permitted profile/scope fields; credentials are managed through /auth. Both runner and service MachineAccounts allow spec.tokenTTLSeconds updates (300–86400 seconds); service accounts also allow spec.projects and spec.permissions updates. Type, metadata and credentials cannot be changed. Updates require the current resourceVersion; stale writes return 409. Token lifetime changes apply only to newly issued tokens; existing token expiry is unchanged. Updated grants apply to subsequent requests, including requests using existing tokens, without cancelling operations already accepted. Use DeleteOptions.preconditions.uid and resourceVersion from the current object. Only single-object deletion is exposed.",
+        "description": "Admin only. User reads include Admin accounts. Ordinary User updates may change permitted profile/scope fields and spec.quota. Admin User updates may change only spec.quota; all other fields must remain unchanged. Deleting Admin accounts and promoting users to Admin are forbidden. Missing quota or projects means unlimited, zero prevents new projects, and registration explicitly sets 20. Quota values are validated by apiserver. Credentials are managed through /auth. Both runner and service MachineAccounts allow spec.tokenTTLSeconds updates (300–86400 seconds); service accounts also allow spec.projects and spec.permissions updates. Type, metadata and credentials cannot be changed. Updates require the current resourceVersion; stale writes return 409. Token lifetime changes apply only to newly issued tokens; existing token expiry is unchanged. Updated grants apply to subsequent requests, including requests using existing tokens, without cancelling operations already accepted. Use DeleteOptions.preconditions.uid and resourceVersion from the current object. Only single-object deletion is exposed.",
         "operationId": "deleteMachineAccount",
         "parameters": [
           {
@@ -9431,7 +9445,7 @@
         ]
       },
       "get": {
-        "description": "Admin only. User reads include Admin accounts; updating or deleting Admin accounts and promoting users to Admin are forbidden. User updates may change permitted profile/scope fields; credentials are managed through /auth. Both runner and service MachineAccounts allow spec.tokenTTLSeconds updates (300–86400 seconds); service accounts also allow spec.projects and spec.permissions updates. Type, metadata and credentials cannot be changed. Updates require the current resourceVersion; stale writes return 409. Token lifetime changes apply only to newly issued tokens; existing token expiry is unchanged. Updated grants apply to subsequent requests, including requests using existing tokens, without cancelling operations already accepted.",
+        "description": "Admin only. User reads include Admin accounts. Ordinary User updates may change permitted profile/scope fields and spec.quota. Admin User updates may change only spec.quota; all other fields must remain unchanged. Deleting Admin accounts and promoting users to Admin are forbidden. Missing quota or projects means unlimited, zero prevents new projects, and registration explicitly sets 20. Quota values are validated by apiserver. Credentials are managed through /auth. Both runner and service MachineAccounts allow spec.tokenTTLSeconds updates (300–86400 seconds); service accounts also allow spec.projects and spec.permissions updates. Type, metadata and credentials cannot be changed. Updates require the current resourceVersion; stale writes return 409. Token lifetime changes apply only to newly issued tokens; existing token expiry is unchanged. Updated grants apply to subsequent requests, including requests using existing tokens, without cancelling operations already accepted.",
         "operationId": "getMachineAccount",
         "parameters": [
           {
@@ -9731,7 +9745,7 @@
     },
     "/apis/iam.ebs/v1/users": {
       "get": {
-        "description": "Admin only. User reads include Admin accounts; updating or deleting Admin accounts and promoting users to Admin are forbidden. User updates may change permitted profile/scope fields; credentials are managed through /auth. Both runner and service MachineAccounts allow spec.tokenTTLSeconds updates (300–86400 seconds); service accounts also allow spec.projects and spec.permissions updates. Type, metadata and credentials cannot be changed. Updates require the current resourceVersion; stale writes return 409. Token lifetime changes apply only to newly issued tokens; existing token expiry is unchanged. Updated grants apply to subsequent requests, including requests using existing tokens, without cancelling operations already accepted.",
+        "description": "Admin only. User reads include Admin accounts. Ordinary User updates may change permitted profile/scope fields and spec.quota. Admin User updates may change only spec.quota; all other fields must remain unchanged. Deleting Admin accounts and promoting users to Admin are forbidden. Missing quota or projects means unlimited, zero prevents new projects, and registration explicitly sets 20. Quota values are validated by apiserver. Credentials are managed through /auth. Both runner and service MachineAccounts allow spec.tokenTTLSeconds updates (300–86400 seconds); service accounts also allow spec.projects and spec.permissions updates. Type, metadata and credentials cannot be changed. Updates require the current resourceVersion; stale writes return 409. Token lifetime changes apply only to newly issued tokens; existing token expiry is unchanged. Updated grants apply to subsequent requests, including requests using existing tokens, without cancelling operations already accepted.",
         "operationId": "getUserList",
         "parameters": [
           {
@@ -9834,7 +9848,7 @@
     },
     "/apis/iam.ebs/v1/users/{name}": {
       "delete": {
-        "description": "Admin only. User reads include Admin accounts; updating or deleting Admin accounts and promoting users to Admin are forbidden. User updates may change permitted profile/scope fields; credentials are managed through /auth. Both runner and service MachineAccounts allow spec.tokenTTLSeconds updates (300–86400 seconds); service accounts also allow spec.projects and spec.permissions updates. Type, metadata and credentials cannot be changed. Updates require the current resourceVersion; stale writes return 409. Token lifetime changes apply only to newly issued tokens; existing token expiry is unchanged. Updated grants apply to subsequent requests, including requests using existing tokens, without cancelling operations already accepted. Use DeleteOptions.preconditions.uid and resourceVersion from the current object. Only single-object deletion is exposed.",
+        "description": "Admin only. User reads include Admin accounts. Ordinary User updates may change permitted profile/scope fields and spec.quota. Admin User updates may change only spec.quota; all other fields must remain unchanged. Deleting Admin accounts and promoting users to Admin are forbidden. Missing quota or projects means unlimited, zero prevents new projects, and registration explicitly sets 20. Quota values are validated by apiserver. Credentials are managed through /auth. Both runner and service MachineAccounts allow spec.tokenTTLSeconds updates (300–86400 seconds); service accounts also allow spec.projects and spec.permissions updates. Type, metadata and credentials cannot be changed. Updates require the current resourceVersion; stale writes return 409. Token lifetime changes apply only to newly issued tokens; existing token expiry is unchanged. Updated grants apply to subsequent requests, including requests using existing tokens, without cancelling operations already accepted. Use DeleteOptions.preconditions.uid and resourceVersion from the current object. Only single-object deletion is exposed.",
         "operationId": "deleteUser",
         "parameters": [
           {
@@ -9928,7 +9942,7 @@
         ]
       },
       "get": {
-        "description": "Admin only. User reads include Admin accounts; updating or deleting Admin accounts and promoting users to Admin are forbidden. User updates may change permitted profile/scope fields; credentials are managed through /auth. Both runner and service MachineAccounts allow spec.tokenTTLSeconds updates (300–86400 seconds); service accounts also allow spec.projects and spec.permissions updates. Type, metadata and credentials cannot be changed. Updates require the current resourceVersion; stale writes return 409. Token lifetime changes apply only to newly issued tokens; existing token expiry is unchanged. Updated grants apply to subsequent requests, including requests using existing tokens, without cancelling operations already accepted.",
+        "description": "Admin only. User reads include Admin accounts. Ordinary User updates may change permitted profile/scope fields and spec.quota. Admin User updates may change only spec.quota; all other fields must remain unchanged. Deleting Admin accounts and promoting users to Admin are forbidden. Missing quota or projects means unlimited, zero prevents new projects, and registration explicitly sets 20. Quota values are validated by apiserver. Credentials are managed through /auth. Both runner and service MachineAccounts allow spec.tokenTTLSeconds updates (300–86400 seconds); service accounts also allow spec.projects and spec.permissions updates. Type, metadata and credentials cannot be changed. Updates require the current resourceVersion; stale writes return 409. Token lifetime changes apply only to newly issued tokens; existing token expiry is unchanged. Updated grants apply to subsequent requests, including requests using existing tokens, without cancelling operations already accepted.",
         "operationId": "getUser",
         "parameters": [
           {
@@ -10005,7 +10019,7 @@
         ]
       },
       "patch": {
-        "description": "Admin only. User reads include Admin accounts; updating or deleting Admin accounts and promoting users to Admin are forbidden. User updates may change permitted profile/scope fields; credentials are managed through /auth. Both runner and service MachineAccounts allow spec.tokenTTLSeconds updates (300–86400 seconds); service accounts also allow spec.projects and spec.permissions updates. Type, metadata and credentials cannot be changed. Updates require the current resourceVersion; stale writes return 409. Token lifetime changes apply only to newly issued tokens; existing token expiry is unchanged. Updated grants apply to subsequent requests, including requests using existing tokens, without cancelling operations already accepted. Requires an Admin login JWT; PATs are forbidden for all User updates.",
+        "description": "Admin only. User reads include Admin accounts. Ordinary User updates may change permitted profile/scope fields and spec.quota. Admin User updates may change only spec.quota; all other fields must remain unchanged. Deleting Admin accounts and promoting users to Admin are forbidden. Missing quota or projects means unlimited, zero prevents new projects, and registration explicitly sets 20. Quota values are validated by apiserver. Credentials are managed through /auth. Both runner and service MachineAccounts allow spec.tokenTTLSeconds updates (300–86400 seconds); service accounts also allow spec.projects and spec.permissions updates. Type, metadata and credentials cannot be changed. Updates require the current resourceVersion; stale writes return 409. Token lifetime changes apply only to newly issued tokens; existing token expiry is unchanged. Updated grants apply to subsequent requests, including requests using existing tokens, without cancelling operations already accepted. Requires an Admin login JWT; PATs are forbidden for all User updates.",
         "operationId": "patchUser",
         "parameters": [
           {
@@ -10123,7 +10137,7 @@
         ]
       },
       "put": {
-        "description": "Admin only. User reads include Admin accounts; updating or deleting Admin accounts and promoting users to Admin are forbidden. User updates may change permitted profile/scope fields; credentials are managed through /auth. Both runner and service MachineAccounts allow spec.tokenTTLSeconds updates (300–86400 seconds); service accounts also allow spec.projects and spec.permissions updates. Type, metadata and credentials cannot be changed. Updates require the current resourceVersion; stale writes return 409. Token lifetime changes apply only to newly issued tokens; existing token expiry is unchanged. Updated grants apply to subsequent requests, including requests using existing tokens, without cancelling operations already accepted. On creation, provide metadata.name and resource input fields; UID, generation and timestamps are server-managed. For PUT, start from the complete GET object and preserve server metadata, resourceVersion, apiVersion and kind. Ordinary updates do not change stored status; /status updates must preserve spec and metadata. Requires an Admin login JWT; PATs are forbidden for all User updates.",
+        "description": "Admin only. User reads include Admin accounts. Ordinary User updates may change permitted profile/scope fields and spec.quota. Admin User updates may change only spec.quota; all other fields must remain unchanged. Deleting Admin accounts and promoting users to Admin are forbidden. Missing quota or projects means unlimited, zero prevents new projects, and registration explicitly sets 20. Quota values are validated by apiserver. Credentials are managed through /auth. Both runner and service MachineAccounts allow spec.tokenTTLSeconds updates (300–86400 seconds); service accounts also allow spec.projects and spec.permissions updates. Type, metadata and credentials cannot be changed. Updates require the current resourceVersion; stale writes return 409. Token lifetime changes apply only to newly issued tokens; existing token expiry is unchanged. Updated grants apply to subsequent requests, including requests using existing tokens, without cancelling operations already accepted. On creation, provide metadata.name and resource input fields; UID, generation and timestamps are server-managed. For PUT, start from the complete GET object and preserve server metadata, resourceVersion, apiVersion and kind. Ordinary updates do not change stored status; /status updates must preserve spec and metadata. Requires an Admin login JWT; PATs are forbidden for all User updates.",
         "operationId": "putUser",
         "parameters": [
           {

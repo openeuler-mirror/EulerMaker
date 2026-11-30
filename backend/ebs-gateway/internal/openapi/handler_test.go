@@ -10,6 +10,36 @@ import (
 	ebsv1 "ebs-api/ebs/v1"
 )
 
+func TestUserQuotaContract(t *testing.T) {
+	var doc map[string]any
+	if err := json.Unmarshal(document, &doc); err != nil {
+		t.Fatal(err)
+	}
+	schemas := doc["components"].(map[string]any)["schemas"].(map[string]any)
+	userSpec := schemas["ebs-api.iam.v1.UserSpec"].(map[string]any)["properties"].(map[string]any)
+	if userSpec["quota"].(map[string]any)["$ref"] != "#/components/schemas/ebs-api.iam.v1.UserQuota" {
+		t.Fatal("UserSpec quota schema is missing")
+	}
+	quota := schemas["ebs-api.iam.v1.UserQuota"].(map[string]any)["properties"].(map[string]any)
+	projects := quota["projects"].(map[string]any)
+	if projects["type"] != "integer" || projects["format"] != "int32" || projects["minimum"] != float64(0) {
+		t.Fatalf("unexpected project quota schema: %v", projects)
+	}
+	if _, exists := projects["default"]; exists {
+		t.Fatal("missing quota must not default to 20")
+	}
+	paths := doc["paths"].(map[string]any)
+	for _, method := range []string{"put", "patch"} {
+		op := paths["/apis/iam.ebs/v1/users/{name}"].(map[string]any)[method].(map[string]any)
+		description := op["description"].(string)
+		for _, required := range []string{"Admin login JWT", "only spec.quota", "all other fields must remain unchanged", "PATs are forbidden"} {
+			if !strings.Contains(description, required) {
+				t.Fatalf("%s User description missing %q", method, required)
+			}
+		}
+	}
+}
+
 func TestDocumentContract(t *testing.T) {
 	var doc map[string]any
 	if err := json.Unmarshal(document, &doc); err != nil {

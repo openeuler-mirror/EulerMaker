@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"ebs-gateway/internal/identity"
@@ -107,5 +108,55 @@ func TestUpdateVersionAndStatusBoundaries(t *testing.T) {
 				t.Fatalf("error=%v, want status=%d", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestUserQuotaUpdateBoundaries(t *testing.T) {
+	for _, scope := range []string{"ebs:user", "ebs:admin"} {
+		for _, tc := range []struct {
+			name, contentType, patch string
+			ordinaryOnly, denied     bool
+			missingQuota             bool
+		}{
+			{name: "set quota", patch: `{"spec":{"quota":{"projects":30}}}`},
+			{name: "add missing quota", patch: `{"spec":{"quota":{"projects":30}}}`, missingQuota: true},
+			{name: "zero quota", patch: `{"spec":{"quota":{"projects":0}}}`},
+			{name: "remove quota", patch: `{"spec":{"quota":null}}`},
+			{name: "remove projects", patch: `{"spec":{"quota":{"projects":null}}}`},
+			{name: "numeric validation belongs to apiserver", patch: `{"spec":{"quota":{"projects":-1}}}`},
+			{name: "quota and profile", patch: `{"spec":{"quota":{"projects":30},"displayName":"changed"}}`, ordinaryOnly: true},
+			{name: "quota and disabling", patch: `{"spec":{"quota":{"projects":30},"enabled":false}}`, ordinaryOnly: true},
+			{name: "quota and role", patch: `{"spec":{"quota":{"projects":30},"scopes":["ebs:ops"]}}`, ordinaryOnly: true},
+			{name: "quota and labels", patch: `{"spec":{"quota":{"projects":30}},"metadata":{"labels":{"extra":"value"}}}`, ordinaryOnly: true},
+			{name: "quota and annotations", patch: `{"spec":{"quota":{"projects":30}},"metadata":{"annotations":{"extra":"value"}}}`, ordinaryOnly: true},
+			{name: "replace spec", patch: `{"spec":null}`, ordinaryOnly: true},
+			{name: "protected credential", patch: `{"spec":{"quota":{"projects":30},"credential":"value"}}`, denied: true},
+			{name: "JSON patch quota", contentType: "application/json-patch+json", patch: `[{"op":"replace","path":"/spec/quota/projects","value":30}]`},
+			{name: "JSON patch copy quota to profile", contentType: "application/json-patch+json", patch: `[{"op":"copy","from":"/spec/quota/projects","path":"/spec/displayName"}]`, ordinaryOnly: true},
+			{name: "JSON patch move enabled", contentType: "application/json-patch+json", patch: `[{"op":"move","from":"/spec/enabled","path":"/spec/quota/projects"}]`, ordinaryOnly: true},
+			{name: "replace metadata", patch: `{"metadata":{"name":"target","resourceVersion":"2"}}`, denied: true},
+		} {
+			t.Run(scope+"/"+tc.name, func(t *testing.T) {
+				old := []byte(`{"apiVersion":"iam.ebs/v1","kind":"User","metadata":{"name":"target","resourceVersion":"1"},"spec":{"enabled":true,"scopes":["` + scope + `"],"displayName":"original","quota":{"projects":20}}}`)
+				if tc.missingQuota {
+					old = []byte(strings.Replace(string(old), `,"quota":{"projects":20}`, "", 1))
+				}
+				contentType := tc.contentType
+				if contentType == "" {
+					contentType = "application/merge-patch+json"
+				}
+				_, previous, candidate, err := mutation.Prepare(old, []byte(tc.patch), http.MethodPatch, contentType, 1<<20)
+				if err != nil {
+					t.Fatal(err)
+				}
+				who := identity.Principal{Type: identity.UserType, Subject: "operator", Scope: identity.AdminScope}
+				route := Route{Resource: "users", Name: "target", Method: http.MethodPatch}
+				err = (&Authorizer{}).ValidateUpdate(context.Background(), who, route, previous, candidate)
+				wantDenied := tc.denied || (tc.ordinaryOnly && scope == "ebs:admin")
+				if (err != nil) != wantDenied {
+					t.Fatalf("ValidateUpdate error=%v, want denied=%v", err, wantDenied)
+				}
+			})
+		}
 	}
 }
