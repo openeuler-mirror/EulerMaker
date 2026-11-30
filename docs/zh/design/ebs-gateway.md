@@ -102,7 +102,7 @@ Gateway 创建工程时仍注入当前用户为 owner，apiserver 按 owner 查�
 修改其角色或禁用状态仍被拒绝。非管理员 User 的现有允许字段增加 `spec.quota`。
 完整候选对象比较适用于 PUT、Merge Patch 和 JSON Patch，不能通过父路径替换、move/copy 或混合更新绕过限制。
 PATCH 转为保留原 resourceVersion 的完整 PUT；配额删除即解除限制，未涉及配额的 PATCH 保留原值。
-Gateway 不重复校验配额数值，apiserver 的 409/422 错误原样透传；前端配额管理入口尚未实现。
+Gateway 不重复校验配额数值，apiserver 的 409/422 错误原样透传；前端通过用户管理页面提供配额编辑入口。
 
 密码/OAuth 注册不接收自定义配额；错误响应原样透传 apiserver 的额度拒绝、校验和冲突信息。
 工程删除仅受理时仍计入数量，实际删除且 ES 查询可见后才不再计入。
