@@ -63,7 +63,7 @@ Project 子资源不重复保存访问标签，而是通过所属 Project 继承
 `ebs.io/project-type` 是系统保留的分类标签，只允许 `community`（社区工程）和 `personal`（个人工程），不增加对应 spec 字段。
 
 - apiserver 创建及普通更新时补齐缺失标签为 `personal`；显式空值或其他值返回 `422 Invalid`。读取旧对象不写回，缺失标签按个人工程解释。
-- 普通用户只能创建个人工程；不能修改或删除已有类型标签。旧对象可补写 `personal`。Ops 在自己拥有的 Project 中可修改类型；Ops、Admin 创建 Project 时可以指定类型，Admin 对已有 Project 的更新仅开放 3.4 中的用途标签。
+- 普通用户只能创建个人工程；不能修改或删除已有类型标签。旧对象可补写 `personal`。Ops、Admin 创建 Project 时可以指定类型，在自己拥有的 Project 中可修改类型。
 - Gateway 负责上述权限；普通用户的 JSON/Merge PATCH 按最新对象计算完整候选对象，检查类型和访问标签后转为携带原 resourceVersion 的 PUT，避免通过替换 metadata/labels、move/copy 或并发修改绕过保护。
 - Project `/status` 更新保留服务端原 labels，不能借状态更新修改分类。
 - 分类不影响公开读取或 owner/member 权限；“个人工程”表示类型，不等于“我的工程”。
@@ -82,7 +82,7 @@ Project 子资源不重复保存访问标签，而是通过所属 Project 继承
 Project 可设置 `ebs.io/build-purpose=gating`；缺省表示普通构建，显式空值或其他值由 apiserver 拒绝。
 Gateway 创建工程时仅允许 Ops/Admin 指定该标签，owner 仍由创建者身份写入。
 更新时必须同时是工程 owner 和 Ops/Admin，才能增加、修改或删除该标签。普通 owner 可保留原标签修改其他配置。
-Admin owner 的更新例外仅允许修改此标签，不能同时改变 spec、annotation 或其他标签；非 owner 不允许修改。
+Ops/Admin owner 可同时修改 spec、annotation 或其他允许编辑的标签；非 owner 不允许修改工程。
 PUT 和 PATCH 使用同一候选对象校验，`/status` 不开放修改标签。
 
 apiserver 创建任意类型 Build 时从同一次 Project 查询中固化用途，覆盖客户端提供的用途标签；普通工程则移除该标签。

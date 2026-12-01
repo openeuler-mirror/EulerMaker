@@ -103,8 +103,8 @@ ebs.io/member-user.<username>: "true"
 | 浏览公开业务资源 | 是 | 是 | 是 | 是 | 是 |
 | 查看 API 文档 | 是 | 是 | 是 | 是 | 是 |
 | 创建 Project | 否 | 是 | 是 | 是 | 是 |
-| 修改/删除 Project | 否 | 修改、删除 | 否 | 仅自己拥有的 Project | 否 |
-| 管理 Project 成员 | 否 | 是 | 否 | 仅自己拥有的 Project | 否 |
+| 修改 Project | 否 | 是 | 否 | 仅自己拥有的 Project | 仅自己拥有的 Project |
+| 管理 Project 成员 | 否 | 是 | 否 | 仅自己拥有的 Project | 仅自己拥有的 Project |
 | 创建/修改 Project 子资源 | 否 | 是 | 是 | 按 owner/member 关系同普通用户 | 是 |
 | 删除 Project 子资源 | 否 | 是 | 否 | 仅自己拥有的 Project | 是 |
 | 读取 Config | 不允许 | 不允许 | 不允许 | 全部（含 list） | 全部（含 list） |
@@ -202,7 +202,7 @@ Bootstrap repositories 同样仅向工程 owner 提供列表编辑能力。每�
 
 工程配置采用左右分区：左侧依次展示基础配置、构建架构、Bootstrap repositories、用户管理和工程标签，右侧使用等高独立面板完整展示 `buildPayload`；Package repositories 位于工程详情 Tab。窄屏设备按左侧面板、Build payload 的顺序折叠为单列。
 
-工程标签支持 owner 新增、修改和删除，owner 标签始终只读；普通用户不能修改已有工程类型及构建用途，Ops owner 可修改工程类型和用途，Admin owner 仅可修改用途。标签键值与重复键在前端预检，最终权限由 Gateway 校验。保存前读取最新 Project 并核对 UID，仅对变更的标签发送携带 UID/resourceVersion 的 Merge Patch，删除使用 null；保留无关标签的并发修改，同一键冲突时保留草稿并提示。保存成功后使用返回的 Project 更新页面。
+工程配置编辑对 User、Ops 和 Admin 均要求当前用户是 owner，不授予跨工程编辑权限。工程标签支持 owner 新增、修改和删除，owner 标签始终只读；普通用户不能修改已有工程类型及构建用途，Ops/Admin owner 均可修改工程类型和用途。标签键值与重复键在前端预检，最终权限由 Gateway 校验。保存前读取最新 Project 并核对 UID，仅对变更的标签发送携带 UID/resourceVersion 的 Merge Patch，删除使用 null；保留无关标签的并发修改，同一键冲突时保留草稿并提示。保存成功后使用返回的 Project 更新页面。
 
 具有工程编辑权限的用户可在 Build payload 面板内切换编辑状态。编辑时只读代码块替换为保留换行的多行文本框，并提供取消和保存操作；保存复用 Project PUT 与冲突处理，失败时保留草稿。
 

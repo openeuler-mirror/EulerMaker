@@ -341,9 +341,9 @@ func permissions(resource, part, method string) ([]object, string) {
 			return bearer, "Authenticated user creation; Gateway sets the owner label to the caller. Project type uses metadata.labels[ebs.io/project-type] with personal or community values. Only Ops/Admin may select community Project type."
 		}
 		if part == "object" && (method == "put" || method == "patch") {
-			return bearer, "Project owner with user or Ops scope, or service token with this Project in MachineAccount.spec.projects and projects:update in spec.permissions. Both grants are read on each request; missing grants return 403. Owner and server metadata remain protected; service cannot change build-purpose. Admin has no ordinary update override."
+			return bearer, "Project owner with User, Ops or Admin scope; no cross-project override. Alternatively, a service token with this Project in MachineAccount.spec.projects and projects:update in spec.permissions. Both service grants are read on each request; missing grants return 403. Owner and server metadata remain protected; service cannot change build-purpose."
 		}
-		return bearer, "Project owner with user or Ops scope only; Admin has no override. Owner label is immutable."
+		return bearer, "Project owner with User, Ops or Admin scope only; no cross-project override. Owner label is immutable."
 	}
 	if resource == "jobs" && part == "abort" {
 		return bearer, "Project owner/member only, including Ops/Admin. Completed Jobs are returned unchanged. UID is required; optional reason is recorded."

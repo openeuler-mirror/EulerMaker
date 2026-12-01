@@ -106,10 +106,10 @@ test("Reserved Project label edits follow user, Ops and Admin permissions", () =
   assert.equal(patch("user", PROJECT_TYPE_LABEL, { [PROJECT_TYPE_LABEL]: "personal" }, undefined).error, "project.labelsReadOnly");
   assert.equal(patch("ops", PROJECT_TYPE_LABEL, {}, "community").error, undefined);
   assert.equal(patch("ops", PROJECT_TYPE_LABEL, { [PROJECT_TYPE_LABEL]: "community" }, undefined).error, undefined);
-  assert.equal(patch("admin", PROJECT_TYPE_LABEL, {}, "community").error, "project.labelsReadOnly");
+  assert.equal(patch("admin", PROJECT_TYPE_LABEL, {}, "community").error, undefined);
   for (const role of ["ops", "admin"]) assert.equal(patch(role, PROJECT_PURPOSE_LABEL, {}, "gating").error, undefined);
   assert.equal(patch("user", PROJECT_PURPOSE_LABEL, {}, "gating").error, "project.labelsReadOnly");
-  assert.equal(patch("admin", "pool", {}, "gating").error, "project.labelsReadOnly");
+  assert.equal(patch("admin", "pool", {}, "gating").error, undefined);
 });
 
 test("Label validation rejects invalid and duplicate keys and invalid reserved values", () => {

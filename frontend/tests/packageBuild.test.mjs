@@ -15,6 +15,27 @@ const { outputText } = ts.transpileModule(functions.map(statement => statement.g
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
 });
 
+test("Project editing requires ownership for User, Ops and Admin", () => {
+  const declaration = source.statements.find(statement => ts.isVariableStatement(statement)
+    && statement.declarationList.declarations.some(item => item.name.getText(source) === "canEditProject"));
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(source), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+  }).outputText;
+  for (const scope of ["ebs:user", "ebs:ops", "ebs:admin"]) {
+    for (const name of ["owner", "member", "other"]) {
+      const project = ref({ metadata: { labels: { "ebs.io/owner-user": "owner", "ebs.io/member-user.member": "true" } } });
+      const full = ref(true);
+      const session = { session: { identity: { name, scopes: [scope] } } };
+      const allowed = new Function("computed", "project", "projectIsFull", "session", code + "\nreturn canEditProject;")(
+        computed, project, full, session);
+      assert.equal(allowed.value, name === "owner", `${scope}: ${name}`);
+      full.value = false;
+      assert.equal(allowed.value, false);
+    }
+  }
+});
+
 function setup() {
   const requests = [];
   const targetConfigLoads = ref(0);

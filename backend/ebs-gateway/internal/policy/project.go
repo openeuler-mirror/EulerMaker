@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"maps"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -144,18 +143,6 @@ func (a *Authorizer) prepareProjectCreate(ctx context.Context, who identity.Prin
 func (a *Authorizer) validateProjectUpdate(ctx context.Context, who identity.Principal, old, candidate mutation.Object) error {
 	oldMeta := objectMap(old["metadata"])
 	newMeta := objectMap(candidate["metadata"])
-	if who.Scope == identity.AdminScope {
-		// Admin owners may manage purpose, without gaining ordinary Project update privileges.
-		oldLabels := maps.Clone(objectMap(oldMeta["labels"]))
-		newLabels := maps.Clone(objectMap(newMeta["labels"]))
-		delete(oldLabels, ebsv1.BuildPurposeLabel)
-		delete(newLabels, ebsv1.BuildPurposeLabel)
-		if !reflect.DeepEqual(old["spec"], candidate["spec"]) ||
-			!reflect.DeepEqual(oldMeta["annotations"], newMeta["annotations"]) ||
-			!maps.EqualFunc(oldLabels, newLabels, reflect.DeepEqual) {
-			return deny("Admin Project updates may only change build purpose")
-		}
-	}
 	return a.validateProjectLabels(ctx, who, oldMeta, newMeta)
 }
 
