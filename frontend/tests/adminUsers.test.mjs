@@ -18,13 +18,23 @@ const render = new Function("Vue", transpile(compile(descriptor.template.content
 }).code))(Vue);
 
 function setup() {
+  const calls = [];
+  const transport = { request: async () => ({}) };
+  class ApiError extends Error { constructor(status) { super("request failed"); this.status = status; } }
   const deps = {
     computed: Vue.computed, ref: Vue.ref, reactive: Vue.reactive, onMounted: () => {},
     useI18n: () => ({ t: key => key }),
+    ApiError, errorTranslationKey: (_, fallback) => fallback,
+    list: async () => ({ items: [], next: "" }),
+    request: async (path, options) => {
+      calls.push({ path, ...options, body: options?.body ? JSON.parse(options.body) : undefined });
+      return transport.request(path, options);
+    },
   };
   const state = new Function(...Object.keys(deps), script + `
     return { t, users, loading, loadError, success, search, roleFilter, statusFilter, roleOptions, statusOptions,
-      filtered, editing, deleting, page, nextToken, reload, loadUsers, changePage, userRole, roleLabel, openEdit, openDelete };
+      filtered, editing, deleting, page, nextToken, reload, loadUsers, changePage, userRole, roleLabel, openEdit, openDelete,
+      draft, quotaOnly, quotaLabel, saving, dialogError, saveUser, closeDialog, confirmName, deleteUser };
   `)(...Object.values(deps));
   state.loading.value = false;
   state.users.value = [
@@ -33,7 +43,7 @@ function setup() {
     { metadata: { name: "carol" }, spec: { scopes: ["ebs:ops"], enabled: true } },
     { metadata: { name: "dave" }, spec: { scopes: ["ebs:ops"], enabled: false } },
   ];
-  return state;
+  return Object.assign(state, { calls, transport, ApiError });
 }
 
 function renderPage(state) {
@@ -42,7 +52,11 @@ function renderPage(state) {
     props: ["options", "modelValue", "label", "allLabel"],
     setup: props => () => Vue.h("button", { "aria-label": props.label }, props.allLabel),
   });
-  for (const name of ["AppSelect", "EmptyState", "ModalDialog", "ArrowLeft", "ArrowRight", "CircleCheckFilled", "Refresh", "Search", "WarningFilled"]) {
+  app.component("ModalDialog", {
+    props: ["titleId", "title", "closeLabel"], emits: ["close"],
+    setup: (_, { slots }) => () => slots.default?.(),
+  });
+  for (const name of ["AppSelect", "EmptyState", "ArrowLeft", "ArrowRight", "CircleCheckFilled", "Refresh", "Search", "WarningFilled"]) {
     app.component(name, { render: () => null });
   }
   return renderToString(app);
@@ -63,18 +77,26 @@ test("roles display and filter by admin, ops, user precedence rather than userna
   }
 });
 
-test("administrator actions are disabled while other users remain editable", async () => {
+test("administrators can edit only quota and cannot be removed", async () => {
   const state = setup();
   const admin = { metadata: { name: "root" }, spec: { scopes: ["ebs:admin"] } };
   state.users.value.push(admin);
   const html = await renderPage(state);
   const rows = [...html.matchAll(/<tr>.*?<td class="admin-row-actions">(.*?)<\/td><\/tr>/gs)].map(match => match[1]);
   assert.equal(rows.length, 5);
-  assert.equal((rows[0].match(/ disabled/g) || []).length, 2);
+  assert.equal((rows[0].match(/ disabled/g) || []).length, 1);
+  for (const row of rows) assert.match(row, /common.edit/);
   for (const row of rows.slice(1)) assert.doesNotMatch(row, / disabled/);
+  state.transport.request = async () => admin;
   await state.openEdit(admin);
   state.openDelete(admin);
-  assert.equal(state.editing.value, null);
+  assert.equal(state.quotaOnly.value, true);
+  const form = (await renderPage(state)).match(/<form class="project-form">([\s\S]*?)<\/form>/)[1];
+  assert.match(form, /admin.projectQuota/);
+  assert.match(form, /<label class="field quota-field">/);
+  assert.match(form, /placeholder="admin.quotaUnlimited"/);
+  assert.doesNotMatch(form, /type="checkbox"| required| disabled/);
+  assert.doesNotMatch(form, /admin.displayName|admin.email|admin.role|admin.enabled/);
   assert.equal(state.deleting.value, null);
   state.openDelete(state.users.value[0]);
   assert.equal(state.deleting.value.metadata.name, "alice");
@@ -136,9 +158,100 @@ test("user list keeps filters in table headers even when no rows match", async (
   state.search.value = "no-matching-user";
   const empty = await renderPage(state);
   assert.match(empty, /<th><button aria-label="admin.role"/);
-  assert.match(empty, /<td colspan="6">/);
+  assert.match(empty, /<td colspan="7">/);
   for (const locale of ["zh-CN", "en-US"]) {
     const messages = readFileSync(new URL(`../src/i18n/messages/${locale}.ts`, import.meta.url), "utf8");
-    for (const key of ["allRoles", "allStatuses", "adminUser"]) assert.match(messages, new RegExp(`${key}: "[^"]+"`));
+    for (const key of ["allRoles", "allStatuses", "adminUser", "editUserQuota", "projectQuota", "quotaUnlimited", "quotaDisabled", "projectQuotaHint", "invalidProjectQuota", "userConflict"]) {
+      assert.match(messages, new RegExp(`${key}: "[^"]+"`));
+    }
+  }
+});
+
+function editableUser(scope = "ebs:user", quota = { projects: 20 }) {
+  return {
+    metadata: { name: "alice", uid: "user-uid", resourceVersion: "v1:1:1" },
+    spec: { scopes: [scope], enabled: true, displayName: "Alice", email: "a@example.org", quota },
+  };
+}
+
+test("quota displays missing as unlimited, zero as disabled, and resets on each edit", async () => {
+  const state = setup();
+  for (const quota of [undefined, {}, { projects: 0 }, { projects: 20 }]) {
+    const user = { ...editableUser(), spec: { quota } };
+    state.transport.request = async () => user;
+    await state.openEdit(user);
+    assert.equal(state.draft.projects, quota?.projects ?? "");
+    assert.equal(state.quotaLabel(user), quota?.projects == null ? "admin.quotaUnlimited" : quota.projects === 0 ? "admin.quotaDisabled" : "20");
+  }
+});
+
+test("saves quota with version protection; administrator patches contain no profile fields", async () => {
+  for (const scope of ["ebs:admin", "ebs:ops", "ebs:user"]) {
+    for (const projects of [0, 20, 2147483647, null]) {
+      const state = setup();
+      const user = editableUser(scope);
+      state.transport.request = async () => user;
+      await state.openEdit(user);
+      state.draft.projects = projects ?? "";
+      state.draft.displayName = "Updated";
+      await state.saveUser();
+      assert.deepEqual(state.calls.map(call => call.method || "GET"), ["GET", "GET", "PATCH"]);
+      const patch = state.calls[2];
+      assert.equal(patch.headers["Content-Type"], "application/merge-patch+json");
+      assert.deepEqual(patch.body.metadata, { uid: "user-uid", resourceVersion: "v1:1:1" });
+      assert.deepEqual(patch.body.spec.quota, { projects });
+      if (scope === "ebs:admin") assert.deepEqual(Object.keys(patch.body.spec), ["quota"]);
+      else assert.deepEqual(patch.body.spec, {
+        displayName: "Updated", email: "a@example.org", scopes: [scope], enabled: true, quota: { projects },
+      });
+      assert.equal(state.editing.value, null);
+      assert.equal(state.dialogError.value, "");
+    }
+  }
+});
+
+test("invalid quota is rejected before sending requests and preserves the dialog", async () => {
+  for (const projects of [-1, 0.5, 2147483648, "NaN", Infinity]) {
+    const state = setup();
+    state.editing.value = editableUser();
+    state.draft.projects = projects;
+    await state.saveUser();
+    assert.equal(state.dialogError.value, "admin.invalidProjectQuota");
+    assert.equal(state.calls.length, 0);
+    assert.ok(state.editing.value);
+  }
+});
+
+test("a replaced or changed user stops saving without overwriting and retains input", async () => {
+  for (const metadata of [{ uid: "replacement" }, { resourceVersion: "v1:2:1" }]) {
+    const state = setup();
+    const user = editableUser();
+    state.editing.value = user;
+    state.draft.projects = 30;
+    state.transport.request = async () => ({ ...user, metadata: { ...user.metadata, ...metadata } });
+    await state.saveUser();
+    assert.equal(state.calls.length, 1);
+    assert.equal(state.dialogError.value, "admin.userConflict");
+    assert.equal(state.draft.projects, 30);
+    assert.ok(state.editing.value);
+    assert.equal(state.saving.value, false);
+  }
+});
+
+test("GET or PATCH failures preserve quota input and display conflict or save errors", async () => {
+  for (const [method, status] of [["GET", 404], ["PATCH", 409], ["PATCH", 422], ["PATCH", 403]]) {
+    const state = setup();
+    const user = editableUser();
+    state.editing.value = user;
+    state.draft.projects = 30;
+    state.transport.request = async (_, options) => {
+      if ((options?.method || "GET") === method) throw new state.ApiError(status);
+      return user;
+    };
+    await state.saveUser();
+    assert.equal(state.dialogError.value, status === 404 || status === 409 ? "admin.userConflict" : "admin.saveUserFailed");
+    assert.ok(state.editing.value);
+    assert.equal(state.draft.projects, 30);
+    assert.equal(state.saving.value, false);
   }
 });

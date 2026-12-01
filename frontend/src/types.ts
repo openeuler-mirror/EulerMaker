@@ -147,7 +147,7 @@ export interface ManagedUser {
   apiVersion?: "iam.ebs/v1";
   kind?: "User";
   metadata?: ObjectMeta & { uid?: string };
-  spec?: { enabled?: boolean; scopes?: string[]; displayName?: string; email?: string };
+  spec?: { enabled?: boolean; scopes?: string[]; displayName?: string; email?: string; quota?: { projects?: number } };
 }
 
 export type MachineAccountType = "runner" | "service";
