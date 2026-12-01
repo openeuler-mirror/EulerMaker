@@ -630,7 +630,7 @@ const tabs = computed<Array<{ id: ProjectTab; label: string }>>(() => [
 const canEditProject = computed(() => {
   if (!projectIsFull.value) return false;
   const identity = session.session?.identity;
-  if (!identity || (!identity.scopes.includes("ebs:user") && !identity.scopes.includes("ebs:ops"))) return false;
+  if (!identity || !identity.scopes.some(scope => ["ebs:user", "ebs:ops", "ebs:admin"].includes(scope))) return false;
   return project.value?.metadata?.labels?.["ebs.io/owner-user"] === identity.name;
 });
 const isProjectOwner = computed(() => {

@@ -4516,7 +4516,7 @@
         ]
       },
       "patch": {
-        "description": "Project owner with user or Ops scope, or service token with this Project in MachineAccount.spec.projects and projects:update in spec.permissions. Both grants are read on each request; missing grants return 403. Owner and server metadata remain protected; service cannot change build-purpose. Admin has no ordinary update override.",
+        "description": "Project owner with User, Ops or Admin scope; no cross-project override. Alternatively, a service token with this Project in MachineAccount.spec.projects and projects:update in spec.permissions. Both service grants are read on each request; missing grants return 403. Owner and server metadata remain protected; service cannot change build-purpose.",
         "operationId": "patchProjectsObject",
         "parameters": [
           {
@@ -4634,7 +4634,7 @@
         ]
       },
       "put": {
-        "description": "Project owner with user or Ops scope, or service token with this Project in MachineAccount.spec.projects and projects:update in spec.permissions. Both grants are read on each request; missing grants return 403. Owner and server metadata remain protected; service cannot change build-purpose. Admin has no ordinary update override. On creation, provide metadata.name and resource input fields; UID, generation and timestamps are server-managed. For PUT, start from the complete GET object and preserve server metadata, resourceVersion, apiVersion and kind. Ordinary updates do not change stored status; /status updates must preserve spec and metadata.",
+        "description": "Project owner with User, Ops or Admin scope; no cross-project override. Alternatively, a service token with this Project in MachineAccount.spec.projects and projects:update in spec.permissions. Both service grants are read on each request; missing grants return 403. Owner and server metadata remain protected; service cannot change build-purpose. On creation, provide metadata.name and resource input fields; UID, generation and timestamps are server-managed. For PUT, start from the complete GET object and preserve server metadata, resourceVersion, apiVersion and kind. Ordinary updates do not change stored status; /status updates must preserve spec and metadata.",
         "operationId": "putProjectsObject",
         "parameters": [
           {

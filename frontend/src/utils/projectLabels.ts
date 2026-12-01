@@ -6,8 +6,7 @@ export type ProjectLabelRow = { key: string; value: string };
 
 export function projectLabelReadOnly(key: string, role: string, original: Record<string, string>): boolean {
   if (key === PROJECT_OWNER_LABEL) return true;
-  if (role === "admin") return key !== PROJECT_PURPOSE_LABEL;
-  if (role === "ops") return false;
+  if (role === "ops" || role === "admin") return false;
   if (role !== "user") return true;
   return key === PROJECT_PURPOSE_LABEL || (key === PROJECT_TYPE_LABEL && Object.hasOwn(original, key));
 }

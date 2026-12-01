@@ -265,7 +265,7 @@ func TestProjectPurposeOwnerPermissions(t *testing.T) {
 					if err == nil {
 						err = a.ValidateUpdate(context.Background(), who, route, old, next)
 					}
-					want := subject == "alice" && who.IsPrivileged() && (scope == identity.OpsScope || extra == "")
+					want := subject == "alice" && who.IsPrivileged()
 					if (err == nil) != want {
 						t.Fatalf("scope=%s subject=%s method=%s extra=%s: %v, want allowed=%t", scope, subject, method, extra, err, want)
 					}
