@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import ts from "typescript";
+import { computed, ref } from "vue";
 
 const source = readFileSync(new URL("../src/utils/buildInfo.ts", import.meta.url), "utf8");
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext } });
@@ -61,4 +62,39 @@ test("build failure messages are exposed directly for diagnostics", () => {
   } } }, null);
   assert.equal(row.displayStatus, "BuildFailed");
   assert.equal(row.message, message);
+});
+
+test("installation failures display as build success without changing API data or diagnostics", () => {
+  for (const status of ["Pending", "Prepared", "PrepareFailed", "Running", "BuildFailed", "RpmDependsMissing", "InstallFailed", "Succeeded", "ArchUnsupported"]) {
+    const result = { specName: "foo", status, message: "diagnostic" };
+    const [row] = buildInfoSpecRows({ status: { specResults: { "foo/foo.spec": result } } }, null);
+    const expected = status === "InstallFailed" ? "Succeeded" : status;
+    assert.equal(row.displayStatus, expected);
+    assert.equal(row.buildStatus, expected);
+    assert.equal(row.message, "diagnostic");
+    assert.equal(result.status, status);
+  }
+});
+
+test("Spec counts, failed packages and status filters group installation failures with success", () => {
+  const statuses = ["Succeeded", "InstallFailed", "PrepareFailed", "BuildFailed", "RpmDependsMissing", "ArchUnsupported", "Running"];
+  const rows = buildInfoSpecRows({ status: { specResults: Object.fromEntries(statuses.map(status => [
+    `${status}/test.spec`, { specName: status, status },
+  ])) } }, null);
+  const panel = readFileSync(new URL("../src/components/BuildInfoPanel.vue", import.meta.url), "utf8");
+  const computations = panel.slice(panel.indexOf("const failedPackages ="), panel.indexOf("const specTotalPages ="));
+  const { outputText } = ts.transpileModule(computations, { compilerOptions: { target: ts.ScriptTarget.ES2022 } });
+  const selected = ref([]);
+  const state = new Function("computed", "ref", "specRows", "props", "t", "te", "specSearch", "selectedSpecStatuses", outputText +
+    "return { failedPackages, specBuildCounts, specStatusOptions, filteredSpecRows };")(
+    computed, ref, ref(rows), {}, key => key, () => true, ref(""), selected,
+  );
+  assert.deepEqual(state.specBuildCounts.value, { succeeded: 2, failed: 3, archUnsupported: 1 });
+  assert.deepEqual(state.failedPackages.value, ["ArchUnsupported", "BuildFailed", "PrepareFailed", "RpmDependsMissing"]);
+  assert.ok(!state.specStatusOptions.value.some(option => option.value === "InstallFailed"));
+  assert.equal(state.specStatusOptions.value.filter(option => option.value === "Succeeded").length, 1);
+  selected.value = ["Succeeded"];
+  assert.deepEqual(state.filteredSpecRows.value.map(row => row.packageName), ["InstallFailed", "Succeeded"]);
+  selected.value = ["BuildFailed"];
+  assert.deepEqual(state.filteredSpecRows.value.map(row => row.packageName), ["BuildFailed"]);
 });

@@ -219,7 +219,7 @@ func oauthOperations(paths object) {
 
 func personalCredentialOperations(paths object) {
 	for _, route := range []struct{ method, path, id, description, schema, code string }{
-		{"post", "/auth/credentials", "createPersonalCredential", "Requires a local or OAuth User login JWT; PAT, Runner and Service tokens are forbidden. Creates a credential for the authenticated user only. At most five active credentials; default lifetime 90 days, optionally 1–90 days. Returns the plaintext token once after a confirmed write. No automatic retry after an unknown write result: list, revoke the inaccessible credential, then explicitly create again.", "CreatedPersonalCredential", "201"},
+		{"post", "/auth/credentials", "createPersonalCredential", "Requires a local or OAuth User login JWT; PAT, Runner and Service tokens are forbidden. Creates a credential for the authenticated user only. At most five active credentials; default lifetime 365 days, optionally 1–730 days. Returns the plaintext token once after a confirmed write. No automatic retry after an unknown write result: list, revoke the inaccessible credential, then explicitly create again.", "CreatedPersonalCredential", "201"},
 		{"get", "/auth/credentials", "listPersonalCredentials", "User JWT or PAT. Lists only the caller's active credentials, sorted by creation time and ID, without tokens or hashes. No request body.", "PersonalCredentialList", "200"},
 		{"delete", "/auth/credentials/{id}", "deletePersonalCredential", "User JWT or PAT. Revokes only the caller's credential; repeated deletion and self-revocation are supported. No request body. Subsequent requests and Watch reconnects require fresh authentication; already established Watch streams are not terminated.", "", "204"},
 	} {

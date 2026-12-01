@@ -5,6 +5,7 @@ export function buildInfoSpecRows(buildInfo: BuildInfo | null, snapshot: Snapsho
     .map(([key, value]) => {
       const packageName = key.split("/", 1)[0];
       const name = value.specName || key;
+      const buildStatus = value.status === "InstallFailed" ? "Succeeded" : value.status;
       return {
         key,
         name,
@@ -12,8 +13,8 @@ export function buildInfoSpecRows(buildInfo: BuildInfo | null, snapshot: Snapsho
         message: value.message,
         packageName,
         commitID: packageName ? snapshot?.status?.packageRepoStatuses?.[packageName]?.commitID : undefined,
-        buildStatus: value.status,
-        displayStatus: value.status,
+        buildStatus,
+        displayStatus: buildStatus,
       };
     })
     .sort((left, right) => left.name.localeCompare(right.name));

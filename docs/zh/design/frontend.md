@@ -208,7 +208,14 @@ Bootstrap repositories 同样仅向工程 owner 提供列表编辑能力。每�
 
 详情页提供“导出 YAML”操作，读取完整 Project 后下载为 `<metadata.name>.yaml`。导出包含 metadata、spec 和 status；再次导入创建时移除 status 和服务端维护的 metadata 字段。
 
-Project 默认引用保留 Branch/Tag 类型选择及名称输入；软件包引用类型增加 Commit ID，共用同一输入框。选择 Branch/Tag 时补全为 `refs/heads/<name>` 或 `refs/tags/<name>` 并清空 commitID；选择 Commit ID 时要求完整 40 位小写 SHA，写入 commitID 并清空 ref。编辑时优先显示已有 commitID，否则从完整 ref 拆分类型与名称。已填写的完整 `refs/...` 原样提交，不重复添加前缀。Branch/Tag 输入留空时使用 Snapshot 中固化的 defaultRef。软件包列表维护 `spec.packageRepos` 的 name、URL、ref 和 commitID，引用列优先显示固定提交，搜索覆盖 commitID；包级历史按上述标签查询。构建详情读取 BuildInfo 的 `status.specResults`，统一展示准备、构建及安装检查状态，包级诊断直接展示 `message`；PrepareFailed、BuildFailed、RpmDependsMissing、InstallFailed 计入失败，RpmDependsMissing 直接按状态展示“依赖不满足”并参与状态过滤，ArchUnsupported 单独统计。解析失败时显示来源 key，只有存在 specName 的条目可以展开 Job 列表。失败仓库列表从失败终态条目的 key 去重推导。Snapshot、BuildInfo 和 RpmRepo 为控制器维护的只读资源，前端不提供创建入口。
+Project 默认引用保留 Branch/Tag 类型选择及名称输入；软件包引用类型增加 Commit ID，共用同一输入框。选择 Branch/Tag 时补全为 `refs/heads/<name>` 或 `refs/tags/<name>` 并清空 commitID；选择 Commit ID 时要求完整 40 位小写 SHA，写入 commitID 并清空 ref。编辑时优先显示已有 commitID，否则从完整 ref 拆分类型与名称。已填写的完整 `refs/...` 原样提交，不重复添加前缀。Branch/Tag 输入留空时使用 Snapshot 中固化的 defaultRef。软件包列表维护 `spec.packageRepos` 的 name、URL、ref 和 commitID，引用列优先显示固定提交，搜索覆盖 commitID；包级历史按上述标签查询。
+
+构建详情读取 BuildInfo 的 `status.specResults`，Spec 状态列按准备和构建结果展示：`InstallFailed` 在前端归入
+`Succeeded`，计入成功数量并参与成功状态筛选，不单独提供安装失败筛选项，也不因此加入失败仓库列表。
+后端安装检查状态不变，包级诊断仍直接展示 `message`。PrepareFailed、BuildFailed、RpmDependsMissing 计入失败，
+RpmDependsMissing 展示“依赖不满足”并参与状态过滤，ArchUnsupported 单独统计。解析失败时显示来源 key，
+只有存在 specName 的条目可以展开 Job 列表。失败仓库列表从 PrepareFailed、BuildFailed、RpmDependsMissing、
+ArchUnsupported 条目的 key 去重推导。Snapshot、BuildInfo 和 RpmRepo 为控制器维护的只读资源，前端不提供创建入口。
 
 Project 普通配置使用结构化表单。复杂且可能丢失未知字段的对象不能通过“读取—局部表单—整体 PUT”更新，应发送 Merge Patch，并携带当前 `resourceVersion`。发生 409 时保留用户草稿，重新加载服务端对象并提示用户比较后重试。
 
@@ -358,7 +365,7 @@ Nginx 仅为 `/api-docs-viewer.html` 设置 CSP `frame-ancestors 'self'`，允�
 
 - 进入设置页时按需调用 `GET /auth/credentials`，仅展示本人有效凭证的名称、创建时间、到期时间和撤销操作。
   显示有效数量 `n/5`；不展示摘要、完整 Token、虚构的最后使用时间或已失效历史记录。
-- 创建表单包含名称和有效期，默认 90 天，可选择 1～90 天；前端预检不代替服务端校验。
+- 创建表单包含名称和有效期，默认 365 天，可选择 1～730 天；前端预检不代替服务端校验。
   已有 5 个有效凭证时禁用创建并提示先撤销；即使本地数量不足，也须处理并发创建导致的
   `409 CredentialLimitExceeded`，刷新列表并保留草稿。
 - 明确说明凭证继承用户当前权限，不配置工程范围或细粒度权限；Ops/Admin 创建时额外提示其权限范围。
@@ -374,7 +381,7 @@ Nginx 仅为 `/api-docs-viewer.html` 设置 CSP `frame-ancestors 'self'`，允�
   503 显示服务不可用并保留可恢复草稿。前端不提供找回或再次展示密钥的入口。
 - 离开页面或切换账号会取消在途请求并忽略迟到结果，防止已清除的密钥被异步响应重新写入；列表每分钟按到期时间过滤，不将已到期记录计入本地额度。
 
-组件和协议测试覆盖默认 90 天、5 个上限、并发额度冲突、OAuth 模式下入口可见、仅显示本人元数据、一次性明文及
+组件和协议测试覆盖默认 365 天、5 个上限、并发额度冲突、OAuth 模式下入口可见、仅显示本人元数据、一次性明文及
 关闭清理、重复点击阻止、创建未知结果不重试、撤销确认和刷新、服务失败与中英文提示。
 
 ## 六、技术方案

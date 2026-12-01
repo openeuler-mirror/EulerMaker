@@ -107,7 +107,7 @@ const specPageSize = ref<number>(20);
 const specCurrentPage = ref(1);
 const specRows = computed(() => buildInfoSpecRows(buildInfo.value, snapshot.value));
 const failedPackages = computed(() => [...new Set(specRows.value
-  .filter((row) => ['PrepareFailed', 'BuildFailed', 'RpmDependsMissing', 'InstallFailed', 'ArchUnsupported'].includes(row.buildStatus))
+  .filter((row) => ['PrepareFailed', 'BuildFailed', 'RpmDependsMissing', 'ArchUnsupported'].includes(row.buildStatus))
   .map((row) => row.packageName))].sort());
 const selectedPackagesExpanded = ref(false);
 const failedPackagesExpanded = ref(false);
@@ -116,7 +116,7 @@ const visibleSelectedPackages = computed(() => selectedPackagesExpanded.value ? 
 const visibleFailedPackages = computed(() => failedPackagesExpanded.value ? failedPackages.value : failedPackages.value.slice(0, 10));
 const specBuildCounts = computed(() => ({
   succeeded: specRows.value.filter((row) => row.buildStatus === 'Succeeded').length,
-  failed: specRows.value.filter((row) => ['PrepareFailed', 'BuildFailed', 'RpmDependsMissing', 'InstallFailed'].includes(row.buildStatus)).length,
+  failed: specRows.value.filter((row) => ['PrepareFailed', 'BuildFailed', 'RpmDependsMissing'].includes(row.buildStatus)).length,
   archUnsupported: specRows.value.filter((row) => row.buildStatus === 'ArchUnsupported').length,
 }));
 const specStatusOptions = computed(() => [

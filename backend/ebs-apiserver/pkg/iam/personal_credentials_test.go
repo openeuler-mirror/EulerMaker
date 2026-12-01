@@ -63,7 +63,7 @@ func personalAuthBody(token string) string {
 func TestPersonalCredentialRoutes(t *testing.T) {
 	f := personalFixture(t)
 	c := createPersonal(t, f)
-	if c.ExpiresAt.Sub(c.CreatedAt) != 90*24*time.Hour {
+	if c.ExpiresAt.Sub(c.CreatedAt) != 365*24*time.Hour {
 		t.Fatal("incorrect default lifetime")
 	}
 	rec := f.personalCall("POST", "authenticate", gatewayPrincipal, personalAuthBody(c.Token))
@@ -100,6 +100,19 @@ func TestPersonalCredentialRoutes(t *testing.T) {
 	createPersonal(t, f)
 }
 
+func TestPersonalCredentialMaximumLifetime(t *testing.T) {
+	f := personalFixture(t)
+	rec := f.personalCall("POST", "alice/credentials", gatewayPrincipal, `{"name":"CLI","expiresInDays":730}`)
+	assertOAuthResponse(t, rec, 201, "")
+	var result credential.CreatedPersonalCredential
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.ExpiresAt.Sub(result.CreatedAt) != 730*24*time.Hour {
+		t.Fatal("incorrect maximum lifetime")
+	}
+}
+
 func TestPersonalCredentialRequiresGateway(t *testing.T) {
 	f := personalFixture(t)
 	for _, principal := range []string{"", "system:anonymous", "alice", "spiffe://eulermaker/internal/controller-manager", "spiffe://eulermaker/internal/scheduler"} {
@@ -128,7 +141,7 @@ func TestPersonalCredentialRequestValidation(t *testing.T) {
 	for _, body := range []string{
 		`{"name":"\`, `{"name":"\u`, `{"name":"\u12`,
 		`null`, `[]`, `{}`, `{"name":null}`, `{"name":""}`, `{"name":"a\nb"}`, `{"name":"cli","expiresInDays":null}`,
-		`{"name":"cli","expiresInDays":0}`, `{"name":"cli","expiresInDays":91}`, `{"name":"cli","expiresInDays":1.5}`,
+		`{"name":"cli","expiresInDays":0}`, `{"name":"cli","expiresInDays":731}`, `{"name":"cli","expiresInDays":1.5}`,
 		`{"name":"cli","expiresInDays":"1"}`, `{"name":"cli","expiresInDays":true}`,
 		`{"name":"cli","username":"bob"}`, `{"name":"cli","id":"chosen"}`, `{"name":"cli","secretHash":"chosen"}`,
 		`{"name":"cli","scopes":["ebs:admin"]}`, `{"name":"cli","createdAt":"yesterday"}`, `{"name":"cli"} {}`,

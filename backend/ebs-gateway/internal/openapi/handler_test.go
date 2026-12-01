@@ -193,7 +193,7 @@ func TestPersonalCredentialContract(t *testing.T) {
 	schemas := components["schemas"].(map[string]any)
 	request := schemas["PersonalCredentialRequest"].(map[string]any)
 	days := request["properties"].(map[string]any)["expiresInDays"].(map[string]any)
-	if request["additionalProperties"] != false || days["default"] != float64(90) || days["minimum"] != float64(1) || days["maximum"] != float64(90) {
+	if request["additionalProperties"] != false || days["default"] != float64(365) || days["minimum"] != float64(1) || days["maximum"] != float64(730) {
 		t.Fatal("invalid credential input constraints")
 	}
 	properties := schemas["PersonalCredential"].(map[string]any)["properties"].(map[string]any)

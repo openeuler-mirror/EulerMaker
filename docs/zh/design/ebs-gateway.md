@@ -446,7 +446,7 @@ PAT 的核验和错误契约见下节，不走 JWT 签名检查和角色快照�
 #### 4.3.3 个人访问凭证
 
 PAT 面向 ebsctl 等个人客户端，直接访问 API，不先换取短期 JWT、不增加 refresh token。
-凭证格式、5 个有效凭证上限、默认 90 天及可选 1～90 天有效期、私有存储和并发规则统一由
+凭证格式、5 个有效凭证上限、默认 365 天及可选 1～730 天有效期、私有存储和并发规则统一由
 [apiserver PAT 契约](ebs-apiserver.md#personal-access-credentials)定义。Gateway、前端账号设置和 ebsctl 已接入。
 
 **认证与授权**
@@ -483,7 +483,7 @@ IAM 不可用或异常响应返回 503 `CredentialServiceUnavailable`，禁止�
 | `GET /auth/credentials` | User JWT 或 PAT，只读本人列表 | 200，`{"items":[...]}`，不含 token 或摘要 |
 | `DELETE /auth/credentials/{id}` | User JWT 或 PAT，只能撤销本人凭证 | 204，可重复撤销，也可撤销当前 PAT |
 
-创建正文为 `{"name":"开发机","expiresInDays":90}`，省略 expiresInDays 使用默认值；不接受用户名、角色、
+创建正文为 `{"name":"开发机","expiresInDays":365}`，省略 expiresInDays 使用默认值；不接受用户名、角色、
 权限、密钥或时间戳。目标用户名仅取已认证 `Principal.Subject`；Ops/Admin 也不能通过这些接口管理他人凭证。
 列举、删除不接受正文，所有接口拒绝 Watch，不开放 PUT/PATCH。创建沿用认证 Handler 的 64 KiB 正文上限和
 严格字段校验；业务校验和额度最终由 apiserver 保证。GET/DELETE 继续核验当前用户，跨用户 ID 不会影响目标用户。

@@ -75,7 +75,7 @@ docker build -f backend/ebs-gateway/Dockerfile -t ebs-gateway:dev .
 个人访问凭证（PAT）通过 `Authorization: Bearer <PAT>` 访问，逐请求调用 IAM 核验当前 User 和角色，不缓存、不交换 JWT。
 `POST /auth/credentials` 仅允许登录 JWT 创建本人凭证；`GET /auth/credentials` 和
 `DELETE /auth/credentials/{id}` 允许 User JWT/PAT 列举或撤销本人凭证，明文只在创建成功时返回一次。
-每个用户最多 5 个有效凭证，默认 90 天，可指定 1～90 天；PAT 不允许创建凭证、改密或 PUT/PATCH User。
+每个用户最多 5 个有效凭证，默认 365 天，可指定 1～730 天；PAT 不允许创建凭证、改密或 PUT/PATCH User。
 该能力要求 Gateway 到 apiserver 使用内部 mTLS 身份；外部客户端使用 HTTPS。启用 OAuth 不影响 PAT。
 前端账号设置支持凭证管理，ebsctl 通过 `login --token-stdin` 接入，完整契约见[个人访问凭证](../../docs/zh/design/ebs-gateway.md#personal-access-credentials)。
 

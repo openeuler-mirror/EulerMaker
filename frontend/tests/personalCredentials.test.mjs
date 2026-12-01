@@ -86,25 +86,25 @@ test("list contains only active metadata, displays quota, and fails visibly on 4
   }
 });
 
-test("creation validates input, defaults to 90 days, prevents double submit and reveals only once", async t => {
+test("creation validates input, defaults to 365 days, prevents double submit and reveals only once", async t => {
   const f = setup(); t.after(f.dispose);
   await f.state.load();
   f.state.openCreate();
-  assert.equal(f.state.days.value, 90);
-  for (const [name, days] of [["", 90], ["x".repeat(65), 90], ["ok", 0], ["ok", 91], ["ok", 1.5]]) {
+  assert.equal(f.state.days.value, 365);
+  for (const [name, days] of [["", 365], ["x".repeat(65), 365], ["ok", 0], ["ok", 731], ["ok", 1.5]]) {
     f.state.name.value = name; f.state.days.value = days;
     await f.state.create();
     assert.equal(f.calls.length, 1);
     assert.equal(f.state.dialogError.value, "credentials.invalidInput");
   }
-  f.state.name.value = "  laptop  "; f.state.days.value = 90;
+  f.state.name.value = "  laptop  "; f.state.days.value = 365;
   const pending = defer();
   f.transport.run = async (_, options) => options.method === "POST" ? pending.promise : { items: [credential()] };
   const creation = f.state.create();
   await f.state.create();
   f.state.closeCreate();
   assert.equal(f.state.createOpen.value, true);
-  assert.deepEqual(JSON.parse(f.calls[1].body), { name: "laptop", expiresInDays: 90 });
+  assert.deepEqual(JSON.parse(f.calls[1].body), { name: "laptop", expiresInDays: 365 });
   assert.equal(f.calls.filter(call => call.method === "POST").length, 1);
   pending.resolve({ ...credential(), token: "ONCE-ONLY" });
   await creation;
@@ -113,6 +113,26 @@ test("creation validates input, defaults to 90 days, prevents double submit and 
   f.state.closeSecret();
   assert.doesNotMatch(await f.html(), /ONCE-ONLY/);
   assert.equal(f.state.secret.value, "");
+});
+
+test("creation accepts 1 through 730 days and resets the form to 365 days", async t => {
+  for (const days of [1, 366, 730]) {
+    const f = setup(); t.after(f.dispose);
+    await f.state.load();
+    f.state.openCreate();
+    assert.match(await f.html(), /min="1" max="730"/);
+    f.state.name.value = "CLI";
+    f.state.days.value = days;
+    f.transport.run = async (_, options) => options.method === "POST"
+      ? { ...credential(), token: "ONCE-ONLY" } : { items: [credential()] };
+    await f.state.create();
+    assert.equal(JSON.parse(f.calls.find(call => call.method === "POST").body).expiresInDays, days);
+    assert.equal(f.state.dialogError.value, "");
+    assert.equal(f.state.days.value, 365);
+    f.state.closeSecret();
+    f.state.openCreate();
+    assert.equal(f.state.days.value, 365);
+  }
 });
 
 test("local limit and concurrent quota rejection refresh the list without losing the draft", async t => {

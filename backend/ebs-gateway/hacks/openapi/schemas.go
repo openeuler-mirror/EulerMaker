@@ -121,7 +121,7 @@ func schemas() object {
 	}, "currentPassword", "newPassword")
 	result["PersonalCredentialRequest"] = record(object{
 		"name":          object{"type": "string", "minLength": 1, "maxLength": 64, "description": "Trimmed purpose name; no control characters."},
-		"expiresInDays": object{"type": "integer", "minimum": 1, "maximum": 90, "default": 90, "description": "Omit to use 90 days. Explicit null is invalid."},
+		"expiresInDays": object{"type": "integer", "minimum": 1, "maximum": 730, "default": 365, "description": "Omit to use 365 days. Explicit null is invalid."},
 	}, "name")
 	credentialFields := object{
 		"id": object{"type": "string", "pattern": "^[0-9a-f]{32}$"}, "name": textSchema(),

@@ -1118,9 +1118,9 @@
         "additionalProperties": false,
         "properties": {
           "expiresInDays": {
-            "default": 90,
-            "description": "Omit to use 90 days. Explicit null is invalid.",
-            "maximum": 90,
+            "default": 365,
+            "description": "Omit to use 365 days. Explicit null is invalid.",
+            "maximum": 730,
             "minimum": 1,
             "type": "integer"
           },
@@ -10362,7 +10362,7 @@
         ]
       },
       "post": {
-        "description": "Requires a local or OAuth User login JWT; PAT, Runner and Service tokens are forbidden. Creates a credential for the authenticated user only. At most five active credentials; default lifetime 90 days, optionally 1–90 days. Returns the plaintext token once after a confirmed write. No automatic retry after an unknown write result: list, revoke the inaccessible credential, then explicitly create again. Watch is forbidden. Responses use Cache-Control: no-store. Business failures use {code,error}: InvalidRequest (400), UserUnavailable (403), UserNotFound (404), CredentialLimitExceeded or CredentialConflict (409), CredentialServiceUnavailable (503). Internal authentication failures are not exposed.",
+        "description": "Requires a local or OAuth User login JWT; PAT, Runner and Service tokens are forbidden. Creates a credential for the authenticated user only. At most five active credentials; default lifetime 365 days, optionally 1–730 days. Returns the plaintext token once after a confirmed write. No automatic retry after an unknown write result: list, revoke the inaccessible credential, then explicitly create again. Watch is forbidden. Responses use Cache-Control: no-store. Business failures use {code,error}: InvalidRequest (400), UserUnavailable (403), UserNotFound (404), CredentialLimitExceeded or CredentialConflict (409), CredentialServiceUnavailable (503). Internal authentication failures are not exposed.",
         "operationId": "createPersonalCredential",
         "requestBody": {
           "content": {

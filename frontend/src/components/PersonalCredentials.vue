@@ -34,7 +34,7 @@
   <ModalDialog v-if="createOpen" title-id="credential-create" :title="t('credentials.create')" :close-label="t('common.close')" @close="closeCreate">
     <form class="project-form" @submit.prevent="create">
       <label class="field required-field"><span>{{ t("credentials.name") }}</span><input v-model="name" required maxlength="64" :disabled="busy" autocomplete="off" /></label>
-      <label class="field required-field"><span>{{ t("credentials.days") }}</span><input v-model.number="days" type="number" min="1" max="90" step="1" required :disabled="busy" /></label>
+      <label class="field required-field"><span>{{ t("credentials.days") }}</span><input v-model.number="days" type="number" min="1" max="730" step="1" required :disabled="busy" /></label>
       <p class="form-hint">{{ t("credentials.hint") }}</p>
       <p v-if="session.role === 'ops' || session.role === 'admin'" class="credential-warning">{{ t("credentials.privilegedHint") }}</p>
       <p v-if="dialogError" class="form-error" role="alert">{{ t(dialogError) }}</p>
@@ -96,7 +96,7 @@ const dialogError = ref("");
 const notice = ref("");
 const createOpen = ref(false);
 const name = ref("");
-const days = ref(90);
+const days = ref(365);
 const uncertain = ref(false);
 const secret = ref("");
 const copyMessage = ref("");
@@ -156,7 +156,7 @@ function closeRevoke(): void { if (!busy.value) revoking.value = null; }
 async function create(): Promise<void> {
   if (!createOpen.value || !canCreate.value) return;
   const trimmed = name.value.trim();
-  if (!trimmed || Array.from(trimmed).length > 64 || !Number.isInteger(days.value) || days.value < 1 || days.value > 90) {
+  if (!trimmed || Array.from(trimmed).length > 64 || !Number.isInteger(days.value) || days.value < 1 || days.value > 730) {
     dialogError.value = "credentials.invalidInput";
     return;
   }
@@ -172,7 +172,7 @@ async function create(): Promise<void> {
     secret.value = result.token;
     createOpen.value = false;
     name.value = "";
-    days.value = 90;
+    days.value = 365;
     await load();
   } catch (error) {
     if (current !== epoch) return;
@@ -228,7 +228,7 @@ function clear(): void {
   loaded.value = loading.value = busy.value = createOpen.value = uncertain.value = false;
   revoking.value = null;
   name.value = loadError.value = dialogError.value = notice.value = "";
-  days.value = 90;
+  days.value = 365;
 }
 
 watch(() => [session.username, session.authenticated], () => {
