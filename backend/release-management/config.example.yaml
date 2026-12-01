@@ -14,10 +14,39 @@ sources:
     ref: refs/heads/master
     allowPrivateNetwork: false
 bindings:
-  - name: oe2403-next-everything
-    project: openeuler-24-03-lts-next
+  - name: openeuler-24-03-lts-next-everything
+    project: openeuler-24-03-lts-next-everything
     source: openeuler-release
     paths:
-      - directory: openEuler-22.03-LTS-Next/baseos
+      - directory: openEuler-24.03-LTS-Next/baseos
       - directory: openEuler-24.03-LTS-Next/everything-exclude-baseos
+    packageURLTemplate: https://atomgit.com/src-openeuler/{name}.git
+  - name: openeuler-24-03-lts-sp4-everything
+    project: openeuler-24-03-lts-sp4-everything
+    source: openeuler-release
+    paths:
+      - directory: openEuler-24.03-LTS-Next/baseos
+      - directory: openEuler-24.03-LTS-Next/everything-exclude-baseos
+    packageURLTemplate: https://atomgit.com/src-openeuler/{name}.git
+  - name: openeuler-master-everything
+    project: openeuler-master-everything
+    source: openeuler-release
+    paths:
+      - directory: master/openEuler-BaseTools
+      - directory: master/openEuler-C
+      - directory: master/openEuler-Common_Languages_Dependent_Tools
+      - directory: master/openEuler-Erlang
+      - directory: master/openEuler-Golang
+      - directory: master/openEuler-Java
+      - directory: master/openEuler-KernelSpace
+      - directory: master/openEuler-Lua
+      - directory: master/openEuler-Mainline
+      - directory: master/openEuler-Meson
+      - directory: master/openEuler-MultiLanguage
+      - directory: master/openEuler-Nodejs
+      - directory: master/openEuler-Ocaml
+      - directory: master/openEuler-Perl
+      - directory: master/openEuler-Python
+      - directory: master/openEuler-Qt
+      - directory: master/openEuler-Ruby
     packageURLTemplate: https://atomgit.com/src-openeuler/{name}.git
