@@ -23,10 +23,11 @@ import (
 )
 
 const (
-	personalCredentialLimit = 5
-	personalCredentialDays  = 90
-	personalWriteAttempts   = 3
-	personalTokenPrefix     = "ebs_pat_v1"
+	personalCredentialLimit       = 5
+	personalCredentialDefaultDays = 365
+	personalCredentialMaxDays     = 730
+	personalWriteAttempts         = 3
+	personalTokenPrefix           = "ebs_pat_v1"
 )
 
 var (
@@ -89,12 +90,12 @@ func personalTokenParts(token string) (string, string, error) {
 
 func (s *Store) CreatePersonal(ctx context.Context, username, name string, expiresInDays *int) (*CreatedPersonalCredential, error) {
 	name = strings.TrimSpace(name)
-	days := personalCredentialDays
+	days := personalCredentialDefaultDays
 	if expiresInDays != nil {
 		days = *expiresInDays
 	}
 	if len(utilvalidation.IsDNS1123Label(username)) != 0 || !utf8.ValidString(name) || name == "" ||
-		utf8.RuneCountInString(name) > 64 || strings.IndexFunc(name, unicode.IsControl) >= 0 || days < 1 || days > personalCredentialDays {
+		utf8.RuneCountInString(name) > 64 || strings.IndexFunc(name, unicode.IsControl) >= 0 || days < 1 || days > personalCredentialMaxDays {
 		return nil, ErrPersonalInput
 	}
 	var random [48]byte

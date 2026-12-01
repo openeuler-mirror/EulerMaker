@@ -99,7 +99,7 @@ func TestPersonalCredentialLifecycle(t *testing.T) {
 	s, b := newPersonalStore(t)
 	ctx := context.Background()
 	created := personalCreate(t, s)
-	if created.Name != "开发机" || created.ExpiresAt.Sub(created.CreatedAt) != 90*24*time.Hour {
+	if created.Name != "开发机" || created.ExpiresAt.Sub(created.CreatedAt) != 365*24*time.Hour {
 		t.Fatal("incorrect defaults")
 	}
 	username, id, err := personalTokenParts(created.Token)
@@ -169,7 +169,7 @@ func TestPersonalCredentialValidation(t *testing.T) {
 			t.Errorf("accepted invalid name")
 		}
 	}
-	for _, days := range []int{-1, 0, 91} {
+	for _, days := range []int{-1, 0, 731} {
 		if _, err := s.CreatePersonal(ctx, "alice", "name", &days); !errors.Is(err, ErrPersonalInput) {
 			t.Errorf("accepted %d days", days)
 		}
@@ -199,6 +199,25 @@ func TestPersonalCredentialValidation(t *testing.T) {
 	s.now = func() time.Time { return c.ExpiresAt }
 	if _, err := s.AuthenticatePersonal(ctx, c.Token); !errors.Is(err, ErrPersonalInvalid) {
 		t.Fatal("expiry boundary accepted")
+	}
+}
+
+func TestPersonalCredentialLifetime(t *testing.T) {
+	for _, days := range []int{1, 90, 365, 366, 730} {
+		t.Run(strconv.Itoa(days), func(t *testing.T) {
+			s, _ := newPersonalStore(t)
+			created, err := s.CreatePersonal(context.Background(), "alice", "CLI", &days)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if created.ExpiresAt.Sub(created.CreatedAt) != time.Duration(days)*24*time.Hour {
+				t.Fatalf("incorrect lifetime: %+v", created.PersonalCredential)
+			}
+			items, err := s.ListPersonal(context.Background(), "alice")
+			if err != nil || len(items) != 1 || !items[0].ExpiresAt.Equal(created.ExpiresAt) {
+				t.Fatalf("stored expiry changed: %+v, %v", items, err)
+			}
+		})
 	}
 }
 

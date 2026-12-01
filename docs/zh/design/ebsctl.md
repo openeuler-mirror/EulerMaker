@@ -98,7 +98,7 @@ ebsctl logout
 
 #### 个人访问凭证登录
 
-用户在前端个人设置创建 PAT，每用户最多 5 个有效凭证，默认有效期 90 天；权威契约见
+用户在前端个人设置创建 PAT，每用户最多 5 个有效凭证，默认有效期 365 天；权威契约见
 [个人访问凭证](ebs-gateway.md#personal-access-credentials)。不引入 CLI OAuth 浏览器跳转、
 Token 交换、refresh token 或凭证管理命令。
 

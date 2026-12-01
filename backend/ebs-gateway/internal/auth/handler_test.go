@@ -77,9 +77,10 @@ func TestPersonalCredentialCreateContract(t *testing.T) {
 	}{
 		{`{"name":"CLI"}`, "", 409, "CredentialLimitExceeded"},
 		{`{"name":"CLI","expiresInDays":1}`, "1", 409, "CredentialConflict"},
+		{`{"name":"CLI","expiresInDays":730}`, "730", 409, "CredentialLimitExceeded"},
 		{`{"name":"CLI","expiresInDays":null}`, "null", 400, "InvalidRequest"},
 		{`{"name":"CLI","expiresInDays":0}`, "0", 400, "InvalidRequest"},
-		{`{"name":"CLI","expiresInDays":91}`, "91", 400, "InvalidRequest"},
+		{`{"name":"CLI","expiresInDays":731}`, "731", 400, "InvalidRequest"},
 		{`{"name":"CLI"}`, "", 403, "UserUnavailable"},
 		{`{"name":"CLI"}`, "", 404, "UserNotFound"},
 		{`{"name":"CLI"}`, "", 503, "CredentialServiceUnavailable"},
