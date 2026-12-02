@@ -113,7 +113,8 @@ func TestResolveGitClonePayload(t *testing.T) {
 			}
 			job := gateway.JobResource{
 				Metadata: gateway.ObjectMeta{Namespace: "project", Name: "job"},
-				Spec:     gateway.JobSpec{Payload: `{"clone_url":"git-server:///git/host/team/repo%252B.git","origin_url":"https://origin/repo.git","commit_id":"abc"}`},
+				Spec: gateway.JobSpec{Payload: `{"clone_url":"git-server:///git/host/team/repo%252B.git",
+					"origin_url":"https://origin/repo.git","origin_ref":"refs/merge-requests/501/head","commit_id":"abc"}`},
 			}
 			original := job.Spec.Payload
 			if err := routes.Pin(context.Background(), job); err != nil {
@@ -138,7 +139,8 @@ func TestResolveGitClonePayload(t *testing.T) {
 				wantClone = "https://origin/repo.git"
 			}
 			if payload["clone_url"] != wantClone ||
-				payload["origin_url"] != "https://origin/repo.git" || payload["commit_id"] != "abc" {
+				payload["origin_url"] != "https://origin/repo.git" || payload["commit_id"] != "abc" ||
+				payload["origin_ref"] != "refs/merge-requests/501/head" {
 				t.Fatalf("payload = %v", payload)
 			}
 			routes.Release(job)

@@ -10,15 +10,33 @@ BuildInfo Controller 从空对象组装 Job payload，只下发已识别的配�
 
 ### 源码输入与获取
 
-所有构建类型统一传递 `origin_url`、`clone_url` 和 `commit_id`，来自 Snapshot 的固化输入及解析结果，不从用户 buildPayload 透传。Runner 按 [地址解析规则](runner.md)生成本地 payload.json；脚本使用其中的 `clone_url` 获取源码并检出固定 `commit_id`。缺失、非法或无法获取固定提交时明确失败，不回退远端默认分支或动态引用。
+所有构建类型统一传递 `origin_url`、`origin_ref`、`clone_url` 和 `commit_id`，来自 Snapshot 的固化输入及解析结果，不从用户 buildPayload 透传。`origin_ref` 优先取对应包的 `spec.packageRepos[].ref`，为空时取 `spec.defaultRef`，保留完整 `refs/...`；仅配置 commit 且没有引用时为空字符串。它用于向脚本提供引用上下文，不代表固定 commit 一定属于该分支，也不能将 tag 或 PR ref 当作分支名。Runner 按 [地址解析规则](runner.md)生成本地 payload.json；脚本使用其中的 `clone_url` 获取源码并检出固定 `commit_id`。缺失、非法或无法获取固定提交时明确失败，不回退远端默认分支或动态引用。
 
 默认脚本先执行 `git clone --no-checkout`；本地不存在目标 commit 时，执行 `git fetch --no-tags origin <commit_id>`，最多尝试 3 次，失败后间隔 2 秒再试。确认 commit 存在后执行 `checkout --detach <commit_id>`；普通 Git 和 Git LFS 路径共用该逻辑。获取成功仍依赖远端允许按 SHA 读取且保留目标对象，本流程不提供远端 commit 保留能力。
 
-源码复制到 `rpmbuild/SOURCES` 和 `SPECS` 后，脚本立即以容器内 root 身份清空 `/workspace/source` 的内容（含 `.git` 等隐藏文件），保留空目录。退出时再次清理，覆盖克隆失败、后续构建失败和可处理的 INT/TERM；清理失败记录错误但不覆盖原执行结果。不跟随源码目录或其内部的符号链接，不删除构建目录和产物。SIGKILL、容器或宿主机故障无法保证执行退出清理，仍由 Runner 工作目录回收兜底。
+源码复制到 `rpmbuild/SOURCES` 和 `SPECS` 后，脚本安装构建依赖、完成下述软件包源码适配，再以容器内 root 身份清空 `/workspace/source` 的内容（含 `.git` 等隐藏文件），保留空目录。退出时再次清理，覆盖克隆失败、源码适配失败、后续构建失败和可处理的 INT/TERM；清理失败记录错误但不覆盖原执行结果。不跟随源码目录或其内部的符号链接，不删除构建目录和产物。SIGKILL、容器或宿主机故障无法保证执行退出清理，仍由 Runner 工作目录回收兜底。
 
-PR 引用在 Snapshot 阶段解析，Job 不感知 PR ref，也不额外携带 build_type 或动态引用字段。自定义 Script 应遵循相同的固定提交契约；实际检出的 commit 可记录到日志。
+PR 引用在 Snapshot 阶段解析，完整引用保留在 Job payload 的 `origin_ref` 中，不额外携带 `build_type`。默认脚本在 `load_payload` 中将该字段读取为同名 shell 变量，缺省或空字符串保持为空，非字符串报错，不将字段内容作为 shell 代码执行。默认脚本不使用 `origin_ref` 替代 `commit_id` 检出源码；自定义 Script 应遵循相同的固定提交契约，实际检出的 commit 可记录到日志。
 
 下载 Source/Patch 时，默认脚本先执行 `rpmspec -P`。展开后的 HTTP(S) URL 若仍包含 `%{...}` 形式的未展开宏，则记录警告并跳过该项，继续处理其他下载；URL 编码如 `%20` 不受影响。`rpmspec` 执行失败及正常 URL 的下载失败仍使脚本失败，不回退原文解析。跳过下载不保证构建成功：所需源文件若未由源码仓库等途径提供，后续构建仍会报告缺失。
+
+### 软件包源码适配
+
+默认脚本按 `package_name` 内置以下规则，不增加 Project 或 Job API 字段。适配在构建依赖安装后、Source/Patch 下载前执行，生成的压缩包写入 `rpmbuild/SOURCES`，普通软件包不受影响。
+
+| 包仓库 | 源码准备 |
+| --- | --- |
+| `kernel` | 从当前固定提交的 `SOURCE` 读取内核引用，拉取 `https://gitcode.com/openeuler/kernel.git`，生成包含 `kernel/` 顶层目录的 `kernel.tar.gz`；存在 `patches/` 时生成 `patches.tar.bz2`。`origin_url` 包含 `kunpengcompute` 时跳过此适配。 |
+| `kata-containers`、`kata-containers-go` | 按 `origin_ref` 拉取 `https://atomgit.com/src-openeuler/kernel.git`，读取其 `SOURCE` 并生成内核包；同样按 `origin_ref` 拉取 `https://atomgit.com/src-openeuler/kata_integration.git`，将仓库内容打包到展开后的 `Source0` 文件名；将当前包已检出的固定提交内容打包到 `Source1` 文件名。两个 Kata 压缩包均不附加仓库名顶层目录。 |
+| `kuasar` | 按相同方式准备内核包；将当前固定提交的源码打包为包含 `kuasar-openeuler/` 顶层目录的 `kuasar-openeuler.tar.gz`，排除 spec 文件。 |
+
+压缩源码时排除 `.git*`。Kata 的 Source 文件名通过 `rpmspec -P` 展开宏后提取，必须为有效的 `.tar.gz` 文件名且不能相互覆盖或覆盖内核包；不能解析时明确失败。内核 `SOURCE` 支持分支、标签、完整引用和 commit；短 SHA 使用完整克隆后解析，其余引用使用浅 fetch，不执行 `SOURCE` 内容。
+
+Kata 的内核、Source0 和 Source1 归档全部生成并放入 SOURCES 后，移除工作目录中的 `SOURCES/kata_integration_clone`。部分 Kata spec 通过该文件是否存在选择 `%prep` 路径；移除后使用已有归档，避免再次联网克隆并依赖旧的 `spec_branch` 环境变量。只移除构建目录中的副本，不修改主包 checkout 或归档中的源码；准备失败时不移除，其他包不受影响。
+
+关联的 `src-openeuler/kernel`、`kata_integration` 使用完整 `origin_ref`，不擅自转换 PR 引用或回退默认分支。引用为空、非法或远端不存在时构建失败；PR 构建因此要求关联仓库也存在同名 ref。当前包始终复用 Snapshot 固定提交的 checkout，不按 `origin_ref` 重新拉取；关联仓库与内核 `SOURCE` 的动态引用未纳入 Snapshot 固定，重试时可能漂移。构建容器必须能访问上述源站，内核 patches 打包还要求安装 `bzip2`。
+
+适配使用独立临时目录，并在成功或失败退出时删除，不将关联仓库留在 SOURCES 中。SIGKILL 等不可处理故障由 Runner 工作目录回收兜底。
 
 ### 构建环境参数
 
