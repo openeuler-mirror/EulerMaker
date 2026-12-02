@@ -490,6 +490,11 @@ func (c *Controller) jobPayload(
 	for _, repo := range snapshot.Spec.PackageRepos {
 		if repo.Name == depend.RepoName {
 			payload["origin_url"] = repo.URL
+			ref := repo.Ref
+			if ref == "" {
+				ref = snapshot.Spec.DefaultRef
+			}
+			payload["origin_ref"] = ref
 			break
 		}
 	}

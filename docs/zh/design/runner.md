@@ -183,7 +183,7 @@ Runner 为 Gateway 和 Artifact Manager 分别配置 TLS。`--gateway-ca` 只用
 - `internal`：将 `clone_url` 中的 `git-server:///git/...` 解析为 `gitServer.runnerInternalURL` 下的地址，普通克隆 URL 保持不变。入口不附加 `/git`，拼接保留代理前缀与仓库路径编码。地址在 Job 启动时固定；地址缺失或逻辑路径无效时明确失败，不回退其他模式或管理地址。
 - `external`：只要 payload 存在 `clone_url`，就将其替换为 `origin_url`，不依赖 `gitServer.runnerExternalURL`。`origin_url` 缺失、非字符串或为空白时明确失败，不启动容器；没有 `clone_url` 的自定义任务不受影响。
 
-两种模式均保留 `origin_url` 和 `commit_id`，不修改服务端 Job。脚本仍检出固定提交；上游不可达、认证失败或上游已无法提供该提交（例如 PR 引用变化）时构建失败，不回退 Git Server、默认分支或其他提交。`use_git_lfs` 仍按 Script 契约使用固定 AtomGit 地址。Git 克隆与 HTTPS 信任配置由构建镜像负责，不使用 Runner 的 Artifact Manager CA 配置。
+两种模式均保留 `origin_url`、`origin_ref` 和 `commit_id`，不修改服务端 Job。脚本仍检出固定提交；上游不可达、认证失败或上游已无法提供该提交（例如 PR 引用变化）时构建失败，不回退 Git Server、默认分支或其他提交。`use_git_lfs` 仍按 Script 契约使用固定 AtomGit 地址。Git 克隆与 HTTPS 信任配置由构建镜像负责，不使用 Runner 的 Artifact Manager CA 配置。
 
 ## 四、Runner 资源模型
 
@@ -450,7 +450,7 @@ containerd 后端只接受 host 网络，不管理 CNI。镜像 config 提供默
 ```text
 1. 解析 Job.spec.runtimeSpec，得到镜像、网络、权限、工作目录、挂载等容器配置
 2. 为 Job 创建本地 workDir 和 resultDir
-3. 按 3.4 的服务地址规则处理 `repo[].url` 和 `clone_url`，写入 workDir/payload.json；`origin_url`、`commit_id` 原样保留，不修改 Job.spec.payload。源码获取见 [Script 契约](data-models~script.md)。
+3. 按 3.4 的服务地址规则处理 `repo[].url` 和 `clone_url`，写入 workDir/payload.json；`origin_url`、`origin_ref`、`commit_id` 原样保留，不修改 Job.spec.payload。源码获取见 [Script 契约](data-models~script.md)。
 4. `scriptRefs` 非空时按顺序解析全部脚本，写入 workDir/scripts/{name}；全部成功后才继续
 5. 拉取或确认业务镜像可用
 6. 创建容器，挂载 workDir、resultDir，并写入 Job / Project / Runner 标识 label

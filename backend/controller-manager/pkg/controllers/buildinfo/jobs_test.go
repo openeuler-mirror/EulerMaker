@@ -383,7 +383,7 @@ func TestJobForSpecConstruction(t *testing.T) {
 	payload := payloadFields(t, job.Spec.Payload)
 	for key, want := range map[string]any{
 		"spec_name": "a", "spec_file_name": "a.spec", "clone_url": gitURL1,
-		"commit_id": "c1", "package_name": "repo1", "origin_url": gitURL1,
+		"commit_id": "c1", "package_name": "repo1", "origin_url": gitURL1, "origin_ref": "",
 	} {
 		if got := payload[key]; got != want {
 			t.Errorf("payload[%s] = %v, want %v", key, got, want)
@@ -401,8 +401,8 @@ func TestJobForSpecConstruction(t *testing.T) {
 	if got, want := payload["macros"], []any{"%_vendor openEuler", "%dist .oe2403sp3"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("payload.macros = %v, want %v", got, want)
 	}
-	if len(payload) != 9 {
-		t.Errorf("payload = %v, want only the nine recognized fields", payload)
+	if len(payload) != 10 {
+		t.Errorf("payload = %v, want only the ten recognized fields", payload)
 	}
 }
 
@@ -429,6 +429,46 @@ func TestJobPayloadOriginURL(t *testing.T) {
 					if got := payload[key]; got != want {
 						t.Errorf("payload[%s] = %v, want %v", key, got, want)
 					}
+				}
+			})
+		}
+	}
+}
+
+func TestJobPayloadOriginRef(t *testing.T) {
+	for _, buildType := range []string{"full", "incremental", "specified", "single"} {
+		for _, test := range []struct {
+			name, ref, defaultRef, pinnedCommit, want string
+		}{
+			{"package branch", "refs/heads/package", "refs/heads/default", "", "refs/heads/package"},
+			{"default branch", "", "refs/heads/default", "", "refs/heads/default"},
+			{"tag", "refs/tags/v1", "refs/heads/default", "", "refs/tags/v1"},
+			{"PR", "refs/merge-requests/501/head", "refs/heads/default", "", "refs/merge-requests/501/head"},
+			{"default tag", "", "refs/tags/v1", "", "refs/tags/v1"},
+			{"pinned commit", "", "refs/heads/default", "c1", "refs/heads/default"},
+			{"commit only", "", "", "c1", ""},
+		} {
+			t.Run(buildType+"/"+test.name, func(t *testing.T) {
+				c, _, _, _ := newTestController(t)
+				bi := testBuildInfoObj(ebsv1.BuildInfoProcessing)
+				bi.Spec.BuildPayload = "origin_ref: refs/heads/override\n"
+				round := &reconcileRound{key: testNS + "/" + testBuild, current: bi, build: testBuildObj(buildType)}
+				snapshot := testSnapshotObj(
+					repoEntry{name: "other", declare: true},
+					repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true},
+				)
+				snapshot.Spec.DefaultRef = test.defaultRef
+				snapshot.Spec.PackageRepos[0].Ref = "refs/heads/other"
+				snapshot.Spec.PackageRepos[1].Ref = test.ref
+				snapshot.Spec.PackageRepos[1].CommitID = test.pinnedCommit
+				before := snapshot.DeepCopy()
+				depend := dependEntry("a")
+				payload := payloadFields(t, c.jobPayload(round, "a", &depend, snapshot, "", nil))
+				if payload["origin_ref"] != test.want || payload["commit_id"] != "c1" || payload["clone_url"] != gitURL1 {
+					t.Fatalf("payload = %v, want origin_ref=%q and fixed commit/clone URL", payload, test.want)
+				}
+				if !reflect.DeepEqual(snapshot, before) {
+					t.Fatal("payload assembly changed the Snapshot")
 				}
 			})
 		}
