@@ -24,6 +24,7 @@ import (
 	"ebs-runner/pkg/gateway"
 	"ebs-runner/pkg/options"
 	"ebs-runner/pkg/service"
+	"ebs-runner/pkg/signing"
 )
 
 // agentVersion is the Git commit injected at build time with -ldflags -X.
@@ -81,6 +82,7 @@ func NewAgent(cfg options.Config) (*Agent, error) {
 		return nil, err
 	}
 	serviceRoutes := service.NewRoutes(cfg.ServiceAccessMode, tokens, artifactHTTPClient)
+	signer := signing.New(tokens, artifactHTTPClient)
 	logFactory := &artifact.LogFactory{
 		Remote:          serviceRoutes,
 		RootDir:         cfg.RootDir,
@@ -130,6 +132,13 @@ func NewAgent(cfg options.Config) (*Agent, error) {
 					RecordCompletion: func(job gateway.JobResource, executionErr error) error {
 						return recordExecution(cfg.RootDir, job, executionErr, true)
 					},
+					StartSigning: func(ctx context.Context, job gateway.JobResource) (*signing.Session, error) {
+						target, err := serviceRoutes.SigningURL(job)
+						if err != nil {
+							return nil, err
+						}
+						return signer.Start(ctx, cfg.RootDir, target)
+					},
 				},
 			},
 		},
@@ -170,6 +179,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	if err := a.recoverContainers(ctx); err != nil {
 		return fmt.Errorf("recover managed Job containers: %w", err)
+	}
+	if err := signing.Cleanup(a.cfg.RootDir); err != nil {
+		return fmt.Errorf("clean recovered signing sockets: %w", err)
 	}
 
 	go a.watchLoop(ctx)

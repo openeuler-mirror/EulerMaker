@@ -479,8 +479,12 @@ func containerdSpecOptions(image oci.Image, spec Spec) ([]oci.SpecOpts, error) {
 		if !filepath.IsAbs(host) || !filepath.IsAbs(target) {
 			return nil, fmt.Errorf("containerd bind mounts require absolute paths: %q -> %q", host, target)
 		}
+		mode := "rw"
+		if spec.ReadOnlyMounts[host] {
+			mode = "ro"
+		}
 		mounts = append(mounts, specs.Mount{
-			Source: host, Destination: filepath.Clean(target), Type: "bind", Options: []string{"rbind", "rprivate", "rw"},
+			Source: host, Destination: filepath.Clean(target), Type: "bind", Options: []string{"rbind", "rprivate", mode},
 		})
 	}
 	// Parents must be mounted before nested destinations.

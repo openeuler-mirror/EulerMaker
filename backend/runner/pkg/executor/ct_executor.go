@@ -16,6 +16,7 @@ import (
 	"ebs-runner/pkg/artifact"
 	containerruntime "ebs-runner/pkg/container"
 	"ebs-runner/pkg/gateway"
+	"ebs-runner/pkg/signing"
 )
 
 const (
@@ -34,6 +35,7 @@ type CTExecutor struct {
 	LogDrainTimeout  time.Duration
 	StopGracePeriod  time.Duration
 	RecordCompletion func(gateway.JobResource, error) error
+	StartSigning     func(context.Context, gateway.JobResource) (*signing.Session, error)
 }
 
 type ContainerRuntimeSpec struct {
@@ -187,6 +189,29 @@ func (e *CTExecutor) Execute(ctx context.Context, job gateway.JobResource) (stri
 		containerSpec.Args = nil
 	}
 
+	var signingSession *signing.Session
+	if e.StartSigning != nil {
+		for _, target := range containerSpec.Mounts {
+			target = filepath.Clean(target)
+			if target == "/" || target == signing.ContainerDir || strings.HasPrefix(signing.ContainerDir, target+"/") ||
+				strings.HasPrefix(target, signing.ContainerDir+"/") {
+				return resultRoot, fmt.Errorf("container mount %q shadows signing endpoint", target)
+			}
+		}
+		session, err := e.StartSigning(ctx, job)
+		if err != nil {
+			return resultRoot, fmt.Errorf("start signing proxy: %w", err)
+		}
+		signingSession = session
+		defer func() {
+			if err := session.Close(); err != nil {
+				log.Printf("clean Job signing socket: %v", err)
+			}
+		}()
+		containerSpec.Mounts[session.Dir] = signing.ContainerDir
+		containerSpec.ReadOnlyMounts = map[string]bool{session.Dir: true}
+	}
+
 	id, err := container.Create(ctx, containerSpec)
 	if err != nil {
 		return resultRoot, fmt.Errorf("create container: %w", err)
@@ -237,6 +262,11 @@ func (e *CTExecutor) Execute(ctx context.Context, job gateway.JobResource) (stri
 	}()
 
 	exitCode, waitErr := waitContainer(ctx, container, id, gracePeriod)
+	if signingSession != nil {
+		if err := signingSession.Close(); err != nil {
+			log.Printf("clean completed Job signing socket: %v", err)
+		}
+	}
 	drainTimeout := e.LogDrainTimeout
 	if drainTimeout <= 0 {
 		drainTimeout = 30 * time.Second

@@ -7,17 +7,18 @@ import (
 )
 
 type Spec struct {
-	Name        string
-	Image       string
-	Privileged  bool
-	NetworkMode string
-	WorkingDir  string
-	Env         map[string]string
-	Mounts      map[string]string
-	Labels      map[string]string
-	Entrypoint  string
-	Command     []string
-	Args        []string
+	Name           string
+	Image          string
+	Privileged     bool
+	NetworkMode    string
+	WorkingDir     string
+	Env            map[string]string
+	Mounts         map[string]string
+	ReadOnlyMounts map[string]bool
+	Labels         map[string]string
+	Entrypoint     string
+	Command        []string
+	Args           []string
 }
 
 type Runtime interface {

@@ -40,9 +40,10 @@ func TestDockerCreate(t *testing.T) {
 			spec := Spec{
 				Name: "test-job", Image: "example.test/build:latest", NetworkMode: "host",
 				WorkingDir: "/workspace", Privileged: true,
-				Env:    map[string]string{"B": "two", "A": "one"},
-				Mounts: map[string]string{"/host/work": "/workspace", "/host/results": "/results"},
-				Labels: map[string]string{"ebs.io/job": "test-job"},
+				Env:            map[string]string{"B": "two", "A": "one"},
+				Mounts:         map[string]string{"/host/work": "/workspace", "/host/results": "/results"},
+				Labels:         map[string]string{"ebs.io/job": "test-job"},
+				ReadOnlyMounts: map[string]bool{"/host/work": true},
 			}
 			if script {
 				spec.Entrypoint = "/bin/bash"
@@ -64,7 +65,7 @@ func TestDockerCreate(t *testing.T) {
 					t.Errorf("config = %+v", body.Config)
 				}
 				if !reflect.DeepEqual(body.Env, []string{"A=one", "B=two"}) ||
-					!reflect.DeepEqual(body.HostConfig.Binds, []string{"/host/results:/results", "/host/work:/workspace"}) {
+					!reflect.DeepEqual(body.HostConfig.Binds, []string{"/host/results:/results", "/host/work:/workspace:ro"}) {
 					t.Errorf("env or binds = %v, %v", body.Env, body.HostConfig.Binds)
 				}
 				if body.HostConfig.NetworkMode != "host" || !body.HostConfig.Privileged ||

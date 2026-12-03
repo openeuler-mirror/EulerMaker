@@ -17,9 +17,67 @@ import (
 	containerruntime "ebs-runner/pkg/container"
 	"ebs-runner/pkg/gateway"
 	"ebs-runner/pkg/service"
+	"ebs-runner/pkg/signing"
 )
 
 type staticTokens struct{ token string }
+
+func TestCTExecutorSigningMountAndCleanup(t *testing.T) {
+	for _, failure := range []string{"", "create", "start", "shadow"} {
+		t.Run(failure, func(t *testing.T) {
+			root, err := os.MkdirTemp("", "ct-sign-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(root)
+			runtime := &fakeContainerRuntime{}
+			if failure == "create" {
+				runtime.createErr = errors.New("create failed")
+			}
+			if failure == "start" {
+				runtime.startErr = errors.New("start failed")
+			}
+			manager := signing.New(&staticTokens{token: "token"}, http.DefaultClient)
+			var session *signing.Session
+			e := &CTExecutor{
+				WorkDir: filepath.Join(root, "work"), ResultRoot: filepath.Join(root, "results"), Runtime: runtime,
+				StartSigning: func(ctx context.Context, job gateway.JobResource) (*signing.Session, error) {
+					session, err = manager.Start(ctx, root, "http://unused.test/signatures")
+					return session, err
+				},
+				RecordCompletion: func(gateway.JobResource, error) error {
+					if session == nil {
+						t.Error("missing signing session")
+					} else if _, err := os.Stat(session.Dir); !os.IsNotExist(err) {
+						t.Errorf("signing session survives completion: %v", err)
+					}
+					return nil
+				},
+			}
+			spec := ContainerRuntimeSpec{Image: "test"}
+			if failure == "shadow" {
+				spec.Mounts = []ContainerMount{{Name: "results", MountPath: "/run"}}
+			}
+			job := gateway.JobResource{Metadata: gateway.ObjectMeta{Name: "j", Namespace: "p", UID: "uid"}, Spec: gateway.JobSpec{RuntimeSpec: mustJSON(t, spec)}}
+			_, err = e.Execute(context.Background(), job)
+			if (err != nil) != (failure != "") {
+				t.Fatalf("execute: %v", err)
+			}
+			if failure == "shadow" {
+				if session != nil || runtime.started {
+					t.Fatal("shadowing mount was used")
+				}
+				return
+			}
+			if session == nil || runtime.created.Mounts[session.Dir] != signing.ContainerDir || !runtime.created.ReadOnlyMounts[session.Dir] {
+				t.Fatal("missing read-only signing mount")
+			}
+			if _, err := os.Stat(session.Dir); !os.IsNotExist(err) {
+				t.Fatalf("session not cleaned: %v", err)
+			}
+		})
+	}
+}
 
 func TestCTExecutorRecordsCompletionBeforeLogSeal(t *testing.T) {
 	for _, persistFails := range []bool{false, true} {
@@ -455,6 +513,8 @@ type fakeContainerRuntime struct {
 	pulled    bool
 	exitCode  int
 	waitBlock chan struct{}
+	createErr error
+	startErr  error
 }
 
 type staticLogFactory struct{ sink artifact.JobLogSink }
@@ -501,12 +561,12 @@ func (f *fakeContainerRuntime) Remove(context.Context, string) error {
 
 func (f *fakeContainerRuntime) Create(_ context.Context, spec containerruntime.Spec) (string, error) {
 	f.created = spec
-	return "container-a", nil
+	return "container-a", f.createErr
 }
 
 func (f *fakeContainerRuntime) Start(context.Context, string) error {
 	f.started = true
-	return nil
+	return f.startErr
 }
 
 func (f *fakeContainerRuntime) Logs(ctx context.Context, _ string, output io.Writer) error {

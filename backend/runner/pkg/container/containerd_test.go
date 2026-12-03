@@ -77,6 +77,7 @@ func TestContainerdSpec(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.spec.Env = map[string]string{"VALUE": "job"}
 			tt.spec.Mounts = map[string]string{"/srv/work": "/workspace", "/srv/sub": "/workspace/sub"}
+			tt.spec.ReadOnlyMounts = map[string]bool{"/srv/sub": true}
 			opts, err := containerdSpecOptions(configImage{store, desc}, tt.spec)
 			if err != nil {
 				t.Fatal(err)
@@ -113,6 +114,9 @@ func TestContainerdSpec(t *testing.T) {
 			mounts := spec.Mounts[len(spec.Mounts)-2:]
 			if mounts[0].Source != "/srv/work" || mounts[1].Destination != "/workspace/sub" {
 				t.Fatalf("bind mount ordering = %v", mounts)
+			}
+			if !slices.Contains(mounts[0].Options, "rw") || !slices.Contains(mounts[1].Options, "ro") || slices.Contains(mounts[1].Options, "rw") {
+				t.Fatalf("bind mount permissions = %v", mounts)
 			}
 		})
 	}

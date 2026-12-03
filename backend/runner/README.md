@@ -146,3 +146,24 @@ Runner 为新建 containerd 构建容器显式设置 `RLIMIT_NOFILE` 软、硬�
 EBS_TEST_CONTAINERD_ADDRESS=/run/containerd/containerd.sock \
   go test ./pkg/container -run TestContainerdIntegration -v
 ```
+
+## 构建阶段文件签名
+
+CT 执行器为每次 Docker/containerd 构建挂载只读目录 `/run/ebs-signing`，包含当前 Job 专属的 Unix Socket 和 Python 3 客户端。构建容器不持有 Runner Token 或 Signatrust 配置；Runner 仅向该 Job 已固定的 Artifact Manager 地址流式转发。无需增加 Runner 启用参数，服务端需启用文件签名，且 Job 必须满足社区工程和 Runner 归属校验。
+
+在构建容器内调用：
+
+```sh
+python3 /run/ebs-signing/client.py \
+  --type kernel-module \
+  --key-name openeuler-kernel-module-ee \
+  --file /workspace/example.ko
+```
+
+类型支持 `efi`、`kernel-module`、`ima-digestlist`。成功后生成原文件旁的 `.sig`，保留原文件不变；调用脚本确认退出码为 0 后再使用返回文件。客户端负责流式传输、摘要检查和有界重试，不重试明确的签名拒绝或完整性错误；Runner 不在磁盘上缓存正文，也不自动重放流式请求。
+
+Runner 不设置签名并发上限、准入数量限制或本地等待队列，仅完成身份注入和流式转发；容量控制和有界等待由 Artifact Manager 负责，上游 429 及重试提示仍会透传。Artifact Manager 默认并发为 8。保留单请求大小、超时、Job 隔离及中止取消，不落盘正文；部署须关注大量在途请求对连接数、文件描述符和内存的占用。
+
+构建镜像需要 Python 3 标准库；root/非 root 均使用上述固定路径，不依赖 `runuser` 保留环境变量。不要覆盖 `/run/ebs-signing` 或它的父路径。容器化 Runner 和宿主机运行时必须看到同一绝对路径的 Runner 根目录。容器退出或 Job 中止时关闭本地代理，重启先停止旧容器再清理遗留 Socket。
+
+Runner 客户端、代理及 CT 执行器接入已实现；默认 `rpmbuild` 的临时 `brp-ebs-sign` 适配待后续提交，真实 EFI/KO/IMA 文件验收仍待完成。已有部署还须更新 `Script/rpmbuild`，仅更新 Runner 或重启 apiserver 不会替换已有脚本内容。详细契约见 [Runner 设计](../../docs/zh/design/runner.md#十三构建阶段文件签名代理)。
