@@ -128,6 +128,17 @@ func TestCTExecutorWritesResolvedServiceURLs(t *testing.T) {
 				RuntimeSpec: mustJSON(t, ContainerRuntimeSpec{Image: "openeuler:22.03"}),
 				Payload:     `{"origin_url":"https://atomgit.com/src-openeuler/example.git","clone_url":"git-server:///git/atomgit.com/src-openeuler/example.git","commit_id":"abc","repo":[{"url":"artifact:///repositories/project/builds/build/repo/","priority":10}]}`,
 			}}
+			var input map[string]any
+			if err := json.Unmarshal([]byte(job.Spec.Payload), &input); err != nil {
+				t.Fatal(err)
+			}
+			input["source_plan"] = map[string]any{
+				"version": 1, "manifest_present": false,
+				"sources": []any{map[string]any{
+					"name": "main", "origin_url": input["origin_url"], "clone_url": input["clone_url"], "commit_id": input["commit_id"],
+				}},
+			}
+			job.Spec.Payload = string(mustJSON(t, input))
 			original := job.Spec.Payload
 			executor := &CTExecutor{WorkDir: filepath.Join(dir, "work"), ResultRoot: filepath.Join(dir, "results"),
 				Runtime: &fakeContainerRuntime{exitCode: 0}, ResolvePayload: routes.ResolvePayload}
@@ -156,6 +167,10 @@ func TestCTExecutorWritesResolvedServiceURLs(t *testing.T) {
 			}
 			if payload["clone_url"] != wantClone || payload["commit_id"] != "abc" || job.Spec.Payload != original {
 				t.Fatalf("source fields = %v", payload)
+			}
+			source := payload["source_plan"].(map[string]any)["sources"].([]any)[0].(map[string]any)
+			if source["clone_url"] != wantClone || source["commit_id"] != "abc" {
+				t.Fatalf("local source plan = %v", source)
 			}
 		})
 	}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/cgi"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -25,6 +26,306 @@ import (
 	ebsv1 "ebs-api/ebs/v1"
 	"ebs-apiserver/pkg/storage/es"
 )
+
+func TestDefaultRpmbuildSourcePlan(t *testing.T) {
+	storage := &bootstrapScriptStorage{}
+	if err := ensureDefaultScript(context.Background(), storage); err != nil {
+		t.Fatal(err)
+	}
+	script, _, _ := strings.Cut(storage.object.Spec.Content, "\nmain \"$@\"")
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	env := append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+		"HTTP_PROXY=", "HTTPS_PROXY=", "ALL_PROXY=", "http_proxy=", "https_proxy=", "all_proxy=", "NO_PROXY=127.0.0.1",
+		"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com", "GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com")
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	root := t.TempDir()
+	origin := filepath.Join(root, "repo.git")
+	git("init", "--initial-branch=main", origin)
+	write := func(name, content string) {
+		t.Helper()
+		path := filepath.Join(origin, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit := func() string {
+		git("-C", origin, "add", "-A")
+		git("-C", origin, "commit", "-m", "fixture")
+		return git("-C", origin, "rev-parse", "HEAD")
+	}
+	write("example.spec", "Name: example\n")
+	write("src/code", "fixed source\n")
+	write("src/omit/file", "excluded\n")
+	if err := os.Symlink("code", filepath.Join(origin, "src", "link")); err != nil {
+		t.Fatal(err)
+	}
+	fixed := commit()
+	write("src/code", "changed branch\n")
+	newer := commit()
+	if err := os.Symlink("/etc/passwd", filepath.Join(origin, "unsafe")); err != nil {
+		t.Fatal(err)
+	}
+	unsafe := commit()
+	git("-C", origin, "rm", "unsafe")
+	write("pointer", "version https://git-lfs.github.com/spec/v1\noid sha256:"+strings.Repeat("a", 64)+"\nsize 1\n")
+	lfs := commit()
+	git("-C", origin, "rm", "pointer")
+	git("-C", origin, "update-index", "--add", "--cacheinfo", "160000,"+fixed+",module")
+	git("-C", origin, "commit", "-m", "gitlink")
+	gitlink := git("-C", origin, "rev-parse", "HEAD")
+	server := httptest.NewServer(&cgi.Handler{
+		Path: filepath.Join(git("--exec-path"), "git-http-backend"),
+		Env:  []string{"GIT_PROJECT_ROOT=" + root, "GIT_HTTP_EXPORT_ALL=1"},
+	})
+	defer server.Close()
+	url := server.URL + "/repo.git"
+	makePayload := func() map[string]any {
+		return map[string]any{
+			"spec_file_name": "example.spec",
+			"source_plan": map[string]any{"version": 1, "manifest_present": true,
+				"sources": []map[string]any{
+					{"name": "main", "clone_url": url, "origin_url": url, "commit_id": fixed},
+					{"name": "extra", "clone_url": url, "origin_url": url, "commit_id": newer},
+				},
+				"exports": []map[string]any{},
+			},
+		}
+	}
+	run := func(t *testing.T, dir string, payload map[string]any, tail string) ([]byte, error) {
+		t.Helper()
+		data, _ := json.Marshal(payload)
+		if err := os.WriteFile(filepath.Join(dir, "payload.json"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(ctx, "bash")
+		cmd.Env = append(env, "TEST_DIR="+dir)
+		cmd.Stdin = strings.NewReader(script + `
+payload=$TEST_DIR/payload.json
+source_dir=$TEST_DIR/source
+topdir=$TEST_DIR/rpmbuild
+spec_file=example.spec
+use_xz=false
+prepare_source_plan
+` + tail)
+		return cmd.CombinedOutput()
+	}
+	t.Run("exports and fixed commits", func(t *testing.T) {
+		dir := t.TempDir()
+		payload := makePayload()
+		plan := payload["source_plan"].(map[string]any)
+		exports := []map[string]any{{"source": "extra", "subdir": "src", "directory": "extra-src", "exclude": []string{"omit"}}}
+		for _, suffix := range []string{".tar", ".tar.gz", ".tar.xz", ".tar.bz2"} {
+			exports = append(exports, map[string]any{"source": "main", "subdir": "src",
+				"archive": map[string]any{"path": "export" + suffix, "prefix": "pkg"}, "exclude": []string{"omit"}})
+		}
+		plan["exports"] = exports
+		var previous []byte
+		for attempt := 0; attempt < 2; attempt++ {
+			out, err := run(t, dir, payload, `
+archive_source_directories
+test ! -e "$topdir/SOURCES/extra-src.tar.gz"
+test ! -e "$TEST_DIR/.ebs-sources"
+python3 - "$topdir/SOURCES" <<'PY'
+from pathlib import Path
+import sys
+import tarfile
+root = Path(sys.argv[1])
+assert (root / 'src/code').read_text() == 'fixed source\n'
+assert (root / 'extra-src/code').read_text() == 'changed branch\n'
+assert not (root / 'extra-src/omit').exists()
+for suffix in ('.tar', '.tar.gz', '.tar.xz', '.tar.bz2'):
+    with tarfile.open(root / ('export' + suffix)) as stream:
+        assert stream.getnames() == ['pkg/code', 'pkg/link']
+        assert stream.extractfile('pkg/code').read() == b'fixed source\n'
+        assert stream.getmember('pkg/link').issym()
+        assert all(m.mtime == 0 and m.uid == 0 and m.gid == 0 for m in stream.getmembers())
+PY
+`)
+			if err != nil {
+				t.Fatalf("prepare: %v\n%s", err, out)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "rpmbuild/SOURCES/stale")); !os.IsNotExist(err) {
+				t.Fatalf("stale output survived preparation: %v", err)
+			}
+			archive, err := os.ReadFile(filepath.Join(dir, "rpmbuild/SOURCES/export.tar.gz"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if attempt != 0 && !bytes.Equal(previous, archive) {
+				t.Fatal("archive changed when preparing identical inputs")
+			}
+			previous = archive
+			// A rerun must replace stale outputs, not merge or reuse them.
+			if err := os.WriteFile(filepath.Join(dir, "rpmbuild/SOURCES/stale"), []byte("stale"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	for name, change := range map[string]func(map[string]any){
+		"unknown version": func(p map[string]any) { p["version"] = 2 },
+		"no main":         func(p map[string]any) { p["sources"] = p["sources"].([]map[string]any)[1:] },
+		"missing commit":  func(p map[string]any) { p["sources"].([]map[string]any)[0]["commit_id"] = strings.Repeat("f", 40) },
+		"unresolved URL":  func(p map[string]any) { p["sources"].([]map[string]any)[0]["clone_url"] = "git-server:///git/r" },
+		"unsafe symlink":  func(p map[string]any) { p["sources"].([]map[string]any)[0]["commit_id"] = unsafe },
+		"LFS pointer":     func(p map[string]any) { p["sources"].([]map[string]any)[0]["commit_id"] = lfs },
+		"gitlink":         func(p map[string]any) { p["sources"].([]map[string]any)[0]["commit_id"] = gitlink },
+		"collision":       func(p map[string]any) { p["exports"] = []map[string]any{{"source": "extra", "directory": "src"}} },
+		"path escape": func(p map[string]any) {
+			p["exports"] = []map[string]any{{"source": "extra", "directory": "../outside"}}
+		},
+		"subdir escape": func(p map[string]any) {
+			p["exports"] = []map[string]any{{"source": "extra", "subdir": "../main", "directory": "out"}}
+		},
+		"unsupported archive": func(p map[string]any) {
+			p["exports"] = []map[string]any{{"source": "extra", "archive": map[string]any{"path": "out.zip"}}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			payload := makePayload()
+			change(payload["source_plan"].(map[string]any))
+			dir := t.TempDir()
+			out, err := run(t, dir, payload, `touch "$TEST_DIR/build-started"`)
+			if err == nil || !strings.Contains(string(out), "preparation failed") {
+				t.Fatalf("expected preparation failure: %v\n%s", err, out)
+			}
+			for _, path := range []string{"build-started", ".ebs-sources", "rpmbuild/SOURCES"} {
+				if _, err := os.Lstat(filepath.Join(dir, path)); !os.IsNotExist(err) {
+					t.Fatalf("failure left %s: %v", path, err)
+				}
+			}
+		})
+	}
+	for _, present := range []bool{false, true} {
+		t.Run(fmt.Sprintf("manifest present=%v", present), func(t *testing.T) {
+			payload := makePayload()
+			plan := payload["source_plan"].(map[string]any)
+			plan["manifest_present"] = present
+			plan["sources"] = plan["sources"].([]map[string]any)[:1]
+			dir := t.TempDir()
+			out, err := run(t, dir, payload, "archive_source_directories\n")
+			if err != nil {
+				t.Fatalf("prepare: %v\n%s", err, out)
+			}
+			_, err = os.Stat(filepath.Join(dir, "rpmbuild/SOURCES/src.tar.gz"))
+			if (err == nil) == present {
+				t.Fatalf("implicit archive: present=%v err=%v", present, err)
+			}
+		})
+	}
+	t.Run("LFS keeps fixed checkout and uses source origin", func(t *testing.T) {
+		dir := t.TempDir()
+		payload := makePayload()
+		payload["use_git_lfs"] = true
+		plan := payload["source_plan"].(map[string]any)
+		plan["manifest_present"] = false
+		plan["sources"] = plan["sources"].([]map[string]any)[:1]
+		plan["sources"].([]map[string]any)[0]["origin_url"] = "https://lfs.example/source.git"
+		bin := filepath.Join(dir, "bin")
+		if err := os.Mkdir(bin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// No external LFS storage is needed: verify the exact checkout and origin seen by git-lfs.
+		stub := "#!/bin/sh\nset -eu\ntest \"$1\" = pull\n" +
+			"test \"$(git rev-parse HEAD)\" = " + fixed + "\n" +
+			"test \"$(git remote get-url origin)\" = https://lfs.example/source.git\n" +
+			"touch \"$TEST_DIR/lfs-pulled\"\n"
+		if err := os.WriteFile(filepath.Join(bin, "git-lfs"), []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		// run uses the captured Git environment; add only this test's executable search path.
+		originalEnv := env
+		env = append(append([]string(nil), env...), "PATH="+os.Getenv("PATH"))
+		defer func() { env = originalEnv }()
+		out, err := run(t, dir, payload, `test -f "$TEST_DIR/lfs-pulled"`)
+		if err != nil {
+			t.Fatalf("LFS preparation: %v\n%s", err, out)
+		}
+	})
+	t.Run("cancel stops Git before cleaning preparation directory", func(t *testing.T) {
+		started, release := make(chan struct{}, 1), make(chan struct{})
+		blocked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		}))
+		defer blocked.Close()
+		defer func() {
+			if release != nil {
+				close(release)
+			}
+		}()
+		dir := t.TempDir()
+		payload := makePayload()
+		payload["source_plan"].(map[string]any)["sources"].([]map[string]any)[0]["clone_url"] = blocked.URL + "/repo.git"
+		data, _ := json.Marshal(payload)
+		if err := os.WriteFile(filepath.Join(dir, "payload.json"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(ctx, "bash")
+		cmd.Env = append(env, "TEST_DIR="+dir)
+		cmd.Stdin = strings.NewReader(script + `
+payload=$TEST_DIR/payload.json
+source_dir=$TEST_DIR/source
+topdir=$TEST_DIR/rpmbuild
+trap 'cancel_source_preparation; exit 143' TERM
+prepare_source_plan
+touch "$TEST_DIR/build-started"
+`)
+		var output bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &output, &output
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		select {
+		case <-started:
+		case err := <-done:
+			t.Fatalf("preparation exited before fetch: %v\n%s", err, output.String())
+		case <-ctx.Done():
+			t.Fatal("fetch did not start")
+		}
+		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("cancellation succeeded unexpectedly")
+			}
+		case <-time.After(5 * time.Second):
+			close(release)
+			release = nil
+			_ = cmd.Process.Kill()
+			<-done
+			t.Fatalf("cancellation failed to stop preparation: %s", output.String())
+		}
+		for _, name := range []string{".ebs-sources", "build-started"} {
+			if _, err := os.Lstat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+				t.Fatalf("cancellation left %s: %v\n%s", name, err, output.String())
+			}
+		}
+	})
+}
 
 type bootstrapScriptStorage struct {
 	object                *ebsv1.Script

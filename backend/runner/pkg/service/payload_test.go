@@ -4,11 +4,94 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 
 	"ebs-runner/pkg/gateway"
 )
+
+func TestResolveSourcePlan(t *testing.T) {
+	for _, mode := range []string{"internal", "external"} {
+		t.Run(mode, func(t *testing.T) {
+			routes := NewRoutes(mode, &staticTokens{token: "token"}, http.DefaultClient)
+			endpoints := gateway.ServiceEndpoints{
+				ArtifactManagers: map[string]gateway.ServiceEndpoint{"default": {RunnerInternalURL: "http://artifact", RunnerExternalURL: "https://artifact"}},
+			}
+			if mode == "internal" {
+				endpoints.GitServer.RunnerInternalURL = "http://git/proxy"
+			}
+			if err := routes.Update(endpoints); err != nil {
+				t.Fatal(err)
+			}
+			sources := []any{
+				map[string]any{"name": "main", "clone_url": "git-server:///git/host/main.git", "origin_url": "https://origin/main.git", "commit_id": strings.Repeat("a", 40)},
+				map[string]any{"name": "kernel", "clone_url": "git-server:///git/other/kernel.git", "origin_url": "git@other:kernel.git", "commit_id": strings.Repeat("b", 40)},
+			}
+			input := map[string]any{
+				"clone_url": "git-server:///git/host/main.git", "origin_url": "https://origin/main.git",
+				"commit_id": strings.Repeat("a", 40), "custom": "unchanged",
+				"source_plan": map[string]any{"version": float64(1), "manifest_present": true, "sources": sources,
+					"exports": []any{map[string]any{"source": "kernel", "archive": map[string]any{"path": "kernel.tar.gz"}}}},
+			}
+			data, _ := json.Marshal(input)
+			job := gateway.JobResource{Metadata: gateway.ObjectMeta{Name: "job", Namespace: "p"}, Spec: gateway.JobSpec{Payload: string(data)}}
+			if err := routes.Pin(context.Background(), job); err != nil {
+				t.Fatal(err)
+			}
+			endpoints.GitServer.RunnerInternalURL = "http://changed"
+			if err := routes.Update(endpoints); err != nil {
+				t.Fatal(err)
+			}
+			resolved, err := routes.ResolvePayload(job)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, raw := range sources {
+				source := raw.(map[string]any)
+				if mode == "external" {
+					source["clone_url"] = source["origin_url"]
+				} else {
+					source["clone_url"] = "http://git/proxy" + strings.TrimPrefix(source["clone_url"].(string), "git-server://")
+				}
+				if i == 0 {
+					input["clone_url"] = source["clone_url"]
+				}
+			}
+			var actual map[string]any
+			if err := json.Unmarshal([]byte(resolved), &actual); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(actual, input) || job.Spec.Payload != string(data) {
+				t.Fatalf("payload changed beyond addresses: %s", resolved)
+			}
+		})
+	}
+}
+
+func TestResolveSourcePlanErrors(t *testing.T) {
+	for _, plan := range []string{
+		`null`, `[]`, `{}`, `{"sources":null}`, `{"sources":[null]}`,
+		`{"sources":[{"name":"other","origin_url":"https://host/r","clone_url":"git-server:///git/host/r"}]}`,
+		`{"sources":[{"name":"main","origin_url":42,"clone_url":"git-server:///git/host/r"}]}`,
+		`{"sources":[{"name":"main","origin_url":"file:///private","clone_url":"git-server:///git/../private"}]}`,
+		`{"sources":[{"name":"main","origin_url":"ext::command","clone_url":"git-server:///git/r?token=secret"}]}`,
+	} {
+		for _, mode := range []string{"internal", "external"} {
+			routes := NewRoutes(mode, nil, http.DefaultClient)
+			routes.gitServer = gateway.ServiceEndpoint{RunnerInternalURL: "http://git"}
+			job := gateway.JobResource{Spec: gateway.JobSpec{Payload: `{"source_plan":` + plan + `}`}}
+			if _, err := routes.ResolvePayload(job); err == nil || strings.Contains(err.Error(), "secret") {
+				t.Fatalf("%s plan %s: %v", mode, plan, err)
+			}
+		}
+	}
+	routes := NewRoutes("internal", nil, http.DefaultClient)
+	job := gateway.JobResource{Spec: gateway.JobSpec{Payload: `{"source_plan":{"sources":[{"name":"main","origin_url":"https://host/r","clone_url":"git-server:///git/host/r"}]}}`}}
+	if _, err := routes.ResolvePayload(job); err == nil {
+		t.Fatal("missing endpoint accepted")
+	}
+}
 
 func TestResolveArtifactRepositories(t *testing.T) {
 	routes := NewRoutes("internal", &staticTokens{token: "token"}, http.DefaultClient)
