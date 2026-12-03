@@ -4,6 +4,8 @@
 
 CT Job 的 `spec.scriptRefs` 非空时，Runner 按顺序经 Gateway 拉取所有 Script，写入 `/workspace/scripts/{name}`，并将第一项作为容器 ENTRYPOINT。Runner 进程内按 Script 名称、UID、resourceVersion 缓存正文；Job 指定的 UID 或 resourceVersion 变化时重新拉取。数组为空时使用镜像入口。
 
+多源码 Job 的 `source_plan` 由 Snapshot 固定提交。Runner 仅转换本地 payload 中各源的访问地址：internal 使用 Git Server 内网入口，external 使用各源自己的 origin_url；默认 rpmbuild 脚本负责固定提交检出及目录、归档导出。启用时需同步更新 Script/rpmbuild，已有 Script 不会被 apiserver 启动自动覆盖。详见[多源码协议](../../docs/zh/design/data-models~script.md#8-多源码清单与脚本消费)。
+
 ## 代码结构
 
 ```text
@@ -83,7 +85,7 @@ Runner 写入本地 `payload.json` 前，按访问模式解析 `repo[].url` 中�
 - `internal`：将 `clone_url` 中的 `git-server:///git/...` 转换为 Git Server 内网 HTTP(S) 地址；普通克隆 URL 保持不变。服务基础地址不附加 `/git`，可以包含代理前缀；地址缺失或逻辑路径非法时明确报错。
 - `external`：存在 `clone_url` 时，用 `origin_url` 替换它，包括原值为普通 URL 的情况；`origin_url` 必须为非空字符串，否则不启动构建容器。没有 `clone_url` 的自定义任务不受影响。
 
-两种模式均保留 `origin_url`、`commit_id`，只修改本地 payload，不修改 Job 对象。上传与 Git 服务地址在 Job 启动时固定，刷新只影响新 Job。脚本仍检出固定提交；上游不可达、私有仓库认证缺失或 PR 提交无法获取时明确失败，不回退到 Git Server、默认分支或其他提交。Git 克隆及 HTTPS 信任由构建镜像负责；`use_git_lfs` 的固定 AtomGit 地址规则不变。
+两种模式均保留 `origin_url`、`commit_id`，只修改本地 payload，不修改 Job 对象。上传与 Git 服务地址在 Job 启动时固定，刷新只影响新 Job。脚本仍检出固定提交；上游不可达、私有仓库认证缺失或 PR 提交无法获取时明确失败，不回退到 Git Server、默认分支或其他提交。Git 克隆及 HTTPS 信任由构建镜像负责；无清单计划启用 `use_git_lfs` 时，由脚本从 main.origin_url 获取固定提交的 LFS 对象。
 
 Runner 在启动时读取一次凭据文件；替换凭据后需要重启。凭据和签发的 Token 不应写入日志或 Runner 状态。
 

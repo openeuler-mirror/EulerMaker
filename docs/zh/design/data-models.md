@@ -1103,11 +1103,15 @@ Snapshot 提交选择优先级为 PackageRepo.commitID > PackageRepo.ref > Snaps
 
 ### PackageRepoStatus
 
+包级主仓库与多源码状态统一保存在以下结构中；详细约束见[多源码快照与任务计划](#多源码快照与任务计划)。
+
 ```go
 type PackageRepoStatus struct {
-    CloneURL string           `json:"cloneURL,omitempty"`
-    CommitID string           `json:"commitID,omitempty"`
-    Error    *PackageRepoError `json:"error,omitempty"`
+    CloneURL       string                  `json:"cloneURL,omitempty"`
+    CommitID       string                  `json:"commitID,omitempty"`
+    Error          *PackageRepoError       `json:"error,omitempty"`
+    SourceManifest *SourceManifest         `json:"sourceManifest,omitempty"`
+    Sources        map[string]SourceStatus `json:"sources,omitempty"`
 }
 
 type PackageRepoError struct {
@@ -1120,10 +1124,36 @@ type PackageRepoError struct {
 | 字段 | Go 类型 | 说明 |
 |------|---------|------|
 | `cloneURL` | string | Git Server 客户端由 `clone_path` 生成的 `git-server:///git/...` 逻辑克隆地址；仅完成本轮同步确认后填写 |
-| `commitID` | string | 成功解析出的完整提交 ID；设置后 error 必须为空 |
-| `error` | *PackageRepoError | 包级解析错误；设置后 commitID 必须为空。`retryable=true` 表示后续继续解析 |
+| `commitID` | string | 已固定的主包提交；关联源失败时仍保留 |
+| `error` | *PackageRepoError | 主包或关联源解析错误。`retryable=true` 表示后续继续解析未完成项 |
 
-`PackageRepoErrorCode` 的稳定取值为 `ValidationFailed`、`SyncFailed`、`SyncTimeout`、`ResolveFailed`、`CommitConflict` 和 `RetryExhausted`。map 中不存在对应包表示尚未处理；存在 commitID 表示成功；存在不可重试 error 表示已跳过。
+`PackageRepoErrorCode` 的稳定取值为 `ValidationFailed`、`SyncFailed`、`SyncTimeout`、`ResolveFailed`、`CommitConflict` 和 `RetryExhausted`。map 中不存在对应包表示尚未处理；通过 SourcesReady() 方法判断完整成功；存在不可重试 error 表示已跳过。
+
+---
+
+### 多源码快照与任务计划
+
+公共 API、Snapshot 准入及解析、Job source_plan 准入与下发、增量源码比较、Runner 地址转换及默认 rpmbuild 多源码准备已实现。不新增独立资源，Project 不复制清单。清单输入格式及升级约束统一见 [Script 契约](data-models~script.md#8-多源码清单与脚本消费)。
+
+保留 `PackageRepoStatus.commitID`、`cloneURL` 作为主包源码标识，新增以下字段；公共类型放在 `api/ebs/v1/source_manifest.go`，名称和 JSON 契约统一维护：
+
+| 字段 | 含义 |
+| --- | --- |
+| `sourceManifest` | 从主包固定 commit 读出的规范化清单及 `present` 标记；未读取为 null，确认无文件则保存 present=false、version=1 的空清单；有文件时 present=true。present 是状态字段，不是 YAML 输入字段 |
+| `sources` | 按关联来源名索引的状态，包含 originURL、固化的 commitID、cloneURL、包级错误结构；清单指定 commitID 时结果必须与之相同，否则保存 ref 解析出的提交。未确认时 commitID 留空并从 sourceManifest 恢复输入，状态不重复保存声明的 ref |
+
+Snapshot 不持久化就绪标记或派生摘要。公共方法 PackageRepoStatus.SourcesReady() 从主包 commit/cloneURL、非 nil 清单、完整关联来源结果及错误状态推导就绪；确认不存在清单的非 nil 空清单可正常就绪，nil 清单仍表示尚未读取。不以主包 commit 非空代替整包完成判断。增量比较按主包 originURL/commit、规范化清单及各关联来源的 originURL/commit 判断，不比较 cloneURL、时间戳或错误诊断。清单 sources 按 name、exports 按输出路径、exclude 按路径排序；顺序调整不视为变化，来源、固定提交或输出规则变化须触发构建。执行侧不新增源码 ready 标记、摘要字段或跨 Job 准备缓存。
+
+主包已固定、关联源失败时保留主包 commit 和已成功来源，允许顶层包 error 同时存在，因此判定为未就绪。错误消息标识来源或清单读取阶段，不包含凭据或清单正文；具体失败记录在对应来源 error，顶层给出该包的失败摘要。
+
+Job 执行协议使用公共 `SourcePlan`/`SourcePlanSource` 类型，由 API Server 校验、Controller 下发、Runner 转换地址、rpmbuild 消费：
+
+- Job payload 保留主包 `origin_url`、`origin_ref`、`clone_url`、`commit_id`；新增 `source_plan`，包含 `version`、`manifest_present`、`sources` 和 `exports`；来源字段使用 `name`、`origin_url`、`clone_url`、`commit_id`，sources 包含唯一 main 和关联源，仅下发已核验的固定提交。main 的 origin_url、clone_url、commit_id 与顶层字段保持一致。
+- 完整声明保存在 Snapshot，Job 只携带执行所需的固定计划。origin_ref 只作上下文，不作准备阶段 checkout 依据。禁止用户 buildPayload 覆盖 source_plan。
+- Runner 仅在本地 payload 中转换各来源的 clone_url，并保持 main 与顶层 clone_url 一致；不回写 API 对象，不改 origin_url、commit_id 或 exports。rpmbuild 在同一业务容器内按转换后的地址拉取并检出固定提交，再处理 exports；不重新解析 ref 或读取仓库清单覆盖计划。
+- 同包多个 spec Job 使用相同源码计划，各自独立准备目录；同一 Snapshot 下的 Job 重试复用计划。自定义命令 Job 不自动启用此协议，仅默认 RPM/明确声明消费该计划的 CT 执行路径使用。
+
+校验由 [API Server](ebs-apiserver.md#多源码状态与任务校验)负责；Git 读取及解析由 Snapshot Controller 执行。DeepCopy 和 API Server OpenAPI 已同步，Gateway OpenAPI 的生成结果另行提交。Snapshot 的 ES status 使用 dynamic=false，新字段完整存储在 _source、不参与检索，无需新增索引字段；Snapshot Controller 读取完整对象，BuildInfo 的字段投影包含完整包级源码结果，不自动兼容旧快照。
 
 ---
 

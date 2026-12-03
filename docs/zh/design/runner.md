@@ -2,7 +2,7 @@
 
 ## 一、定位
 
-多源码构建的待实现扩展见 [多源码构建设计](multi-source-build.md#6-runner-准备与脚本执行)。目标为 Runner 先准备全部固定 commit 的源码，再执行 Script；本文下述主包 clone_url 转换及脚本自行获取源码仍描述当前实现，不表示已支持 source_plan。
+多源码计划沿用同一执行链路，地址转换见本文[多源码地址解析](#十四多源码地址解析)。源码获取和导出由构建脚本负责。
 
 Runner 是 EulerMaker 的 Job 执行机，负责注册自身能力、上报心跳、监听已调度给自己的 Job、执行构建任务，并将执行状态回写到 `ebs/v1` API。
 
@@ -185,7 +185,7 @@ Runner 为 Gateway 和 Artifact Manager 分别配置 TLS。`--gateway-ca` 只用
 - `internal`：将 `clone_url` 中的 `git-server:///git/...` 解析为 `gitServer.runnerInternalURL` 下的地址，普通克隆 URL 保持不变。入口不附加 `/git`，拼接保留代理前缀与仓库路径编码。地址在 Job 启动时固定；地址缺失或逻辑路径无效时明确失败，不回退其他模式或管理地址。
 - `external`：只要 payload 存在 `clone_url`，就将其替换为 `origin_url`，不依赖 `gitServer.runnerExternalURL`。`origin_url` 缺失、非字符串或为空白时明确失败，不启动容器；没有 `clone_url` 的自定义任务不受影响。
 
-两种模式均保留 `origin_url`、`origin_ref` 和 `commit_id`，不修改服务端 Job。脚本仍检出固定提交；上游不可达、认证失败或上游已无法提供该提交（例如 PR 引用变化）时构建失败，不回退 Git Server、默认分支或其他提交。`use_git_lfs` 仍按 Script 契约使用固定 AtomGit 地址。Git 克隆与 HTTPS 信任配置由构建镜像负责，不使用 Runner 的 Artifact Manager CA 配置。
+两种模式均保留 `origin_url`、`origin_ref` 和 `commit_id`，不修改服务端 Job。脚本仍检出固定提交；上游不可达、认证失败或上游已无法提供该提交（例如 PR 引用变化）时构建失败，不回退 Git Server、默认分支或其他提交。无清单计划启用 `use_git_lfs` 时，脚本按 Script 契约从 main.origin_url 拉取 LFS 对象。Git 克隆与 HTTPS 信任配置由构建镜像负责，不使用 Runner 的 Artifact Manager CA 配置。
 
 ## 四、Runner 资源模型
 
@@ -942,3 +942,26 @@ Runner 不为签名增加恢复记录。重启先按 8.7 停止受管旧容器�
 | 业务联调 | kernel 的 EFI/KO 及 IMA 在 RPM 打包前使用返回文件；RPM 封账签名仍独立运行；未触发文件签名的普通包不受影响 |
 
 自动化测试覆盖本地 Socket 代理、Python 客户端、执行器生命周期及两种运行时的只读挂载配置；真实 Docker/containerd 容器的 root/非 root 调用，以及 EFI/KO/IMA 签名文件可用性仍需部署验收。默认构建脚本的临时适配及边界见 [Script 契约](data-models~script.md#构建阶段文件签名)。Runner、Script 和 Artifact Manager 须配套部署，已有 `Script/rpmbuild` 须更新内容，仅升级 Runner 不会改变旧脚本的调用方式。
+
+## 十四、多源码地址解析
+
+输入为 BuildInfo 下发的固定计划，字段见[数据模型](data-models.md#多源码快照与任务计划)，清单、输出限制及脚本消费规则见 [Script 契约](data-models~script.md#8-多源码清单与脚本消费)。
+
+Runner 仅将源码计划中的逻辑地址转换为本 Job 可访问的地址，不拉取 Git 仓库、不核验 checkout、不处理 exports，也不读取源码清单。源码获取、固定提交检出及导出统一由默认 rpmbuild 脚本在业务构建容器内执行，详见 [Script 执行流程](data-models~script.md#83-脚本消费与软件包迁移)。不增加准备容器、Runner 内置准备程序或源码 ready 检查点。
+
+1. 复用本 Job 固定的服务端点快照和 service-access-mode，对 `source_plan.sources[]` 的 main 及每个关联源分别处理 clone_url：internal 使用 Git Server 内网入口解析 `git-server:///git/...`；external 使用该来源自己的 origin_url，不复用 main 地址，也不依赖 Git Server 外网入口。
+2. 仅修改写入 `/workspace/payload.json` 的本地副本；不回写 Job.spec.payload，不修改 origin_url、commit_id、manifest_present、exports 或来源顺序。同步转换顶层 clone_url，使其与计划中 main 的 clone_url 一致。沿用现有端点缺失、协议错误及重试处理，不把未解析的逻辑地址交给脚本，也不自动切换访问模式。
+3. 不含 source_plan 的自定义 Job 不启用该扩展，保留现有 payload 处理。携带计划时若无法读取地址字段或缺少 main，应明确报错，不忽略计划后走旧主包路径。来源结构及导出规则的完整业务校验仍由 API Server 负责，Runner 不重复实现。
+
+私有源仓库的凭据不随源码计划下发；internal 通过 Git Server 读取已同步的镜像，Git Server 同步上游时使用其自身凭据；external 需要构建容器具备独立的源站访问能力，不自动转发 Git Server 凭据。不得将 Gateway Token 或机器凭据交给脚本用于 Git 访问；地址转换错误只记录来源名和脱敏诊断，不打印完整 payload。
+
+源码准备属于同一业务脚本的执行过程，不新增 Job API phase、容器阶段标签或专用恢复状态。Runner 继续按既有容器执行检查点恢复；已有容器运行时不重复启动脚本。中止时停止该容器及其子进程，确认执行和上传停止后再回收 Job 工作目录。Docker 与 containerd 使用相同的 payload 转换和执行协议。
+
+脚本的源码准备和构建输出进入同一 Job 日志流，沿用现有日志封账和结果处理；准备失败由脚本记录失败并退出，不能继续执行 rpmbuild。PostRun 上传重试不重跑脚本，也不重新获取源码。源码临时目录和生成文件均位于现有 Job 工作目录内，由脚本退出清理与 Runner 目录回收兜底，不增加跨 Job 源码缓存。
+
+验证要求：
+
+- internal/external 逐源地址正确，main 与顶层 clone_url 一致；external 不依赖 Git Server 入口，固定 commit、exports 和服务端 Job 对象保持不变。
+- 缺失端点、非法地址和无法读取计划时按既有错误规则处理，不静默降级；不向构建容器泄漏管理面凭据。
+- 不额外创建准备容器；Docker/containerd、中止、重启和工作目录回收沿用现有执行链路；PostRun 重试不重跑源码准备。
+- Git 拉取、固定提交核验及 exports 的测试归属脚本，见 [Script 验证要求](data-models~script.md#85-验证要求与参考)。

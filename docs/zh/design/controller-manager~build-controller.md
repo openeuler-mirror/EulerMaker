@@ -423,10 +423,18 @@ Snapshot 的创建需要先读 Project：仅当 Snapshot NotFound 时才 `GetPro
   - 写入后立即返回零值 + `nil`，`ensure Snapshot` / `ensure RpmRepo` 与后续等待从下一轮继续；`{}` 与实际值同样视为已处理。
 - 按第六章 Pending 行先 ensure Snapshot 并等待 Active。`incremental` 在 ensure RpmRepo 前计算并固化包仓库种子；其他类型不执行此步骤。
 - `incremental` 只以已固化的 `Build.status.baseBuildRef.name` 为历史基准，即同 Project + Arch 最近一次 `Success` 且 `stage=publish` 的 Build。**不查询最新 `Success/Failed` 非 single Build**；未成功发布的 Failed 轮次不作为比较基准。成功发布的轮次仍可能有失败 spec，须读取其同名 BuildInfo。基准名为空时按无历史输入处理；若基准名非空但同名 Snapshot/BuildInfo 缺失或不可读，不得当作空基准静默跳过，按读错误分类重试或报告契约错误。
-- 当前 Snapshot 为 Active 后读取其 `packageRepoStatuses`；与基准 Snapshot 按仓库名比较，当前新增或 `commitID` 变化的仓库入种子，已删除的仓库不入种子。再从基准 BuildInfo 的 `status.specResults` 选取所有非 `Succeeded` 的终态条目（按公共 `SpecResultPhase.IsTerminal` 判断，状态定义见 [数据模型](data-models.md)），由 key 提取仓库名并合并；仅保留当前 Snapshot 中存在的仓库名，按字典序去重排序。
+- 当前 Snapshot 为 Active 后读取其 `packageRepoStatuses`；与基准 Snapshot 按仓库名比较，当前新增或完整源码输入变化的仓库入种子，已删除的仓库不入种子。再从基准 BuildInfo 的 `status.specResults` 选取所有非 `Succeeded` 的终态条目（按公共 `SpecResultPhase.IsTerminal` 判断，状态定义见 [数据模型](data-models.md)），由 key 提取仓库名并合并；仅保留当前 Snapshot 中存在的仓库名，按字典序去重排序。完整源码比较规则见下节。
 - 每次 Pending 调和均重新计算种子；若与当前 `spec.packages` 相同（包括空列表），无需写入。否则用主资源 `UpdateBuild` 仅写 `spec.packages`，成功后以返回的 Build 为准；Conflict 放弃本轮决策并重新 GET 计算，Unknown 先 GET 确认写入意图，不用新 resourceVersion 重放旧决定。只有本轮计算结果已确认持久化，才继续 ensure RpmRepo；重启后仍处于 Pending 时幂等重算，进入 Prepared 后不再查询历史或改写 packages。
 - 非 single 随后 ensure RpmRepo（按 4.3 固化基线），single 跳过。仅 incremental 的 BuildInfo 创建和进入 Prepared 以本轮种子确认持久化为门禁。`Build.spec.packages` 仅表示初始仓库种子；最终 spec 构建集及下游依赖扩散仍由 BuildInfo Controller 依据本轮完整 specDepends 计算。
 - 满足后写 `Build.status.phase=Prepared`。
+
+#### 多源码增量种子
+
+Build Controller 的增量种子比较从仅比较主包 commit，改为比较主包 URL/commit、规范化清单和全部关联来源 URL/commit；关联源码单独变化也必须触发构建，不需要 Snapshot 保存派生摘要。忽略 cloneURL 和错误诊断等非输入字段，保留既有失败包回补规则。解析最终失败的包纳入错误收敛范围，不把未就绪或缺少来源结果视为未变化。新基准使用该协议创建的 Snapshot，成功包要求 SourcesReady() 判定就绪；基准中的失败包仍按失败回补规则处理。
+
+源码输入及完整就绪状态见[数据模型](data-models.md#多源码快照与任务计划)，主包及关联源码的提交核验、引用解析与固化由 Snapshot Controller 负责，本 Controller 不读取仓库清单。关联来源仅配置 ref 时，即使主包清单未变化，新 Snapshot 解析出不同 commit 也会触发增量构建。当前或基准 Active Snapshot 中，既未完整就绪又没有不可重试错误的条目视为契约错误，不当作相同输入；当前或基准的解析失败条目直接入种子。
+
+验证主包不变但关联 commit 或导出规则变化的增量触发、清单顺序调整不触发、失败包回补、不完整成功基准拒绝和已删除仓库排除。
 
 ### 7.3 Prepared
 

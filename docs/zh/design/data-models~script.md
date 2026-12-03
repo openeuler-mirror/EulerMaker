@@ -12,7 +12,7 @@ BuildInfo Controller 从空对象组装 Job payload，只下发已识别的配�
 
 所有构建类型统一传递 `origin_url`、`origin_ref`、`clone_url` 和 `commit_id`，来自 Snapshot 的固化输入及解析结果，不从用户 buildPayload 透传。`origin_ref` 优先取对应包的 `spec.packageRepos[].ref`，为空时取 `spec.defaultRef`，保留完整 `refs/...`；仅配置 commit 且没有引用时为空字符串。它用于向脚本提供引用上下文，不代表固定 commit 一定属于该分支，也不能将 tag 或 PR ref 当作分支名。Runner 按 [地址解析规则](runner.md)生成本地 payload.json；脚本使用其中的 `clone_url` 获取源码并检出固定 `commit_id`。缺失、非法或无法获取固定提交时明确失败，不回退远端默认分支或动态引用。
 
-默认脚本先执行 `git clone --no-checkout`；本地不存在目标 commit 时，执行 `git fetch --no-tags origin <commit_id>`，最多尝试 3 次，失败后间隔 2 秒再试。确认 commit 存在后执行 `checkout --detach <commit_id>`；普通 Git 和 Git LFS 路径共用该逻辑。获取成功仍依赖远端允许按 SHA 读取且保留目标对象，本流程不提供远端 commit 保留能力。
+携带 `source_plan` 时，默认脚本按[多源码流程](#8-多源码清单与脚本消费)逐源拉取固定提交。未携带计划的原有主包路径先执行 `git clone --no-checkout`；本地不存在目标 commit 时，执行 `git fetch --no-tags origin <commit_id>`，最多尝试 3 次，失败后间隔 2 秒再试，再执行 detached checkout。获取成功仍依赖远端允许按 SHA 读取且保留目标对象，本流程不提供远端 commit 保留能力。
 
 源码复制到 `rpmbuild/SOURCES` 和 `SPECS` 后，脚本安装构建依赖、完成下述软件包源码适配，再以容器内 root 身份清空 `/workspace/source` 的内容（含 `.git` 等隐藏文件），保留空目录。退出时再次清理，覆盖克隆失败、源码适配失败、后续构建失败和可处理的 INT/TERM；清理失败记录错误但不覆盖原执行结果。不跟随源码目录或其内部的符号链接，不删除构建目录和产物。SIGKILL、容器或宿主机故障无法保证执行退出清理，仍由 Runner 工作目录回收兜底。
 
@@ -21,6 +21,8 @@ PR 引用在 Snapshot 阶段解析，完整引用保留在 Job payload 的 `orig
 下载 Source/Patch 时，默认脚本先执行 `rpmspec -P`。展开后的 HTTP(S) URL 若仍包含 `%{...}` 形式的未展开宏，则记录警告并跳过该项，继续处理其他下载；URL 编码如 `%20` 不受影响。`rpmspec` 执行失败及正常 URL 的下载失败仍使脚本失败，不回退原文解析。跳过下载不保证构建成功：所需源文件若未由源码仓库等途径提供，后续构建仍会报告缺失。
 
 ### 软件包源码适配
+
+本节的临时包名适配仅用于未携带 source_plan 的任务；携带计划时不执行这些适配，也不读取 SOURCE 推导引用。新任务应使用[多源码清单与脚本消费](#8-多源码清单与脚本消费)，包仓库需随组件升级迁移清单。
 
 默认脚本按 `package_name` 内置以下规则，不增加 Project 或 Job API 字段。适配在构建依赖安装后、Source/Patch 下载前执行，生成的压缩包写入 `rpmbuild/SOURCES`，普通软件包不受影响。
 
@@ -198,3 +200,130 @@ apiserver 内置 `rpmbuild` Script 模板，在服务就绪前初始化同名全
 5. 已存在 Job 沿用，不因配置更新重写；创建结果未知时先确认原写入意图。
 
 镜像在创建 BuildInfo 时固化，同一 Build 的全部 Job 使用相同镜像引用；资源需求和脚本观测信息在创建 Job 时记录，不提供跨对象原子快照。脚本正文在 Runner 执行前拉取，更新生效边界见第 1 节。具体权限、初始化和错误规则以各资源文档为准。
+
+## 8. 多源码清单与脚本消费
+
+公共类型、清单校验、Snapshot 解析、Job source_plan 准入、Build/BuildInfo 消费、Runner 地址转换及默认 rpmbuild 多源码准备均已实现。启用仍需更新运行中的 Runner 和 Script，并由包维护者提交清单、验证真实 RPM 构建。
+
+### 8.1 目标与边界
+
+一个 RPM 包可以由主包仓库和多个关联 Git 仓库共同构建。源码关系由包维护者在仓库中声明，Snapshot 固定全部提交，Runner 只解析访问地址，默认 rpmbuild 脚本按计划获取源码并处理 exports 后执行 RPM 构建。不在通用 rpmbuild 脚本中维护 kernel、Kata、kuasar 等包名分支，也不要求关联仓库跟随主包的 PR 引用。
+
+首版范围：
+
+- 主包仓库仍由 Project 的 PackageRepo 配置选择，spec 发现仍限于主包仓库，不从关联源码导入其他 spec 或构建节点。
+- 关联 Git 来源直接声明 commitID 或完整 ref，由 Snapshot 固化最终提交；不读取 `SOURCE` 等文件推导版本，不支持递归加载关联仓库的清单、任意命令或模板表达式。
+- 不新增独立 API 资源。扩展 Snapshot 的包级状态及 Job JSON payload，Project 不复制源码清单。
+- Git 源码准备作为默认脚本中的前置步骤，与 RPM 构建在同一个业务容器内串行执行，不新增准备容器；不承诺整个构建离线。DNF 安装依赖、spec 中未纳入清单的 HTTP Source/Patch 下载仍按现有流程执行。
+- 本文固定源码输入，不固定当前可更新的 Script 内容、构建镜像 digest、构建依赖及工具链，因此不宣称产物字节级可复现。
+
+职责分工：包仓库维护声明；[Snapshot Controller](controller-manager~snapshot-controller.md#十二多源码解析)固定全部输入；[Build Controller](controller-manager~build-controller.md#多源码增量种子)比较完整源码输入；[BuildInfo Controller](controller-manager~buildinfo-controller.md#多源码任务下发)下发计划；[Runner](runner.md#十四多源码地址解析)转换访问地址；rpmbuild 脚本负责拉取、固定提交检出、exports 处理及后续构建。共享字段见[数据模型](data-models.md#多源码快照与任务计划)，Git Server 不解释打包规则。
+
+### 8.2 包仓库源码清单
+
+清单固定为根目录 `.ebs-sources.yaml`，不提供 Project 级路径覆盖。文件不存在表示没有关联源或额外导出；存在但内容非法必须失败，不当作未配置。只接受普通 Git blob，不跟随符号链接读取清单。
+
+以下为 Kata 的示意，分别使用固定提交和分支引用；URL、引用及归档名称由包维护者填写，示例 SHA 为占位值，使用时须替换为真实完整提交：
+
+```yaml
+version: 1
+sources:
+  - name: kernel
+    url: https://gitcode.com/openeuler/kernel.git
+    commitID: "0123456789abcdef0123456789abcdef01234567"
+  - name: integration
+    url: https://atomgit.com/src-openeuler/kata_integration.git
+    ref: refs/heads/openEuler-24.03-LTS-Next
+exports:
+  - source: kernel
+    archive:
+      path: kernel.tar.gz
+      prefix: kernel
+  - source: integration
+    archive:
+      path: kata-integration-1.2.tar.gz
+  - source: main
+    archive:
+      path: kata-containers-1.2.tar.gz
+```
+
+#### 来源与引用
+
+- `version` 首版仅接受整数 `1`；拒绝未知字段、重复 YAML key、多文档及别名展开，解析失败报告包级错误。
+- `main` 为保留来源，指 Snapshot 已固定的主包仓库，不得在 `sources` 重复声明。关联来源 `name` 必须唯一，采用 DNS1123 label 格式，最多 63 字符。
+- 每个关联来源必须提供 `url`，`commitID` 与 `ref` 至少一个非空；沿用 PackageRepo 语义，允许同时配置，两者都配置时优先使用 commitID，ref 仅作上下文。指定 commit 不可获取时不能回退 ref；两个字段只要填写就必须通过格式校验。
+- `commitID` 为完整 40 位小写十六进制 SHA-1，不接受短 SHA；`ref` 必须为合法完整 `refs/...`，可使用分支、标签或 PR 引用，不接受短名称、refspec、通配符、revision 表达式或前后空白。不继承 Project.defaultRef、主包 origin_ref 或 Build 的 git-ref annotation。
+- 清单不支持 `refFrom`，按未知字段拒绝；来源之间不存在版本解析依赖，不需要拓扑排序或读取额外引用文件。
+- URL 沿用 Git Server 支持的受控仓库协议和凭据机制，不允许内嵌密码、Token、任意 Git remote helper 或本地路径。不在清单、Snapshot 或 Job 保存私钥。
+- 同 URL 的不同来源可固定不同 commit；身份为“包名 + 来源名”，不能仅按 URL 合并或沿用主仓库跨包 commit 冲突规则。脚本在各 Job 私有工作目录中按来源隔离 checkout，首版不增加跨 Job 源码缓存。
+
+Build 的 PR annotation 只影响 `main`。若要同时测试关联仓库的 PR，由维护者在清单中显式填写该 PR 的完整 ref 或 commitID，不自动复制主包 PR 编号。ref 在 Snapshot 中解析并持久化为 commit 后不再跟随 PR 更新；新 Snapshot 可重新解析该 ref。
+
+#### 导出与布局
+
+每个 `exports` 条目指定 `source`，可选 `subdir`（缺省为仓库根），以及互斥的 `directory` 或 `archive`：
+
+- `directory`：将该目录的内容复制到 `SOURCES` 下指定的相对目录。
+- `archive.path`：`SOURCES` 下的相对文件路径；根据 `.tar`、`.tar.gz`、`.tar.xz`、`.tar.bz2` 后缀推导归档格式，不单独配置 format；其他后缀拒绝。
+- `archive.prefix`：归档成员的顶层相对目录；省略时直接打包目录内容。`subdir: patches` 配合 `prefix: patches` 可生成内核 patches 包。
+- 可选 `exclude` 为相对所选 subdir 的文件或目录路径列表，按路径组件匹配自身及后代，不支持 glob、正则或 shell。例如 kuasar 可排除明确的 spec 文件。Git 元数据 `.git` 始终排除，不跟随 gitlink，不额外执行 submodule 初始化。
+
+清单不解析 spec 的 `%{version}` 等宏；输出名必须为明确字面量，由维护者保持与 `Source0`、`Source1` 一致。这样 Snapshot 不需要执行 RPM 宏即可固化输出计划。
+
+所有路径必须规范化为相对 POSIX 路径，拒绝绝对路径、反斜杠、空组件、`.`、`..` 和 NUL。省略 subdir 表示仓库根，不能使用 `..`。拒绝重复输出、目录与文件的祖先/后代冲突，以及对 `.git`、准备阶段内部文件的覆盖。
+
+主包 spec 和普通文件仍按现有规则分别复制到 SPECS/SOURCES；导出目标与这些文件冲突时也失败，不静默覆盖。仓库应删除将被清单生成的重复归档。源码中符号链接不得导致读写越出所选源码树；归档可保留树内相对链接，不跟随链接读取外部文件。
+
+首版不支持递归清单、Git submodule、Git LFS 来源、任意下载 URL 或自定义准备命令。声明清单的包若需要这些能力，必须明确失败并提示暂不支持，不能产生缺内容的归档；无清单包现有的 Git LFS 构建行为不受影响。
+
+#### 固定限制
+
+首版采用内部常量，不新增命令行配置：清单最大 64 KiB；每包最多 16 个关联来源、32 个导出；路径最大 512 字节。超限按包级输入错误处理。读取 Git 输出遇到截断不得继续解析；对源码体积和准备耗时另外受 Job 磁盘资源、执行超时与取消控制，不只依赖清单大小限制。
+
+### 8.3 脚本消费与软件包迁移
+
+默认 rpmbuild 脚本直接读取 `/workspace/payload.json` 中的 source_plan，按以下顺序执行，不请求服务配置、不持有 Runner 机器凭据，也不重新读取仓库清单来覆盖计划：
+
+1. 读取 version、manifest_present、sources 和 exports；携带计划时，未知版本、缺失固定提交或尚未转换的逻辑 clone_url 必须明确失败，不能忽略计划后回退旧包名适配。API Server 负责完整输入校验，脚本保留执行所需的格式检查与文件系统安全检查，不通过 eval 或拼接 shell 执行清单值。
+2. 使用各来源的 clone_url 拉取固定 commit_id，detached checkout 后核验实际 HEAD 与计划完全一致。main 放在 `/workspace/source`，关联源及中间输出放在本 Job 的 `/workspace/.ebs-sources` 下并按来源名隔离。不得按 origin_ref、远端默认分支或 SOURCE 重新选版本；指定提交无法获取时失败，不切换到另一个提交。
+3. 检查所需源码是否完整：声明清单时拒绝需要递归清单、submodule 或 Git LFS 才能准备完整内容的输入；验证 subdir、实际文件、符号链接及输出冲突，不能仅依赖准入时对路径字符串的校验。
+4. 将主包 spec/普通文件分别复制到本 Job 的 SPECS/SOURCES 暂存目录，按 exports 生成目录或归档，检查与主包已有文件的冲突后再发布准备结果。归档过滤 Git 元数据，按相对路径排序，uid/gid/mtime 设为 0，uname/gname 置空；gzip 不记录原文件名或当前时间，保留源码文件模式和树内相对符号链接。压缩工具版本仍属于构建环境约束。全部来源与导出完成后，才进入依赖安装、Source/Patch 下载及 rpmbuild 等后续流程。
+
+无清单的普通包也使用计划中的 main 走同一主仓库拉取路径，manifest_present=false 时保留既有 Git LFS 和目录打包行为，但仍必须检出固定 commit；Git Server 未镜像的 LFS 对象仍需从 main.origin_url 对应的源站获取，不能假定镜像已有完整 LFS 内容。manifest_present=true 的空清单不等同于无清单：不启用隐式额外归档，也不回退旧包名适配。源地址的选择由 Runner 完成，脚本不能再用硬编码源站覆盖 clone_url。自定义命令 Job 不自动执行本流程；声明消费该协议的自定义 Script 必须实现相同约束。
+
+准备步骤与正常构建共用容器内的 Git、CA、归档工具和 Job 执行超时；不要求宿主机安装 Git，不额外提供 Runner 准备程序或 `/workspace/prepared-sources` 只读挂载。首版不缓存或恢复部分准备结果，不增加 ready 文件或摘要检查点；重新执行脚本时先清理本次脚本拥有的临时内容，再从固定计划完整准备，不能仅凭目录或归档存在跳过。Runner 恢复已有运行中容器时不得重跑脚本，PostRun 上传重试也不执行此步骤。
+
+任一拉取、检出、核验或导出失败，脚本记录来源名、阶段和脱敏诊断，沿用现有结果文件契约报告构建失败并非零退出，不进入 rpmbuild。不得输出 Token、凭据、完整清单或源码正文。源码准备和 RPM 构建进入同一容器日志流，不新增 Job phase。可处理的 INT/TERM 先终止并等待子进程，再清理临时文件；SIGKILL 或节点故障由 Runner 现有工作目录回收兜底。
+
+生成的归档不得被后续 `archive_source_directories` 覆盖。声明清单时只按 exports 生成额外归档，不再自动把所有 SOURCES 子目录重复打包；无清单包保留原有目录打包规则。所有导出完成后，脚本才可清理 `/workspace/source` 及关联源码临时目录，不能提前删除仍被 exports 引用的 main 内容。清理不删除 SPECS/SOURCES 中供后续构建使用的文件；退出时再次清理脚本临时目录，失败不覆盖原构建结果。所有目录仍纳入 Runner 的 Job 工作目录回收，保留“执行和上传停止后再清理”的约束。
+
+| 包 | 清单中的表达 |
+| --- | --- |
+| kernel | 直接声明 kernel 源码仓库的 commitID 或 ref，导出 `kernel.tar.gz`；main 的 patches 子目录导出 `patches.tar.bz2`。不需要适配的仓库不声明相应导出，不靠 URL 字符串识别 |
+| kata-containers / kata-containers-go | 使用本节清单示例，直接声明 kernel、integration 的 commitID 或 ref；main 自身导出包的 Source1 文件，不再为选版本额外同步 kernel-packaging |
+| kuasar | 直接声明 kernel 源码仓库的 commitID 或 ref；main 导出 `kuasar-openeuler.tar.gz`，prefix 为 kuasar-openeuler，显式排除不需要的 spec 文件 |
+
+使用 commitID 时，更新关联版本须修改清单并随主包提交评审；仅使用 ref 时，新 Snapshot 可取得该引用的新提交，不要求主包清单变化。归档版本名由清单和 spec 同步维护，不把 spec 宏执行搬进管理面。清单流程不再使用 `SOURCE` 选版本；仓库中的该文件只有在 spec 和其他脚本也不再依赖时才能删除。
+
+### 8.4 实现顺序与部署约束
+
+1. 已实现公共 API/Snapshot 校验，以及 Snapshot Controller 通过通用 Git Server 客户端完成的清单读取、解析、分阶段持久化和完整成功判定；同步了 DeepCopy、OpenAPI 和测试。Snapshot ES status 使用 dynamic=false，无需新增可检索 mapping。
+2. Job source_plan 的结构、固定提交、主包字段一致性及不可变性校验已实现，Project/BuildInfo 禁止通过 buildPayload 指定该字段。Build 的增量源码比较、BuildInfo 的失败/就绪判定及 source_plan 下发已实现，字段投影包含完整源码输入。
+3. Runner 只实现 source_plan 的逐源地址转换；默认 rpmbuild 脚本实现计划读取、Git 拉取、固定提交检出、exports 和失败清理，不增加准备容器或 Runner 源码检查点。构建镜像需包含所用 Git、CA、LFS（无清单既有场景）及归档工具。
+4. 包仓库提交清单并验证 kernel/Kata/kuasar；已有环境须更新 Script/rpmbuild，不能依赖重启 apiserver 覆盖现有 Script。
+
+正式启用前需要协调 Controller、Runner、Script 的协议升级，不允许旧 Runner 遗漏关联源地址转换，或旧 Script 忽略 source_plan 后执行不完整构建；部署时暂停派发、完成或取消旧任务，统一升级并以新 Snapshot 作为构建基准。具体存量处置在实施前确认，不自动增加旧对象兼容或批量改写逻辑。
+
+未携带计划的任务保留[原有包名适配](#软件包源码适配)，携带计划时完全跳过。Controller 为无清单包也下发 main-only 计划，因此 kernel/Kata/kuasar 等依赖临时适配的包必须先迁移清单，不能期待 main-only 计划隐式获取关联源。
+
+### 8.5 验证要求与参考
+
+- 清单：不存在、非法 YAML、重复字段、未知版本、尺寸超限、重复来源、无效 URL/commit/ref、两种输入均缺失、commitID 优先且失败不回退 ref、拒绝间接引用字段、输出冲突、越界路径及符号链接。
+- 脚本：固定提交与实际 HEAD 一致；同 URL 不同提交隔离；来源缺失、检出失败或任一导出失败均不执行 rpmbuild；拒绝越界链接、gitlink 和声明清单的 LFS 缺内容输入；导出目录、各压缩后缀、prefix、exclude 和主包文件冲突按契约处理。清单输入不得执行任意命令。
+- 恢复与清理：部分目录、半成品归档不能视为准备成功；重新执行从固定计划重新准备；取消与超时终止子进程，普通失败保留原错误结果；Runner 重启不重复执行运行中的脚本，上传重试不重新拉取源码。
+- RPM：本地 Git fixture 验证四类包无需读取 SOURCE 即可准备源码；真实镜像端到端验证固定提交获取、归档名称、spec 消费、SRPM 内容以及原有普通包、无清单 Git LFS 流程。单元测试通过不等同于实际 RPM 构建成功。
+
+借鉴 OBS 的“包声明多个源码服务，先获取源码再由构建工具消费”的职责划分，不引入其 XML 服务执行器或允许任意源码服务代码：
+
+- [OBS Source Services](https://openbuildservice.org/help/manuals/obs-user-guide/cha-obs-source-services)
+- [obs_scm 与 tar 服务](https://github.com/openSUSE/obs-service-tar_scm)

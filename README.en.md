@@ -8,7 +8,7 @@ The project uses a multi-module Go backend and a Vue 3 / TypeScript frontend. Ku
 
 ## Capabilities
 
-- Project and source management: distributions, build architectures, package repositories, and bootstrap repositories; Git Server synchronizes sources and Snapshot pins build commits.
+- Project and source management: distributions, build architectures, package repositories, and bootstrap repositories; Git Server synchronizes sources and Snapshot pins main and additional source commits. [Multi-source manifests](docs/zh/design/data-models~script.md#8-多源码清单与脚本消费) support directory and source archive exports.
 - Build management: full, incremental, specified incremental, and single builds. A single build may select multiple packages; when selecting exactly one package, `ebs.io/git-ref` can specify a complete ref such as a PR reference. Publishing is configurable for non-single builds.
 - Scheduling and execution: build priorities, resource matching, label selectors, taints, and tolerations, with dedicated gating pools for task isolation. Runner uses native Docker or containerd clients.
 - Artifact and repository services: log viewing and downloads, artifact uploads, optional RPM signing, intermediate repository materialization, and release publication.
