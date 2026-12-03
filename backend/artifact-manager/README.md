@@ -66,7 +66,7 @@ go run ./cmd --help
 
 默认 `--file-signing-workers=8`、`--file-signing-timeout=2m`，单文件上限 512 MiB，单请求最长 10 分钟；外层代理超时应留有余量。临时正文空间默认并发预算约 8 GiB，另留文件系统和异常输出余量。未启用时返回不可重试的 503，不允许将其当作无需签名。
 
-`GET /metrics` 提供低基数签名指标，仅应向监控网络开放。默认记录失败日志，`--v=2` 增加请求开始和完成审计；不打印 Token、请求正文或签名工具原始输出。Runner 代理及构建脚本的配套接入待后续批次提交。
+`GET /metrics` 提供低基数签名指标，仅应向监控网络开放。默认记录失败日志，`--v=2` 增加请求开始和完成审计；不打印 Token、请求正文或签名工具原始输出。Runner 已提供本地签名代理和构建侧客户端，默认 `rpmbuild` 提供临时 `brp-ebs-sign` 适配；须配套更新 Runner 和已有的 `Script/rpmbuild`，并完成真实签名环境验收。
 
 `pkg/auth` 提供文件签名的实时授权检查：携带 Runner Token 最小字段读取 Job，确认分配关系、Running 阶段、未删除及 UID 一致；匿名读取 Project，确认未删除且为社区工程。Job 和 Project 状态不使用 Token 缓存，不新增到 API Server 或数据库的直连。Gateway 查询失败、响应无效或身份字段缺失时拒绝放行；客户端不跟随重定向。
 
