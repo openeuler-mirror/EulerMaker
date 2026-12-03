@@ -851,7 +851,7 @@ secrets:
 
 ### 13.1 职责与范围
 
-Runner 已提供文件签名代理、内嵌构建侧客户端及 CT 执行器接入，支持 Docker、containerd 两种后端；默认 Script 的临时 `brp-ebs-sign` 适配待后续提交，真实签名环境验收仍待完成。服务端协议见 [Artifact Manager 第十九章](artifact-manager.md#十九构建阶段文件签名)。不增加 Project、Build、Job 字段，不扩展 shell/VM 执行器。
+Runner 已提供文件签名代理、内嵌构建侧客户端及 CT 执行器接入，支持 Docker、containerd 两种后端；默认 Script 已提供临时 `brp-ebs-sign` 适配，真实签名环境验收仍待完成。服务端协议见 [Artifact Manager 第十九章](artifact-manager.md#十九构建阶段文件签名)。不增加 Project、Build、Job 字段，不扩展 shell/VM 执行器。
 
 ```text
 spec / brp-ebs-sign → 容器内 client.py → Job 专属 Unix Socket
@@ -941,4 +941,4 @@ Runner 不为签名增加恢复记录。重启先按 8.7 停止受管旧容器�
 | 容器与清理 | Docker/containerd、root/非 root、只读挂载、防遮蔽；创建/启动失败、签名中止、断连、停机与重启均不遗留活动连接或复用旧 Socket |
 | 业务联调 | kernel 的 EFI/KO 及 IMA 在 RPM 打包前使用返回文件；RPM 封账签名仍独立运行；未触发文件签名的普通包不受影响 |
 
-自动化测试覆盖本地 Socket 代理、Python 客户端、执行器生命周期及两种运行时的只读挂载配置；真实 Docker/containerd 容器的 root/非 root 调用，以及 EFI/KO/IMA 签名文件可用性仍需部署验收。默认构建脚本的临时适配及对应契约待后续提交。Runner、Script 和 Artifact Manager 须配套部署，已有 `Script/rpmbuild` 须更新内容，仅升级 Runner 不会改变旧脚本的调用方式。
+自动化测试覆盖本地 Socket 代理、Python 客户端、执行器生命周期及两种运行时的只读挂载配置；真实 Docker/containerd 容器的 root/非 root 调用，以及 EFI/KO/IMA 签名文件可用性仍需部署验收。默认构建脚本的临时适配及边界见 [Script 契约](data-models~script.md#构建阶段文件签名)。Runner、Script 和 Artifact Manager 须配套部署，已有 `Script/rpmbuild` 须更新内容，仅升级 Runner 不会改变旧脚本的调用方式。

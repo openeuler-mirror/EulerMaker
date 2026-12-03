@@ -166,4 +166,4 @@ Runner 不设置签名并发上限、准入数量限制或本地等待队列，�
 
 构建镜像需要 Python 3 标准库；root/非 root 均使用上述固定路径，不依赖 `runuser` 保留环境变量。不要覆盖 `/run/ebs-signing` 或它的父路径。容器化 Runner 和宿主机运行时必须看到同一绝对路径的 Runner 根目录。容器退出或 Job 中止时关闭本地代理，重启先停止旧容器再清理遗留 Socket。
 
-Runner 客户端、代理及 CT 执行器接入已实现；默认 `rpmbuild` 的临时 `brp-ebs-sign` 适配待后续提交，真实 EFI/KO/IMA 文件验收仍待完成。已有部署还须更新 `Script/rpmbuild`，仅更新 Runner 或重启 apiserver 不会替换已有脚本内容。详细契约见 [Runner 设计](../../docs/zh/design/runner.md#十三构建阶段文件签名代理)。
+Runner 客户端、代理及 CT 执行器接入已实现；默认 `rpmbuild` 已提供临时 `brp-ebs-sign` 适配，真实 EFI/KO/IMA 文件验收仍待完成。已有部署还须更新 `Script/rpmbuild`，仅更新 Runner 或重启 apiserver 不会替换已有脚本内容。详细契约见 [Runner 设计](../../docs/zh/design/runner.md#十三构建阶段文件签名代理)。
