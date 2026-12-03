@@ -13,6 +13,65 @@ import (
 	ebsv1 "ebs-api/ebs/v1"
 )
 
+func TestAssembleSpecDependsSourceReadiness(t *testing.T) {
+	for _, state := range []string{"manifest unread", "associated pending", "associated failed", "ready"} {
+		t.Run(state, func(t *testing.T) {
+			c, client, git, _ := newTestController(t)
+			snapshot := readyJobSnapshot()
+			entry := snapshot.Status.PackageRepoStatuses["repo1"]
+			if state == "manifest unread" {
+				entry.SourceManifest = nil
+			} else {
+				entry.SourceManifest = &ebsv1.SourceManifest{
+					Version: 1, Present: true,
+					Sources: []ebsv1.SourceRepository{{Name: "code", URL: "https://example.test/code.git", Ref: "refs/heads/main"}},
+				}
+			}
+			if state == "associated failed" {
+				entry.Error = &ebsv1.PackageRepoError{Message: "source code: resolve failed"}
+			}
+			if state == "ready" {
+				entry.Sources = map[string]ebsv1.SourceStatus{"code": {
+					OriginURL: "https://example.test/code.git", CloneURL: "git-server:///git/code.git", CommitID: entry.CommitID,
+				}}
+				git.repo(snapshot.Spec.PackageRepos[0].URL, entry.CommitID, map[string]string{"a.spec": specText("a")})
+			}
+			snapshot.Status.PackageRepoStatuses["repo1"] = entry
+			client.SeedSnapshot(snapshot)
+			round := &reconcileRound{key: testNS + "/" + testBuild, current: testBuildInfoObj(ebsv1.BuildInfoPending), build: testBuildObj("full")}
+			round.failures = c.newRoundFailures(round.key)
+			read, stop, _, err := c.currentSnapshot(context.Background(), round)
+			if err != nil || stop {
+				t.Fatalf("snapshot: %v", err)
+			}
+			if len(client.snapshotReadFields) != 1 || client.snapshotReadFields[0] != "metadata,spec.defaultRef,spec.packageRepos,status.packageRepoStatuses" {
+				t.Fatalf("fields=%v", client.snapshotReadFields)
+			}
+			asm := c.assembleSpecDepends(context.Background(), round, read)
+			if asm.err != nil {
+				t.Fatalf("err=%v git=%v", asm.err, git.calls)
+			}
+			if state == "ready" {
+				if asm.incomplete || len(asm.depends) != 1 || git.callCount() != 2 {
+					t.Fatalf("ready assembly=%+v git=%v", asm, git.calls)
+				}
+				return
+			}
+			if git.callCount() != 0 {
+				t.Fatalf("unready sources triggered Git calls: %v", git.calls)
+			}
+			if state == "associated failed" {
+				got := asm.failures["repo1/"]
+				if got.Status != ebsv1.SpecPrepareFailed || got.Message != entry.Error.Message || asm.incomplete {
+					t.Fatalf("assembly=%+v", asm)
+				}
+			} else if !asm.incomplete {
+				t.Fatal("incomplete source inputs allowed parsing")
+			}
+		})
+	}
+}
+
 type blockingRepoGitServer struct {
 	gitserver.GitServerClient
 	entered   chan struct{}
@@ -65,7 +124,10 @@ func TestAssembleSpecDependsBoundsParallelRepositories(t *testing.T) {
 			snapshot.Spec.PackageRepos,
 			ebsv1.PackageRepo{Name: name, URL: "https://example.test/" + name},
 		)
-		snapshot.Status.PackageRepoStatuses[name] = ebsv1.PackageRepoStatus{CommitID: fmt.Sprintf("commit%02d", i)}
+		snapshot.Status.PackageRepoStatuses[name] = ebsv1.PackageRepoStatus{
+			CommitID: fmt.Sprintf("%040x", i), CloneURL: "git-server:///git/" + name,
+			SourceManifest: &ebsv1.SourceManifest{Version: 1},
+		}
 	}
 	round := &reconcileRound{key: "project/build", current: &ebsv1.BuildInfo{}, build: &ebsv1.Build{}}
 	done := make(chan *specAssembly, 1)

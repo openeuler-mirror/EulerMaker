@@ -239,9 +239,9 @@ func TestBuildGraphAlreadyExistsUsesPersistedGraph(t *testing.T) {
 func TestInitWaitsForConfirmedBuildGraph(t *testing.T) {
 	c, client, git, _ := newTestController(t)
 	seedHealthyBasics(client, "full")
-	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
+	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
 	client.SeedRpmRepo(testRpmRepoObj(""))
-	git.repo(gitURL1, "c1", map[string]string{"a.spec": specText("a")})
+	git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{"a.spec": specText("a")})
 	client.injectedWrites["create-graph"] = &injectedWrite{outcome: clientpkg.WriteUnknown}
 	result, err := c.reconcile(context.Background(), testNS+"/"+testBuild)
 	if err != nil || result.RequeueAfter == 0 {

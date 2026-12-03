@@ -31,7 +31,7 @@ func seedProcessingRound(
 	client.SeedBuild(testBuildObj("full"))
 	client.SetBuildResourceContent(testBuildResourceContent())
 	seeded := client.SeedBuildInfo(bi)
-	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
+	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
 	client.SeedRpmRepo(testRpmRepoObj(testRepoURL))
 	c.specDependsCache.Set(key, depends)
 	c.rpmMetaSources.Set(key, sources)
@@ -599,7 +599,7 @@ func TestMissingRpmRepoKeepsRetrying(t *testing.T) {
 		"a": {Status: ebsv1.SpecRunning, DispatchCount: 1},
 	})
 	seeded := client.SeedBuildInfo(bi)
-	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
+	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
 	c.specDependsCache.Set(key, map[string]specparse.SpecDepend{"a": dependEntry("a")})
 	seedJobAt(client, seeded, "a", 1, ebsv1.JobRunning, testStart)
 	// The Build controller may create the RpmRepo later. Repeated 404s must leave the build resumable, even beyond the

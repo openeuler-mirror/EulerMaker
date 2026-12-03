@@ -105,6 +105,13 @@ func (c *Controller) dispatchSpec(
 	if _, alreadyCreated := round.createdJobs[specName]; alreadyCreated {
 		return controller.ReconcileResult{}, nil
 	}
+	entry := snapshot.Status.PackageRepoStatuses[depend.RepoName]
+	if entry.Error != nil && !entry.Error.Retryable {
+		return c.markSpecTerminal(ctx, round, specName, ebsv1.SpecPrepareFailed, entry.Error.Message)
+	}
+	if !entry.SourcesReady() {
+		return controller.ReconcileResult{RequeueAfter: 5 * time.Second}, nil
+	}
 	if round.jobCreateRequests >= maxJobCreatesPerReconcile {
 		return controller.ReconcileResult{Requeue: true}, nil
 	}
@@ -487,8 +494,10 @@ func (c *Controller) jobPayload(
 		"spec_file_name": depend.SpecFileName,
 		"package_name":   depend.RepoName,
 	}
+	var originURL string
 	for _, repo := range snapshot.Spec.PackageRepos {
 		if repo.Name == depend.RepoName {
+			originURL = repo.URL
 			payload["origin_url"] = repo.URL
 			ref := repo.Ref
 			if ref == "" {
@@ -529,17 +538,31 @@ func (c *Controller) jobPayload(
 	if packageRepoListed(configured["unuse_gcc_secure"], depend.RepoName) {
 		payload["unuse_gcc_secure"] = true
 	}
-	if entry, ok := snapshot.Status.PackageRepoStatuses[depend.RepoName]; !ok || entry.CommitID == "" {
-		// Missing snapshot data does not block dispatch.
-		c.logf(
-			round.key,
-			"SpecRepoEntryMissing",
-			"packageRepoStatuses entry for repo %s missing or without commitID; clone_url/commit_id not injected",
-			depend.RepoName,
-		)
-	} else {
-		payload["clone_url"] = entry.CloneURL
-		payload["commit_id"] = entry.CommitID
+	// dispatchSpec checks readiness even when spec parsing used a cached result.
+	entry := snapshot.Status.PackageRepoStatuses[depend.RepoName]
+	payload["clone_url"] = entry.CloneURL
+	payload["commit_id"] = entry.CommitID
+	manifest := entry.SourceManifest.DeepCopy()
+	manifest.Normalize()
+	plan := ebsv1.SourcePlan{
+		Version:         manifest.Version,
+		ManifestPresent: manifest.Present,
+		Exports:         manifest.Exports,
+		Sources: []ebsv1.SourcePlanSource{{
+			Name:      "main",
+			OriginURL: originURL,
+			CloneURL:  entry.CloneURL,
+			CommitID:  entry.CommitID,
+		}},
+	}
+	for _, input := range manifest.Sources {
+		source := entry.Sources[input.Name]
+		plan.Sources = append(plan.Sources, ebsv1.SourcePlanSource{
+			Name:      input.Name,
+			OriginURL: source.OriginURL,
+			CloneURL:  source.CloneURL,
+			CommitID:  source.CommitID,
+		})
 	}
 	bootstrapRepos := bootstrapRepoURLs(round.current.Spec.BootstrapRepos, round.build.Spec.Arch)
 	repoReference := jobRepositoryReference(round, contentURL)
@@ -549,7 +572,7 @@ func (c *Controller) jobPayload(
 		repoURLs = configuredRepoURLs(configured["repo"])
 	}
 	if len(repoURLs) == 0 {
-		return c.marshalPayload(round, payload)
+		return c.marshalPayload(round, payload, plan)
 	}
 	repos := make([]payloadRepo, len(repoURLs))
 	for i, url := range repoURLs {
@@ -560,7 +583,7 @@ func (c *Controller) jobPayload(
 		repos[i] = payloadRepo{URL: url, Priority: priority}
 	}
 	payload["repo"] = repos
-	return c.marshalPayload(round, payload)
+	return c.marshalPayload(round, payload, plan)
 }
 
 // jobRepositoryReference keeps Job repository locations independent of the controller's internal Artifact Manager address.
@@ -638,7 +661,7 @@ func configuredRepoURLs(value any) []string {
 	}
 }
 
-func (c *Controller) marshalPayload(round *reconcileRound, fields map[string]any) string {
+func (c *Controller) marshalPayload(round *reconcileRound, fields map[string]any, plan ebsv1.SourcePlan) string {
 	payloadYAML, err := yaml.Marshal(fields)
 	if err != nil {
 		// Defensive: the fields are YAML-decoded values plus derived values, so a marshal failure is a programming error;
@@ -651,6 +674,20 @@ func (c *Controller) marshalPayload(round *reconcileRound, fields map[string]any
 	payload, err := syaml.YAMLToJSON(payloadYAML)
 	if err != nil {
 		c.logf(round.key, "PayloadMarshalFailed", "payload JSON conversion failed: %v", err)
+		return ""
+	}
+	// Normalize YAML-valued configuration first, then encode the typed plan with its JSON contract.
+	var normalized map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &normalized); err != nil {
+		c.logf(round.key, "PayloadMarshalFailed", "payload normalization failed: %v", err)
+		return ""
+	}
+	normalized["source_plan"], err = json.Marshal(plan)
+	if err == nil {
+		payload, err = json.Marshal(normalized)
+	}
+	if err != nil {
+		c.logf(round.key, "PayloadMarshalFailed", "source plan encoding failed: %v", err)
 		return ""
 	}
 	return string(payload)

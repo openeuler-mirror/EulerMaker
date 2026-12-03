@@ -60,11 +60,11 @@ func TestInitFullHappyPath(t *testing.T) {
 	c, client, git, _ := newTestController(t)
 	seedHealthyBasics(client, "full")
 	client.SeedSnapshot(testSnapshotObj(
-		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true},
-		repoEntry{name: "repo2", cloneURL: gitURL2, commitID: "c2", declare: true}))
+		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true},
+		repoEntry{name: "repo2", cloneURL: gitURL2, commitID: "2222222222222222222222222222222222222222", declare: true}))
 	client.SeedRpmRepo(testRpmRepoObj(""))
-	git.repo(gitURL1, "c1", map[string]string{"a.spec": specText("a")})
-	git.repo(gitURL2, "c2", map[string]string{"b.spec": specText("b")})
+	git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{"a.spec": specText("a")})
+	git.repo(gitURL2, "2222222222222222222222222222222222222222", map[string]string{"b.spec": specText("b")})
 
 	reconcileOnce(t, c)
 
@@ -101,8 +101,8 @@ func TestInitFullHappyPath(t *testing.T) {
 func TestServiceConfigFailureDoesNotFailPackages(t *testing.T) {
 	c, client, git, _ := newTestController(t)
 	seedHealthyBasics(client, "single", "repo1")
-	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
-	git.repo(gitURL1, "c1", map[string]string{"a.spec": specText("a")})
+	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
+	git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{"a.spec": specText("a")})
 	c.services.(*fakeServices).err = &serviceconfig.Error{Err: context.DeadlineExceeded}
 	for i := 0; i < 6; i++ {
 		if _, err := c.reconcile(context.Background(), testNS+"/"+testBuild); !serviceconfig.IsError(err) {
@@ -123,14 +123,14 @@ func TestServiceConfigFailureDoesNotFailPackages(t *testing.T) {
 func TestInitDispatchesAtMostTwentyJobsPerReconcile(t *testing.T) {
 	c, client, git, _ := newTestController(t)
 	seedHealthyBasics(client, "full")
-	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
+	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
 	client.SeedRpmRepo(testRpmRepoObj(""))
 	files := make(map[string]string, maxJobCreatesPerReconcile+1)
 	for i := 0; i <= maxJobCreatesPerReconcile; i++ {
 		name := fmt.Sprintf("pkg%02d", i)
 		files[name+".spec"] = specText(name)
 	}
-	git.repo(gitURL1, "c1", files)
+	git.repo(gitURL1, "1111111111111111111111111111111111111111", files)
 
 	result, err := c.reconcile(context.Background(), testNS+"/"+testBuild)
 	if err != nil || !result.Requeue {
@@ -177,14 +177,14 @@ func TestInitDispatchesAtMostTwentyJobsPerReconcile(t *testing.T) {
 func TestSingleInitPersistsAllSpecsBeforeBatchedDispatch(t *testing.T) {
 	c, client, git, _ := newTestController(t)
 	seedHealthyBasics(client, "single", "repo1")
-	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
+	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
 	client.SeedRpmRepo(testRpmRepoObj(""))
 	files := make(map[string]string, maxJobCreatesPerReconcile+1)
 	for i := 0; i <= maxJobCreatesPerReconcile; i++ {
 		name := fmt.Sprintf("pkg%02d", i)
 		files[name+".spec"] = specText(name)
 	}
-	git.repo(gitURL1, "c1", files)
+	git.repo(gitURL1, "1111111111111111111111111111111111111111", files)
 
 	result, err := c.reconcile(context.Background(), testNS+"/"+testBuild)
 	if err != nil || !result.Requeue {
@@ -213,9 +213,9 @@ func TestSingleInitPersistsAllSpecsBeforeBatchedDispatch(t *testing.T) {
 func TestMissingBuildDependenciesConvergeWithoutJobs(t *testing.T) {
 	c, client, git, _ := newTestController(t)
 	seedHealthyBasics(client, "full")
-	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
+	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
 	client.SeedRpmRepo(testRpmRepoObj(""))
-	git.repo(gitURL1, "c1", map[string]string{
+	git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{
 		"a.spec": specText("a", "missing-dependency"),
 		"b.spec": specText("b", "a"),
 	})
@@ -244,9 +244,9 @@ func TestInitUnparsableSpecMatchesSpecName(t *testing.T) {
 	bi := seedHealthyBasics(client, "full")
 	bi.Spec.BuildPayload = "unparsable_spec:\n- a\n- repo1\n"
 	client.SeedBuildInfo(bi)
-	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
+	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
 	client.SeedRpmRepo(testRpmRepoObj(""))
-	git.repo(gitURL1, "c1", map[string]string{
+	git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{
 		"a.spec": specText("a", "missing-build-dependency"),
 		"b.spec": specText("b", "a"),
 	})
@@ -263,7 +263,7 @@ func TestInitUnparsableSpecMatchesSpecName(t *testing.T) {
 	if !ok || len(view["a"].BuildRequires) != 0 || len(view["b"].BuildRequires) != 1 {
 		t.Fatalf("cached depends = %v, want only a's BuildRequires cleared", view)
 	}
-	raw, ok := c.specFiles.Get("c1", "a.spec")
+	raw, ok := c.specFiles.Get("1111111111111111111111111111111111111111", "a.spec")
 	if !ok || !strings.Contains(raw, "missing-build-dependency") {
 		t.Fatalf("raw spec cache = %q (found=%t), want original BuildRequires", raw, ok)
 	}
@@ -278,10 +278,10 @@ func TestInitGitCommandsUseOriginURL(t *testing.T) {
 	c, client, git, _ := newTestController(t)
 	seedHealthyBasics(client, "full")
 	client.SeedSnapshot(testSnapshotObj(repoEntry{
-		name: "repo1", originURL: originURL, cloneURL: cloneURL, commitID: "c1", declare: true,
+		name: "repo1", originURL: originURL, cloneURL: cloneURL, commitID: "1111111111111111111111111111111111111111", declare: true,
 	}))
 	client.SeedRpmRepo(testRpmRepoObj(""))
-	git.repo(originURL, "c1", map[string]string{"a.spec": specText("a")})
+	git.repo(originURL, "1111111111111111111111111111111111111111", map[string]string{"a.spec": specText("a")})
 
 	reconcileOnce(t, c)
 
@@ -318,15 +318,15 @@ func TestInitSpecifiedIncludesOnlyDirectDependents(t *testing.T) {
 	key := testNS + "/" + testBuild
 	seedHealthyBasics(client, "specified", "repo1")
 	client.SeedSnapshot(testSnapshotObj(
-		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true},
-		repoEntry{name: "repo2", cloneURL: gitURL2, commitID: "c2", declare: true},
-		repoEntry{name: "repo3", cloneURL: gitURL3, commitID: "c3", declare: true},
-		repoEntry{name: "repo4", cloneURL: gitURL4, commitID: "c4", declare: true}))
+		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true},
+		repoEntry{name: "repo2", cloneURL: gitURL2, commitID: "2222222222222222222222222222222222222222", declare: true},
+		repoEntry{name: "repo3", cloneURL: gitURL3, commitID: "3333333333333333333333333333333333333333", declare: true},
+		repoEntry{name: "repo4", cloneURL: gitURL4, commitID: "4444444444444444444444444444444444444444", declare: true}))
 	client.SeedRpmRepo(testRpmRepoObj(testRepoURL))
-	git.repo(gitURL1, "c1", map[string]string{"a.spec": specText("a")})
-	git.repo(gitURL2, "c2", map[string]string{"b.spec": specText("b", "a")})
-	git.repo(gitURL3, "c3", map[string]string{"c.spec": specText("c")})
-	git.repo(gitURL4, "c4", map[string]string{"d.spec": specText("d")})
+	git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{"a.spec": specText("a")})
+	git.repo(gitURL2, "2222222222222222222222222222222222222222", map[string]string{"b.spec": specText("b", "a")})
+	git.repo(gitURL3, "3333333333333333333333333333333333333333", map[string]string{"c.spec": specText("c")})
+	git.repo(gitURL4, "4444444444444444444444444444444444444444", map[string]string{"d.spec": specText("d")})
 	// Pre-populated repo layer (URL match -> no download): b joins the build set via the buildRequires reverse lookup and
 	// c via install requires. d only depends on c, so it is not a direct dependent of the seed a.
 	c.rpmMetaSources.Set(key, testSources(
@@ -361,13 +361,13 @@ func TestInitIncrementalUsesParentSeeds(t *testing.T) {
 	seedHealthyBasics(client, "incremental", "repo1", "repo2", "repo3")
 	// The parent Build has already selected the seed repositories.
 	client.SeedSnapshot(testSnapshotObj(
-		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1-new", declare: true},
-		repoEntry{name: "repo2", cloneURL: gitURL2, commitID: "c2", declare: true},
-		repoEntry{name: "repo3", cloneURL: gitURL3, commitID: "c3", declare: true}))
+		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111112", declare: true},
+		repoEntry{name: "repo2", cloneURL: gitURL2, commitID: "2222222222222222222222222222222222222222", declare: true},
+		repoEntry{name: "repo3", cloneURL: gitURL3, commitID: "3333333333333333333333333333333333333333", declare: true}))
 	client.SeedRpmRepo(testRpmRepoObj(""))
-	git.repo(gitURL1, "c1-new", map[string]string{"a.spec": specText("a")})
-	git.repo(gitURL2, "c2", map[string]string{"b.spec": specText("b")})
-	git.repo(gitURL3, "c3", map[string]string{"c.spec": specText("c")})
+	git.repo(gitURL1, "1111111111111111111111111111111111111112", map[string]string{"a.spec": specText("a")})
+	git.repo(gitURL2, "2222222222222222222222222222222222222222", map[string]string{"b.spec": specText("b")})
+	git.repo(gitURL3, "3333333333333333333333333333333333333333", map[string]string{"c.spec": specText("c")})
 
 	reconcileOnce(t, c)
 
@@ -383,13 +383,13 @@ func TestInitIncrementalIncludesOnlyDirectDependents(t *testing.T) {
 	c, client, git, _ := newTestController(t)
 	seedHealthyBasics(client, "incremental", "repo1")
 	client.SeedSnapshot(testSnapshotObj(
-		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true},
-		repoEntry{name: "repo2", cloneURL: gitURL2, commitID: "c2", declare: true},
-		repoEntry{name: "repo3", cloneURL: gitURL3, commitID: "c3", declare: true}))
+		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true},
+		repoEntry{name: "repo2", cloneURL: gitURL2, commitID: "2222222222222222222222222222222222222222", declare: true},
+		repoEntry{name: "repo3", cloneURL: gitURL3, commitID: "3333333333333333333333333333333333333333", declare: true}))
 	client.SeedRpmRepo(testRpmRepoObj(""))
-	git.repo(gitURL1, "c1", map[string]string{"a.spec": specText("a")})
-	git.repo(gitURL2, "c2", map[string]string{"b.spec": specText("b", "a")})
-	git.repo(gitURL3, "c3", map[string]string{"c.spec": specText("c", "b")})
+	git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{"a.spec": specText("a")})
+	git.repo(gitURL2, "2222222222222222222222222222222222222222", map[string]string{"b.spec": specText("b", "a")})
+	git.repo(gitURL3, "3333333333333333333333333333333333333333", map[string]string{"c.spec": specText("c", "b")})
 
 	reconcileOnce(t, c)
 
@@ -421,10 +421,10 @@ func TestInitSpecifiedEmptySetCompletes(t *testing.T) {
 	c, client, git, _ := newTestController(t)
 	seedHealthyBasics(client, "specified", "repo1")
 	client.SeedSnapshot(testSnapshotObj(
-		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
+		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
 	client.SeedRpmRepo(testRpmRepoObj(""))
 	// A repository without root specs is recorded as a preparation failure.
-	git.repo(gitURL1, "c1", map[string]string{})
+	git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{})
 
 	reconcileOnce(t, c)
 
@@ -446,9 +446,9 @@ func TestInitIncrementalAndSpecifiedRepoMissingDegrades(t *testing.T) {
 			// A missing seed is recorded but does not block the remaining build set.
 			seedHealthyBasics(client, buildType, "repo1", "ghost")
 			client.SeedSnapshot(testSnapshotObj(
-				repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
+				repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
 			client.SeedRpmRepo(testRpmRepoObj(""))
-			git.repo(gitURL1, "c1", map[string]string{"a.spec": specText("a")})
+			git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{"a.spec": specText("a")})
 
 			reconcileOnce(t, c)
 
@@ -473,13 +473,13 @@ func TestInitNonRetryableSnapshotRepoErrorDegrades(t *testing.T) {
 	c, client, git, _ := newTestController(t)
 	seedHealthyBasics(client, "full")
 	snapshot := testSnapshotObj(
-		repoEntry{name: "repo2", cloneURL: gitURL2, commitID: "c2", declare: true})
+		repoEntry{name: "repo2", cloneURL: gitURL2, commitID: "2222222222222222222222222222222222222222", declare: true})
 	snapshot.Spec.PackageRepos = append(snapshot.Spec.PackageRepos, ebsv1.PackageRepo{Name: "repo1", URL: gitURL1})
 	snapshot.Status.PackageRepoStatuses["repo1"] = ebsv1.PackageRepoStatus{
 		CloneURL: gitURL1, Error: &ebsv1.PackageRepoError{Message: "gone", Retryable: false}}
 	client.SeedSnapshot(snapshot)
 	client.SeedRpmRepo(testRpmRepoObj(""))
-	git.repo(gitURL2, "c2", map[string]string{"b.spec": specText("b")})
+	git.repo(gitURL2, "2222222222222222222222222222222222222222", map[string]string{"b.spec": specText("b")})
 
 	reconcileOnce(t, c)
 
@@ -543,9 +543,9 @@ cat "$3"
 				}
 				seedHealthyBasics(client, buildType, "ubturbo")
 				client.SeedSnapshot(testSnapshotObj(
-					repoEntry{name: "ubturbo", cloneURL: gitURL1, commitID: "c1", declare: true}))
+					repoEntry{name: "ubturbo", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
 				client.SeedRpmRepo(testRpmRepoObj(""))
-				git.repo(gitURL1, "c1", map[string]string{"ubturbo.spec": specText("ubturbo"), "a.spec": specText("a")})
+				git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{"ubturbo.spec": specText("ubturbo"), "a.spec": specText("a")})
 
 				reconcileOnce(t, c)
 
@@ -573,10 +573,10 @@ func TestInitPermanentSpecReadFailureSkipsSpec(t *testing.T) {
 	c, client, git, _ := newTestController(t)
 	seedHealthyBasics(client, "full")
 	client.SeedSnapshot(testSnapshotObj(
-		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
+		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
 	client.SeedRpmRepo(testRpmRepoObj(""))
-	git.repo(gitURL1, "c1", map[string]string{"a.spec": specText("a"), "bad.spec": "ignored"})
-	git.fail(gitURL1, "git-show c1:bad.spec", gitserver.ErrorPermanent, errors.New("blob missing"))
+	git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{"a.spec": specText("a"), "bad.spec": "ignored"})
+	git.fail(gitURL1, "git-show 1111111111111111111111111111111111111111:bad.spec", gitserver.ErrorPermanent, errors.New("blob missing"))
 
 	reconcileOnce(t, c)
 
@@ -602,10 +602,10 @@ func TestInitSpecifiedPermanentSpecReadFailureDegrades(t *testing.T) {
 	c, client, git, _ := newTestController(t)
 	seedHealthyBasics(client, "specified", "repo1")
 	client.SeedSnapshot(testSnapshotObj(
-		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
+		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
 	client.SeedRpmRepo(testRpmRepoObj(""))
-	git.repo(gitURL1, "c1", map[string]string{"a.spec": specText("a"), "bad.spec": "ignored"})
-	git.fail(gitURL1, "git-show c1:bad.spec", gitserver.ErrorPermanent, errors.New("blob missing"))
+	git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{"a.spec": specText("a"), "bad.spec": "ignored"})
+	git.fail(gitURL1, "git-show 1111111111111111111111111111111111111111:bad.spec", gitserver.ErrorPermanent, errors.New("blob missing"))
 
 	reconcileOnce(t, c)
 
@@ -624,9 +624,9 @@ func TestInitTransientGitErrorStaysPending(t *testing.T) {
 	c, client, git, _ := newTestController(t)
 	seedHealthyBasics(client, "full")
 	client.SeedSnapshot(testSnapshotObj(
-		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
+		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
 	client.SeedRpmRepo(testRpmRepoObj(""))
-	git.fail(gitURL1, "git-ls-tree --name-only c1", gitserver.ErrorTemporary, errors.New("timeout"))
+	git.fail(gitURL1, "git-ls-tree --name-only 1111111111111111111111111111111111111111", gitserver.ErrorTemporary, errors.New("timeout"))
 
 	reconcileOnce(t, c)
 
@@ -644,8 +644,8 @@ func TestInitMissingRpmRepoDefersDispatch(t *testing.T) {
 	c, client, git, _ := newTestController(t)
 	seedHealthyBasics(client, "full")
 	client.SeedSnapshot(testSnapshotObj(
-		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
-	git.repo(gitURL1, "c1", map[string]string{"a.spec": specText("a")})
+		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
+	git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{"a.spec": specText("a")})
 	// Without an RpmRepo, assembly completes but verdict and dispatch wait.
 
 	reconcileOnce(t, c)
@@ -663,11 +663,11 @@ func TestInitArchUnsupportedSkipsJob(t *testing.T) {
 	c, client, git, _ := newTestController(t)
 	seedHealthyBasics(client, "full")
 	client.SeedSnapshot(testSnapshotObj(
-		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
+		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
 	client.SeedRpmRepo(testRpmRepoObj(""))
 	armSpec := "Name: a\nVersion: 1.0\nRelease: 1\nSummary: a\nLicense: MIT\n" +
 		"ExclusiveArch: aarch64\n\n%description\ntest\n"
-	git.repo(gitURL1, "c1", map[string]string{"a.spec": armSpec, "b.spec": specText("b")})
+	git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{"a.spec": armSpec, "b.spec": specText("b")})
 
 	reconcileOnce(t, c)
 
@@ -689,9 +689,9 @@ func TestMissingBuildResourceConfigPausesAndResumesDispatch(t *testing.T) {
 			seedHealthyBasics(client, buildType, "repo1")
 			client.SetBuildResourceContent(nil)
 			client.SeedSnapshot(testSnapshotObj(
-				repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
+				repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
 			client.SeedRpmRepo(testRpmRepoObj(""))
-			git.repo(gitURL1, "c1", map[string]string{"a.spec": specText("a"), "b.spec": specText("b")})
+			git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{"a.spec": specText("a"), "b.spec": specText("b")})
 
 			result, err := c.reconcile(context.Background(), testNS+"/"+testBuild)
 			if err != nil || result.RequeueAfter != 5*time.Second {
@@ -745,9 +745,9 @@ func TestInitBackfillsExistingJob(t *testing.T) {
 	bi := seedHealthyBasics(client, "full")
 	client.SeedBuildGraph(bi, map[string]ebsv1.BuildGraphNode{"a": {Version: "1.0"}})
 	client.SeedSnapshot(testSnapshotObj(
-		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
+		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
 	client.SeedRpmRepo(testRpmRepoObj(""))
-	git.repo(gitURL1, "c1", map[string]string{"a.spec": specText("a")})
+	git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{"a.spec": specText("a")})
 	// The Job was created but the dispatch write-back was lost.
 	existing := client.SeedJob(testJobObj(bi, "a", 1, ebsv1.JobRunning))
 
@@ -770,11 +770,11 @@ func TestSinglePassThrough(t *testing.T) {
 	c, client, git, _ := newTestController(t)
 	seedHealthyBasics(client, "single", "repo1", "repo2")
 	client.SeedSnapshot(testSnapshotObj(
-		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true},
-		repoEntry{name: "repo2", cloneURL: gitURL2, commitID: "c2", declare: true}))
-	git.repo(gitURL1, "c1", map[string]string{"a.spec": specText("a")})
+		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true},
+		repoEntry{name: "repo2", cloneURL: gitURL2, commitID: "2222222222222222222222222222222222222222", declare: true}))
+	git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{"a.spec": specText("a")})
 	// An unavailable BuildRequires does not gate single (no condition-2 check).
-	git.repo(gitURL2, "c2", map[string]string{"b.spec": specText("b", "missing-dep")})
+	git.repo(gitURL2, "2222222222222222222222222222222222222222", map[string]string{"b.spec": specText("b", "missing-dep")})
 
 	reconcileOnce(t, c)
 
@@ -809,7 +809,7 @@ func TestSinglePassThrough(t *testing.T) {
 			continue
 		}
 		payload := payloadFields(t, job.Spec.Payload)
-		if payload["spec_name"] != "b" || payload["commit_id"] != "c2" {
+		if payload["spec_name"] != "b" || payload["commit_id"] != "2222222222222222222222222222222222222222" {
 			t.Fatalf("payload = %v, want spec_name/commit_id injected", payload)
 		}
 		if got, want := payload["repo"], []any{map[string]any{"url": testReleaseReference, "priority": float64(10)}}; !reflect.DeepEqual(got, want) {
@@ -827,8 +827,8 @@ func TestSingleRepoInjection(t *testing.T) {
 	bi.Spec.BootstrapRepos = []ebsv1.BootstrapRepo{{Name: "base", URL: "http://bootstrap.local/base"}}
 	client.SeedBuildInfo(bi)
 	client.SeedSnapshot(testSnapshotObj(
-		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
-	git.repo(gitURL1, "c1", map[string]string{"a.spec": specText("a")})
+		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
+	git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{"a.spec": specText("a")})
 
 	reconcileOnce(t, c)
 
@@ -851,8 +851,8 @@ func TestSingleArtifactRepoInjection(t *testing.T) {
 	client.SeedBuild(testBuildObj("single", "repo1"))
 	client.SetBuildResourceContent(testBuildResourceContent())
 	client.SeedBuildInfo(testBuildInfoObj(ebsv1.BuildInfoPending))
-	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
-	git.repo(gitURL1, "c1", map[string]string{"a.spec": specText("a")})
+	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
+	git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{"a.spec": specText("a")})
 
 	reconcileOnce(t, c)
 
@@ -909,8 +909,8 @@ func TestSinglePreferWithoutDependencyGate(t *testing.T) {
 	bi := testBuildInfoObj(ebsv1.BuildInfoPending)
 	bi.Spec.BuildPayload = "prefer:\n- rpm-a\n"
 	client.SeedBuildInfo(bi)
-	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
-	git.repo(gitURL1, "c1", map[string]string{"a.spec": specText("a", "cap", "missing")})
+	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
+	git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{"a.spec": specText("a", "cap", "missing")})
 	oldFetch := rpmMetaFetch
 	t.Cleanup(func() { rpmMetaFetch = oldFetch })
 	rpmMetaFetch = singleMetadataFixture
@@ -942,12 +942,12 @@ func TestSingleDegradedPerPackage(t *testing.T) {
 	c, client, git, _ := newTestController(t)
 	seedHealthyBasics(client, "single", "repo1", "repo2", "ghost")
 	snapshot := testSnapshotObj(
-		repoEntry{name: "repo2", cloneURL: gitURL2, commitID: "c2", declare: true})
+		repoEntry{name: "repo2", cloneURL: gitURL2, commitID: "2222222222222222222222222222222222222222", declare: true})
 	snapshot.Spec.PackageRepos = append(snapshot.Spec.PackageRepos, ebsv1.PackageRepo{Name: "repo1", URL: gitURL1})
 	snapshot.Status.PackageRepoStatuses["repo1"] = ebsv1.PackageRepoStatus{
 		CloneURL: gitURL1, Error: &ebsv1.PackageRepoError{Message: "gone", Retryable: false}}
 	client.SeedSnapshot(snapshot)
-	git.repo(gitURL2, "c2", map[string]string{"b.spec": specText("b")})
+	git.repo(gitURL2, "2222222222222222222222222222222222222222", map[string]string{"b.spec": specText("b")})
 
 	reconcileOnce(t, c)
 
@@ -990,10 +990,10 @@ func TestSingleDeterministicFailures(t *testing.T) {
 		c, client, git, _ := newTestController(t)
 		seedHealthyBasics(client, "single", "repo1")
 		client.SeedSnapshot(testSnapshotObj(
-			repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
+			repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
 		armSpec := "Name: a\nVersion: 1.0\nRelease: 1\nSummary: a\nLicense: MIT\n" +
 			"ExclusiveArch: aarch64\n\n%description\ntest\n"
-		git.repo(gitURL1, "c1", map[string]string{"a.spec": armSpec})
+		git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{"a.spec": armSpec})
 
 		reconcileOnce(t, c)
 
@@ -1024,14 +1024,14 @@ func TestDispatchUsesFrozenBuildInfoImage(t *testing.T) {
 			bi.Spec.Image = "build:frozen"
 			client.SeedBuildInfo(bi)
 			client.SeedSnapshot(testSnapshotObj(
-				repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
+				repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
 			client.SeedRpmRepo(testRpmRepoObj(""))
 			files := make(map[string]string)
 			for i := 0; i < 21; i++ {
 				name := fmt.Sprintf("pkg%02d", i)
 				files[name+".spec"] = specText(name)
 			}
-			git.repo(gitURL1, "c1", files)
+			git.repo(gitURL1, "1111111111111111111111111111111111111111", files)
 			reconcileOnce(t, c)
 			if got := len(listJobs(t, client)); got != 20 {
 				t.Fatalf("first batch = %d, want 20", got)
@@ -1236,8 +1236,8 @@ func TestSinglePreferMetadataDownloadWaitsBeforeDispatch(t *testing.T) {
 	bi := testBuildInfoObj(ebsv1.BuildInfoPending)
 	bi.Spec.BuildPayload = "prefer:\n- rpm-a\n"
 	client.SeedBuildInfo(bi)
-	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
-	git.repo(gitURL1, "c1", map[string]string{"a.spec": specText("a")})
+	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
+	git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{"a.spec": specText("a")})
 	oldFetch := rpmMetaFetch
 	t.Cleanup(func() { rpmMetaFetch = oldFetch })
 	rpmMetaFetch = func(context.Context, string) ([]byte, error) { return nil, errors.New("temporary download failure") }

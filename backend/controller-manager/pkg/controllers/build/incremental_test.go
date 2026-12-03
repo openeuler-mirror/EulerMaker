@@ -2,7 +2,9 @@ package build
 
 import (
 	"context"
+	"crypto/sha1"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -19,12 +21,107 @@ func unresolvedIncremental(base string) *ebsv1.Build {
 	return build
 }
 
+func TestIncrementalSourceInputs(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		change  func(*ebsv1.Snapshot)
+		seed    bool
+		invalid bool
+	}{
+		{name: "unchanged"},
+		{name: "main origin", seed: true, change: func(s *ebsv1.Snapshot) { s.Spec.PackageRepos[0].URL += "-other" }},
+		{name: "associated commit", seed: true, change: func(s *ebsv1.Snapshot) {
+			e := s.Status.PackageRepoStatuses["pkg"]
+			source := e.Sources["code"]
+			source.CommitID = "2222222222222222222222222222222222222222"
+			e.Sources["code"] = source
+		}},
+		{name: "associated origin", seed: true, change: func(s *ebsv1.Snapshot) {
+			e := s.Status.PackageRepoStatuses["pkg"]
+			e.SourceManifest.Sources[0].URL += "-other"
+			source := e.Sources["code"]
+			source.OriginURL = e.SourceManifest.Sources[0].URL
+			e.Sources["code"] = source
+		}},
+		{name: "export", seed: true, change: func(s *ebsv1.Snapshot) {
+			s.Status.PackageRepoStatuses["pkg"].SourceManifest.Exports[0].Archive.Prefix = "code"
+		}},
+		{name: "transport only", change: func(s *ebsv1.Snapshot) {
+			e := s.Status.PackageRepoStatuses["pkg"]
+			e.CloneURL += "-moved"
+			source := e.Sources["code"]
+			source.CloneURL += "-moved"
+			e.Sources["code"] = source
+			s.Status.PackageRepoStatuses["pkg"] = e
+		}},
+		{name: "exclude order", change: func(s *ebsv1.Snapshot) {
+			s.Status.PackageRepoStatuses["pkg"].SourceManifest.Exports[0].Exclude = []string{"b", "a"}
+		}},
+		{name: "resolution failure", seed: true, change: func(s *ebsv1.Snapshot) {
+			e := s.Status.PackageRepoStatuses["pkg"]
+			e.Error = &ebsv1.PackageRepoError{Message: "source code: resolve failed"}
+			s.Status.PackageRepoStatuses["pkg"] = e
+		}},
+		{name: "incomplete successful baseline", invalid: true, change: func(s *ebsv1.Snapshot) {
+			e := s.Status.PackageRepoStatuses["pkg"]
+			e.SourceManifest = nil
+			s.Status.PackageRepoStatuses["pkg"] = e
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			api := newFakeAPI()
+			api.builds[key("project-a", "build-a")] = unresolvedIncremental("previous")
+			current := snapshotWithCommits("build-a", map[string]string{"pkg": "a"})
+			e := current.Status.PackageRepoStatuses["pkg"]
+			e.SourceManifest = &ebsv1.SourceManifest{
+				Version: 1, Present: true,
+				Sources: []ebsv1.SourceRepository{{Name: "code", URL: "https://example.test/code.git", Ref: "refs/heads/main"}},
+				Exports: []ebsv1.SourceExport{{Source: "code", Archive: &ebsv1.SourceArchive{Path: "code.tar.gz"}, Exclude: []string{"a", "b"}}},
+			}
+			e.Sources = map[string]ebsv1.SourceStatus{"code": {
+				OriginURL: "https://example.test/code.git", CommitID: e.CommitID, CloneURL: "git-server:///git/code.git",
+			}}
+			current.Status.PackageRepoStatuses["pkg"] = e
+			previous := current.DeepCopy()
+			previous.Name = "previous"
+			if test.change != nil {
+				test.change(previous)
+			}
+			api.storeSnapshot(current)
+			api.storeSnapshot(previous)
+			api.storeBuildInfo(&ebsv1.BuildInfo{
+				ObjectMeta: metav1.ObjectMeta{Name: "previous", Namespace: "project-a"},
+				Status:     ebsv1.BuildInfoStatus{Phase: ebsv1.BuildInfoCompleted},
+			})
+			c := newTestController(t, api, newTestClock())
+			_, err := c.sync(context.Background(), "project-a/build-a")
+			if test.invalid {
+				if err == nil || !controller.IsPermanent(err) {
+					t.Fatalf("want permanent error, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := api.build("project-a", "build-a").Spec.Packages
+			if len(got) != 0 && !test.seed || test.seed && !reflect.DeepEqual(got, []string{"pkg"}) {
+				t.Fatalf("packages=%v, want seed=%v", got, test.seed)
+			}
+		})
+	}
+}
+
 func snapshotWithCommits(name string, commits map[string]string) *ebsv1.Snapshot {
 	statuses := make(map[string]ebsv1.PackageRepoStatus, len(commits))
 	repos := make([]ebsv1.PackageRepo, 0, len(commits))
 	for repo, commit := range commits {
-		statuses[repo] = ebsv1.PackageRepoStatus{CommitID: commit}
-		repos = append(repos, ebsv1.PackageRepo{Name: repo})
+		statuses[repo] = ebsv1.PackageRepoStatus{
+			CommitID:       fmt.Sprintf("%x", sha1.Sum([]byte(commit))),
+			CloneURL:       "git-server:///git/" + repo,
+			SourceManifest: &ebsv1.SourceManifest{Version: 1},
+		}
+		repos = append(repos, ebsv1.PackageRepo{Name: repo, URL: "https://example.test/" + repo})
 	}
 	return &ebsv1.Snapshot{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "project-a"},
@@ -33,6 +130,34 @@ func snapshotWithCommits(name string, commits map[string]string) *ebsv1.Snapshot
 			Phase:               ebsv1.SnapshotActive,
 			PackageRepoStatuses: statuses,
 		},
+	}
+}
+
+func TestSameSourceInputsIgnoresManifestOrder(t *testing.T) {
+	current := snapshotWithCommits("current", map[string]string{"pkg": "a"}).Status.PackageRepoStatuses["pkg"]
+	current.SourceManifest = &ebsv1.SourceManifest{
+		Version: 1, Present: true,
+		Sources: []ebsv1.SourceRepository{
+			{Name: "a", URL: "https://example.test/a", Ref: "refs/heads/main"},
+			{Name: "b", URL: "https://example.test/b", Ref: "refs/heads/main"},
+		},
+		Exports: []ebsv1.SourceExport{{Source: "a", Directory: "a"}, {Source: "b", Directory: "b"}},
+	}
+	current.Sources = map[string]ebsv1.SourceStatus{}
+	for _, source := range current.SourceManifest.Sources {
+		current.Sources[source.Name] = ebsv1.SourceStatus{
+			OriginURL: source.URL, CloneURL: "git-server:///git/" + source.Name, CommitID: current.CommitID,
+		}
+	}
+	previous := current.DeepCopy()
+	previous.SourceManifest.Sources[0], previous.SourceManifest.Sources[1] = previous.SourceManifest.Sources[1], previous.SourceManifest.Sources[0]
+	previous.SourceManifest.Exports[0], previous.SourceManifest.Exports[1] = previous.SourceManifest.Exports[1], previous.SourceManifest.Exports[0]
+	before := previous.DeepCopy()
+	if !sameSourceInputs(current, *previous) {
+		t.Fatal("ordering changed build inputs")
+	}
+	if !reflect.DeepEqual(before, previous) {
+		t.Fatal("comparison mutated Snapshot inputs")
 	}
 }
 

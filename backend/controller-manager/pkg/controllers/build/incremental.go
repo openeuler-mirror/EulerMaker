@@ -3,6 +3,7 @@ package build
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"sort"
 
@@ -18,6 +19,7 @@ func (r *reconciler) incrementalPackageSeeds(snapshot *ebsv1.Snapshot) ([]string
 	seeds := make(map[string]struct{}, len(snapshot.Spec.PackageRepos))
 	baseName := r.current.Status.BaseBuildRef.Name
 	var baseStatuses map[string]ebsv1.PackageRepoStatus
+	baseURLs := map[string]string{}
 	if baseName != "" {
 		baseSnapshot, err := r.controller.client.GetSnapshot(r.ctx, r.project, baseName)
 		if err != nil {
@@ -30,6 +32,9 @@ func (r *reconciler) incrementalPackageSeeds(snapshot *ebsv1.Snapshot) ([]string
 			return nil, err
 		}
 		baseStatuses = baseSnapshot.Status.PackageRepoStatuses
+		for _, repo := range baseSnapshot.Spec.PackageRepos {
+			baseURLs[repo.Name] = repo.URL
+		}
 		baseInfo, err := r.controller.client.GetBuildInfo(r.ctx, r.project, baseName)
 		if err != nil {
 			return nil, historicalReadError("BuildInfo", baseName, err)
@@ -50,7 +55,7 @@ func (r *reconciler) incrementalPackageSeeds(snapshot *ebsv1.Snapshot) ([]string
 	for _, repo := range snapshot.Spec.PackageRepos {
 		name, entry := repo.Name, current[repo.Name]
 		old, found := baseStatuses[name]
-		if !found || entry.CommitID != old.CommitID {
+		if !found || repo.URL != baseURLs[name] || !sameSourceInputs(entry, old) {
 			seeds[name] = struct{}{}
 		}
 	}
@@ -69,11 +74,35 @@ func requirePackageStatuses(snapshot *ebsv1.Snapshot) error {
 		if repo.Name == "" {
 			return controller.NewPermanentError(fmt.Errorf("Snapshot %s/%s has an empty package name", snapshot.Namespace, snapshot.Name))
 		}
-		if _, exists := snapshot.Status.PackageRepoStatuses[repo.Name]; !exists {
+		entry, exists := snapshot.Status.PackageRepoStatuses[repo.Name]
+		if !exists {
 			return controller.NewPermanentError(fmt.Errorf("active Snapshot %s/%s lacks status for package %q", snapshot.Namespace, snapshot.Name, repo.Name))
+		}
+		if !entry.SourcesReady() && (entry.Error == nil || entry.Error.Retryable) {
+			return controller.NewPermanentError(fmt.Errorf("active Snapshot %s/%s has incomplete sources for package %q", snapshot.Namespace, snapshot.Name, repo.Name))
 		}
 	}
 	return nil
+}
+
+// Transport addresses and diagnostics are not build inputs. Failed resolutions always seed a new build.
+func sameSourceInputs(current, previous ebsv1.PackageRepoStatus) bool {
+	if !current.SourcesReady() || !previous.SourcesReady() || current.CommitID != previous.CommitID {
+		return false
+	}
+	currentManifest, previousManifest := current.SourceManifest.DeepCopy(), previous.SourceManifest.DeepCopy()
+	currentManifest.Normalize()
+	previousManifest.Normalize()
+	if !reflect.DeepEqual(currentManifest, previousManifest) {
+		return false
+	}
+	for name, source := range current.Sources {
+		old, exists := previous.Sources[name]
+		if !exists || source.OriginURL != old.OriginURL || source.CommitID != old.CommitID {
+			return false
+		}
+	}
+	return true
 }
 
 func historicalReadError(kind, name string, err error) error {
