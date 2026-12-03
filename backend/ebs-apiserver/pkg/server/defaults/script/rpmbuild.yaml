@@ -314,6 +314,112 @@ spec:
 
     # END temporary package source compatibility.
 
+    # BEGIN temporary signing compatibility: replace the legacy brp transport, not the source repository.
+    # Remove this block and the marked main calls once build images/specs use the Runner client directly.
+    install_file_signing_compatibility() (
+      local helper rpm_dir=/usr/lib/rpm
+      mkdir -p "$rpm_dir"
+      helper=$(mktemp "$rpm_dir/.brp-ebs-sign.XXXXXX")
+      trap 'rm -f -- "$helper"' EXIT
+      cat > "$helper" <<'SH'
+    #!/bin/sh
+    set -eu
+    failure_marker=/workspace/rpmbuild/.file-signing-failed
+    input=
+    failed() {
+      status=$?
+      if [ "$status" -ne 0 ]; then
+        # Some legacy callers suppress errors or wait for parallel children without checking their status.
+        : > "$failure_marker"
+        if [ -n "$input" ]; then rm -f -- "$input.sig"; fi
+        echo "file signing failed; refusing an unsigned build" >&2
+        exit 1
+      fi
+    }
+    trap failed 0
+    trap 'exit 1' HUP INT TERM
+    [ "$#" -eq 2 ] || { echo "usage: brp-ebs-sign --efi|--kernel|--module|--ima-digestlist FILE" >&2; exit 1; }
+    input=$2
+    [ -n "$input" ] || { echo "signing input is required" >&2; exit 1; }
+    case "$1" in
+      --efi|--kernel) type=efi; key=default-x509ee ;;
+      --module)
+        case "$input" in *.ko) ;; *) echo "module input must be an uncompressed .ko file" >&2; exit 1 ;; esac
+        type=kernel-module; key=openeuler-kernel-module-ee ;;
+      --ima-digestlist) type=ima-digestlist; key=openeuler-ima-ee ;;
+      *) echo "unsupported file signing type" >&2; exit 1 ;;
+    esac
+    # Never leave a previous result for a caller that ignores a failed invocation.
+    rm -f -- "$input.sig"
+    python3 /run/ebs-signing/client.py --type "$type" --key-name "$key" --file "$input"
+    [ -s "$input.sig" ] && [ ! -L "$input.sig" ]
+    SH
+      chmod 0755 "$helper"
+      mv -f -- "$helper" "$rpm_dir/brp-ebs-sign"
+
+      # The old kernel macro signs a dummy file and treats most failures as permission granted.
+      # Select the remote-signing path locally; real files still require Artifact Manager authorization.
+      python3 - "$spec" "$topdir/SOURCES/sign-modules-openeuler" <<'PY'
+    from pathlib import Path
+    import re
+    import sys
+
+    path = Path(sys.argv[1])
+    text = path.read_text()
+    pattern = r'(?m)^%define[ \t]+openEuler_check_EBS_perm[ \t]+((?:[^\n]*\\\n)*[^\n]*(?:\n|$))'
+    matches = list(re.finditer(pattern, text))
+    if matches:
+        expected = ('openEuler_has_sign_perm=0 echo "" >> test_openEuler_sign.ko '
+                    'sh /usr/lib/rpm/brp-ebs-sign --module test_openEuler_sign.ko || '
+                    '[ $? -ne 2 ] && openEuler_has_sign_perm=1 '
+                    '%global flag_openEuler_has_sign_perm $openEuler_has_sign_perm '
+                    'rm -f test_openEuler_sign.ko test_openEuler_sign.ko.sig')
+        body = ' '.join(matches[0].group(1).replace('\\\n', ' ').split())
+        if len(matches) != 1 or body != expected:
+            sys.exit('unsupported openEuler_check_EBS_perm macro; review temporary signing compatibility')
+        replacement = ('%define openEuler_check_EBS_perm openEuler_has_sign_perm=1 \\\n'
+                       '%global flag_openEuler_has_sign_perm $openEuler_has_sign_perm\n')
+        match = matches[0]
+        path.write_text(text[:match.start()] + replacement + text[match.end():])
+
+    # Patch only the known batch driver in the build copy; keep the upstream source untouched.
+    modules = Path(sys.argv[2])
+    if modules.exists():
+        text = modules.read_text()
+        changes = [
+            ('    sh /usr/lib/rpm/brp-ebs-sign --module $1 &> /dev/null\n    mv $1.sig $1',
+             '    sh /usr/lib/rpm/brp-ebs-sign --module "$1" || return 1\n'
+             '    mv -- "$1.sig" "$1"'),
+            ("    IFS=$'\\n'\n    for m in $1; do\n        sign_module $m &\n    done\n    wait",
+             "    local m pid failed=0\n    local -a pids=()\n    IFS=$'\\n'\n"
+             '    for m in $1; do\n        sign_module "$m" &\n        pids+=("$!")\n    done\n'
+             '    for pid in "${pids[@]}"; do\n        wait "$pid" || failed=1\n    done\n'
+             '    return "$failed"'),
+            ('for((i=1;i<$row_num;i+=10)); do',
+             'echo "Module signing started: total=$row_num batch-size=8"\n'
+             'for((i=1;i<=row_num;i+=8)); do'),
+            ('    sign_module_list $(sed -n "$i,$((i+9))p" module_openeuler_unsign.list)',
+             '    if ! sign_module_list "$(sed -n "$i,$((i+7))p" module_openeuler_unsign.list)"; then\n'
+             '        echo "Module signing batch failed: start=$i total=$row_num" >&2\n'
+             '        exit 1\n    fi\n'
+             '    completed=$((i+7))\n    (( completed <= row_num )) || completed=$row_num\n'
+             '    echo "Module signing batch completed: $completed/$row_num"'),
+        ]
+        for before, after in changes:
+            if text.count(before) != 1:
+                sys.exit('unsupported sign-modules-openeuler script; review temporary signing compatibility')
+            text = text.replace(before, after, 1)
+        modules.write_text(text)
+    PY
+    )
+
+    check_file_signing_result() {
+      test ! -e "$topdir/.file-signing-failed" || {
+        echo "file signing failed during rpmbuild; refusing to collect RPMs" >&2; return 1;
+      }
+    }
+    # END temporary signing compatibility.
+
     install_build_dependencies() {
       if [[ "$package_name" != gcc-10 && "$unuse_gcc_secure" != true ]]; then
         dnf "${dnf_args[@]}" -y install gcc_secure
@@ -478,6 +584,9 @@ spec:
       prepare_sources
       configure_repositories
       install_build_dependencies
+      # BEGIN temporary signing compatibility; builddep must not overwrite the installed shim.
+      install_file_signing_compatibility
+      # END temporary signing compatibility.
       # BEGIN temporary package source compatibility; requires the pinned source checkout.
       adapt_package_sources
       # END temporary package source compatibility.
@@ -485,6 +594,9 @@ spec:
       download_source_files
       archive_source_directories
       build_rpm
+      # BEGIN temporary signing compatibility; legacy parallel signing may swallow failures.
+      check_file_signing_result
+      # END temporary signing compatibility.
       collect_artifacts
       check_installation
     }

@@ -60,6 +60,27 @@ Kata 的内核、Source0 和 Source1 归档全部生成并放入 SOURCES 后，�
 
 缓存未命中时，尚未拉取脚本的 Job 可以使用更新后的内容；缓存命中时复用先前拉取的内容。已经启动的执行尝试使用本地副本，不热更新。同一 Build 的不同 Job，以及同一 Job 的不同执行尝试，可能使用不同内容，不承诺历史脚本可重放。
 
+### 构建阶段文件签名
+
+文件签名在 spec 的构建步骤或 `brp-ebs-sign` 中触发，必须在 RPM 打包前完成；不是 PostRun 的 RPM 封账签名。采用 [Runner 第十三章](runner.md#十三构建阶段文件签名代理) 的薄代理契约：构建侧客户端读写文件、重试及校验结果，Runner 只经当前 Job 的 Unix Socket 添加身份并流式转发。
+
+Runner 将客户端挂载到 `/run/ebs-signing/client.py`。默认 Script 在 `dnf builddep` 完成后、执行 `rpmbuild` 前安装适配的 `brp-ebs-sign`，保留文件选择和调用参数语义，将文件提交改为调用该客户端；不要求修改 kernel spec 的正常调用位置。客户端使用 Python 3 标准库，root 与 `runuser` 启动的非 root 构建均使用固定路径，不依赖敏感环境变量。自定义 Script/构建镜像也需使用同一调用契约。
+
+类型与密钥名只在 `brp-ebs-sign` 中维护，映射见 [Artifact Manager 19.2](artifact-manager.md#192-授权与策略配置)，Runner 不重复定义。客户端只在完整核验响应后交付 `<原文件>.sig`，脚本确认本次调用成功后才消费并按约定替换原文件；任何失败退出非零，使当前构建步骤失败，不把权限拒绝、服务未启用或重试耗尽当作成功。保留实际文件权限，不发送空文件探测权限，不伪造旧的 `/lkp/scheduled/job.yaml`，也不在构建容器注入 Runner Token 或 Signatrust 配置。
+
+默认 `rpmbuild` 的临时兼容代码由 `BEGIN/END temporary signing compatibility` 注释隔开，直接安装 `/usr/lib/rpm/brp-ebs-sign`，不修改上游源码仓库。保留 `--efi`、`--kernel`、`--module`、`--ima-digestlist` 参数与 `.sig` 输出约定，EFI 解压和重新压缩、模块筛选及替换仍由原 spec 和源码脚本负责；模块输入必须为未压缩的 `.ko`。
+
+对 kernel 已知的 `openEuler_check_EBS_perm` 空文件探测宏，仅修改本次构建的 spec 副本，使其选择远程签名路径，不发送假模块。宏内容不符或重复时明确失败；不强制开启 spec 原有的签名条件，也不跳过 Artifact Manager 对每个真实文件的授权。旧的 `brp-digest-list` 自动触发条件尚未迁移，本兼容层只支持已触发的 `--ima-digestlist` 调用。
+
+兼容脚本调用前删除遗留 `.sig`，失败时清理输出、返回 1，并写入 `/workspace/rpmbuild/.file-signing-failed`。即使旧并行调用脚本吞掉退出码，默认 Script 也会在收集 RPM 前检查该标记并使构建失败，不回退为未签名构建。
+
+对本次构建副本中的已知 `SOURCES/sign-modules-openeuler`，兼容层去掉签名输出的 `/dev/null` 重定向，保留客户端错误；
+将每批并发调整为最多 8 个模块，与 Artifact Manager 的默认并发对齐；Runner 不额外限制签名并发。开始时打印模块总数，每批全部成功后打印累计完成数/总数。
+逐个等待子进程并汇总退出码，任一签名或替换失败则等待本批其它任务结束后退出，不再派发下一批；修正批次边界，确保最后一个模块参与签名。
+未识别的脚本内容明确报错，不做静默或部分替换；不修改上游仓库。原有模块筛选及签名检查仍保留。
+
+已有部署须更新 `Script/rpmbuild` 内容；apiserver 初始化只创建缺失的默认对象，升级或重启不会覆盖已有脚本。Runner、Script 和 Artifact Manager 须配套更新。自动化测试覆盖参数映射、root/非 root 调用、探测宏及失败收敛；真实 EFI/KO/IMA 文件和 Signatrust 联调仍需验收。
+
 ## 2. 资源与 API
 
 新增集群级 `ebs/v1 Script`、`ScriptList`，复数 `scripts`，通过 Elasticsearch 持久化。所有 Project 共用同一组脚本，不设置 namespace，也不设 Project 覆盖或 `default` 保留作用域。
