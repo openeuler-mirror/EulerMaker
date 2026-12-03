@@ -120,7 +120,7 @@ func TestProxyStreamsFixedTargetWithoutCredentialsFromContainer(t *testing.T) {
 	if err != nil || string(data) != body || response.Header.Get("Set-Cookie") != "" || response.Header.Get("X-Content-SHA256") != "sum" {
 		t.Fatalf("response: %v %v", response.Header, err)
 	}
-	for file, mode := range map[string]os.FileMode{"": 0o755, "sign.sock": 0o666} {
+	for file, mode := range map[string]os.FileMode{"": 0o755, "client.py": 0o555, "sign.sock": 0o666} {
 		info, err := os.Stat(filepath.Join(session.Dir, file))
 		if err != nil || info.Mode().Perm() != mode {
 			t.Fatalf("mode %s: %v %v", file, info, err)
