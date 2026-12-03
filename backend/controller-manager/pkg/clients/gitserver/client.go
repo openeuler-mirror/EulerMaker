@@ -357,6 +357,9 @@ func (c *Client) storeStatus(key string, response repositoryResponse) {
 // and tree listings can legitimately be large.
 const maxExecResponseBody = 16 << 20
 
+// ErrCommandOutput identifies a failed command or incomplete output, distinct from transport and authentication errors.
+var ErrCommandOutput = errors.New("command failed or output was incomplete")
+
 // ExecCommand runs a whitelisted read-only git command on the synced mirror
 // identified by its origin URL and returns stdout. Temporary failures keep
 // the BuildInfo Pending for a next round; other failures are deterministic.
@@ -414,7 +417,7 @@ func (c *Client) doExec(ctx context.Context, originURL string, tokens []string) 
 		// A truncated success response carries incomplete content; the same
 		// command would truncate again, so it is deterministic.
 		if success.ExitCode != 0 || success.StdoutTruncated {
-			return "", gitError("exec", ErrorPermanent, fmt.Errorf("invalid command success response (exit_code=%d, truncated=%t)", success.ExitCode, success.StdoutTruncated))
+			return "", gitError("exec", ErrorPermanent, fmt.Errorf("%w (exit_code=%d, truncated=%t)", ErrCommandOutput, success.ExitCode, success.StdoutTruncated))
 		}
 		return success.Stdout, nil
 	case response.StatusCode == http.StatusUnprocessableEntity || response.StatusCode == http.StatusRequestEntityTooLarge || response.StatusCode == http.StatusBadRequest:
@@ -423,7 +426,9 @@ func (c *Client) doExec(ctx context.Context, originURL string, tokens []string) 
 		// request, i.e. a client contract bug. All deterministic.
 		var failure commandResponse
 		_ = json.Unmarshal(body, &failure)
-		return "", gitError("exec", ErrorPermanent, fmt.Errorf("HTTP %d: %s", response.StatusCode, firstNonEmpty(failure.Stderr, http.StatusText(response.StatusCode))))
+		return "", gitError("exec", ErrorPermanent, fmt.Errorf("%w: HTTP %d: %s", ErrCommandOutput, response.StatusCode, firstNonEmpty(failure.Stderr, http.StatusText(response.StatusCode))))
+	case response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden:
+		return "", gitError("exec", ErrorPermanent, fmt.Errorf("HTTP %d: Git Server authentication denied", response.StatusCode))
 	default:
 		// 404 (mirror not available yet), 408/429, 504 (command timeout)
 		// and other 5xx are transient: retry within the fixed budget.

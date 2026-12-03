@@ -32,7 +32,7 @@ func TestServiceConfigFailurePreservesPackageBudget(t *testing.T) {
 		}
 	}
 	services.err = nil
-	if _, err := c.sync(context.Background(), "project-a/build-a"); err != nil {
+	if _, err := reconcileUntilWaiting(t, c); err != nil {
 		t.Fatal(err)
 	}
 	if api.snapshot.Status.Phase != ebsv1.SnapshotActive {
@@ -55,17 +55,18 @@ func TestPendingSnapshotResolvesRefAndBecomesActive(t *testing.T) {
 		{name: "confirmed writes"},
 		{name: "phase write unknown", unknownAt: 1},
 		{name: "result write unknown", unknownAt: 2},
+		{name: "manifest and completion write unknown", unknownAt: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			repo := ebsv1.PackageRepo{Name: "pkg", URL: "https://example.com/pkg.git", Ref: "refs/heads/main"}
 			snapshot, build := baseObjects([]ebsv1.PackageRepo{repo})
 			api := &fakeClient{snapshot: snapshot, build: build, unknownAt: tc.unknownAt}
 			c := newTestController(t, api, &fakeGitClient{}, Config{})
-			result, err := c.sync(context.Background(), "project-a/build-a")
+			result, err := reconcileUntilWaiting(t, c)
 			if err != nil || result != (controller.ReconcileResult{}) {
 				t.Fatalf("result=%+v err=%v", result, err)
 			}
-			if api.updates != 2 || api.snapshot.Status.Phase != ebsv1.SnapshotActive ||
+			if api.updates != 3 || api.snapshot.Status.Phase != ebsv1.SnapshotActive ||
 				api.snapshot.Status.PackageRepoStatuses["pkg"].CommitID != resolvedCommit {
 				t.Fatalf("unexpected snapshot after reconcile: updates=%d status=%+v", api.updates, api.snapshot.Status)
 			}
@@ -170,7 +171,7 @@ func TestFullRefSyncAndResolveAcrossReconciles(t *testing.T) {
 			if kind != "" {
 				g.resolveErr = &gitserver.Error{Kind: kind, Err: errors.New("resolve failed")}
 			}
-			_, err = c.sync(context.Background(), "project-a/build-a")
+			_, err = reconcileUntilWaiting(t, c)
 			status := api.snapshot.Status.PackageRepoStatuses["pkg-0"]
 			if g.fullRef != snapshot.Spec.PackageRepos[0].Ref || g.resolves != 1 || g.publishes != 1 {
 				t.Fatalf("ref=%q resolves=%d publishes=%d", g.fullRef, g.resolves, g.publishes)
@@ -191,7 +192,7 @@ func TestFullRefSyncAndResolveAcrossReconciles(t *testing.T) {
 					t.Fatalf("retry status=%+v err=%v", status, err)
 				}
 				g.resolveErr = nil
-				if _, err := c.sync(context.Background(), "project-a/build-a"); err != nil {
+				if _, err := reconcileUntilWaiting(t, c); err != nil {
 					t.Fatal(err)
 				}
 				if api.snapshot.Status.Phase != ebsv1.SnapshotActive || c.failures.count(snapshot.UID, "pkg-0") != 0 {
@@ -217,7 +218,7 @@ func TestAsyncSyncAcrossReconciles(t *testing.T) {
 	// Restart: no in-memory publication flag is needed to recover.
 	g.unsynced = false
 	c = newTestController(t, api, g, Config{})
-	if _, err := c.sync(context.Background(), "project-a/build-a"); err != nil {
+	if _, err := reconcileUntilWaiting(t, c); err != nil {
 		t.Fatal(err)
 	}
 	if g.checks != 10000 || g.publishes != 5000 || g.resolves != 5000 || api.snapshot.Status.Phase != ebsv1.SnapshotActive {
@@ -270,7 +271,7 @@ func TestPublishFailureCountsOnceAndRecovers(t *testing.T) {
 		t.Fatalf("err=%v count=%d", err, c.failures.count(snapshot.UID, "pkg-0"))
 	}
 	g.unsynced = false
-	if _, err := c.sync(context.Background(), "project-a/build-a"); err != nil {
+	if _, err := reconcileUntilWaiting(t, c); err != nil {
 		t.Fatal(err)
 	}
 	if g.publishes != 1 || api.snapshot.Status.Phase != ebsv1.SnapshotActive || api.snapshot.Status.PackageRepoStatuses["pkg-0"].Error != nil {
