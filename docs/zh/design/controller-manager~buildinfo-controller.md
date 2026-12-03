@@ -1163,12 +1163,13 @@ status:                                             # 创建时恒 Pending/Pendi
      - `spec_file_name` = `本轮组装的 specDepends[spec].specFileName`；
      - `origin_url` = 当前 Snapshot `spec.packageRepos` 中按 `entry.repoName` 匹配的仓库 `url`。所有构建类型均传递，包含启用 Git LFS 的 Job；使用 Snapshot 固化值，不从实时 Project 或用户 buildPayload 取值；
      - `origin_ref` = 同一仓库的 `ref`，为空时取 Snapshot `spec.defaultRef`，两者均为空时写入空字符串。保留完整 branch、tag 或 PR 引用，不受用户 buildPayload 覆盖；该字段仅提供引用上下文，源码仍按 `commit_id` 固定，详见 [Script 源码契约](data-models~script.md#源码输入与获取)；
-     - `clone_url` = 当前 Snapshot `status.packageRepoStatuses[entry.repoName].cloneURL`（Git Server 客户端生成的 `git-server:///git/...` 逻辑地址，原样下发；Runner internal 模式解析内网 Git Server 地址，external 模式用 `origin_url` 替换本地值，均保留 `commit_id`；`use_git_lfs` 命中时默认脚本改用固定 AtomGit URL）；
+     - `source_plan` 从本轮 Snapshot 的完整源码输入生成，规则见[多源码任务下发](#多源码任务下发)；
+     - `clone_url` = 当前 Snapshot `status.packageRepoStatuses[entry.repoName].cloneURL`（Git Server 客户端生成的 `git-server:///git/...` 逻辑地址，原样下发；Runner internal 模式解析内网 Git Server 地址，external 模式用 `origin_url` 替换本地值，均保留 `commit_id`）；
      - `commit_id` = 当前 Snapshot `status.packageRepoStatuses[entry.repoName].commitID`；
-     - packageRepoStatuses 缺 `repoName` 条目或条目无 `commitID`（正常不出现：本轮组装的 specDepends 即按当前 Snapshot 的 url+commit 解析而来（15.11），且下发时必已就绪）→ 对应两键不注入 + warning 日志，**不阻断下发**。
+     - 缺 `repoName` 条目、清单未读取或关联源未就绪时不创建 Job，延迟重试；即使复用 specDepends 缓存也重新检查源码就绪。包级不可重试错误将对应条目标为 `PrepareFailed` 并保留诊断。
    - `specDepends[specName].repoName` 在 `BuildInfo.spec.buildPayload.disable_check_path` 列表中时写入 `disable_check_path: true`，否则不写该键；同仓库的多个 spec 得到相同结果。该字段仅向构建脚本传递意图，构建脚本负责落实 RPATH 检查开关；Runner 不解析它。
    - `use_kmod_libs` 同样按 `specDepends[specName].repoName` 匹配：命中时写入 `use_kmod_libs: true`，否则不写该键；默认脚本在 `dnf builddep` 后、`rpmbuild` 前用 Job 仓库安装 `kmod-libs`，Runner 不解析它。
-   - `use_git_lfs` 同样按 `specDepends[specName].repoName` 匹配：命中时写入 `use_git_lfs: true`，否则不写；默认脚本使用固定的 `https://atomgit.com/src-openeuler/${package_name}.git` 拉取，并检出 `commit_id` 后拉取该提交的 LFS 对象。非命中 Job 仍使用 Snapshot 的 `cloneURL`。Runner 不解析此标记。
+   - `use_git_lfs` 同样按 `specDepends[specName].repoName` 匹配：命中时写入 `use_git_lfs: true`，否则不写。无清单的 source_plan 先使用解析后的 clone_url 检出固定提交，再从 main.origin_url 拉取该提交的 LFS 对象；声明清单时不支持 LFS。Runner 不解析此标记，具体限制见 [Script 契约](data-models~script.md#8-多源码清单与脚本消费)。
    - `use_root` 同样按 `specDepends[specName].repoName` 匹配：命中时写入 `use_root: true`，否则不写。默认脚本仅对 `rpmbuild -ba` 切换身份：命中时直接以 root 运行，未命中时以普通用户 `eulermaker` 运行；准备源码、安装依赖和拷贝产物仍以 root 执行。构建目录均为 `/workspace/rpmbuild`，Maven 配置随构建用户写入 `/root/.m2` 或 `/home/eulermaker/.m2`。
    - `use_xz` 同样按 `specDepends[specName].repoName` 匹配：命中时写入 `use_xz: true`，否则不写。默认脚本在构建前把 `SOURCES` 下每个非隐藏目录另打包为同名 `.tar.xz`，未命中时打包为 `.tar.gz`；原目录保留。
    - `unuse_gcc_secure` 同样按 `specDepends[specName].repoName` 匹配：命中时写入 `unuse_gcc_secure: true`，否则不写。默认脚本在预装包和 `dnf builddep` 前安装 `gcc_secure`；标记为 true 或 `package_name` 为 `gcc-10` 时跳过。`gcc-10` 特例只由脚本判断，不由管理面写入标记。
@@ -1209,6 +1210,14 @@ status:                                             # 创建时恒 Pending/Pendi
 | `status.startTime` | **不消费**（重建 Job 未调度时为空，用于代际排序会误判，见 7.4.4） |
 | `status.stage` / `runner` / `endTime` | 不消费 |
 
+#### 多源码任务下发
+
+BuildInfo 仅对 SourcesReady() 判定完整就绪的条目解析 spec、建立依赖关系并下发 Job。源准备失败不混入架构不支持；该包按现有 PrepareFailed 收敛，诊断指明来源。
+
+只消费完整成功的包级 Snapshot，不重读 Project 或仓库清单、不重新解析引用。每轮查询使用 `includeFields=metadata,spec.defaultRef,spec.packageRepos,status.packageRepoStatuses`；其中必须保留 sourceManifest 和 sources。Job 的 `source_plan` 字段、不可变计划和同包多 spec 规则见[数据模型](data-models.md#多源码快照与任务计划)。main 固定排在首位，关联源按名称排序，exports 及 exclude 使用规范化顺序，构造计划不修改 Snapshot。确认无清单的包也下发 main-only 计划并明确 `manifest_present=false`；已读取空清单为 true。Runner 仅转换本地 payload 的访问地址，rpmbuild 脚本在同一业务容器中完成拉取、固定提交检出和 exports。默认 RPM/声明消费协议的 CT 路径使用计划，自定义命令 Job 不自动启用。Runner 地址转换及默认 rpmbuild 消费已实现；启用时须同步升级 Runner 和 Script，不能仅升级 Controller。
+
+测试覆盖主包 commit 非空但清单或关联源尚未完整就绪时不派发、包级失败按 PrepareFailed 收敛、用户 buildPayload 不能覆盖计划，以及同一 Snapshot 的多个 spec 和 Job 重试使用相同计划。
+
 ### 15.4 RpmRepo（只读）
 
 本节只适用于非 single。定位方式：与 Build 同名，按 name 直接 GET（RpmRepo.metadata.name = Build.metadata.name）。404 为暂时未就绪，等待后续轮次；网络/超时/5xx 返回可重试错误，确定性 4xx 按 E-29 停止。single 的 RPM 仓库输入见 7.2.3 第 3 条。
@@ -1248,6 +1257,8 @@ status:                                             # 创建时恒 Pending/Pendi
 | 字段 | 消费点 |
 |------|--------|
 | `spec.packageRepos` | 指定包仓库存在性判定输入；处理规则见 7.2.2/7.2.3。仓库解析枚举使用 status.packageRepoStatuses，不使用本字段 |
+| `spec.defaultRef` | 包仓库未指定 ref 时填充 Job payload 的 `origin_ref` 上下文；不用于重新解析提交 |
+| `status.packageRepoStatuses[].sourceManifest` / `sources` | 与主包结果共同判定 SourcesReady；由已固定来源及规范化 exports 构造 source_plan，不读取清单或重新解析引用 |
 | `status.packageRepoStatuses` | 本轮 spec 下载使用其中的 `commitID`，配合 `spec.packageRepos[].url` 调用 git-server；`cloneURL` / `commitID` 是 Job payload `clone_url` / `commit_id` 的数据源。不与历史 Snapshot 比较。条目三态语义见 data-models.md「PackageRepoStatus」：不存在或 `retryable=true` 为防御性瞬态失败，`retryable=false` 按 E-24 降级或收口。`packageRepos` 在 SnapshotSpec、`packageRepoStatuses` 在 SnapshotStatus |
 | `status.phase` | 不消费（Snapshot 就绪由 Build Controller 的 Prepared 门禁保证：Active 前不会创建 BuildInfo） |
 

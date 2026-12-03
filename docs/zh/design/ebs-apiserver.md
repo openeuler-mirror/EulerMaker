@@ -1059,6 +1059,26 @@ Runner `/status` 支持 `Evicted` 驱逐状态。该状态禁止 Scheduler 分�
 
 从旧模型升级时必须在启用新 Gateway 前迁移已有 User：`spec.admin=true` 转为 `spec.scopes=["ebs:admin"]`，其他 User 转为 `spec.scopes=["ebs:user"]`，迁移完成后删除旧 `spec.admin` 字段。存量对象读取不依赖创建默认值，不能把数据迁移交给 storage strategy 隐式完成。
 
+### 多源码状态与任务校验
+
+共享字段见[数据模型](data-models.md#多源码快照与任务计划)，清单格式与限制见 [Script 契约](data-models~script.md#8-多源码清单与脚本消费)。公共类型、Snapshot 校验、Job source_plan 准入校验及 Controller 下发、Runner 地址转换与 rpmbuild 消费均已实现。Runner 仅修改本地 payload 中的访问地址，不回写 Job，服务端计划的逻辑地址及不可变性校验不受影响。
+
+API Server 校验清单/状态字段、来源集合和输出边界；整包就绪由 SourcesReady() 方法根据主包、非 nil 清单、完整关联来源 commit/cloneURL 及错误状态推导，不保存独立标记。已确认的主包 commit、规范化清单、各来源 commit 不可改写；完成后的源码计划不可变。Controller 负责仓库文件的读取、清单语义和解析结果，不能让 API Server 发起外部 Git 请求。
+
+关联来源必须声明 commitID 或完整 ref，至少一个非空，同时填写时 commitID 优先且两者均须格式合法。清单指定 commitID 时状态结果必须与其相同，仅指定 ref 时允许写入解析出的完整 commit；已固化结果不可改写，不接受 refFrom 等间接引用字段。Snapshot 创建时清空调用方 status；普通更新禁止修改 spec，状态更新验证来源归属、完整性和分阶段不可变性。主包固定后发生关联源失败允许保留主包 commit 与 error；Active 中的包结果必须完整就绪或不可重试失败。
+
+Job 创建/更新时，`spec.payload` 中的 `source_plan` 使用公共 `SourcePlan` 类型，校验如下：
+
+- 计划可缺省，不强制自定义 Job 启用多源码；以 `{` 开始的 payload 必须为合法 JSON 对象。携带计划时拒绝重复 JSON 字段、计划内未知字段、错误字段类型及非规范的 `source_plan` 大小写拼写；显式 null 计划非法。
+- `version` 仅为 1；`manifest_present` 必须显式为布尔值。sources 必须包含唯一 main，以及最多 16 个唯一命名的关联源；每项必须有安全 origin_url、`git-server:///git/...` 逻辑 clone_url 和完整 40 位小写 commit_id，不接受执行时 ref。manifest_present=false 时只能包含 main，且不能有 exports。
+- 导出复用清单的目录/归档互斥、来源引用、路径边界、输出冲突和数量限制；压缩格式仅由 archive.path 后缀确定。payload 顶层 origin_url、clone_url、commit_id 必须与 main 一致。
+- 创建后禁止增加、删除或修改 source_plan。JSON 对象键顺序、空白和计划之外的字段修改不影响计划比较；来源和导出数组顺序属于固定计划。`/status` 仍由存储策略保留原 spec，不能改写计划。
+- Project 和 BuildInfo 创建、普通更新时，禁止在 buildPayload 顶层声明 source_plan（包括 null 和大小写变体）。其他 buildPayload 解析失败仍按既有 Controller 失败流程处理，不在本轮扩展为完整 payload 校验。
+
+错误返回 Invalid/Forbidden 字段错误，不回显 payload、URL 或凭据。准入只验证输入结构和自洽性，不查询 Git 或读取 Snapshot 来证明提交真实存在；来源解析及固定由 Controller 保证，实际检出由 rpmbuild 脚本核验。Job payload 仍为字符串，不新增可检索 mapping 字段。
+
+测试覆盖创建、更新、commitID/ref 输入组合及格式、指定提交与状态结果一致性、不可变字段、来源集合和路径冲突、就绪推导与错误/完整提交的约束；同步生成 DeepCopy/OpenAPI，核对 mapping 及最小字段查询包含新增字段。
+
 ### 门禁用途准入
 
 - Project 创建、更新时校验 `metadata.labels["ebs.io/build-purpose"]`：可缺省，存在时只能为 `gating`。身份权限由 Gateway 校验。
