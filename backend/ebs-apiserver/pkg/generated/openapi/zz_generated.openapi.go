@@ -74,6 +74,11 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		"ebs-api/ebs/v1.SnapshotList":            schema_ebs_api_ebs_v1_SnapshotList(ref),
 		"ebs-api/ebs/v1.SnapshotSpec":            schema_ebs_api_ebs_v1_SnapshotSpec(ref),
 		"ebs-api/ebs/v1.SnapshotStatus":          schema_ebs_api_ebs_v1_SnapshotStatus(ref),
+		"ebs-api/ebs/v1.SourceArchive":           schema_ebs_api_ebs_v1_SourceArchive(ref),
+		"ebs-api/ebs/v1.SourceExport":            schema_ebs_api_ebs_v1_SourceExport(ref),
+		"ebs-api/ebs/v1.SourceManifest":          schema_ebs_api_ebs_v1_SourceManifest(ref),
+		"ebs-api/ebs/v1.SourceRepository":        schema_ebs_api_ebs_v1_SourceRepository(ref),
+		"ebs-api/ebs/v1.SourceStatus":            schema_ebs_api_ebs_v1_SourceStatus(ref),
 		"ebs-api/ebs/v1.SpecResult":              schema_ebs_api_ebs_v1_SpecResult(ref),
 		"ebs-api/ebs/v1.Toleration":              schema_ebs_api_ebs_v1_Toleration(ref),
 		"ebs-api/ebs/v1.VersionConstraint":       schema_ebs_api_ebs_v1_VersionConstraint(ref),
@@ -1336,11 +1341,29 @@ func schema_ebs_api_ebs_v1_PackageRepoStatus(ref common.ReferenceCallback) commo
 							Ref: ref("ebs-api/ebs/v1.PackageRepoError"),
 						},
 					},
+					"sourceManifest": {
+						SchemaProps: spec.SchemaProps{
+							Ref: ref("ebs-api/ebs/v1.SourceManifest"),
+						},
+					},
+					"sources": {
+						SchemaProps: spec.SchemaProps{
+							Type: []string{"object"},
+							AdditionalProperties: &spec.SchemaOrBool{
+								Allows: true,
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref("ebs-api/ebs/v1.SourceStatus"),
+									},
+								},
+							},
+						},
+					},
 				},
 			},
 		},
 		Dependencies: []string{
-			"ebs-api/ebs/v1.PackageRepoError"},
+			"ebs-api/ebs/v1.PackageRepoError", "ebs-api/ebs/v1.SourceManifest", "ebs-api/ebs/v1.SourceStatus"},
 	}
 }
 
@@ -2647,6 +2670,216 @@ func schema_ebs_api_ebs_v1_SnapshotStatus(ref common.ReferenceCallback) common.O
 		},
 		Dependencies: []string{
 			"ebs-api/ebs/v1.PackageRepoStatus", "k8s.io/apimachinery/pkg/apis/meta/v1.Condition"},
+	}
+}
+
+func schema_ebs_api_ebs_v1_SourceArchive(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Type: []string{"object"},
+				Properties: map[string]spec.Schema{
+					"path": {
+						SchemaProps: spec.SchemaProps{
+							Default: "",
+							Type:    []string{"string"},
+							Format:  "",
+						},
+					},
+					"prefix": {
+						SchemaProps: spec.SchemaProps{
+							Type:   []string{"string"},
+							Format: "",
+						},
+					},
+				},
+				Required: []string{"path"},
+			},
+		},
+	}
+}
+
+func schema_ebs_api_ebs_v1_SourceExport(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Type: []string{"object"},
+				Properties: map[string]spec.Schema{
+					"source": {
+						SchemaProps: spec.SchemaProps{
+							Default: "",
+							Type:    []string{"string"},
+							Format:  "",
+						},
+					},
+					"subdir": {
+						SchemaProps: spec.SchemaProps{
+							Type:   []string{"string"},
+							Format: "",
+						},
+					},
+					"directory": {
+						SchemaProps: spec.SchemaProps{
+							Type:   []string{"string"},
+							Format: "",
+						},
+					},
+					"archive": {
+						SchemaProps: spec.SchemaProps{
+							Ref: ref("ebs-api/ebs/v1.SourceArchive"),
+						},
+					},
+					"exclude": {
+						SchemaProps: spec.SchemaProps{
+							Type: []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+				},
+				Required: []string{"source"},
+			},
+		},
+		Dependencies: []string{
+			"ebs-api/ebs/v1.SourceArchive"},
+	}
+}
+
+func schema_ebs_api_ebs_v1_SourceManifest(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "SourceManifest is frozen from the main repository commit. Present is state, not YAML input.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"present": {
+						SchemaProps: spec.SchemaProps{
+							Default: false,
+							Type:    []string{"boolean"},
+							Format:  "",
+						},
+					},
+					"version": {
+						SchemaProps: spec.SchemaProps{
+							Default: 0,
+							Type:    []string{"integer"},
+							Format:  "int32",
+						},
+					},
+					"sources": {
+						SchemaProps: spec.SchemaProps{
+							Type: []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref("ebs-api/ebs/v1.SourceRepository"),
+									},
+								},
+							},
+						},
+					},
+					"exports": {
+						SchemaProps: spec.SchemaProps{
+							Type: []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref("ebs-api/ebs/v1.SourceExport"),
+									},
+								},
+							},
+						},
+					},
+				},
+				Required: []string{"present", "version"},
+			},
+		},
+		Dependencies: []string{
+			"ebs-api/ebs/v1.SourceExport", "ebs-api/ebs/v1.SourceRepository"},
+	}
+}
+
+func schema_ebs_api_ebs_v1_SourceRepository(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Type: []string{"object"},
+				Properties: map[string]spec.Schema{
+					"name": {
+						SchemaProps: spec.SchemaProps{
+							Default: "",
+							Type:    []string{"string"},
+							Format:  "",
+						},
+					},
+					"url": {
+						SchemaProps: spec.SchemaProps{
+							Default: "",
+							Type:    []string{"string"},
+							Format:  "",
+						},
+					},
+					"ref": {
+						SchemaProps: spec.SchemaProps{
+							Type:   []string{"string"},
+							Format: "",
+						},
+					},
+					"commitID": {
+						SchemaProps: spec.SchemaProps{
+							Type:   []string{"string"},
+							Format: "",
+						},
+					},
+				},
+				Required: []string{"name", "url"},
+			},
+		},
+	}
+}
+
+func schema_ebs_api_ebs_v1_SourceStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Type: []string{"object"},
+				Properties: map[string]spec.Schema{
+					"originURL": {
+						SchemaProps: spec.SchemaProps{
+							Default: "",
+							Type:    []string{"string"},
+							Format:  "",
+						},
+					},
+					"commitID": {
+						SchemaProps: spec.SchemaProps{
+							Type:   []string{"string"},
+							Format: "",
+						},
+					},
+					"cloneURL": {
+						SchemaProps: spec.SchemaProps{
+							Type:   []string{"string"},
+							Format: "",
+						},
+					},
+					"error": {
+						SchemaProps: spec.SchemaProps{
+							Ref: ref("ebs-api/ebs/v1.PackageRepoError"),
+						},
+					},
+				},
+				Required: []string{"originURL"},
+			},
+		},
+		Dependencies: []string{
+			"ebs-api/ebs/v1.PackageRepoError"},
 	}
 }
 

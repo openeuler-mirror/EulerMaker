@@ -1,12 +1,108 @@
 package validation
 
 import (
+	"strings"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	ebsv1 "ebs-api/ebs/v1"
 )
+
+func TestSnapshotSourceStatusValidation(t *testing.T) {
+	manifest := &ebsv1.SourceManifest{
+		Version: 1, Present: true,
+		Sources: []ebsv1.SourceRepository{{Name: "kernel", URL: "https://example.com/kernel", CommitID: strings.Repeat("a", 40), Ref: "refs/heads/main"}},
+	}
+	base := &ebsv1.Snapshot{Spec: ebsv1.SnapshotSpec{PackageRepos: []ebsv1.PackageRepo{{Name: "pkg", URL: "https://example.com/pkg"}}}}
+	status := ebsv1.PackageRepoStatus{
+		CommitID: strings.Repeat("b", 40), CloneURL: "git-server:///main", SourceManifest: manifest,
+		Sources: map[string]ebsv1.SourceStatus{"kernel": {OriginURL: manifest.Sources[0].URL, CommitID: strings.Repeat("a", 40), CloneURL: "git-server:///kernel"}},
+	}
+	ready := base.DeepCopy()
+	ready.Status = ebsv1.SnapshotStatus{Phase: ebsv1.SnapshotActive, PackageRepoStatuses: map[string]ebsv1.PackageRepoStatus{"pkg": status}}
+	if errs := ValidateSnapshotStatusUpdate(ready, base); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*ebsv1.PackageRepoStatus)
+	}{
+		{"missing manifest", func(s *ebsv1.PackageRepoStatus) { s.SourceManifest = nil }},
+		{"missing source", func(s *ebsv1.PackageRepoStatus) { delete(s.Sources, "kernel") }},
+		{"missing main commit", func(s *ebsv1.PackageRepoStatus) { s.CommitID = "" }},
+		{"missing main clone URL", func(s *ebsv1.PackageRepoStatus) { s.CloneURL = "" }},
+		{"unresolved source", func(s *ebsv1.PackageRepoStatus) {
+			v := s.Sources["kernel"]
+			v.CommitID = ""
+			s.Sources["kernel"] = v
+		}},
+		{"missing source clone URL", func(s *ebsv1.PackageRepoStatus) {
+			v := s.Sources["kernel"]
+			v.CloneURL = ""
+			s.Sources["kernel"] = v
+		}},
+		{"source error", func(s *ebsv1.PackageRepoStatus) {
+			v := s.Sources["kernel"]
+			v.Error = &ebsv1.PackageRepoError{Code: ebsv1.PackageRepoResolveFailed}
+			s.Sources["kernel"] = v
+		}},
+		{"input mismatch", func(s *ebsv1.PackageRepoStatus) {
+			v := s.Sources["kernel"]
+			v.CommitID = strings.Repeat("c", 40)
+			s.Sources["kernel"] = v
+		}},
+		{"ready with error", func(s *ebsv1.PackageRepoStatus) { s.Error = &ebsv1.PackageRepoError{Retryable: true} }},
+		{"wrong source", func(s *ebsv1.PackageRepoStatus) { s.Sources["unknown"] = s.Sources["kernel"] }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := ready.DeepCopy()
+			s := obj.Status.PackageRepoStatuses["pkg"]
+			tc.change(&s)
+			obj.Status.PackageRepoStatuses["pkg"] = s
+			if errs := ValidateSnapshotStatusUpdate(obj, base); len(errs) == 0 {
+				t.Fatal("invalid status accepted")
+			}
+		})
+	}
+	partial := base.DeepCopy()
+	partial.Status = ebsv1.SnapshotStatus{Phase: ebsv1.SnapshotProcessing, PackageRepoStatuses: map[string]ebsv1.PackageRepoStatus{"pkg": {
+		CommitID: status.CommitID, CloneURL: status.CloneURL, SourceManifest: manifest,
+		Error: &ebsv1.PackageRepoError{Code: ebsv1.PackageRepoSyncFailed, Retryable: true},
+	}}}
+	if errs := ValidateSnapshotStatusUpdate(partial, base); len(errs) != 0 {
+		t.Fatalf("partial result rejected: %v", errs)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*ebsv1.Snapshot)
+	}{
+		{"remove main", func(s *ebsv1.Snapshot) { s.Status.PackageRepoStatuses = nil }},
+		{"change manifest", func(s *ebsv1.Snapshot) {
+			s.Status.PackageRepoStatuses["pkg"].SourceManifest.Sources[0].Ref = "refs/heads/other"
+		}},
+		{"remove fixed source", func(s *ebsv1.Snapshot) { delete(s.Status.PackageRepoStatuses["pkg"].Sources, "kernel") }},
+		{"completed plan cannot acquire error", func(s *ebsv1.Snapshot) {
+			status := s.Status.PackageRepoStatuses["pkg"]
+			status.Error = &ebsv1.PackageRepoError{Code: ebsv1.PackageRepoResolveFailed}
+			s.Status.PackageRepoStatuses["pkg"] = status
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := ready.DeepCopy()
+			obj.Status.Phase = ebsv1.SnapshotProcessing
+			tc.change(obj)
+			if errs := ValidateSnapshotStatusUpdate(obj, ready); len(errs) == 0 {
+				t.Fatal("fixed input changed")
+			}
+		})
+	}
+	changed := base.DeepCopy()
+	changed.Spec.DefaultRef = "refs/heads/changed"
+	if errs := ValidateSnapshotUpdate(changed, base); len(errs) == 0 {
+		t.Fatal("Snapshot spec changed")
+	}
+}
 
 func TestSnapshotAllowsEmptyPackageRef(t *testing.T) {
 	obj := &ebsv1.Snapshot{Spec: ebsv1.SnapshotSpec{
