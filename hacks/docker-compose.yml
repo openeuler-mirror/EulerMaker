@@ -131,7 +131,8 @@ services:
 
   artifact-manager:
     build:
-      context: ../backend/artifact-manager
+      context: ..
+      dockerfile: backend/artifact-manager/Dockerfile
     command:
       - --listen=:8081
       - --data-dir=/var/lib/ebs-artifacts

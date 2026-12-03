@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,8 @@ import (
 	"sync"
 	"time"
 )
+
+var ErrGatewayUnavailable = errors.New("gateway authentication unavailable")
 
 type Identity struct {
 	Name      string
@@ -63,12 +66,16 @@ func NewGatewayAuthorizer(c Config) (*GatewayAuthorizer, error) {
 	}
 	tr.TLSClientConfig = tc
 	a := &GatewayAuthorizer{
-		url:    strings.TrimRight(c.URL, "/") + "/auth/check",
-		client: &http.Client{Transport: tr, Timeout: 10 * time.Second},
-		ttl:    c.AuthCacheTTL,
-		cache:  make(map[[32]byte]cachedIdentity),
-		stop:   make(chan struct{}),
-		done:   make(chan struct{}),
+		url: strings.TrimRight(c.URL, "/") + "/auth/check",
+		client: &http.Client{
+			Transport:     tr,
+			Timeout:       10 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		ttl:   c.AuthCacheTTL,
+		cache: make(map[[32]byte]cachedIdentity),
+		stop:  make(chan struct{}),
+		done:  make(chan struct{}),
 	}
 	go a.cleanupLoop()
 	return a, nil
@@ -132,12 +139,15 @@ func (a *GatewayAuthorizer) Authenticate(ctx context.Context, token string) (Ide
 	req.Header.Set("Content-Type", "application/json")
 	res, e := a.client.Do(req)
 	if e != nil {
-		return Identity{}, e
+		return Identity{}, ErrGatewayUnavailable
 	}
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
-		io.Copy(io.Discard, res.Body)
-		return Identity{}, fmt.Errorf("token rejected")
+		io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
+		if res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden {
+			return Identity{}, fmt.Errorf("token rejected")
+		}
+		return Identity{}, ErrGatewayUnavailable
 	}
 	var out struct {
 		Authenticated bool `json:"authenticated"`
@@ -148,7 +158,11 @@ func (a *GatewayAuthorizer) Authenticate(ctx context.Context, token string) (Ide
 		} `json:"identity"`
 		ExpiresAt time.Time `json:"expiresAt"`
 	}
-	if json.NewDecoder(res.Body).Decode(&out) != nil || !out.Authenticated || out.Identity.Type != "runner" || out.Identity.Name == "" || out.Identity.Scopes == nil || len(out.Identity.Scopes) != 0 {
+	data, err := io.ReadAll(io.LimitReader(res.Body, (64<<10)+1))
+	if err != nil || len(data) > 64<<10 || json.Unmarshal(data, &out) != nil {
+		return Identity{}, ErrGatewayUnavailable
+	}
+	if !out.Authenticated || out.Identity.Type != "runner" || out.Identity.Name == "" || out.Identity.Scopes == nil || len(out.Identity.Scopes) != 0 {
 		return Identity{}, fmt.Errorf("invalid auth response")
 	}
 	identity := Identity{Name: out.Identity.Name, ExpiresAt: out.ExpiresAt}
