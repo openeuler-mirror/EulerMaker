@@ -5,12 +5,28 @@ import (
 	"strings"
 
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"sigs.k8s.io/yaml"
 
 	ebsv1 "ebs-api/ebs/v1"
 )
 
 var uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 var commitIDPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
+func validateBuildPayloadSourcePlan(raw string) field.ErrorList {
+	var payload map[string]interface{}
+	// Preserve the existing Controller error handling for malformed or non-map build payloads.
+	if err := yaml.Unmarshal([]byte(raw), &payload); err != nil {
+		return nil
+	}
+	for key := range payload {
+		if strings.EqualFold(key, "source_plan") {
+			return field.ErrorList{field.Forbidden(field.NewPath("spec", "buildPayload", "source_plan"),
+				"source_plan is generated from Snapshot and cannot be configured in buildPayload")}
+		}
+	}
+	return nil
+}
 
 func validateDefaultRef(ref string, refPath *field.Path) field.ErrorList {
 	if ref != "" && !validFullGitRef(ref) {

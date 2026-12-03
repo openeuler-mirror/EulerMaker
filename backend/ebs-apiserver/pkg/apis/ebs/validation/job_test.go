@@ -1,6 +1,8 @@
 package validation
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -10,6 +12,91 @@ import (
 
 	ebsv1 "ebs-api/ebs/v1"
 )
+
+func sourcePlanPayload(t *testing.T) string {
+	t.Helper()
+	source := ebsv1.SourcePlanSource{
+		Name: "main", OriginURL: "https://example.com/pkg.git",
+		CloneURL: "git-server:///git/example.com/pkg.git", CommitID: strings.Repeat("a", 40),
+	}
+	body, err := json.Marshal(map[string]interface{}{
+		"origin_url": source.OriginURL, "clone_url": source.CloneURL, "commit_id": source.CommitID,
+		"source_plan": ebsv1.SourcePlan{Version: 1, Sources: []ebsv1.SourcePlanSource{source}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}
+
+func TestJobSourcePlanValidation(t *testing.T) {
+	valid := sourcePlanPayload(t)
+	for _, tc := range []struct {
+		name, payload string
+		invalid       bool
+	}{
+		{"no payload", "", false},
+		{"other contract", "custom payload", false},
+		{"other JSON contract", `{"command":"true","custom":1}`, false},
+		{"plan", valid, false},
+		{"unknown version", strings.Replace(valid, `"version":1`, `"version":2`, 1), true},
+		{"null plan", `{"source_plan":null}`, true},
+		{"scalar plan", `{"source_plan":1}`, true},
+		{"array plan", `{"source_plan":[]}`, true},
+		{"incomplete JSON", valid[:len(valid)-1], true},
+		{"trailing JSON", valid + `{}`, true},
+		{"missing flag", strings.Replace(valid, `"manifest_present":false,`, "", 1), true},
+		{"null flag", strings.Replace(valid, `"manifest_present":false`, `"manifest_present":null`, 1), true},
+		{"string flag", strings.Replace(valid, `"manifest_present":false`, `"manifest_present":"false"`, 1), true},
+		{"unknown field", strings.Replace(valid, `"version":1`, `"version":1,"ref":"refs/heads/main"`, 1), true},
+		{"source ref", strings.Replace(valid, `"name":"main"`, `"name":"main","ref":"refs/heads/main"`, 1), true},
+		{"duplicate field", strings.Replace(valid, `"version":1`, `"version":1,"version":1`, 1), true},
+		{"duplicate plan", strings.Replace(valid, `"source_plan":`, `"source_plan":null,"source_plan":`, 1), true},
+		{"case variant", strings.Replace(valid, `"source_plan":`, `"Source_Plan":`, 1), true},
+		{"wrong commit", strings.Replace(valid, strings.Repeat("a", 40), strings.Repeat("b", 40), 1), true},
+		{"wrong origin", strings.Replace(valid, "https://example.com/pkg.git", "https://example.com/other.git", 1), true},
+		{"wrong clone", strings.Replace(valid, "git-server:///git/example.com/pkg.git", "git-server:///git/example.com/other.git", 1), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := validJob()
+			job.Spec.Payload = tc.payload
+			for _, errs := range []field.ErrorList{ValidateJob(job), ValidateJobUpdate(job, job.DeepCopy())} {
+				if (len(errs) != 0) != tc.invalid {
+					t.Fatalf("errors = %v, want invalid=%t", errs, tc.invalid)
+				}
+			}
+		})
+	}
+}
+
+func TestJobSourcePlanImmutable(t *testing.T) {
+	old := validJob()
+	old.Spec.Payload = sourcePlanPayload(t)
+	for _, tc := range []struct {
+		name, payload string
+		forbidden     bool
+	}{
+		{"unchanged", old.Spec.Payload, false},
+		{"whitespace", " \n" + old.Spec.Payload, false},
+		{"unrelated field", strings.Replace(old.Spec.Payload, `{`, `{"custom":true,`, 1), false},
+		{"remove", `{}`, true},
+		{"replace payload", "custom payload", true},
+		{"change commit", strings.ReplaceAll(old.Spec.Payload, strings.Repeat("a", 40), strings.Repeat("b", 40)), true},
+		{"change presence", strings.Replace(old.Spec.Payload, `"manifest_present":false`, `"manifest_present":true`, 1), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := old.DeepCopy()
+			job.Spec.Payload = tc.payload
+			errs := ValidateJobUpdate(job, old)
+			if (len(errs) != 0) != tc.forbidden || len(errs) > 0 && errs[0].Type != field.ErrorTypeForbidden {
+				t.Fatalf("errors = %v, want forbidden=%t", errs, tc.forbidden)
+			}
+		})
+	}
+	if errs := ValidateJobUpdate(old, validJob()); len(errs) != 1 || errs[0].Type != field.ErrorTypeForbidden {
+		t.Fatalf("adding a plan after creation: %v", errs)
+	}
+}
 
 func TestValidateJob(t *testing.T) {
 	errs := ValidateJob(validJob())

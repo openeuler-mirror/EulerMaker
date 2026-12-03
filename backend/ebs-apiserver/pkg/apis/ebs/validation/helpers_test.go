@@ -4,7 +4,40 @@ import (
 	"testing"
 
 	"k8s.io/apimachinery/pkg/util/validation/field"
+
+	ebsv1 "ebs-api/ebs/v1"
 )
+
+func TestBuildPayloadReservesSourcePlan(t *testing.T) {
+	for _, tc := range []struct {
+		payload   string
+		forbidden bool
+	}{
+		{"", false},
+		{"macros: ['%debug_package %{nil}']", false},
+		{"custom: {source_plan: value}", false},
+		{"not: [valid", false},
+		{"source_plan: {}", true},
+		{"source_plan: null", true},
+		{`{"source_plan": {"version": 1}}`, true},
+		{"Source_Plan: {}", true},
+		{"defaults: &defaults {source_plan: {}}\n<<: *defaults", true},
+	} {
+		t.Run(tc.payload, func(t *testing.T) {
+			project := validProject()
+			project.Spec.BuildPayload = tc.payload
+			info := &ebsv1.BuildInfo{Spec: ebsv1.BuildInfoSpec{Image: "registry.example/build:v1", BuildPayload: tc.payload}}
+			for _, errs := range []field.ErrorList{
+				ValidateProject(project), ValidateProjectUpdate(project, validProject()),
+				ValidateBuildInfo(info), ValidateBuildInfoUpdate(info, info.DeepCopy()),
+			} {
+				if (len(errs) != 0) != tc.forbidden || len(errs) > 0 && errs[0].Field != "spec.buildPayload.source_plan" {
+					t.Fatalf("errors = %v, want forbidden=%t", errs, tc.forbidden)
+				}
+			}
+		})
+	}
+}
 
 func assertErrorList(t *testing.T, errs field.ErrorList, wantErrs int, wantFields map[string]field.ErrorType) {
 	t.Helper()

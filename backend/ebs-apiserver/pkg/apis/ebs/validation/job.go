@@ -2,17 +2,23 @@ package validation
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
+	"strings"
 
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	strictjson "sigs.k8s.io/json"
 
 	ebsv1 "ebs-api/ebs/v1"
 )
 
 func ValidateJob(obj *ebsv1.Job) field.ErrorList {
 	var allErrs field.ErrorList
+	if _, err := jobSourcePlan(obj.Spec.Payload); err != nil {
+		allErrs = append(allErrs, field.Invalid(field.NewPath("spec", "payload", "source_plan"), nil, err.Error()))
+	}
 	if slices.Contains(obj.Finalizers, ebsv1.JobCleanupFinalizer) {
 		allErrs = append(allErrs, field.Forbidden(field.NewPath("metadata", "finalizers"), "artifact cleanup belongs to OldJob"))
 	}
@@ -78,6 +84,11 @@ func ValidateJob(obj *ebsv1.Job) field.ErrorList {
 
 func ValidateJobUpdate(newObj, oldObj *ebsv1.Job) field.ErrorList {
 	allErrs := ValidateJob(newObj)
+	newPlan, newErr := jobSourcePlan(newObj.Spec.Payload)
+	oldPlan, oldErr := jobSourcePlan(oldObj.Spec.Payload)
+	if newErr == nil && oldErr == nil && !apiequality.Semantic.DeepEqual(newPlan, oldPlan) {
+		allErrs = append(allErrs, field.Forbidden(field.NewPath("spec", "payload", "source_plan"), "source plan is immutable"))
+	}
 	if newObj.Annotations[ebsv1.JobArchiveActionAnnotation] != oldObj.Annotations[ebsv1.JobArchiveActionAnnotation] {
 		allErrs = append(allErrs, field.Forbidden(field.NewPath("metadata", "annotations").Key(ebsv1.JobArchiveActionAnnotation), "owned by archive lifecycle"))
 	}
@@ -100,6 +111,57 @@ func ValidateJobUpdate(newObj, oldObj *ebsv1.Job) field.ErrorList {
 		allErrs = append(allErrs, field.Forbidden(field.NewPath("spec", "scriptRefs"), "Script observations are immutable"))
 	}
 	return allErrs
+}
+
+func jobSourcePlan(raw string) (*ebsv1.SourcePlan, error) {
+	// Non-object payloads belong to other execution contracts. A source plan is only a JSON object member.
+	if !strings.HasPrefix(strings.TrimSpace(raw), "{") {
+		return nil, nil
+	}
+	var payload map[string]json.RawMessage
+	strictErrors, err := strictjson.UnmarshalStrict([]byte(raw), &payload)
+	if err != nil {
+		return nil, fmt.Errorf("payload must be a valid JSON object")
+	}
+	for key := range payload {
+		if strings.EqualFold(key, "source_plan") && key != "source_plan" {
+			return nil, fmt.Errorf("use the exact source_plan field name")
+		}
+	}
+	data, exists := payload["source_plan"]
+	if !exists {
+		return nil, nil
+	}
+	if len(strictErrors) != 0 {
+		return nil, fmt.Errorf("source plan payload must not contain duplicate fields")
+	}
+	var plan *ebsv1.SourcePlan
+	strictErrors, err = strictjson.UnmarshalStrict(data, &plan)
+	if err != nil || len(strictErrors) != 0 || plan == nil {
+		return nil, fmt.Errorf("source_plan must be an object with known fields and valid types")
+	}
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(data, &fields)
+	if flag := string(fields["manifest_present"]); flag != "true" && flag != "false" {
+		return nil, fmt.Errorf("manifest_present must be an explicit boolean")
+	}
+	if err := plan.Validate(); err != nil {
+		return nil, err
+	}
+	for _, source := range plan.Sources {
+		if source.Name != "main" {
+			continue
+		}
+		for key, expected := range map[string]string{
+			"origin_url": source.OriginURL, "clone_url": source.CloneURL, "commit_id": source.CommitID,
+		} {
+			var value string
+			if err := json.Unmarshal(payload[key], &value); err != nil || value != expected {
+				return nil, fmt.Errorf("payload %s must match the main source", key)
+			}
+		}
+	}
+	return plan, nil
 }
 
 func ValidateJobStatusUpdate(newObj, oldObj *ebsv1.Job) field.ErrorList {
