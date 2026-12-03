@@ -1688,7 +1688,7 @@ header 总大小上限 32 KiB；日志去重和 SSE 重放窗口均为 1024，SS
 | `--repository-work-ttl` | `24h` | 无活动任务工作目录的清理期限 |
 | `--rpm-signing-mode` | `disabled` | `disabled`、`local-gpg` 或 `signatrust`；启用时 `--release-public-key` 必填，并用于验签 |
 | `--rpm-signing-gpg-home` | 空 | `local-gpg` 模式的受限 GPG 密钥目录 |
-| `--rpm-signing-signatrust-config` | 空 | 客户端配置文件，包含远端地址与 TLS 凭据路径 |
+| `--signatrust-config` | 空 | 客户端配置文件，包含远端地址与 TLS 凭据路径 |
 | `--rpm-signing-signatrust-key-name` | `openeuler-default-key` | 固定密钥名，不接受请求覆盖 |
 | `--rpm-signing-timeout` | `2m` | 单个 RPM 签名超时，同时受本次封账请求总期限约束 |
 | `--rpm-signing-workers` | `8` | 全服务封账签名、验签并发上限，所有 Job 共用 |
@@ -1789,3 +1789,27 @@ GET /readyz    # HTTP 监听后固定返回 200
 - Artifact 内容扫描。
 - Project 自定义保留策略。
 - 跨实例复制和外部镜像发布流程尚未实现。
+
+## 十九、构建阶段文件签名
+
+本批已接入服务端同步签名接口，Runner 代理和默认构建脚本配套接入另行提交；真实 Signatrust 环境仍需联调验收。
+该能力在 RPM 打包前处理 EFI、KO 和 IMA 文件，不替代已有的 Manifest 封账 RPM 签名。
+
+| 方法与路径 | 契约 |
+|---|---|
+| `POST /artifacts/v1/projects/{project}/jobs/{job}/signatures` | Runner Bearer Token；依次接收 JSON metadata 和二进制 file 两个 multipart part，同步返回完整签名文件 |
+| `GET /metrics` | 无 Token 校验的低基数签名指标，仅向监控网络开放 |
+
+metadata 包含 type、keyName、fileName、size、sha256；type 限定为 efi、kernel-module、ima-digestlist。
+单文件最大 512 MiB，校验输入大小和摘要，拒绝额外 part、未知字段、非法文件名和密钥名。
+成功响应为 200、application/octet-stream，包含 Content-Length、X-Content-SHA256 和下载名；使用 private, no-store，忽略 Range 和条件下载头。
+
+接收、执行签名前及返回成功头前分别读取实时 Job/Project：Job 须分配给当前 Runner、phase/stage 均为 Running、未删除且 UID 不变；Project 须为未删除的社区工程。状态不使用 Token 缓存。
+独立开关 `--file-signing-enabled` 默认 false；`--file-signing-workers=8` 和 `--file-signing-timeout=2m` 与 RPM 参数独立。共享配置统一为 `--signatrust-config`，原 RPM 专属配置参数名不再接受。
+最多 Workers + 32 个活动及等待请求，正文接收前等待最多 30 秒；全过程 10 分钟期限，同时设置连接读写 deadline。
+请求使用实例独占的临时目录，默认并发正文预算约 8 GiB；默认失败日志及 v=2 开始/完成审计不输出凭据、正文或工具原始输出。
+
+未启用、输入错误、Job 不可签名和签名/输出检查失败不可重试；容量耗尽 429、依赖或存储故障 503、超时 504 可重试并返回 Retry-After。具体以错误正文 retryable 为准，重试须重传原始文件。
+信任固定 Signatrust 客户端的成功汇总，验证输出文件类型、大小和 SHA-256，不独立进行文件密码学验签。响应传输失败中断连接，不伪造完整成功正文。
+Job 删除和停机取消活动及排队签名；Job 清理等待最多 5 秒，未排空或清理失败返回可重试 503，不提前确认删除成功。
+测试覆盖三次授权、输入边界、成功摘要和长度、失败分类、断连、删除取消、临时目录回收、脱敏日志及指标。

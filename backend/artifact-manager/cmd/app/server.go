@@ -85,10 +85,15 @@ func newCommand(start func(options) error) *cobra.Command {
 	// RPM signing.
 	flags.StringVar(&c.Signing.Mode, "rpm-signing-mode", c.Signing.Mode, "RPM signing mode: disabled, local-gpg, or signatrust")
 	flags.StringVar(&c.Signing.GPGHome, "rpm-signing-gpg-home", c.Signing.GPGHome, "private GPG home for local RPM signing")
-	flags.StringVar(&c.Signing.SignatrustConfig, "rpm-signing-signatrust-config", c.Signing.SignatrustConfig, "Signatrust client configuration file")
+	flags.StringVar(&c.Signing.SignatrustConfig, "signatrust-config", c.Signing.SignatrustConfig, "shared Signatrust client configuration file")
 	flags.StringVar(&c.Signing.SignatrustKeyName, "rpm-signing-signatrust-key-name", c.Signing.SignatrustKeyName, "Signatrust RPM signing key name")
 	flags.DurationVar(&c.Signing.Timeout, "rpm-signing-timeout", c.Signing.Timeout, "timeout for signing one RPM")
 	flags.IntVar(&c.Signing.Workers, "rpm-signing-workers", c.Signing.Workers, "maximum concurrent RPM signing workers across all manifest requests")
+
+	// Build-time file signing uses its own capacity and timeout.
+	flags.BoolVar(&c.FileSigning.Enabled, "file-signing-enabled", c.FileSigning.Enabled, "enable synchronous EFI, kernel module and IMA file signing")
+	flags.IntVar(&c.FileSigning.Workers, "file-signing-workers", c.FileSigning.Workers, "maximum active file signing requests")
+	flags.DurationVar(&c.FileSigning.Timeout, "file-signing-timeout", c.FileSigning.Timeout, "timeout for file signing and output checking")
 
 	return cmd
 }
@@ -131,6 +136,8 @@ func (opts options) validate() error {
 
 		{"rpm-signing-timeout", c.Signing.Timeout <= 0, "must be greater than 0"},
 		{"rpm-signing-workers", c.Signing.Workers <= 0, "must be greater than 0"},
+		{"file-signing-timeout", c.FileSigning.Timeout <= 0, "must be greater than 0"},
+		{"file-signing-workers", c.FileSigning.Workers <= 0, "must be greater than 0"},
 	}
 	for _, check := range checks {
 		if check.invalid {
@@ -170,6 +177,7 @@ func run(opts options) error {
 		return err
 	case <-ctx.Done():
 		klog.InfoS("Artifact Manager shutting down")
+		handler.StopFileSigning()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), opts.shutdownTimeout)
 		defer cancel()
 		if err := server.Shutdown(shutdownCtx); err != nil {

@@ -30,7 +30,7 @@ EulerMaker 是面向 openEuler 及其衍生发行版的软件包构建系统，�
 | [backend/scheduler](backend/scheduler/README.md) | Job 调度与 Runner 绑定 |
 | [backend/runner](backend/runner/README.md) | 任务执行、心跳及日志和产物上传 |
 | [backend/git-server](backend/git-server/README.md) | Git 仓库同步、查询和克隆服务 |
-| [backend/artifact-manager](backend/artifact-manager/README.md) | 产物、日志、过程仓和正式发布服务 |
+| [backend/artifact-manager](backend/artifact-manager/README.md) | 产物、日志、过程仓、正式发布与文件签名服务 |
 | [backend/release-management](backend/release-management/README.md) | 可选的软件包清单周期同步插件 |
 | [frontend](frontend/README.md) | Vue 3 Web 控制台，支持中文与英文 |
 | [tools/ebsctl](tools/ebsctl/README.md) | 面向 Gateway 的命令行客户端 |

@@ -21,6 +21,7 @@ func TestServerCommandBindsOptions(t *testing.T) {
 		"--listen=:9000", "--gateway-url=https://gateway.example", "--auth-cache-ttl=2h",
 		"--max-job-size=1048576", "--log-chunk-size=131072", "--repository-workers=4",
 		"--release-history-ttl=48h", "--rpm-signing-workers=3", "--v=4", "--logtostderr=true",
+		"--signatrust-config=/private/client.toml", "--file-signing-enabled", "--file-signing-workers=2", "--file-signing-timeout=30s",
 	})
 	if err := cmd.Execute(); err != nil {
 		t.Fatal(err)
@@ -39,6 +40,12 @@ func TestServerCommandBindsOptions(t *testing.T) {
 	if server.DefaultConfig().Signing.Workers != 8 {
 		t.Fatal("default signing concurrency must be eight")
 	}
+	if !got.config.FileSigning.Enabled || got.config.FileSigning.Workers != 2 || got.config.FileSigning.Timeout != 30*time.Second || got.config.Signing.SignatrustConfig != "/private/client.toml" {
+		t.Fatal("file signing flags were not bound")
+	}
+	if server.DefaultConfig().FileSigning.Enabled || server.DefaultConfig().FileSigning.Workers != 8 || server.DefaultConfig().FileSigning.Timeout != 2*time.Minute {
+		t.Fatal("unexpected file signing defaults")
+	}
 	if got.config.Signing.SignatrustKeyName != "openeuler-default-key" {
 		t.Fatalf("default Signatrust key name = %q", got.config.Signing.SignatrustKeyName)
 	}
@@ -56,6 +63,8 @@ func TestOptionsValidation(t *testing.T) {
 		{name: "repository", args: []string{"--repository-workers=-1"}, want: "--repository-workers must be greater than 0"},
 		{name: "release", args: []string{"--release-timeout=0s"}, want: "--release-timeout must be greater than 0"},
 		{name: "signing", args: []string{"--rpm-signing-workers=0"}, want: "--rpm-signing-workers must be greater than 0"},
+		{name: "file workers", args: []string{"--file-signing-workers=0"}, want: "--file-signing-workers must be greater than 0"},
+		{name: "file timeout", args: []string{"--file-signing-timeout=0s"}, want: "--file-signing-timeout must be greater than 0"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
