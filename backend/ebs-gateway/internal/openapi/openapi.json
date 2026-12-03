@@ -2342,6 +2342,15 @@
           },
           "error": {
             "$ref": "#/components/schemas/ebs-api.ebs.v1.PackageRepoError"
+          },
+          "sourceManifest": {
+            "$ref": "#/components/schemas/ebs-api.ebs.v1.SourceManifest"
+          },
+          "sources": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ebs-api.ebs.v1.SourceStatus"
+            },
+            "type": "object"
           }
         },
         "type": "object"
@@ -3022,6 +3031,182 @@
             "type": "string"
           }
         },
+        "type": "object"
+      },
+      "ebs-api.ebs.v1.SourceArchive": {
+        "properties": {
+          "path": {
+            "default": "",
+            "type": "string"
+          },
+          "prefix": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "ebs-api.ebs.v1.SourceExport": {
+        "properties": {
+          "archive": {
+            "$ref": "#/components/schemas/ebs-api.ebs.v1.SourceArchive"
+          },
+          "directory": {
+            "type": "string"
+          },
+          "exclude": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "source": {
+            "default": "",
+            "type": "string"
+          },
+          "subdir": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "type": "object"
+      },
+      "ebs-api.ebs.v1.SourceManifest": {
+        "description": "SourceManifest is frozen from the main repository commit. Present is state, not YAML input.",
+        "properties": {
+          "exports": {
+            "items": {
+              "$ref": "#/components/schemas/ebs-api.ebs.v1.SourceExport"
+            },
+            "type": "array"
+          },
+          "present": {
+            "default": false,
+            "type": "boolean"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/ebs-api.ebs.v1.SourceRepository"
+            },
+            "type": "array"
+          },
+          "version": {
+            "default": 0,
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "present",
+          "version"
+        ],
+        "type": "object"
+      },
+      "ebs-api.ebs.v1.SourcePlan": {
+        "description": "SourcePlan is the fixed execution input carried by Job payload.source_plan. It includes main; unlike SourceManifest, it contains no moving references.",
+        "properties": {
+          "exports": {
+            "items": {
+              "$ref": "#/components/schemas/ebs-api.ebs.v1.SourceExport"
+            },
+            "type": "array"
+          },
+          "manifest_present": {
+            "default": false,
+            "type": "boolean"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/ebs-api.ebs.v1.SourcePlanSource"
+            },
+            "type": "array"
+          },
+          "version": {
+            "default": 0,
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "manifest_present",
+          "sources"
+        ],
+        "type": "object"
+      },
+      "ebs-api.ebs.v1.SourcePlanSource": {
+        "properties": {
+          "clone_url": {
+            "default": "",
+            "type": "string"
+          },
+          "commit_id": {
+            "default": "",
+            "type": "string"
+          },
+          "name": {
+            "default": "",
+            "type": "string"
+          },
+          "origin_url": {
+            "default": "",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "origin_url",
+          "clone_url",
+          "commit_id"
+        ],
+        "type": "object"
+      },
+      "ebs-api.ebs.v1.SourceRepository": {
+        "properties": {
+          "commitID": {
+            "type": "string"
+          },
+          "name": {
+            "default": "",
+            "type": "string"
+          },
+          "ref": {
+            "type": "string"
+          },
+          "url": {
+            "default": "",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "url"
+        ],
+        "type": "object"
+      },
+      "ebs-api.ebs.v1.SourceStatus": {
+        "properties": {
+          "cloneURL": {
+            "type": "string"
+          },
+          "commitID": {
+            "type": "string"
+          },
+          "error": {
+            "$ref": "#/components/schemas/ebs-api.ebs.v1.PackageRepoError"
+          },
+          "originURL": {
+            "default": "",
+            "type": "string"
+          }
+        },
+        "required": [
+          "originURL"
+        ],
         "type": "object"
       },
       "ebs-api.ebs.v1.SpecResult": {
