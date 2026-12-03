@@ -11,6 +11,47 @@ import (
 
 type staticTokens struct{ token string }
 
+func TestSigningURLPinsInstanceAndJobUID(t *testing.T) {
+	for _, mode := range []string{"internal", "external"} {
+		routes := NewRoutes(mode, &staticTokens{}, http.DefaultClient)
+		endpoint := gateway.ServiceEndpoint{RunnerInternalURL: "http://internal/prefix", RunnerExternalURL: "https://external/art-01"}
+		if err := routes.Update(gateway.ServiceEndpoints{ArtifactManagers: map[string]gateway.ServiceEndpoint{"art-01": endpoint}}); err != nil {
+			t.Fatal(err)
+		}
+		job := gateway.JobResource{Metadata: gateway.ObjectMeta{Namespace: "p", Name: "j", UID: "uid", Annotations: map[string]string{"ebs.io/artifacts": "art-01"}}}
+		if _, err := routes.SigningURL(job); err == nil {
+			t.Fatal("unpinned route accepted")
+		}
+		if err := routes.Pin(context.Background(), job); err != nil {
+			t.Fatal(err)
+		}
+		if err := routes.Update(gateway.ServiceEndpoints{ArtifactManagers: map[string]gateway.ServiceEndpoint{"art-01": {RunnerInternalURL: "http://new", RunnerExternalURL: "http://new"}}}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := routes.SigningURL(job)
+		want := routes.address(endpoint) + "/artifacts/v1/projects/p/jobs/j/signatures"
+		if err != nil || got != want {
+			t.Fatalf("url %q: %v", got, err)
+		}
+		other := job
+		other.Metadata.UID = "recreated"
+		if _, err := routes.SigningURL(other); err == nil {
+			t.Fatal("recreated Job inherited old route")
+		}
+		if err := routes.Pin(context.Background(), other); err == nil {
+			t.Fatal("pinned another UID over active route")
+		}
+		routes.Release(other)
+		if _, err := routes.SigningURL(job); err != nil {
+			t.Fatal("unrelated release removed route")
+		}
+		routes.Release(job)
+		if _, err := routes.SigningURL(job); err == nil {
+			t.Fatal("released route accepted")
+		}
+	}
+}
+
 func (s *staticTokens) Token(context.Context) (string, error) { return s.token, nil }
 
 func (s *staticTokens) RefreshAfterUnauthorized(context.Context, string) (string, error) {

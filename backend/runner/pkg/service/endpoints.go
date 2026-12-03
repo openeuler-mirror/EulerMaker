@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +29,7 @@ type jobRoute struct {
 	client      *artifact.Client
 	artifactURL string
 	gitURL      string
+	uid         string
 }
 
 func NewRoutes(mode string, tokens gateway.TokenSource, client *http.Client) *Routes {
@@ -57,6 +59,10 @@ func (r *Routes) Pin(ctx context.Context, job gateway.JobResource) error {
 	for {
 		r.mu.Lock()
 		if r.jobs[key] != nil {
+			if r.jobs[key].uid != job.Metadata.UID {
+				r.mu.Unlock()
+				return fmt.Errorf("artifact destination is pinned to another Job UID")
+			}
 			r.mu.Unlock()
 			return nil
 		}
@@ -65,7 +71,7 @@ func (r *Routes) Pin(ctx context.Context, job gateway.JobResource) error {
 		if exists && address != "" {
 			client, err := artifact.NewClient(address, r.tokens, r.http)
 			if err == nil {
-				r.jobs[key] = &jobRoute{client: client, artifactURL: address, gitURL: r.address(r.gitServer)}
+				r.jobs[key] = &jobRoute{client: client, artifactURL: address, gitURL: r.address(r.gitServer), uid: job.Metadata.UID}
 			}
 			r.mu.Unlock()
 			return err
@@ -91,8 +97,32 @@ func (r *Routes) Pin(ctx context.Context, job gateway.JobResource) error {
 
 func (r *Routes) Release(job gateway.JobResource) {
 	r.mu.Lock()
-	delete(r.jobs, job.Metadata.Namespace+"/"+job.Metadata.Name)
+	key := job.Metadata.Namespace + "/" + job.Metadata.Name
+	if route := r.jobs[key]; route != nil && route.uid == job.Metadata.UID {
+		delete(r.jobs, key)
+	}
 	r.mu.Unlock()
+}
+
+// SigningURL uses the same pinned destination as uploads, never a fresh endpoint lookup.
+func (r *Routes) SigningURL(job gateway.JobResource) (string, error) {
+	if !artifact.ValidLocalPathSegment(job.Metadata.Namespace) || !artifact.ValidLocalPathSegment(job.Metadata.Name) {
+		return "", fmt.Errorf("invalid signing Job identity")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	route := r.jobs[job.Metadata.Namespace+"/"+job.Metadata.Name]
+	if route == nil || route.uid != job.Metadata.UID || job.Metadata.UID == "" {
+		return "", fmt.Errorf("signing destination is not pinned to this Job")
+	}
+	u, err := url.Parse(route.artifactURL)
+	if err != nil {
+		return "", err
+	}
+	u.Path = strings.TrimRight(u.Path, "/") +
+		fmt.Sprintf("/artifacts/v1/projects/%s/jobs/%s/signatures", job.Metadata.Namespace, job.Metadata.Name)
+	u.RawPath, u.RawQuery, u.Fragment = "", "", ""
+	return u.String(), nil
 }
 
 func (r *Routes) client(project, job string) (*artifact.Client, error) {

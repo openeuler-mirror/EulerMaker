@@ -103,7 +103,11 @@ func (d *Docker) Create(ctx context.Context, spec Spec) (string, error) {
 		SecurityOpt: []string{"seccomp=unconfined"},
 	}
 	for source, target := range spec.Mounts {
-		host.Binds = append(host.Binds, source+":"+target)
+		bind := source + ":" + target
+		if spec.ReadOnlyMounts[source] {
+			bind += ":ro"
+		}
+		host.Binds = append(host.Binds, bind)
 	}
 	sort.Strings(host.Binds)
 	response, err := d.client.ContainerCreate(ctx, client.ContainerCreateOptions{

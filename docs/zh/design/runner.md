@@ -2,6 +2,8 @@
 
 ## 一、定位
 
+多源码构建的待实现扩展见 [多源码构建设计](multi-source-build.md#6-runner-准备与脚本执行)。目标为 Runner 先准备全部固定 commit 的源码，再执行 Script；本文下述主包 clone_url 转换及脚本自行获取源码仍描述当前实现，不表示已支持 source_plan。
+
 Runner 是 EulerMaker 的 Job 执行机，负责注册自身能力、上报心跳、监听已调度给自己的 Job、执行构建任务，并将执行状态回写到 `ebs/v1` API。
 
 Runner 不直接访问 etcd 或 Elasticsearch，也不直接依赖这些组件的内部存储路径。资源对象读写通过统一 API 完成，构建产物和日志正文直接发送给 Artifact Manager：
@@ -168,9 +170,9 @@ POST /artifacts/v1/projects/{project}/jobs/{job}/artifacts
 POST /artifacts/v1/projects/{project}/jobs/{job}/manifest/complete
 ```
 
-Manifest 封账包含 Artifact Manager 按部署配置自动执行的 RPM 签名及验签，具体契约见 [Artifact Manager 6.2](artifact-manager.md#62-提交并完成-job-上传清单)。Runner 不查询签名开关、不传密钥或后端参数，也不调用独立签名接口。
+Manifest 封账包含 Artifact Manager 按部署配置自动执行的 RPM 签名及验签，具体契约见 [Artifact Manager 6.2](artifact-manager.md#62-提交并完成-job-上传清单)。对于 RPM 封账签名，Runner 不查询签名开关、不传密钥或后端参数，也不调用独立签名接口。RPM 打包前的 EFI/KO/IMA 文件签名是另一条链路，薄代理实现见第十三章，不使用 PostRun 上传重试流程。
 
-这些写入和状态查询请求复用 3.1 节的并发安全 token provider，将当前 `type=runner` Token 作为 Bearer Token 直接交给 Artifact Manager。Artifact Manager 再通过 Gateway 校验 Token；Runner 不额外申请 Artifact Token。Artifact Manager 返回 401 时执行与普通业务请求相同的一次强制刷新和单次重放，但请求体必须可重建：日志 chunk 保留在本地待确认缓冲中，普通 Artifact 保留本地文件，JSON 请求从结构重新编码。403 不刷新 Token。
+上述日志、产物和 Manifest 请求复用 3.1 节的并发安全 token provider，将当前 `type=runner` Token 作为 Bearer Token 直接交给 Artifact Manager。Artifact Manager 再通过 Gateway 校验 Token；Runner 不额外申请 Artifact Token。Artifact Manager 返回 401 时执行与普通业务请求相同的一次强制刷新和单次重放，但请求体必须可重建：日志 chunk 保留在本地待确认缓冲中，普通 Artifact 保留本地文件，JSON 请求从结构重新编码。403 不刷新 Token。第十三章的文件签名流式正文不可由 Runner 重建，使用单独的刷新与重传契约。
 
 Runner 为 Gateway 和 Artifact Manager 分别配置 TLS。`--gateway-ca` 只用于 Gateway，`--artifact-manager-ca` 只用于 Artifact Manager；测试环境可以分别显式跳过校验，不能因为其中一个地址使用 HTTP 或跳过 TLS 而放宽另一个客户端。
 
@@ -847,39 +849,96 @@ secrets:
 
 ## 十三、构建阶段文件签名代理
 
-`pkg/signing` 提供可独立使用的 Unix Socket 代理及内嵌 Python 客户端。容器挂载和执行器生命周期接入尚待完成，当前不会自动启用构建阶段文件签名。
+### 13.1 职责与范围
 
-- 每个 Session 固定一个 Artifact Manager 签名 URL，只接受 `POST /sign`，不允许查询参数、动态目标或重定向；构建容器不能提供上游地址或凭据。
-- 代理仅转发 multipart 类型及长度，自行注入 Runner Token 和请求 ID；请求、响应正文流式传输，不在代理中暂存文件或重放请求。
-- 401 刷新 Token 后返回明确的可重试结果，交由调用方重新提交；保留上游结构化错误的重试分类，TLS 验证失败不可重试。
-- 请求大小最多为 512 MiB 文件、64 KiB 元数据及 1 MiB multipart 开销；单次代理请求最长 11 分钟。Runner 不设置签名并发或排队上限，并发准入由 Artifact Manager 负责。
-- Session 使用 `rootDir/signing/job-*` 独立目录，并写入内嵌的 `client.py`。父目录权限为 0700，会话目录为 0755，客户端为 0555，Socket 为 0666；后续执行器必须只向对应 Job 挂载其会话目录。
-- 取消或关闭 Session 时中断在途传输，等待处理退出后删除会话目录；启动清理必须在停止旧受管容器后执行，不跟随残留目录中的符号链接。
-- 测试覆盖固定目标和凭据隔离、错误分类、401 不重放、TLS 拒绝、并发转发、取消及阻塞传输退出、请求大小边界和目录清理。
+Runner 已提供文件签名代理、内嵌构建侧客户端及 CT 执行器接入，支持 Docker、containerd 两种后端；默认 Script 的临时 `brp-ebs-sign` 适配待后续提交，真实签名环境验收仍待完成。服务端协议见 [Artifact Manager 第十九章](artifact-manager.md#十九构建阶段文件签名)。不增加 Project、Build、Job 字段，不扩展 shell/VM 执行器。
 
-### 13.1 构建侧客户端
+```text
+spec / brp-ebs-sign → 容器内 client.py → Job 专属 Unix Socket
+                   → Runner 添加 Token 并流式转发 → Artifact Manager → Signatrust
+```
 
-客户端仅依赖 Linux 环境的 Python 3 标准库，通过固定的 `/run/ebs-signing/sign.sock` 访问代理，不持有 Runner Token。容器接入完成后，调用形式为：
+| 参与方 | 职责 |
+|---|---|
+| 构建侧客户端 | 读取容器内文件、生成 multipart、计算摘要、重试、验证返回文件并交付 `.sig` |
+| Runner | 固定 Job 与目标地址、提供 Socket、添加 Token、流式转发、限制单请求大小与期限、取消在途请求 |
+| Artifact Manager | 实时核验 Job 归属和社区工程资格、执行签名、检查输出并同步返回 |
+
+Runner 不接收需要其打开的文件路径，不做宿主机路径映射，不保存输入/输出正文，不计算文件摘要、不替换构建文件，也不建立签名任务记录或重试队列。即使 multipart 的 fileName 看起来像路径，也只是转发的元数据，由 Artifact Manager 校验，不能转换为本地文件操作。文件读写始终以构建容器内调用用户的权限执行。
+
+### 13.2 Job 隔离与容器入口
+
+CT 执行器为每次执行尝试建立独立代理，绑定 Project、Job name、Job UID 和已由 `service.Routes.Pin` 固定的制品实例地址。构建侧不能覆盖绑定值，不接受上游 URL、认证头或其他 Job 的路由参数。实例与 internal/external 地址选择沿用 3.4，刷新 endpoints 不改变本次代理目标。
+
+宿主机目录为 `${rootDir}/signing/{随机目录}/`，仅包含 `sign.sock` 和随 Runner 提供的 `client.py`。父目录 `signing` 权限为 `0700`，单次目录为 `0755`，客户端为 `0555`，Socket 为 `0666`；只将当前单次目录以只读方式挂载到该 Job 容器的 `/run/ebs-signing`。容器内 root 和非 root 构建用户均能连接 Socket，但不能修改客户端或替换 Socket 入口。隔离依赖独立挂载与宿主机私有父目录，而不是把 Socket 名称作为凭据；不得把父目录或其他 Job 的目录挂入容器。
+
+Socket 路径固定为 `/run/ebs-signing/sign.sock`，客户端固定为 `/run/ebs-signing/client.py`，不依赖 `runuser` 传递环境变量。保留这些路径，不允许 runtimeSpec 的额外挂载遮蔽；只读挂载由 Runner 内部装配，不向 Job 开放任意宿主机挂载能力。宿主机实际 Socket 路径超出系统限制时明确失败，不截断目录名。运行时必须能访问 Runner 创建的同路径目录，沿用现有 Runner 根目录同路径挂载要求。
+
+代理在容器启动前就绪，随当前执行 context 运行；普通构建不调用该接口即可，不预先查询 Artifact Manager 是否启用签名，也不发送空文件探测权限。首版不新增 Runner 命令行开关；Artifact Manager 的启用开关仍由部署方控制。只有运行中的执行尝试提供代理，进入 PostRun 后关闭。UID 用于本地执行隔离，远端仍沿用现有按 name 寻址和请求内固定 UID 的协议；发现删除、终态或 UID 变化按 8.7 取消旧执行，不宣称消除远端状态变化与本地观察之间的窗口。
+
+### 13.3 本地接口与流式转发
+
+仅监听 Unix Socket，不开放宿主机 TCP 端口。唯一业务接口为 `POST /sign`，拒绝 query、其他路径和方法，返回 404/405。请求是与 Artifact Manager 相同的 `metadata`、`file` multipart；metadata 仍只有 type、keyName、fileName、size、sha256，不包含 Project、Job、UID、Token 或 URL。Runner 不解析完整 multipart、不落盘暂存正文，仅检查 Content-Type 和请求总大小。
+
+上游路径由绑定信息构造为 `/artifacts/v1/projects/{project}/jobs/{job}/signatures`，保留配置地址中的合法代理前缀，使用 Artifact Manager 专用 TLS 配置。禁止跟随上游重定向，不从容器提交的 Host、转发头或 Location 推导新目标。
+
+请求仅转发 multipart Content-Type 和必要的 HTTP 长度信息；Runner 自行设置 Host、Bearer Token，并生成请求关联 ID，丢弃容器传入的 Authorization、Cookie、Forwarded、X-Forwarded-*、Range、条件请求及幂等头。流式传输使用有界缓冲，并将取消传播到上下游；不得使用把正文完整读入内存或磁盘的通用代理实现。
+
+成功仅接受上游 200，保留 Content-Type、Content-Length、Content-Disposition、X-Content-SHA256、Cache-Control，正文流式传回；构建侧负责最终验证。错误正文最多读取 64 KiB，保留有效 APIError 的 code、message、retryable 和 Retry-After，不回传 Cookie、认证头或原始非 JSON 错误页。已经发送成功响应头后发生断流，只关闭连接，不追加 JSON 或返回未签名输入。
+
+内部常量限定：请求头期限 10 秒；请求总大小 `512 MiB + 64 KiB + 1 MiB`。Runner 不设置签名并发、准入数量限制或本地等待队列，
+完成协议检查和身份注入后直接流式转发，不生成本地容量不足的 429，也不占用 PostRun 上传并发槽。
+容量控制由 Artifact Manager 负责；其排队、超载和重试提示按上游响应转发。Artifact Manager 默认并发为 8。
+Job 中止或客户端取消会终止在途转发；请求正文不在 Runner 落盘。每个请求仍占用连接、文件描述符和缓冲区，
+取消本地限额不代表 Runner 资源使用有界，部署须监控连接数、内存和文件描述符，不承诺固定吞吐或公平性。
+
+每次代理请求总期限 11 分钟，覆盖取 Token、上传、上游响应头和正文转发，并受 Job context 约束；必须为 Socket 读写设置可执行的 deadline。Artifact Manager 的请求期限为 10 分钟，上游响应头超时不能沿用短于此期限的普通上传客户端默认值。非 JSON 的上游错误只返回相应 HTTP 状态和受控说明；网络失败返回 `502 SigningProxyUnavailable`、自身期限耗尽返回 `504 SigningProxyTimeout`，均可重试；证书无效或上游重定向返回不可重试的明确错误。大小超限返回不可重试 413，本地执行已结束返回不可重试 `409 JobNotSignable` 或关闭连接。
+
+### 13.4 构建侧客户端与重试
+
+客户端使用构建镜像已有的 Python 3 和标准库，随 Runner 一起交付并挂载，避免默认 Script 与 Runner 各维护一份 HTTP 客户端。调用形式固定为：
 
 ```sh
 python3 /run/ebs-signing/client.py --type kernel-module \
   --key-name openeuler-kernel-module-ee --file "$file"
 ```
 
-支持 `efi`、`kernel-module` 和 `ima-digestlist` 类型。`--file` 是客户端本地路径，不作为 Runner 打开文件的指令；multipart 元数据只包含 type、keyName、fileName、size、sha256。
+`--file` 仅是容器内客户端参数，不发送给 Runner 作为文件打开指令。客户端拒绝空文件、符号链接、特殊文件及超限输入；打开普通文件后计算 size/SHA-256，metadata.fileName 只使用 basename。每次尝试从原始输入开头重新生成 multipart，重试期间保留原输入，不将服务端返回或部分接收的正文再次作为待签文件。同一源文件不得并发签名，客户端持有文件锁并在交付前复核输入未变化；输入变化、不可读或输出目录不可写时明确失败。
 
-- 拒绝空文件、符号链接、特殊文件及超过 512 MiB 的输入；使用非阻塞文件锁防止同一输入并发签名，提交前后检查输入未被修改。
-- 每次尝试从原始输入重新生成 multipart；支持在发送正文期间读取提前返回的 401 等错误，重试前先停止上一次发送。
-- 只接受 200、`application/octet-stream`、合法正值 Content-Length 和 SHA-256。正文流式写入输入同目录的临时文件，验证长度与摘要、保留源文件权限和归属后原子替换 `<原文件>.sig`，不修改原文件，不采信 Content-Disposition 作为输出路径。
-- 不可重试错误、非法响应、摘要不符或输入变化立即失败；异常及 SIGTERM/SIGINT 清理临时输出并退出非零。调用方只能在本次调用成功后消费 `.sig`，不能误用先前遗留的输出。
+客户端只接受 200、application/octet-stream、正值且不超过 512 MiB 的 Content-Length，以及合法的 X-Content-SHA256。返回正文流式写入输入文件同目录的随机临时文件，不采信 Content-Disposition 作为落盘路径；完整验证 HTTP 正文长度和摘要后，保留源文件权限及归属，原子替换为 `<原文件>.sig`。不能保持必要元数据时失败，失败清理临时输出并保留原文件；不自动把原文件替换掉。`brp-ebs-sign` 只在客户端本次返回成功后消费 `.sig`，按原调用约定替换构建文件，不能误用上次遗留的 `.sig`。
 
-### 13.2 重试约定与验证
+一个文件的总重试预算为 30 分钟，构建侧每次请求最多 12 分钟，均使用绝对期限、不因读写有进展而重置；Runner 的 Job context 可更早终止请求。退避从 1 秒开始、上限 30 秒，加少量抖动，并等待不短于 Retry-After 的时间，超过剩余预算直接失败。异常或终止退出非零，不静默跳过签名。
 
-单文件重试预算为 30 分钟，每次请求最多 12 分钟。退避从 1 秒开始、上限 30 秒并增加抖动，遵循 Retry-After；等待会超过剩余预算时直接失败。
+| 情况 | 处理 |
+|---|---|
+| 有效 APIError 明确 `retryable=false` | 立即失败，包括 502 SigningFailed、InvalidSigningOutput 和关闭签名的 503 |
+| `retryable=true`、429，或无有效 APIError 的 502/503/504 | 在总预算内重传原始文件；明确的 retryable=false 优先于 HTTP 状态 |
+| 网络中断、响应截断 | 丢弃本次临时输出，退避后重传原始文件 |
+| 完整响应摘要不符、缺失/非法成功响应头、输入变化、TLS 错误 | 立即失败，保留原文件，不把完整性错误伪装成成功 |
+| 403、404、409 或其余不可重试输入错误 | 立即失败，不切换 Job、实例或凭据身份 |
+| Job 中止、执行超时、客户端 SIGTERM/SIGINT | 关闭连接并清理临时输出，不继续重试 |
 
-- 明确的 `retryable=false` 优先于 HTTP 状态，502/503 也不重试。
-- `retryable=true`、429、无有效错误分类的 502/503/504、连接中断和响应截断在预算内重试原始输入；403、404、409 直接失败。
-- 401 仅在代理返回 `SigningTokenRefreshed` 且允许重试时重新提交，每次客户端调用最多一次；第二次 401 失败。
-- 日志仅输出受限格式的错误代码或通用本地错误，不打印原始响应正文、Token 或文件内容。
+Token 由 Runner 复用现有并发安全 provider 获取，构建侧不持有 Token。遇到上游 401，Runner 终止本次正文转发，不保留或重放已经消费的输入，调用 `RefreshAfterUnauthorized`；刷新成功后返回本地 `401 SigningTokenRefreshed`、`retryable=true`，让构建侧重新打开原文件并提交。每次客户端调用最多接受一次这种 401 重传，第二次 401 直接失败，避免无效凭据循环。刷新发生暂时故障时返回可重试 `503 SigningTokenUnavailable`；凭据被拒绝则返回不可重试 401。403 不触发刷新。两端均不得记录 Token、Cookie、文件正文或原始认证错误内容。
 
-客户端测试通过真实 Python 进程和本地 Socket 覆盖成功交付、429、提前 401、响应截断、不可重试错误、摘要及响应头校验、输入变更、非法文件和取消清理。真实容器挂载及 Signatrust 联调不属于本批验证范围。
+双方必须处理正文尚未发送完就收到拒绝响应的情况：停止发送并读取可用的错误响应，不等待剩余正文发送完成才处理 401/413；无法取得完整响应时按断连处理。重试前先结束上一请求的发送和接收，不能留下后台上传占用并发槽。
+
+### 13.5 生命周期与实现位置
+
+`CTExecutor.Execute` 在启动容器前创建 Socket 和客户端挂载，确认代理可接受请求后启动容器；启动失败也要关闭代理。容器退出、中止、超时或 Runner 停机时，停止准入并取消全部在途代理请求，等待网络读写和代理 goroutine 退出后，删除本次 Socket 目录，再释放 Job 本地执行占用。不能仅关闭 listener 就认为已有连接结束；对阻塞上传和响应传输都需强制 deadline/关闭连接。清理失败保留待清理目录，不能复用于新 Job。
+
+Runner 不为签名增加恢复记录。重启先按 8.7 停止受管旧容器，确认它们不能再使用旧 Socket，然后清理专属 signing 目录内的遗留实例目录；不跟随符号链接、不清理其他工作区。同一个 rootDir 不允许多个 Runner 进程同时使用。正常执行后的 `.sig` 和临时输出位于容器工作目录，沿用既有工作目录回收；客户端 SIGKILL 未清理的临时文件也由此兜底，不增加 Runner 的正文缓存或产物索引。
+
+`pkg/signing` 放置本地代理及内嵌构建侧客户端；`pkg/service` 只提供当前 Job 已固定的签名目标，Agent 将绑定好的调用能力注入执行器。`pkg/executor` 管理代理生命周期和容器挂载，`pkg/container` 处理内部只读挂载，`pkg/gateway` 复用 Token 刷新。流式签名不使用 `pkg/artifact` 的落盘上传重试，也不在默认 Script 内实现另一套重试。底层代理不反向引用 Agent，状态与正文处理各自只有一个归属模块。
+
+### 13.6 验收与落地顺序
+
+| 范围 | 验证重点 |
+|---|---|
+| 隔离 | 不同 Job Socket 互不可达；伪造路径、query、Host、Token 和上游 URL 无法越权；本地 UID 变化取消旧代理；不读取宿主机路径 |
+| 流式与限额 | 单请求大小超限、慢上传/慢下载、超过旧准入及并发数量仍转发、上游 429 和 Retry-After 透传、客户端取消及 Job 关闭后终止在途请求；单请求内存不随文件大小增长；无 Runner 侧文件正文落盘 |
+| 认证 | 401 刷新后由客户端重传，第二次 401 停止；并发刷新复用 provider；403 不刷新；认证失败不泄露凭据 |
+| 完整性与重试 | false 优先于 5xx/429；截断重试、摘要不符失败；重试始终发送原始正文；只有完整成功生成 `.sig`，保留权限与原文件 |
+| 容器与清理 | Docker/containerd、root/非 root、只读挂载、防遮蔽；创建/启动失败、签名中止、断连、停机与重启均不遗留活动连接或复用旧 Socket |
+| 业务联调 | kernel 的 EFI/KO 及 IMA 在 RPM 打包前使用返回文件；RPM 封账签名仍独立运行；未触发文件签名的普通包不受影响 |
+
+自动化测试覆盖本地 Socket 代理、Python 客户端、执行器生命周期及两种运行时的只读挂载配置；真实 Docker/containerd 容器的 root/非 root 调用，以及 EFI/KO/IMA 签名文件可用性仍需部署验收。默认构建脚本的临时适配及对应契约待后续提交。Runner、Script 和 Artifact Manager 须配套部署，已有 `Script/rpmbuild` 须更新内容，仅升级 Runner 不会改变旧脚本的调用方式。
