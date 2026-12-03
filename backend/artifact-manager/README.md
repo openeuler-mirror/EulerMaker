@@ -58,6 +58,8 @@ go run ./cmd --help
 
 ## 构建阶段文件签名
 
+完整协议、错误分类和验收要求见[设计文档第十九章](../../docs/zh/design/artifact-manager.md#十九构建阶段文件签名)，Kubernetes 可选配置见[部署说明 8.2](../../deploy/kubernetes/README.md#82-可选配置构建阶段文件签名)。
+
 使用 `--file-signing-enabled=true --signatrust-config=/etc/signatrust/client.toml` 独立启用，不要求开启 RPM 签名。原 `--rpm-signing-signatrust-config` 已移除，现有 RPM 签名部署也须改用 `--signatrust-config`。
 
 `POST /artifacts/v1/projects/{project}/jobs/{job}/signatures` 接收依次为 `metadata`、`file` 的 multipart；元数据包含 `type`、`keyName`、`fileName`、`size`、`sha256`。支持 `efi`、`kernel-module`、`ima-digestlist`；成功返回完整签名文件及 `X-Content-SHA256`，调用方须验证长度和摘要。
@@ -69,6 +71,8 @@ go run ./cmd --help
 `pkg/auth` 提供文件签名的实时授权检查：携带 Runner Token 最小字段读取 Job，确认分配关系、Running 阶段、未删除及 UID 一致；匿名读取 Project，确认未删除且为社区工程。Job 和 Project 状态不使用 Token 缓存，不新增到 API Server 或数据库的直连。Gateway 查询失败、响应无效或身份字段缺失时拒绝放行；客户端不跟随重定向。
 
 `pkg/filesigning` 管理构建阶段文件签名请求，调用 `pkg/signing.FileSigner`；Server 负责 HTTP 路由、三次授权核验和生命周期装配，不改变既有 RPM 封账流程。
+
+客户端固定为 Signatrust v1.0.0-rc.4；EFI 使用 `efi-image/authenticode`，KO/IMA 使用 `kernel-module/cms`，keyName 由调用方指定。服务端只信任客户端成功确认并检查输出文件和摘要，不独立验签；部署方须限制 Signatrust 凭据可用的密钥范围。
 
 - `Begin` 在接收正文前申请并发槽，最多容纳 `Workers + 32` 个活动及等待请求，等待最长 30 秒；等待期间不创建正文目录。
 - 每个请求使用系统临时目录下 `ebs-file-signing/request-*` 的私有目录；实例通过文件锁独占根目录，启动时清理遗留请求目录，不扫描历史 Job。

@@ -362,6 +362,8 @@ kubectl apply -f deploy/kubernetes/artifact-manager.yaml
 kubectl -n art-01 rollout status deployment/artifact-manager --timeout=20m
 ```
 
+仓库模板不启用文件签名；如需启用，请按 [8.2](#82-可选配置构建阶段文件签名) 准备 Secret 并调整自己的部署配置。
+
 ### 8.1 配置实例地址与 Runner 接入
 
 apiserver 初始化的 `Config/services` 包含开发环境默认地址，已有对象不会被初始化流程覆盖。Kubernetes 部署后，由 Ops/Admin 通过 Gateway 更新该 Config 的 `spec.content`：配置 `gitServer.internalURL`，将 `artifactManagers` 中 `default` 和 `art-01` 的 `internalURL` 指向已部署的 `art-01` Service，并为 Runner 网络模式填写可达的 `runnerInternalURL` 或 `runnerExternalURL`。例如，Runner 在集群内且能够解析 Service DNS 时可使用：
@@ -391,6 +393,36 @@ Runner 的 containerd DaemonSet 模板见第 11 节。宿主机网络或集群�
 Runner 在写入 `payload.json` 前，按逻辑 URL 中的实例名将 `repo[].url` 的 `artifact://{instance}/repositories/...` 转换为选定网络模式下的 HTTP(S) URL；省略实例名时使用 `default`。普通 HTTP(S) 仓库地址保持不变。仓库所在实例缺失或对应 Runner 地址为空时，Job 会报出明确的仓库解析错误，因此上线前应从构建节点验证所需实例的地址及仓库路径可达。
 
 也可让 Runner 经前端 Nginx 接入：`--gateway=https://ebs.example`，并将所用制品实例（包括需要使用该服务的 `default`）的 `runnerExternalURL` 设为 `https://ebs.example/art-01`，配合 `--service-access-mode=external`。前端去掉实例前缀，流式转发日志、产物及 Manifest 请求；上传限制和超时见[前端 Runner 上传说明](../../frontend/README.md#runner-经前端上传)。无需为此配置 Git Server 外网地址；Job 容器应能访问制品入口和上游源码仓库，且上游能够提供固化的提交。
+
+### 8.2 可选：配置构建阶段文件签名
+
+本节为可选配置说明，不修改仓库的 [artifact-manager.yaml](artifact-manager.yaml)。先构建并推送包含文件签名实现的镜像，在自己的部署配置中使用实际镜像标签或 digest；现有 `0.1.0` 镜像不包含新增参数。新镜像内置 AtomGit 发布的 Signatrust `v1.0.0-rc.4` 客户端，KO/IMA 使用 `cms`，EFI 使用 `authenticode`；只修改配置或重启旧镜像不会更新客户端。保留单副本、Recreate 策略、节点选择和数据挂载。
+
+在本地准备专用目录 `/secure/path/signatrust/`，包含 `client.toml` 及其实际引用的 TLS 文件，不混入其他文件。TOML 中的证书和私钥路径使用容器内的 `/etc/signatrust/<文件名>`；保留 Signatrust TLS 校验并核对域名与服务端证书一致。先创建命名空间和 Secret：
+
+```sh
+kubectl create namespace art-01 --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n art-01 create secret generic artifact-manager-signatrust \
+  --from-file=/secure/path/signatrust/ \
+  --dry-run=client -o yaml | kubectl apply -f -
+```
+
+随后在自己的部署配置中增加：
+
+- 参数 `--file-signing-enabled=true` 和 `--signatrust-config=/etc/signatrust/client.toml`。使用默认并发 8、超时 2 分钟，无需显式配置这两个参数。
+- Secret 卷引用 `artifact-manager-signatrust`，以目录方式只读挂载到 `/etc/signatrust`，不使用 subPath；配置 `defaultMode: 0440`，通过 `fsGroup: 1000` 提供读取权限，不将凭据写入 Manifest 或 ConfigMap。
+- 环境变量 `TMPDIR=/var/lib/ebs-signing-tmp`，在该路径挂载 Pod 独占的磁盘型 `emptyDir`；服务在其下创建权限为 0700 的 `ebs-file-signing` 目录。
+- 按容量规划临时卷及 ephemeral-storage。默认 8 并发的临时正文预算约为 8 GiB，可从临时卷 `sizeLimit: 10Gi`、容器请求 `10Gi` 和限制 `12Gi` 起步，再按实际可写层、日志和其他临时文件占用调整。
+
+`emptyDir.sizeLimit` 不是文件系统硬配额，节点磁盘压力或超限仍可能导致 Pod 被驱逐。容器重启保留该卷并由服务清理残留，Pod 重建则从原始文件重新请求，不恢复签名结果。`TMPDIR` 同时影响其他临时文件操作，同时启用 RPM 签名时须重新评估容量；Signatrust 会在内存中读取完整文件，按实测设置内存资源，容量不足时调低并发。
+
+完成参数和卷挂载后，应用自己的部署文件并检查 rollout 状态。保留已有 Gateway CA 和 RPM 签名配置。更新 Secret 后重启 Deployment，使配置与 TLS 文件一起生效；保留 Recreate 策略，避免两个进程共享持久化目录。
+
+RPM 签名仍默认关闭。两种签名共用 `--signatrust-config`，原 `--rpm-signing-signatrust-config` 参数已移除。如需同时启用 RPM 签名，另行配置 `--rpm-signing-mode=signatrust`、`--release-public-key` 及公钥挂载，保留独立的 RPM 并发和超时参数。关闭文件签名时，不得删除 RPM 签名仍在共用的配置。
+
+文件签名会通过 Gateway 实时查询 Job 和 Project，仅允许当前 Runner 已分配、处于 Running 阶段的社区工程 Job。Signatrust 端应限制本服务凭据可用的密钥范围。代理请求大小应覆盖 512 MiB 加元数据及协议开销，响应头等待和读写超时需超过 10 分钟。`GET /metrics` 仅向监控网络开放，不把整个 Artifact Manager 端口暴露到公网。
+
+此配置只启用 Artifact Manager 接口；Runner 代理和构建脚本配套尚未随本批合入。完成配套后，还需使用对应 Runner 镜像，并更新已有 `Script/rpmbuild`。apiserver 初始化只创建缺失的默认 Script，升级或重启不会覆盖已有对象。签名仍由包的 spec 触发，部署后需使用真实文件完成 Signatrust 联调。完整协议见[文件签名设计](../../docs/zh/design/artifact-manager.md#十九构建阶段文件签名)。
 
 ## 9. 部署 Controller Manager
 
