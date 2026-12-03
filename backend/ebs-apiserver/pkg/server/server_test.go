@@ -134,6 +134,8 @@ func TestOpenAPIDefinitionsExposeObjectFields(t *testing.T) {
 		"ebs-api/ebs/v1.BuildResourceContent":    {"default", "packages"},
 		"ebs-api/ebs/v1.PackageResourceConfig":   {"default", "arches"},
 		"ebs-api/ebs/v1.JobSpec":                 {"priority", "runtime", "runtimeSpec", "payload"},
+		"ebs-api/ebs/v1.SourcePlan":              {"version", "manifest_present", "sources", "exports"},
+		"ebs-api/ebs/v1.SourcePlanSource":        {"name", "origin_url", "clone_url", "commit_id"},
 		"ebs-api/ebs/v1.SnapshotSpec":            {"packageRepos"},
 		"ebs-api/ebs/v1.SnapshotStatus":          {"phase", "conditions", "packageRepoStatuses"},
 		"ebs-api/ebs/v1.RunnerStatus":            {"phase", "capacity", "heartbeat"},

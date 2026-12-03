@@ -77,6 +77,8 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		"ebs-api/ebs/v1.SourceArchive":           schema_ebs_api_ebs_v1_SourceArchive(ref),
 		"ebs-api/ebs/v1.SourceExport":            schema_ebs_api_ebs_v1_SourceExport(ref),
 		"ebs-api/ebs/v1.SourceManifest":          schema_ebs_api_ebs_v1_SourceManifest(ref),
+		"ebs-api/ebs/v1.SourcePlan":              schema_ebs_api_ebs_v1_SourcePlan(ref),
+		"ebs-api/ebs/v1.SourcePlanSource":        schema_ebs_api_ebs_v1_SourcePlanSource(ref),
 		"ebs-api/ebs/v1.SourceRepository":        schema_ebs_api_ebs_v1_SourceRepository(ref),
 		"ebs-api/ebs/v1.SourceStatus":            schema_ebs_api_ebs_v1_SourceStatus(ref),
 		"ebs-api/ebs/v1.SpecResult":              schema_ebs_api_ebs_v1_SpecResult(ref),
@@ -2802,6 +2804,101 @@ func schema_ebs_api_ebs_v1_SourceManifest(ref common.ReferenceCallback) common.O
 		},
 		Dependencies: []string{
 			"ebs-api/ebs/v1.SourceExport", "ebs-api/ebs/v1.SourceRepository"},
+	}
+}
+
+func schema_ebs_api_ebs_v1_SourcePlan(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "SourcePlan is the fixed execution input carried by Job payload.source_plan. It includes main; unlike SourceManifest, it contains no moving references.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"version": {
+						SchemaProps: spec.SchemaProps{
+							Default: 0,
+							Type:    []string{"integer"},
+							Format:  "int32",
+						},
+					},
+					"manifest_present": {
+						SchemaProps: spec.SchemaProps{
+							Default: false,
+							Type:    []string{"boolean"},
+							Format:  "",
+						},
+					},
+					"sources": {
+						SchemaProps: spec.SchemaProps{
+							Type: []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref("ebs-api/ebs/v1.SourcePlanSource"),
+									},
+								},
+							},
+						},
+					},
+					"exports": {
+						SchemaProps: spec.SchemaProps{
+							Type: []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref("ebs-api/ebs/v1.SourceExport"),
+									},
+								},
+							},
+						},
+					},
+				},
+				Required: []string{"version", "manifest_present", "sources"},
+			},
+		},
+		Dependencies: []string{
+			"ebs-api/ebs/v1.SourceExport", "ebs-api/ebs/v1.SourcePlanSource"},
+	}
+}
+
+func schema_ebs_api_ebs_v1_SourcePlanSource(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Type: []string{"object"},
+				Properties: map[string]spec.Schema{
+					"name": {
+						SchemaProps: spec.SchemaProps{
+							Default: "",
+							Type:    []string{"string"},
+							Format:  "",
+						},
+					},
+					"origin_url": {
+						SchemaProps: spec.SchemaProps{
+							Default: "",
+							Type:    []string{"string"},
+							Format:  "",
+						},
+					},
+					"clone_url": {
+						SchemaProps: spec.SchemaProps{
+							Default: "",
+							Type:    []string{"string"},
+							Format:  "",
+						},
+					},
+					"commit_id": {
+						SchemaProps: spec.SchemaProps{
+							Default: "",
+							Type:    []string{"string"},
+							Format:  "",
+						},
+					},
+				},
+				Required: []string{"name", "origin_url", "clone_url", "commit_id"},
+			},
+		},
 	}
 }
 

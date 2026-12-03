@@ -3,6 +3,7 @@ package job
 import (
 	"context"
 	"reflect"
+	"strings"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -85,5 +86,37 @@ func TestJobStorageRejectsPrivilegedRuntime(t *testing.T) {
 	}
 	if errs := store.UpdateStrategy.ValidateUpdate(ctx, job, old); len(errs) != 0 {
 		t.Fatalf("non-privileged update rejected: %v", errs)
+	}
+}
+
+func TestJobSourcePlanStrategies(t *testing.T) {
+	s := NewStorage()
+	store := s.Resource.(*genericregistry.Store)
+	statusStore := s.Status.(*genericregistry.Store)
+	ctx := context.Background()
+	job := &ebsv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "job", Namespace: "project"}}
+	job.Spec.Payload = `{"origin_url":"https://example.com/pkg.git","clone_url":"git-server:///git/example.com/pkg.git",` +
+		`"commit_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","source_plan":{"version":1,"manifest_present":false,` +
+		`"sources":[{"name":"main","origin_url":"https://example.com/pkg.git",` +
+		`"clone_url":"git-server:///git/example.com/pkg.git","commit_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}}`
+	store.CreateStrategy.PrepareForCreate(ctx, job)
+	if errs := store.CreateStrategy.Validate(ctx, job); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	invalid := job.DeepCopy()
+	invalid.Spec.Payload = strings.ReplaceAll(job.Spec.Payload, strings.Repeat("a", 40), "refs/heads/main")
+	store.CreateStrategy.PrepareForCreate(ctx, invalid)
+	if errs := store.CreateStrategy.Validate(ctx, invalid); len(errs) == 0 {
+		t.Fatal("create accepted moving source reference")
+	}
+	updated := job.DeepCopy()
+	updated.Spec.Payload = "{}"
+	store.UpdateStrategy.PrepareForUpdate(ctx, updated, job)
+	if errs := store.UpdateStrategy.ValidateUpdate(ctx, updated, job); len(errs) != 1 || errs[0].Field != "spec.payload.source_plan" {
+		t.Fatalf("update removed plan: %v", errs)
+	}
+	statusStore.UpdateStrategy.PrepareForUpdate(ctx, updated, job)
+	if updated.Spec.Payload != job.Spec.Payload {
+		t.Fatal("status update changed source plan")
 	}
 }
