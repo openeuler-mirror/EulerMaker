@@ -844,3 +844,15 @@ secrets:
 | 并发安全 | Token 刷新、心跳、watch、多个 Job 日志上传并发运行时通过 race detector |
 
 端到端测试应启动 Gateway、Artifact Manager、Runner 和一个持续输出 stdout/stderr 并向 `/results/packages/` 写入文件的测试容器，验证日志可通过 SSE 读取，容器退出后生成唯一日志 Artifact、普通 Artifact 和包含全部必需项的 Manifest。关闭签名时下载正文与本地源文件一致；开启签名时 RPM 下载通过目标公钥验签、摘要与最终 Manifest 一致，原始回执仍匹配本地文件。只有封账确认后才推进 Job 成功终态，Job Status 不新增产物状态或数量字段。
+
+## 十三、构建阶段文件签名代理
+
+`pkg/signing` 提供可独立使用的 Unix Socket 代理。Python 客户端分发、容器挂载和执行器生命周期接入尚待完成，当前不会自动启用构建阶段文件签名。
+
+- 每个 Session 固定一个 Artifact Manager 签名 URL，只接受 `POST /sign`，不允许查询参数、动态目标或重定向；构建容器不能提供上游地址或凭据。
+- 代理仅转发 multipart 类型及长度，自行注入 Runner Token 和请求 ID；请求、响应正文流式传输，不在代理中暂存文件或重放请求。
+- 401 刷新 Token 后返回明确的可重试结果，交由调用方重新提交；保留上游结构化错误的重试分类，TLS 验证失败不可重试。
+- 请求大小最多为 512 MiB 文件、64 KiB 元数据及 1 MiB multipart 开销；单次代理请求最长 11 分钟。Runner 不设置签名并发或排队上限，并发准入由 Artifact Manager 负责。
+- Session 使用 `rootDir/signing/job-*` 独立目录。父目录权限为 0700，会话目录为 0755，Socket 为 0666；后续执行器必须只向对应 Job 挂载其会话目录。
+- 取消或关闭 Session 时中断在途传输，等待处理退出后删除会话目录；启动清理必须在停止旧受管容器后执行，不跟随残留目录中的符号链接。
+- 测试覆盖固定目标和凭据隔离、错误分类、401 不重放、TLS 拒绝、并发转发、取消及阻塞传输退出、请求大小边界和目录清理。
