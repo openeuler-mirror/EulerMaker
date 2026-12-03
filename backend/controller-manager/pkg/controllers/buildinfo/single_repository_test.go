@@ -88,8 +88,8 @@ func TestSingleReleaseInputs(t *testing.T) {
 			client.SeedProject(project)
 			client.artifactEndpoints["art-01"] = "http://internal.example"
 			client.InjectRead("rpmrepos", 100, errors.New("single must not read RpmRepo"))
-			client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
-			git.repo(gitURL1, "c1", map[string]string{"a.spec": specText("a"), "b.spec": specText("b")})
+			client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
+			git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{"a.spec": specText("a"), "b.spec": specText("b")})
 			probes := 0
 			c.releaseClient.Transport = releaseTransportFunc(func(r *http.Request) (*http.Response, error) {
 				probes++
@@ -133,8 +133,8 @@ func TestSingleReleaseInputs(t *testing.T) {
 func TestSingleReleaseFailurePreservesJobBackfill(t *testing.T) {
 	c, client, git, _ := newTestController(t)
 	bi := seedHealthyBasics(client, "single", "repo1")
-	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
-	git.repo(gitURL1, "c1", map[string]string{"a.spec": specText("a"), "b.spec": specText("b")})
+	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
+	git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{"a.spec": specText("a"), "b.spec": specText("b")})
 	seedJobAt(client, bi, "a", 1, ebsv1.JobSucceeded, testStart)
 	c.releaseClient.Transport = releaseTransportFunc(func(*http.Request) (*http.Response, error) {
 		return nil, errors.New("release temporarily unavailable")
@@ -171,8 +171,8 @@ func TestSingleMissingRepositoriesConverges(t *testing.T) {
 		t.Run(map[bool]string{false: "before dispatch", true: "after partial dispatch"}[runningJob], func(t *testing.T) {
 			c, client, git, _ := newTestController(t)
 			bi := seedHealthyBasics(client, "single", "repo1")
-			client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
-			git.repo(gitURL1, "c1", map[string]string{"a.spec": specText("a"), "b.spec": specText("b")})
+			client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
+			git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{"a.spec": specText("a"), "b.spec": specText("b")})
 			if runningJob {
 				seedJobAt(client, bi, "a", 1, ebsv1.JobRunning, testStart)
 			}
@@ -218,8 +218,8 @@ func TestSingleMissingRepositoriesConverges(t *testing.T) {
 func TestSingleMissingRepositoriesRetriesStopWrite(t *testing.T) {
 	c, client, git, _ := newTestController(t)
 	seedHealthyBasics(client, "single", "repo1")
-	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true}))
-	git.repo(gitURL1, "c1", map[string]string{"a.spec": specText("a")})
+	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
+	git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{"a.spec": specText("a")})
 	probes := 0
 	c.releaseClient.Transport = releaseTransportFunc(func(*http.Request) (*http.Response, error) {
 		probes++

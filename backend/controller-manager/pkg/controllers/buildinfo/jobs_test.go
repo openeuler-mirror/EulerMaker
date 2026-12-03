@@ -245,7 +245,7 @@ func TestJobForSpecPriority(t *testing.T) {
 			round := &reconcileRound{current: testBuildInfoObj(ebsv1.BuildInfoProcessing), build: build}
 			depend := dependEntry("a")
 			for _, generation := range []int64{1, 2} {
-				job := c.jobForSpec(round, "a", &depend, testSnapshotObj(), testImage, testRepoURL,
+				job := c.jobForSpec(round, "a", &depend, readyJobSnapshot(), testImage, testRepoURL,
 					testBuildResourceContent(), testScriptRef(), "job-priority", generation, nil)
 				if job.Spec.Priority != priority {
 					t.Fatalf("type=%s generation=%d: priority=%d, want %d", buildType, generation, job.Spec.Priority, priority)
@@ -274,7 +274,7 @@ func TestJobForSpecGatingPlacement(t *testing.T) {
 			round := &reconcileRound{current: testBuildInfoObj(ebsv1.BuildInfoProcessing), build: build, project: project}
 			depend := dependEntry("a")
 			for _, generation := range []int64{1, 2} {
-				job := c.jobForSpec(round, "a", &depend, testSnapshotObj(), testImage, testRepoURL,
+				job := c.jobForSpec(round, "a", &depend, readyJobSnapshot(), testImage, testRepoURL,
 					testBuildResourceContent(), testScriptRef(), "job-purpose", generation, nil)
 				if job.Spec.NodeSelector[runnerArchSelector] != testArch {
 					t.Fatal("architecture selector lost")
@@ -308,7 +308,7 @@ func TestJobForSpecConstruction(t *testing.T) {
 	round.project = &ebsv1.Project{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
 		ebsv1.ProjectArtifactsAnnotation: "art-01",
 	}}}
-	snapshot := testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true})
+	snapshot := testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true})
 	depend := dependEntry("a")
 	resource := testBuildResourceContent()
 
@@ -383,7 +383,7 @@ func TestJobForSpecConstruction(t *testing.T) {
 	payload := payloadFields(t, job.Spec.Payload)
 	for key, want := range map[string]any{
 		"spec_name": "a", "spec_file_name": "a.spec", "clone_url": gitURL1,
-		"commit_id": "c1", "package_name": "repo1", "origin_url": gitURL1, "origin_ref": "",
+		"commit_id": "1111111111111111111111111111111111111111", "package_name": "repo1", "origin_url": gitURL1, "origin_ref": "",
 	} {
 		if got := payload[key]; got != want {
 			t.Errorf("payload[%s] = %v, want %v", key, got, want)
@@ -401,8 +401,8 @@ func TestJobForSpecConstruction(t *testing.T) {
 	if got, want := payload["macros"], []any{"%_vendor openEuler", "%dist .oe2403sp3"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("payload.macros = %v, want %v", got, want)
 	}
-	if len(payload) != 10 {
-		t.Errorf("payload = %v, want only the ten recognized fields", payload)
+	if len(payload) != 11 {
+		t.Errorf("payload = %v, want only the eleven recognized fields", payload)
 	}
 }
 
@@ -421,11 +421,11 @@ func TestJobPayloadOriginURL(t *testing.T) {
 				const cloneURL = "git-server:///git/atomgit.com/src-openeuler/example.git"
 				snapshot := testSnapshotObj(
 					repoEntry{name: "other", originURL: "https://example.com/other.git", declare: true},
-					repoEntry{name: "repo1", originURL: originURL, cloneURL: cloneURL, commitID: "c1", declare: true},
+					repoEntry{name: "repo1", originURL: originURL, cloneURL: cloneURL, commitID: "1111111111111111111111111111111111111111", declare: true},
 				)
 				depend := dependEntry("a")
 				payload := payloadFields(t, c.jobPayload(round, "a", &depend, snapshot, "", nil))
-				for key, want := range map[string]any{"origin_url": originURL, "clone_url": cloneURL, "commit_id": "c1"} {
+				for key, want := range map[string]any{"origin_url": originURL, "clone_url": cloneURL, "commit_id": "1111111111111111111111111111111111111111"} {
 					if got := payload[key]; got != want {
 						t.Errorf("payload[%s] = %v, want %v", key, got, want)
 					}
@@ -445,8 +445,8 @@ func TestJobPayloadOriginRef(t *testing.T) {
 			{"tag", "refs/tags/v1", "refs/heads/default", "", "refs/tags/v1"},
 			{"PR", "refs/merge-requests/501/head", "refs/heads/default", "", "refs/merge-requests/501/head"},
 			{"default tag", "", "refs/tags/v1", "", "refs/tags/v1"},
-			{"pinned commit", "", "refs/heads/default", "c1", "refs/heads/default"},
-			{"commit only", "", "", "c1", ""},
+			{"pinned commit", "", "refs/heads/default", "1111111111111111111111111111111111111111", "refs/heads/default"},
+			{"commit only", "", "", "1111111111111111111111111111111111111111", ""},
 		} {
 			t.Run(buildType+"/"+test.name, func(t *testing.T) {
 				c, _, _, _ := newTestController(t)
@@ -455,7 +455,7 @@ func TestJobPayloadOriginRef(t *testing.T) {
 				round := &reconcileRound{key: testNS + "/" + testBuild, current: bi, build: testBuildObj(buildType)}
 				snapshot := testSnapshotObj(
 					repoEntry{name: "other", declare: true},
-					repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true},
+					repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true},
 				)
 				snapshot.Spec.DefaultRef = test.defaultRef
 				snapshot.Spec.PackageRepos[0].Ref = "refs/heads/other"
@@ -464,7 +464,7 @@ func TestJobPayloadOriginRef(t *testing.T) {
 				before := snapshot.DeepCopy()
 				depend := dependEntry("a")
 				payload := payloadFields(t, c.jobPayload(round, "a", &depend, snapshot, "", nil))
-				if payload["origin_ref"] != test.want || payload["commit_id"] != "c1" || payload["clone_url"] != gitURL1 {
+				if payload["origin_ref"] != test.want || payload["commit_id"] != "1111111111111111111111111111111111111111" || payload["clone_url"] != gitURL1 {
 					t.Fatalf("payload = %v, want origin_ref=%q and fixed commit/clone URL", payload, test.want)
 				}
 				if !reflect.DeepEqual(snapshot, before) {
@@ -487,7 +487,7 @@ func TestJobPayloadKeepsArtifactReference(t *testing.T) {
 		rpmRepoHeld: true,
 		failures:    c.newRoundFailures(testNS + "/" + testBuild),
 	}
-	snapshot := testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true})
+	snapshot := testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true})
 	depend := dependEntry("a")
 	job := c.jobForSpec(round, "a", &depend, snapshot, testImage,
 		"http://artifact.internal:8081/repositories/project/builds/build/repo-1/", testBuildResourceContent(), testScriptRef(),
@@ -550,8 +550,12 @@ func TestJobPayloadPackageFlagsMatchRepository(t *testing.T) {
 					round := &reconcileRound{current: client.SeedBuildInfo(bi), build: testBuildObj("full")}
 					depend := dependEntry("a")
 					depend.RepoName = tt.repoName
+					snapshot := readyJobSnapshot()
+					snapshot.Spec.PackageRepos[0].Name = tt.repoName
+					entry := snapshot.Status.PackageRepoStatuses["repo1"]
+					snapshot.Status.PackageRepoStatuses = map[string]ebsv1.PackageRepoStatus{tt.repoName: entry}
 					job := c.jobForSpec(
-						round, "a", &depend, testSnapshotObj(), testImage, "",
+						round, "a", &depend, snapshot, testImage, "",
 						testBuildResourceContent(), testScriptRef(), "job-a", 1, nil,
 					)
 					payload := payloadFields(t, job.Spec.Payload)
@@ -603,7 +607,7 @@ func TestJobPayloadPreferIsPerSpec(t *testing.T) {
 		round,
 		"a",
 		&depend,
-		testSnapshotObj(),
+		readyJobSnapshot(),
 		testImage,
 		testRepoURL,
 		testBuildResourceContent(),
@@ -621,7 +625,7 @@ func TestJobPayloadPreferIsPerSpec(t *testing.T) {
 		round,
 		"a",
 		&depend,
-		testSnapshotObj(),
+		readyJobSnapshot(),
 		testImage,
 		testRepoURL,
 		testBuildResourceContent(),
@@ -636,34 +640,126 @@ func TestJobPayloadPreferIsPerSpec(t *testing.T) {
 	}
 }
 
-func TestJobForSpecRepoEntryMissing(t *testing.T) {
+func TestDispatchSpecRepoEntryMissing(t *testing.T) {
 	c, client, _, _ := newTestController(t)
 	key := testNS + "/" + testBuild
 	seeded := client.SeedBuildInfo(testBuildInfoObj(ebsv1.BuildInfoProcessing))
 	round := &reconcileRound{key: key, current: seeded, build: testBuildObj("full"), failures: c.newRoundFailures(key)}
-	// A missing repository status is logged; dispatch continues without clone_url or commit_id.
+	// Missing source checkpoints must block dispatch, including when parsed specs are cached.
 	snapshot := testSnapshotObj()
 	depend := dependEntry("a")
 
-	job := c.jobForSpec(
-		round,
-		"a",
-		&depend,
-		snapshot,
-		testImage,
-		"",
-		testBuildResourceContent(),
-		testScriptRef(),
-		"job-y",
-		1,
-		nil,
-	)
-
-	if strings.Contains(job.Spec.Payload, "clone_url") || strings.Contains(job.Spec.Payload, "commit_id") {
-		t.Fatalf("payload = %q, want no clone_url/commit_id without a repo entry", job.Spec.Payload)
+	result, err := c.dispatchSpec(context.Background(), round, "a", &depend, snapshot, testImage, "", nil)
+	if err != nil || result.RequeueAfter <= 0 || round.jobCreateRequests != 0 {
+		t.Fatalf("result=%+v err=%v creates=%d", result, err, round.jobCreateRequests)
 	}
-	if got := payloadFields(t, job.Spec.Payload)["spec_name"]; got != "a" {
-		t.Fatalf("payload spec_name = %v, want a", got)
+}
+
+func readyJobSnapshot() *ebsv1.Snapshot {
+	return testSnapshotObj(repoEntry{
+		name: "repo1", originURL: "https://example.test/repo1.git",
+		cloneURL: "git-server:///git/repo1.git", commitID: "1111111111111111111111111111111111111111", declare: true,
+	})
+}
+
+func TestJobPayloadSourcePlan(t *testing.T) {
+	for _, buildType := range ebsv1.BuildTypeValues() {
+		for _, mode := range []string{"absent", "empty", "sources"} {
+			t.Run(buildType+"/"+mode, func(t *testing.T) {
+				c, _, _, _ := newTestController(t)
+				snapshot := readyJobSnapshot()
+				entry := snapshot.Status.PackageRepoStatuses["repo1"]
+				entry.SourceManifest.Present = mode != "absent"
+				if mode == "sources" {
+					entry.SourceManifest.Sources = []ebsv1.SourceRepository{
+						{Name: "z", URL: "https://example.test/z.git", Ref: "refs/heads/main"},
+						{Name: "a", URL: "https://example.test/a.git", Ref: "refs/tags/v1"},
+					}
+					entry.SourceManifest.Exports = []ebsv1.SourceExport{
+						{Source: "z", Archive: &ebsv1.SourceArchive{Path: "z.tar.xz", Prefix: "z"}, Exclude: []string{"b", "a"}},
+						{Source: "a", Directory: "a"},
+					}
+					entry.Sources = map[string]ebsv1.SourceStatus{}
+					for _, source := range entry.SourceManifest.Sources {
+						entry.Sources[source.Name] = ebsv1.SourceStatus{
+							OriginURL: source.URL, CloneURL: "git-server:///git/" + source.Name,
+							CommitID: "2222222222222222222222222222222222222222",
+						}
+					}
+					snapshot.Status.PackageRepoStatuses["repo1"] = entry
+				}
+				before := snapshot.DeepCopy()
+				round := &reconcileRound{current: testBuildInfoObj(ebsv1.BuildInfoProcessing), build: testBuildObj(buildType)}
+				round.current.Spec.BuildPayload = "source_plan: {version: 99}\norigin_url: https://wrong.example/repo\n"
+				var first ebsv1.SourcePlan
+				for generation, name := range []string{"a", "b", "a"} {
+					depend := dependEntry(name)
+					job := c.jobForSpec(round, name, &depend, snapshot, testImage, "", testBuildResourceContent(),
+						testScriptRef(), "job", int64(generation+1), nil)
+					var payload struct {
+						Plan      ebsv1.SourcePlan `json:"source_plan"`
+						OriginURL string           `json:"origin_url"`
+						CloneURL  string           `json:"clone_url"`
+						CommitID  string           `json:"commit_id"`
+					}
+					if err := json.Unmarshal([]byte(job.Spec.Payload), &payload); err != nil {
+						t.Fatal(err)
+					}
+					if err := payload.Plan.Validate(); err != nil {
+						t.Fatalf("invalid generated plan: %v; %s", err, job.Spec.Payload)
+					}
+					if payload.Plan.ManifestPresent != (mode != "absent") {
+						t.Fatal("manifest presence lost")
+					}
+					main := payload.Plan.Sources[0]
+					if main.Name != "main" || main.OriginURL != payload.OriginURL || main.CloneURL != payload.CloneURL || main.CommitID != payload.CommitID {
+						t.Fatalf("main differs from top-level source: %+v", payload)
+					}
+					if mode == "sources" && (len(payload.Plan.Sources) != 3 || payload.Plan.Sources[1].Name != "a" ||
+						payload.Plan.Sources[2].Name != "z" || payload.Plan.Exports[0].Directory != "a") {
+						t.Fatal("plan not canonical")
+					}
+					if generation == 0 {
+						first = payload.Plan
+					} else if !reflect.DeepEqual(first, payload.Plan) {
+						t.Fatal("plan changed across specs or retries")
+					}
+				}
+				if !reflect.DeepEqual(snapshot, before) {
+					t.Fatal("payload construction mutated Snapshot")
+				}
+			})
+		}
+	}
+}
+
+func TestDispatchSpecSourcesNotReady(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		c, client, _, _ := newTestController(t)
+		round, _ := dispatchRound(t, c, client, "source-gate", "a")
+		snapshot := readyJobSnapshot()
+		entry := snapshot.Status.PackageRepoStatuses["repo1"]
+		entry.SourceManifest = &ebsv1.SourceManifest{
+			Version: 1, Present: true,
+			Sources: []ebsv1.SourceRepository{{Name: "code", URL: "https://example.test/code.git", Ref: "refs/heads/main"}},
+		}
+		if failed {
+			entry.Error = &ebsv1.PackageRepoError{Message: "source code: resolve failed"}
+		}
+		snapshot.Status.PackageRepoStatuses["repo1"] = entry
+		depend := dependEntry("a")
+		result, err := c.dispatchSpec(context.Background(), round, "a", &depend, snapshot, testImage, "", nil)
+		if err != nil || len(listJobs(t, client)) != 0 || client.resourceReads != 0 {
+			t.Fatalf("result=%+v err=%v", result, err)
+		}
+		if failed {
+			got := getBuildInfo(t, client).Status.SpecResults["repo1/a.spec"]
+			if got.Status != ebsv1.SpecPrepareFailed || got.Message != entry.Error.Message {
+				t.Fatalf("result=%+v", got)
+			}
+		} else if result.RequeueAfter <= 0 {
+			t.Fatal("incomplete sources must requeue")
+		}
 	}
 }
 
@@ -706,7 +802,7 @@ func TestDispatchBatchWritesStatusOnce(t *testing.T) {
 	for _, name := range []string{"a", "b"} {
 		depend := dependEntry(name)
 		if _, err := c.dispatchSpec(
-			context.Background(), round, name, &depend, testSnapshotObj(), testImage, testRepoURL, nil,
+			context.Background(), round, name, &depend, readyJobSnapshot(), testImage, testRepoURL, nil,
 		); err != nil {
 			t.Fatalf("dispatch %s: %v", name, err)
 		}
@@ -736,7 +832,7 @@ func TestDispatchBatchStatusConflictRecoversFromJobList(t *testing.T) {
 	round, _ := dispatchRound(t, c, client, "batch-conflict", "a")
 	depend := dependEntry("a")
 	if _, err := c.dispatchSpec(
-		context.Background(), round, "a", &depend, testSnapshotObj(), testImage, testRepoURL, nil,
+		context.Background(), round, "a", &depend, readyJobSnapshot(), testImage, testRepoURL, nil,
 	); err != nil {
 		t.Fatalf("dispatch: %v", err)
 	}
@@ -836,7 +932,7 @@ func TestDispatchSpecRecordsScriptObservation(t *testing.T) {
 	}
 	depend := dependEntry("a")
 	if _, err := c.dispatchSpec(
-		context.Background(), round, "a", &depend, testSnapshotObj(), testImage, testRepoURL, nil,
+		context.Background(), round, "a", &depend, readyJobSnapshot(), testImage, testRepoURL, nil,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -859,7 +955,7 @@ func TestDispatchSpecDefaultsScriptName(t *testing.T) {
 	round, _ := dispatchRound(t, c, client, "bi-script-default", "a")
 	depend := dependEntry("a")
 	if _, err := c.dispatchSpec(
-		context.Background(), round, "a", &depend, testSnapshotObj(), testImage, testRepoURL, nil,
+		context.Background(), round, "a", &depend, readyJobSnapshot(), testImage, testRepoURL, nil,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -874,7 +970,7 @@ func TestDispatchSpecSharesScriptObservationWithinRound(t *testing.T) {
 	round, _ := dispatchRound(t, c, client, "bi-script-shared", "a")
 	client.buildinfos[testNS+"/"+testBuild].Status.SpecResults["repo1/b.spec"] = ebsv1.SpecResult{SpecName: "b", Status: ebsv1.SpecPrepared}
 	round.current.Status.SpecResults["repo1/b.spec"] = ebsv1.SpecResult{SpecName: "b", Status: ebsv1.SpecPrepared}
-	snapshot := testSnapshotObj()
+	snapshot := readyJobSnapshot()
 	for _, specName := range []string{"a", "b"} {
 		depend := dependEntry(specName)
 		if _, err := c.dispatchSpec(
@@ -924,7 +1020,7 @@ func TestDispatchSpecMissingScriptDoesNotCreateJob(t *testing.T) {
 	client.buildinfos[testNS+"/"+testBuild].Spec.BuildPayload = round.current.Spec.BuildPayload
 	depend := dependEntry("a")
 	if _, err := c.dispatchSpec(
-		context.Background(), round, "a", &depend, testSnapshotObj(), testImage, testRepoURL, nil,
+		context.Background(), round, "a", &depend, readyJobSnapshot(), testImage, testRepoURL, nil,
 	); !errors.Is(
 		err,
 		ErrNotFound,
@@ -987,7 +1083,7 @@ func TestJobPayloadJSONPreservesLongRepo(t *testing.T) {
 		round,
 		"a",
 		&depend,
-		testSnapshotObj(),
+		readyJobSnapshot(),
 		testImage,
 		contentURL,
 		testBuildResourceContent(),
@@ -1022,7 +1118,7 @@ func TestDispatchSpecNotSentNotCountedAsSent(t *testing.T) {
 	before := jobCreates.Value()
 	client.InjectWrite("create", clientpkg.WriteNotSent, 0, false)
 	depend := dependEntry("a")
-	snapshot := testSnapshotObj()
+	snapshot := readyJobSnapshot()
 
 	_, err := c.dispatchSpec(context.Background(), round, "a", &depend, snapshot, testImage, testRepoURL, nil)
 	if err == nil || !controller.IsPermanent(err) {
@@ -1048,7 +1144,7 @@ func TestDispatchSpecRejectedJobDoesNotBlockIndependentSpec(t *testing.T) {
 					round,
 					spec,
 					&depend,
-					testSnapshotObj(),
+					readyJobSnapshot(),
 					testImage,
 					testRepoURL,
 					nil,
@@ -1082,7 +1178,7 @@ func TestDispatchSpecRateLimitRetainsPendingSpec(t *testing.T) {
 	round, _ := dispatchRound(t, c, client, "rate-limited-job", "a")
 	client.InjectWrite("create", clientpkg.WriteRejected, 429, false)
 	depend := dependEntry("a")
-	_, err := c.dispatchSpec(context.Background(), round, "a", &depend, testSnapshotObj(), testImage, testRepoURL, nil)
+	_, err := c.dispatchSpec(context.Background(), round, "a", &depend, readyJobSnapshot(), testImage, testRepoURL, nil)
 	if err == nil || controller.IsPermanent(err) {
 		t.Fatalf("rate-limited dispatch error = %v, want retryable error", err)
 	}
@@ -1102,7 +1198,7 @@ func TestDispatchSpecAlreadyExistsConfirms(t *testing.T) {
 	// triggers the identity verification confirms the existing Job without creating a duplicate.
 	existing := seedJobAt(client, seeded, "a", 1, ebsv1.JobRunning, testStart)
 	depend := dependEntry("a")
-	snapshot := testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true})
+	snapshot := testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true})
 
 	result, err := c.dispatchSpec(context.Background(), round, "a", &depend, snapshot, testImage, testRepoURL, nil)
 	if err != nil || result != (controller.ReconcileResult{}) {
@@ -1131,7 +1227,7 @@ func TestDispatchSpecAlreadyExistsIdentityMismatch(t *testing.T) {
 	clash.Labels[ebsv1.JobSpecNameLabel] = "another-spec"
 	client.SeedJob(clash)
 	depend := dependEntry("a")
-	snapshot := testSnapshotObj()
+	snapshot := readyJobSnapshot()
 
 	_, err := c.dispatchSpec(context.Background(), round, "a", &depend, snapshot, testImage, testRepoURL, nil)
 	if err == nil || !controller.IsPermanent(err) {
@@ -1145,7 +1241,7 @@ func TestDispatchSpecAlreadyExistsConfirm404Retried(t *testing.T) {
 	// 409 without a stored object: the confirmation GET 404 is retryable.
 	client.InjectWrite("create", clientpkg.WriteRejected, 409, false)
 	depend := dependEntry("a")
-	snapshot := testSnapshotObj()
+	snapshot := readyJobSnapshot()
 
 	_, err := c.dispatchSpec(context.Background(), round, "a", &depend, snapshot, testImage, testRepoURL, nil)
 	if err == nil || controller.IsPermanent(err) {
@@ -1160,7 +1256,7 @@ func TestDispatchSpecUnknownLandedConfirms(t *testing.T) {
 	// request.
 	client.InjectWrite("create", clientpkg.WriteUnknown, 0, true)
 	depend := dependEntry("a")
-	snapshot := testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "c1", declare: true})
+	snapshot := testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true})
 
 	result, err := c.dispatchSpec(context.Background(), round, "a", &depend, snapshot, testImage, testRepoURL, nil)
 	if err != nil || result != (controller.ReconcileResult{}) {
@@ -1185,7 +1281,7 @@ func TestDispatchSpecUnknownMissingRetriesDeterministicName(t *testing.T) {
 	// When an unknown write has not landed, retry with the same deterministic name.
 	client.InjectWrite("create", clientpkg.WriteUnknown, 0, false)
 	depend := dependEntry("a")
-	snapshot := testSnapshotObj()
+	snapshot := readyJobSnapshot()
 
 	_, err := c.dispatchSpec(context.Background(), round, "a", &depend, snapshot, testImage, testRepoURL, nil)
 	if err == nil {

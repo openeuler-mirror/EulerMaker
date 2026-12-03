@@ -78,7 +78,8 @@ func (c *Controller) currentSnapshot(
 	ctx context.Context,
 	round *reconcileRound,
 ) (*ebsv1.Snapshot, bool, controller.ReconcileResult, error) {
-	snapshot, err := c.client.GetSnapshot(ctx, round.current.Namespace, round.current.Name)
+	snapshot, err := c.client.GetSnapshot(ctx, round.current.Namespace, round.current.Name,
+		"metadata,spec.defaultRef,spec.packageRepos,status.packageRepoStatuses")
 	if err == nil {
 		round.failures.SnapshotReady()
 		return snapshot, false, controller.ReconcileResult{}, nil
@@ -147,8 +148,8 @@ func (c *Controller) assembleSpecDepends(
 			commitMissing = append(commitMissing, fmt.Sprintf("%s (%s)", repo, entry.Error.Message))
 			continue
 		}
-		if entry.CommitID == "" {
-			// No error and no commitID: still resolving (defensive transient).
+		if !entry.SourcesReady() {
+			// The main commit alone is insufficient while associated sources are still resolving.
 			asm.incomplete = true
 			continue
 		}

@@ -265,7 +265,10 @@ func testSnapshotObj(repos ...repoEntry) *ebsv1.Snapshot {
 			s.Spec.PackageRepos = append(s.Spec.PackageRepos, ebsv1.PackageRepo{Name: r.name, URL: originURL})
 		}
 		if r.commitID != "" {
-			s.Status.PackageRepoStatuses[r.name] = ebsv1.PackageRepoStatus{CloneURL: r.cloneURL, CommitID: r.commitID}
+			s.Status.PackageRepoStatuses[r.name] = ebsv1.PackageRepoStatus{
+				CloneURL: r.cloneURL, CommitID: r.commitID,
+				SourceManifest: &ebsv1.SourceManifest{Version: 1},
+			}
 		}
 	}
 	return s
