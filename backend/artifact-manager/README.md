@@ -14,7 +14,7 @@ CGO_ENABLED=0 go build -o artifact-manager ./cmd
 构建容器镜像：
 
 ```bash
-docker build -t eulermaker/artifact-manager:dev .
+docker build -f Dockerfile -t eulermaker/artifact-manager:dev ../..
 ```
 
 ## 本地运行
@@ -57,6 +57,8 @@ go run ./cmd --help
 ```
 
 ## 文件签名内部模块
+
+`pkg/auth` 提供文件签名的实时授权检查：携带 Runner Token 最小字段读取 Job，确认分配关系、Running 阶段、未删除及 UID 一致；匿名读取 Project，确认未删除且为社区工程。Job 和 Project 状态不使用 Token 缓存，不新增到 API Server 或数据库的直连。Gateway 查询失败、响应无效或身份字段缺失时拒绝放行；客户端不跟随重定向。
 
 `pkg/filesigning` 管理构建阶段文件签名请求，调用 `pkg/signing.FileSigner`；当前尚未接入 HTTP 路由和启动装配，不改变既有 RPM 封账流程。
 

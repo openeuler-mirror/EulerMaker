@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -15,6 +18,58 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
+}
+
+func TestAuthenticationGatewayFailures(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		status      int
+		body        string
+		unavailable bool
+	}{
+		{name: "unauthorized", status: http.StatusUnauthorized},
+		{name: "forbidden", status: http.StatusForbidden},
+		{name: "server failure", status: http.StatusServiceUnavailable, unavailable: true},
+		{name: "rate limited", status: http.StatusTooManyRequests, unavailable: true},
+		{name: "redirect", status: http.StatusFound, unavailable: true},
+		{name: "invalid JSON", status: http.StatusOK, body: "invalid", unavailable: true},
+		{name: "oversized response", status: http.StatusOK, body: strings.Repeat(" ", (64<<10)+1), unavailable: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			calls := 0
+			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				w.Header().Set("Location", "/redirected")
+				w.WriteHeader(test.status)
+				io.WriteString(w, test.body)
+			}))
+			defer gateway.Close()
+			a, err := NewGatewayAuthorizer(Config{URL: gateway.URL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer a.Close()
+			_, err = a.Authenticate(context.Background(), "token")
+			if err == nil || errors.Is(err, ErrGatewayUnavailable) != test.unavailable || calls != 1 {
+				t.Fatalf("error=%v unavailable=%v calls=%d", err, test.unavailable, calls)
+			}
+		})
+	}
+}
+
+func TestAuthenticationTransportFailure(t *testing.T) {
+	a, err := NewGatewayAuthorizer(Config{URL: "https://gateway"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	a.client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("transport detail")
+	})
+	_, err = a.Authenticate(context.Background(), "token")
+	if err != ErrGatewayUnavailable {
+		t.Fatalf("expected sanitized dependency error, got %v", err)
+	}
 }
 
 func TestAuthenticationCacheLifetime(t *testing.T) {

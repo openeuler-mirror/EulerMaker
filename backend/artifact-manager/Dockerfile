@@ -4,11 +4,14 @@ ENV GOPROXY=https://goproxy.cn,direct
 ENV CGO_ENABLED=0
 ENV GOOS=linux
 
-WORKDIR /build
+WORKDIR /build/backend/artifact-manager
 
-COPY go.mod ./
-COPY . .
-RUN go build -ldflags="-s -w" -o artifact-manager ./cmd/
+COPY api/go.mod api/go.sum /build/api/
+COPY backend/artifact-manager/go.mod backend/artifact-manager/go.sum ./
+RUN go mod download
+COPY api /build/api
+COPY backend/artifact-manager .
+RUN go build -ldflags="-s -w" -o /artifact-manager ./cmd/
 
 FROM openeuler/openeuler:24.03-lts
 
@@ -35,7 +38,7 @@ RUN groupadd ebs && useradd -g ebs -s /sbin/nologin ebs
 
 WORKDIR /app
 
-COPY --from=builder /build/artifact-manager .
+COPY --from=builder /artifact-manager .
 
 RUN mkdir -p /var/lib/ebs-artifacts && \
     chown -R ebs:ebs /app /var/lib/ebs-artifacts
