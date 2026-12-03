@@ -152,9 +152,11 @@ type SnapshotList struct {
 }
 
 type PackageRepoStatus struct {
-	CloneURL string            `json:"cloneURL,omitempty"`
-	CommitID string            `json:"commitID,omitempty"`
-	Error    *PackageRepoError `json:"error,omitempty"`
+	CloneURL       string                  `json:"cloneURL,omitempty"`
+	CommitID       string                  `json:"commitID,omitempty"`
+	Error          *PackageRepoError       `json:"error,omitempty"`
+	SourceManifest *SourceManifest         `json:"sourceManifest,omitempty"`
+	Sources        map[string]SourceStatus `json:"sources,omitempty"`
 }
 
 type PackageRepoError struct {

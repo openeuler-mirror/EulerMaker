@@ -56,7 +56,7 @@ func TestPackageRepoCommitID(t *testing.T) {
 			"project create":  ValidateProject(project),
 			"project update":  ValidateProjectUpdate(project, validProject()),
 			"snapshot create": ValidateSnapshot(snapshot),
-			"snapshot update": ValidateSnapshotUpdate(snapshot, &ebsv1.Snapshot{}),
+			"snapshot update": ValidateSnapshotUpdate(snapshot, snapshot.DeepCopy()),
 		} {
 			if tc.valid {
 				assertErrorList(t, errs, 0, nil)
@@ -282,7 +282,7 @@ func TestValidateProjectDefaultRef(t *testing.T) {
 			obj := validProject()
 			obj.Spec.DefaultRef = tc.ref
 			snapshot := &ebsv1.Snapshot{Spec: ebsv1.SnapshotSpec{DefaultRef: tc.ref}}
-			for _, errs := range []field.ErrorList{ValidateProject(obj), ValidateProjectUpdate(obj, validProject()), ValidateSnapshot(snapshot), ValidateSnapshotUpdate(snapshot, &ebsv1.Snapshot{})} {
+			for _, errs := range []field.ErrorList{ValidateProject(obj), ValidateProjectUpdate(obj, validProject()), ValidateSnapshot(snapshot), ValidateSnapshotUpdate(snapshot, snapshot.DeepCopy())} {
 				if (len(errs) > 0) != tc.invalid {
 					t.Fatalf("errors=%v, want invalid=%v", errs, tc.invalid)
 				}

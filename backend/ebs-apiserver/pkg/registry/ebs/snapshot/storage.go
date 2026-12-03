@@ -35,7 +35,7 @@ func NewStorage() *scopedresource.Storage {
 			return validation.ValidateSnapshotUpdate(obj.(*ebsv1.Snapshot), old.(*ebsv1.Snapshot))
 		},
 		ValidateStatus: func(obj, old runtime.Object) field.ErrorList {
-			return field.ErrorList{}
+			return validation.ValidateSnapshotStatusUpdate(obj.(*ebsv1.Snapshot), old.(*ebsv1.Snapshot))
 		},
 	})
 }
