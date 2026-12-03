@@ -65,7 +65,8 @@ func (r *Routes) ResolvePayload(job gateway.JobResource) (string, error) {
 		}
 		payload["repo"] = encodedRepos
 	}
-	if rawClone, ok := payload["clone_url"]; ok {
+	_, hasPlan := payload["source_plan"]
+	if rawClone, ok := payload["clone_url"]; ok && !hasPlan {
 		var reference string
 		if err := json.Unmarshal(rawClone, &reference); err != nil {
 			return "", fmt.Errorf("decode Job payload clone_url: %w", err)
@@ -91,6 +92,15 @@ func (r *Routes) ResolvePayload(job gateway.JobResource) (string, error) {
 			changed = true
 		}
 	}
+	if rawPlan, ok := payload["source_plan"]; ok {
+		plan, mainClone, err := r.resolveSourcePlan(rawPlan, gitAddress)
+		if err != nil {
+			return "", err
+		}
+		payload["source_plan"] = plan
+		payload["clone_url"], _ = json.Marshal(mainClone)
+		changed = true
+	}
 	if !changed {
 		return job.Spec.Payload, nil
 	}
@@ -99,6 +109,74 @@ func (r *Routes) ResolvePayload(job gateway.JobResource) (string, error) {
 		return "", fmt.Errorf("encode Job payload: %w", err)
 	}
 	return string(encoded), nil
+}
+
+// Keep the plan opaque except for its addresses, including future export fields.
+func (r *Routes) resolveSourcePlan(raw json.RawMessage, gitAddress string) (json.RawMessage, string, error) {
+	var plan map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &plan); err != nil || plan == nil {
+		return nil, "", fmt.Errorf("decode Job payload source_plan: expected object")
+	}
+	var sources []map[string]json.RawMessage
+	if err := json.Unmarshal(plan["sources"], &sources); err != nil || len(sources) == 0 {
+		return nil, "", fmt.Errorf("decode Job payload source_plan.sources: expected non-empty array")
+	}
+	mainClone := ""
+	for i, source := range sources {
+		var name, clone, origin string
+		if json.Unmarshal(source["name"], &name) != nil || name == "" ||
+			json.Unmarshal(source["clone_url"], &clone) != nil || clone == "" ||
+			json.Unmarshal(source["origin_url"], &origin) != nil || origin == "" {
+			return nil, "", fmt.Errorf("decode source_plan.sources[%d]: missing source name or address", i)
+		}
+		if r.mode == "external" {
+			clone = origin
+			if !validSourceAddress(clone) {
+				return nil, "", fmt.Errorf("resolve source_plan.sources[%d]: invalid origin URL", i)
+			}
+		} else {
+			var err error
+			clone, err = resolveGitClone(clone, gitAddress)
+			if err != nil {
+				// The underlying error may contain a repository URL; don't expose it.
+				return nil, "", fmt.Errorf("resolve source_plan.sources[%d]: invalid clone URL or unavailable Git Server address", i)
+			}
+		}
+		if name == "main" {
+			if mainClone != "" {
+				return nil, "", fmt.Errorf("source_plan contains multiple main sources")
+			}
+			mainClone = clone
+		}
+		source["clone_url"], _ = json.Marshal(clone)
+	}
+	if mainClone == "" {
+		return nil, "", fmt.Errorf("source_plan is missing main source")
+	}
+	plan["sources"], _ = json.Marshal(sources)
+	encoded, err := json.Marshal(plan)
+	return encoded, mainClone, err
+}
+
+func validSourceAddress(address string) bool {
+	if strings.ContainsAny(address, "\\\x00 \t\r\n?#") || strings.HasPrefix(address, "-") {
+		return false
+	}
+	u, err := url.Parse(address)
+	if strings.Contains(address, "://") {
+		if err != nil || u.Hostname() == "" || u.Path == "" ||
+			(u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "ssh" && u.Scheme != "git") {
+			return false
+		}
+		if u.User != nil {
+			_, password := u.User.Password()
+			return !password && u.Scheme == "ssh"
+		}
+		return true
+	}
+	// SCP-style SSH addresses remain supported; local paths and remote helpers do not.
+	host, repo, ok := strings.Cut(address, ":")
+	return ok && host != "" && repo != "" && !strings.ContainsAny(host, "/:") && !strings.HasPrefix(repo, ":")
 }
 
 func resolveGitClone(reference, address string) (string, error) {

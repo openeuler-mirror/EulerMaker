@@ -11,6 +11,9 @@ spec:
     result_file=/workspace/job-result.json
     source_dir=/workspace/source
     topdir=/workspace/rpmbuild
+    source_plan_present=false
+    source_manifest_present=false
+    source_prepare_pid=
 
     check_environment() {
       local tool
@@ -111,6 +114,13 @@ spec:
       use_root=$(boolean_field use_root)
       use_xz=$(boolean_field use_xz)
       unuse_gcc_secure=$(boolean_field unuse_gcc_secure)
+      source_plan_present=$(python3 - "$payload" <<'PY'
+    import json
+    import sys
+    with open(sys.argv[1], encoding='utf-8') as source:
+        print('true' if 'source_plan' in json.load(source) else 'false')
+    PY
+      )
       if [[ "$use_xz" == true ]]; then
         command -v xz >/dev/null || { echo "xz is required for payload.use_xz" >&2; exit 1; }
       fi
@@ -180,9 +190,297 @@ spec:
       git -C "$source_dir" checkout --detach "$commit_id"
     }
 
+    cancel_source_preparation() {
+      if [[ -n "$source_prepare_pid" ]]; then
+        kill -TERM "$source_prepare_pid" 2>/dev/null || true
+        wait "$source_prepare_pid" || true
+        source_prepare_pid=
+      fi
+    }
+
+    prepare_source_plan() {
+      # Python owns its Git children and staging files; Bash forwards cancellation before cleanup.
+      python3 - "$payload" "$source_dir" "$topdir" <<'PY' &
+    import gzip
+    import json
+    import os
+    from pathlib import Path
+    import re
+    import shutil
+    import signal
+    import stat
+    import subprocess
+    import sys
+    import tarfile
+
+    payload_path, source_path, top_path = map(Path, sys.argv[1:])
+    work = source_path.parent / '.ebs-sources'
+    child = None
+    stage = 'read plan'
+    source_name = 'main'
+    source_label = 'main'
+
+    class PreparationError(Exception):
+        pass
+
+    def cancel(signum, frame):
+        if child is not None:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, cancel)
+    signal.signal(signal.SIGINT, cancel)
+
+    def git(repo, *args, capture=False):
+        global child
+        command = ['git', '-c', 'protocol.file.allow=never', '-c', 'protocol.ext.allow=never']
+        if repo is not None:
+            command += ['-C', str(repo)]
+        # Never emit Git diagnostics containing remote URLs or credentials.
+        child = subprocess.Popen(command + list(args), stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True,
+                                 env=dict(os.environ, GIT_LFS_SKIP_SMUDGE='1', GIT_TERMINAL_PROMPT='0'))
+        try:
+            output, _ = child.communicate()
+            if child.returncode:
+                raise PreparationError(f'Git operation failed (exit {child.returncode})')
+            return output if capture else None
+        finally:
+            # Reap outside the signal handler: wait() there can reenter Popen's wait lock.
+            child.wait()
+            child = None
+
+    def remove_owned(path):
+        if path.is_symlink():
+            raise PreparationError('temporary directory is a symbolic link')
+        if path.exists():
+            shutil.rmtree(path)
+
+    def relative(value):
+        if not isinstance(value, str) or not value or '\\' in value or '\x00' in value:
+            raise PreparationError('invalid relative path')
+        if any(p in ('', '.', '..', '.git') or p.startswith('.ebs-') for p in value.split('/')):
+            raise PreparationError('unsafe relative path')
+        return Path(value)
+
+    def address(value):
+        from urllib.parse import urlsplit
+        if not isinstance(value, str) or not value or any(c.isspace() or c in '\x00\\?#' for c in value):
+            raise PreparationError('invalid source address')
+        if '://' in value:
+            parsed = urlsplit(value)
+            if parsed.scheme not in ('http', 'https', 'ssh', 'git') or not parsed.hostname or not parsed.path:
+                raise PreparationError('unresolved or unsupported source address')
+            if parsed.password or (parsed.username and parsed.scheme != 'ssh'):
+                raise PreparationError('embedded source credentials are unsupported')
+        elif not re.fullmatch(r'[^/:-][^/:]*:[^:].*', value):
+            raise PreparationError('unsupported source address')
+        return value
+
+    def entries(root):
+        # Do not follow symlink directories, including links back into the same tree.
+        for directory, dirs, files in os.walk(root, followlinks=False):
+            dirs[:] = sorted(d for d in dirs if d != '.git')
+            for name in sorted(dirs + [f for f in files if f != '.git']):
+                yield Path(directory) / name
+
+    def check_tree(root, reject_lfs):
+        boundary = root.resolve()
+        for path in entries(root):
+            mode = path.lstat().st_mode
+            if stat.S_ISLNK(mode):
+                target = os.readlink(path)
+                if os.path.isabs(target) or not path.resolve().is_relative_to(boundary):
+                    raise PreparationError('source symlink escapes selected tree')
+            elif stat.S_ISREG(mode):
+                if reject_lfs:
+                    with path.open('rb') as stream:
+                        if stream.read(128).startswith(b'version https://git-lfs.github.com/spec/v1'):
+                            raise PreparationError('Git LFS is unsupported for declared manifests')
+            elif not stat.S_ISDIR(mode):
+                raise PreparationError('unsupported source file type')
+
+    def copy_tree(source, destination):
+        shutil.copytree(source, destination, symlinks=True, ignore=shutil.ignore_patterns('.git'))
+
+    def archive(tree, destination, prefix):
+        suffix = next((s for s in ('.tar.gz', '.tar.xz', '.tar.bz2', '.tar') if str(destination).endswith(s)), None)
+        if suffix is None:
+            raise PreparationError('unsupported archive suffix')
+        def write(stream):
+            paths = sorted(entries(tree), key=lambda p: p.relative_to(tree).as_posix())
+            for path in paths:
+                name = path.relative_to(tree).as_posix()
+                if prefix:
+                    name = prefix + '/' + name
+                info = stream.gettarinfo(str(path), arcname=name)
+                info.uid = info.gid = 0
+                info.uname = info.gname = ''
+                info.mtime = 0
+                if info.isfile():
+                    with path.open('rb') as data:
+                        stream.addfile(info, data)
+                else:
+                    stream.addfile(info)
+        if suffix == '.tar.gz':
+            with destination.open('wb') as raw, gzip.GzipFile(fileobj=raw, mode='wb', filename='', mtime=0) as compressed:
+                with tarfile.open(fileobj=compressed, mode='w|', format=tarfile.PAX_FORMAT) as stream:
+                    write(stream)
+        else:
+            mode = {'.tar': 'w', '.tar.xz': 'w:xz', '.tar.bz2': 'w:bz2'}[suffix]
+            with tarfile.open(destination, mode, format=tarfile.PAX_FORMAT) as stream:
+                write(stream)
+
+    try:
+        payload = json.loads(payload_path.read_text())
+        plan = payload['source_plan']
+        if not isinstance(plan, dict) or type(plan.get('version')) is not int or plan['version'] != 1:
+            raise PreparationError('unsupported source plan version')
+        present = plan.get('manifest_present')
+        sources = plan.get('sources')
+        exports = plan.get('exports', [])
+        if type(present) is not bool or not isinstance(sources, list) or not 1 <= len(sources) <= 17:
+            raise PreparationError('invalid source plan')
+        if not isinstance(exports, list) or len(exports) > 32 or (not present and (exports or len(sources) != 1)):
+            raise PreparationError('invalid source exports')
+        if top_path.is_symlink() or top_path.parent.resolve() != source_path.parent.resolve():
+            raise PreparationError('unsafe build directory')
+        # Clean only this script's private preparation directories, never a repository-provided path.
+        remove_owned(work)
+        remove_owned(source_path)
+        work.mkdir()
+        trees = {}
+        for source in sources:
+            source_name = source['name']
+            if not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', source_name) or source_name in trees:
+                raise PreparationError('invalid or duplicate source name')
+            source_label = source_name
+            commit = source['commit_id']
+            if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-f]{40}', commit):
+                raise PreparationError('missing fixed source commit')
+            clone = address(source['clone_url'])
+            tree = source_path if source_name == 'main' else work / 'checkouts' / source_name
+            stage = 'fetch fixed commit'
+            print(f'Preparing source {source_name}: fetch fixed commit', flush=True)
+            tree.mkdir(parents=True)
+            git(None, 'init', str(tree))
+            git(tree, 'remote', 'add', 'origin', clone)
+            git(tree, 'fetch', '--no-tags', '--depth=1', 'origin', commit)
+            stage = 'checkout fixed commit'
+            git(tree, 'checkout', '--detach', commit)
+            if git(tree, 'rev-parse', 'HEAD', capture=True).decode().strip() != commit:
+                raise PreparationError('checked out commit differs from plan')
+            if present and any(line.startswith(b'160000 ') for line in git(tree, 'ls-files', '--stage', capture=True).splitlines()):
+                raise PreparationError('Git submodules are unsupported for declared manifests')
+            if not present and payload.get('use_git_lfs', False):
+                stage = 'fetch LFS objects'
+                # Git Server mirrors Git objects, not LFS storage. Keep the fixed checkout, use its origin for LFS.
+                git(tree, 'remote', 'set-url', 'origin', address(source['origin_url']))
+                git(tree, 'lfs', 'pull')
+            stage = 'validate source tree'
+            check_tree(tree, present)
+            trees[source_name] = tree
+        if 'main' not in trees:
+            raise PreparationError('missing main source')
+        stage = 'stage main files'
+        sources_dir, specs_dir = work / 'SOURCES', work / 'SPECS'
+        sources_dir.mkdir()
+        specs_dir.mkdir()
+        spec_name = payload['spec_file_name']
+        if not isinstance(spec_name, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.+-]*\.spec', spec_name):
+            raise PreparationError('invalid spec filename')
+        shutil.copyfile(source_path / spec_name, specs_dir / spec_name)
+        for item in source_path.iterdir():
+            if item.name == '.git' or item.name.endswith('.spec'):
+                continue
+            destination = sources_dir / item.name
+            if item.is_symlink():
+                destination.symlink_to(os.readlink(item))
+            elif item.is_dir():
+                copy_tree(item, destination)
+            else:
+                shutil.copy2(item, destination)
+        stage = 'export sources'
+        outputs = []
+        for index, export in enumerate(exports):
+            source_name = export['source']
+            root = trees[source_name]
+            source_label = source_name
+            selected = root / relative(export['subdir']) if export.get('subdir') else root
+            if not selected.is_dir() or not selected.resolve().is_relative_to(root.resolve()):
+                raise PreparationError('invalid source subdirectory')
+            check_tree(selected, True)
+            directory, spec_archive = export.get('directory'), export.get('archive')
+            if bool(directory) == bool(spec_archive):
+                raise PreparationError('expected one export destination')
+            output = relative(directory or spec_archive['path'])
+            if any(output == other or output in other.parents or other in output.parents for other in outputs):
+                raise PreparationError('overlapping export destinations')
+            outputs.append(output)
+            destination = sources_dir / output
+            blocked_parent = any(p.is_symlink() or (p.exists() and not p.is_dir())
+                                 for p in destination.parents if p.is_relative_to(sources_dir))
+            if os.path.lexists(destination) or blocked_parent:
+                raise PreparationError('export destination conflicts with staged files')
+            tree = work / ('export-' + str(index))
+            copy_tree(selected, tree)
+            for excluded in export.get('exclude', []):
+                target = tree / relative(excluded)
+                # Never follow excluded paths through a source symlink.
+                if any(p.is_symlink() for p in target.parents if p.is_relative_to(tree)):
+                    raise PreparationError('exclude traverses a symlink')
+                if target.is_symlink() or target.is_file():
+                    target.unlink()
+                elif target.is_dir():
+                    shutil.rmtree(target)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if directory:
+                tree.rename(destination)
+            else:
+                prefix = str(relative(spec_archive['prefix'])) if spec_archive.get('prefix') else ''
+                archive(tree, destination, prefix)
+        stage = 'publish prepared sources'
+        top_path.mkdir(parents=True, exist_ok=True)
+        for name in ('SOURCES', 'SPECS'):
+            remove_owned(top_path / name)
+            (work / name).rename(top_path / name)
+        print('Source plan preparation completed', flush=True)
+    except PreparationError as error:
+        print(f'Source {source_label} preparation failed at {stage}: {error}', file=sys.stderr)
+        sys.exit(1)
+    except Exception:
+        # Repository URLs, raw plan, Git output and filesystem exception details may contain secrets.
+        print(f'Source {source_label} preparation failed at {stage}: invalid input or filesystem operation failed', file=sys.stderr)
+        sys.exit(1)
+    finally:
+        if work.is_dir() and not work.is_symlink():
+            shutil.rmtree(work)
+    PY
+      source_prepare_pid=$!
+      local status=0
+      wait "$source_prepare_pid" || status=$?
+      source_prepare_pid=
+      (( status == 0 )) || return "$status"
+      source_manifest_present=$(python3 - "$payload" <<'PY'
+    import json
+    import sys
+    with open(sys.argv[1], encoding='utf-8') as source:
+        print('true' if json.load(source)['source_plan']['manifest_present'] else 'false')
+    PY
+      )
+      spec="$topdir/SPECS/$spec_file"
+    }
+
     prepare_sources() {
       local lfs_url source
       mkdir -p "$topdir"/{SOURCES,SPECS,BUILD,BUILDROOT,RPMS,SRPMS} /results/packages
+      if [[ "$source_plan_present" == true ]]; then
+        prepare_source_plan
+        return
+      fi
       if [[ "$use_git_lfs" == true ]]; then
         [[ "$package_name" =~ ^[[:alnum:]][[:alnum:]_.+-]*$ ]] || { echo "invalid payload.package_name for Git LFS" >&2; exit 1; }
         git lfs version >/dev/null || { echo "git-lfs is required for payload.use_git_lfs" >&2; exit 1; }
@@ -454,6 +752,7 @@ spec:
     # under SOURCES also becomes an archive, with use_xz selecting its format.
     archive_source_directories() {
       local source name
+      [[ "$source_manifest_present" == true ]] && return 0
       for source in "$topdir/SOURCES"/*; do
         [[ -d "$source" && "${source##*/}" != .* ]] || continue
         name=${source##*/}
@@ -576,8 +875,8 @@ spec:
     main() {
       check_environment
       trap cleanup_source_dir EXIT
-      trap 'exit 130' INT
-      trap 'exit 143' TERM
+      trap 'cancel_source_preparation; exit 130' INT
+      trap 'cancel_source_preparation; exit 143' TERM
       load_payload
       create_build_command
       configure_rpm_macros /root
@@ -588,7 +887,9 @@ spec:
       install_file_signing_compatibility
       # END temporary signing compatibility.
       # BEGIN temporary package source compatibility; requires the pinned source checkout.
-      adapt_package_sources
+      if [[ "$source_plan_present" != true ]]; then
+        adapt_package_sources
+      fi
       # END temporary package source compatibility.
       cleanup_source_dir
       download_source_files
