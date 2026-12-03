@@ -12,7 +12,9 @@ artifact-manager -> ebs-gateway Token authentication API
 
 Artifact Manager 管理文件正文及其元数据，文件正文存储在本地持久化目录中。
 
-可选 RPM 签名属于 Manifest 封账流程：上传完成后由服务端自动签名，成功后才提交最终清单；Runner 不调用独立签名接口。
+可选 RPM 签名属于 Manifest 封账流程：上传完成后由服务端自动签名，成功后才提交最终清单；Runner 不为 RPM 调用独立签名接口。
+
+构建阶段的 EFI、内核模块和 IMA 文件签名另见第十九章：服务端接口已实现，Runner 代理和默认构建脚本配套待后续合入，真实签名环境仍需验收；文件签名在 RPM 打包前完成，不替代封账时的 RPM 签名。
 
 ## 二、设计目标
 
@@ -52,6 +54,10 @@ Artifact（包含上传幂等信息）和 Job 上传清单均以元数据文件�
 | 调用方 → 接收方 | 方法与路径 | 用途 | 当前认证与访问约束 |
 |---|---|---|---|
 | Runner → Artifact Manager | `POST /artifacts/v1/projects/{project}/jobs/{job}/artifacts` | 上传产物 | Runner Bearer Token；Artifact Manager 向 Gateway 校验 |
+| Runner → Artifact Manager | `POST /artifacts/v1/projects/{project}/jobs/{job}/signatures` | 同步签名 EFI/KO/IMA 文件 | Runner 身份、当前 Job 归属及社区工程资格 |
+| Artifact Manager → Gateway | `GET /apis/ebs/v1/projects/{project}/jobs/{job}` | 文件签名的实时 Job 归属及状态检查 | Runner Bearer Token，最小字段查询 |
+| Artifact Manager → Gateway | `GET /apis/ebs/v1/projects/{project}` | 文件签名的实时社区工程资格检查 | 匿名最小字段查询 |
+| 监控采集方 → Artifact Manager | `GET /metrics` | 文件签名低基数计数与耗时指标 | 无 Token 校验，仅向监控网络开放 |
 | Runner → Artifact Manager | `POST /artifacts/v1/projects/{project}/jobs/{job}/manifest/complete` | 校验上传集合、按部署配置签名并封账 | Runner Bearer Token；Artifact Manager 向 Gateway 校验 |
 | Runner → Artifact Manager | `POST /artifacts/v1/projects/{project}/jobs/{job}/logs/chunks` | 追加实时日志 | Runner Bearer Token；Artifact Manager 向 Gateway 校验 |
 | Runner → Artifact Manager | `POST /artifacts/v1/projects/{project}/jobs/{job}/logs/complete` | 封账实时日志 | Runner Bearer Token；Artifact Manager 向 Gateway 校验 |
@@ -79,6 +85,8 @@ Artifact（包含上传幂等信息）和 Job 上传清单均以元数据文件�
 
 各接口的请求、响应及错误语义见第六至十一章。内部管理接口尚未实现组件身份认证，部署时需限制访问来源；公开只读接口的访问边界由部署方控制。
 
+构建阶段文件签名接口见 19.3；同步返回签名文件并要求 Runner 鉴权，不沿用产物公开下载策略。
+
 ### 3.2 实现分层
 
 | 模块 | 职责与依赖 |
@@ -88,8 +96,9 @@ Artifact（包含上传幂等信息）和 Job 上传清单均以元数据文件�
 | `pkg/upload` | Artifact、Manifest、日志及其本地存储；封账调用 server 注入的最小签名接口，不依赖仓库或发布模块 |
 | `pkg/repository` | 过程仓物化；通过最小产物读取接口访问上传数据，由 server 注入 `upload.Store` |
 | `pkg/release` | 正式发布与保留清理，依赖 repository 获取源仓，不直接管理上传记录 |
-| `pkg/auth` | Gateway Token 校验和自动过期的认证缓存 |
-| `pkg/signing` | RPM 签名后端、验签与指纹管理 |
+| `pkg/auth` | Gateway Token 校验和自动过期的认证缓存；文件签名实时 Job/Project 授权检查 |
+| `pkg/signing` | RPM 签名后端、验签与指纹管理；构建文件的 Signatrust 客户端适配 |
+| `pkg/filesigning` | 请求级文件签名并发、私有临时目录和取消清理 |
 | `pkg/fileutil` | 文件持久化、摘要和路径等底层文件操作 |
 
 业务类型及配置随所属模块定义；底层模块不反向依赖 server。发布依赖过程仓、过程仓读取上传产物，但不建立跨模块的文件事务或活动引用保护。
@@ -1677,6 +1686,9 @@ header 总大小上限 32 KiB；日志去重和 SSE 重放窗口均为 1024，SS
 
 ### 16.2 过程仓与签名
 
+`--signatrust-config` 为 RPM 与第十九章文件签名共用的连接配置参数。
+原 `--rpm-signing-signatrust-config` 已移除，部署时须更新；RPM 签名的并发与超时参数保持独立。
+
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
 | `--createrepo-command` | `/usr/bin/createrepo_c` | 固定可执行文件路径 |
@@ -1688,10 +1700,10 @@ header 总大小上限 32 KiB；日志去重和 SSE 重放窗口均为 1024，SS
 | `--repository-work-ttl` | `24h` | 无活动任务工作目录的清理期限 |
 | `--rpm-signing-mode` | `disabled` | `disabled`、`local-gpg` 或 `signatrust`；启用时 `--release-public-key` 必填，并用于验签 |
 | `--rpm-signing-gpg-home` | 空 | `local-gpg` 模式的受限 GPG 密钥目录 |
-| `--signatrust-config` | 空 | 客户端配置文件，包含远端地址与 TLS 凭据路径 |
+| `--signatrust-config` | 空 | RPM 与文件签名共用的 Signatrust 客户端配置文件，包含远端地址与 TLS 凭据路径 |
 | `--rpm-signing-signatrust-key-name` | `openeuler-default-key` | 固定密钥名，不接受请求覆盖 |
-| `--rpm-signing-timeout` | `2m` | 单个 RPM 签名超时，同时受本次封账请求总期限约束 |
-| `--rpm-signing-workers` | `8` | 全服务封账签名、验签并发上限，所有 Job 共用 |
+| `--rpm-signing-timeout` | `2m` | 单个 RPM 签名及验签超时，同时受本次封账请求总期限约束 |
+| `--rpm-signing-workers` | `8` | 全服务 RPM 封账签名、验签并发上限，所有 Job 共用，不与文件签名共享并发槽 |
 
 ### 16.3 正式发布
 
@@ -1789,27 +1801,351 @@ GET /readyz    # HTTP 监听后固定返回 200
 - Artifact 内容扫描。
 - Project 自定义保留策略。
 - 跨实例复制和外部镜像发布流程尚未实现。
+- 构建阶段文件签名：服务端已实现；Runner 代理、默认 Script 配套和目标环境验收见 19.7。
 
 ## 十九、构建阶段文件签名
 
-本批已接入服务端同步签名接口，Runner 代理和默认构建脚本配套接入另行提交；真实 Signatrust 环境仍需联调验收。
-该能力在 RPM 打包前处理 EFI、KO 和 IMA 文件，不替代已有的 Manifest 封账 RPM 签名。
+### 19.1 目标与边界
 
-| 方法与路径 | 契约 |
+Artifact Manager 在同一服务内提供构建文件签名能力，Runner 接入边界见 19.7。
+采用请求级临时处理，由 Runner 提交文件，在同一请求中接收签名结果。
+不持久化签名任务或结果，不提供幂等结果缓存、检查点和重启续传；失败重试规则见 19.6。
+接受同一文件可能被多次签名，不保证重试得到字节完全相同的结果，也不保证远端签名恰好执行一次。
+
+两种签名处理不同层级的内容：
+
+| 能力 | 执行时机 | 输入和输出 | 调用方式 |
+|---|---|---|---|
+| 构建文件签名 | RPM 打包前，通常在 `%install` 阶段 | EFI、KO 或 IMA 文件 → 已签名文件 | Runner 同步提交并接收签名文件 |
+| RPM 签名 | Manifest 封账前 | 完整 RPM → 已签名 RPM | 沿用 6.2 的服务端自动签名 |
+
+首版文件签名仅支持 Signatrust，类型限定为 `efi`、`kernel-module`、`ima-digestlist`。
+EFI 使用 Authenticode；内核模块和 IMA 使用对应的 CMS 签名封装。各类型返回可供构建脚本直接消费的完整文件，
+密钥名由构建脚本提供，不开放调用方指定 `detached`、算法或任意命令参数。
+各类型的输入输出格式见 19.5.1，不能仅凭扩展名判定成功。
+本地 GPG 仍仅用于 RPM 签名；两种能力独立启用，文件签名关闭不影响现有封账流程。
+
+调用顺序为：构建生成待签文件 → 构建侧客户端经 Runner 代理 POST 正文 → Signatrust 签名及输出检查 → 响应经代理返回 → 构建侧客户端核验摘要并交付签名文件 → 打包 RPM → 上传并封账。
+签名任务不创建普通 Artifact，不加入 JobUploadManifest，不参与过程仓输入；最终 RPM 按现有流程归档。
+文件签名失败必须反馈到当前构建步骤，不能静默使用未签名文件继续打包。
+
+### 19.2 授权与策略配置
+
+文件签名使用命令行参数，不增加独立策略配置文件，不向 Project、Job 或 RepositoryRecord 增加签名策略字段。
+参数由部署方维护，修改后重启生效：
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--file-signing-enabled` | `false` | 独立启用文件签名，不改变 RPM 签名开关 |
+| `--file-signing-timeout` | `2m` | 单次文件签名及输出检查超时，同时受本次请求总期限约束 |
+| `--file-signing-workers` | `8` | 文件签名活动请求的服务级并发上限，所有 Job 共用；占用范围见 19.5 |
+
+文件签名仅复用 16.2 定义的 `--signatrust-config`，不维护另一套 Signatrust 连接配置。
+RPM 与文件签名使用各自的并发及超时参数，修改其中一组不影响另一组；文件签名参数须为正值。
+`--rpm-signing-mode` 仍只控制 RPM；即使其值为 `disabled` 或 `local-gpg`，文件签名也可独立使用 Signatrust。
+初始化文件签名后端不能因 RPM 模式关闭而跳过 Signatrust 配置与工具检查，也不能要求文件签名提供 RPM 的 GPG 公钥。
+`--rpm-signing-signatrust-key-name` 仍仅用于 RPM，不作为 EFI、KO 或 IMA 的缺省密钥。
+
+后续构建侧 `brp-ebs-sign` 配套按以下约定硬编码密钥名称，通过请求 metadata 的 `keyName` 传递：
+
+| 脚本调用类型 | 请求 type | 脚本中的 keyName |
+|---|---|---|
+| `--efi`、`--kernel` | `efi` | `default-x509ee` |
+| `--module` | `kernel-module` | `openeuler-kernel-module-ee` |
+| `--ima-digestlist` | `ima-digestlist` | `openeuler-ima-ee` |
+
+上表仅定义脚本行为，不是 Artifact Manager 的密钥允许列表。Runner 原样传递 `keyName`，
+服务端不提供默认密钥、不维护类型与密钥名映射，只进行字段格式校验；密钥存在性、类型匹配及使用权限由 Signatrust 判断。
+社区工程调用方可构造不同的合法密钥名，脚本硬编码不构成授权限制；部署方必须在 Signatrust 侧限制
+Artifact Manager 凭据可使用的密钥范围。所有获准社区工程共享该范围，本方案不提供工程级密钥隔离。
+签名资格由 Project 当前的 `metadata.labels["ebs.io/project-type"] == "community"` 决定，
+实现使用公共常量 `ProjectTypeLabel` 和 `ProjectTypeCommunity`；个人工程、标签缺失或未知值均拒绝。
+不根据工程名称、owner 或调用方提交的标签推断资格，也不增加部署工程允许列表。
+社区工程资格不能替代 Runner 与 Job 的归属校验。
+每次请求使用当时生效的签名配置和远端密钥；密钥轮换可能使重试结果不同，需要固定密钥版本时由脚本使用不同密钥名。
+大小和请求期限作为内部常量，不增加命令行参数；具体限制见 19.5。
+
+每次 POST（包括失败后重新提交）均执行以下授权流程：
+
+1. 通过第十一章的 Token 校验确认 Runner 身份。
+2. 携带该 Runner Token，通过 Gateway 的 `GET /apis/ebs/v1/projects/{project}/jobs/{job}` 读取 Job。
+   仅请求 `metadata.name`、`metadata.namespace`、`metadata.uid`、`metadata.deletionTimestamp`、
+   `status.runner`、`status.phase`、`status.stage`；
+   Gateway 保留其现有 Job 分配关系校验，Artifact Manager 再核对响应身份，并在请求内存中固定首次读取的 Job UID。
+3. 确认 `status.runner` 等于认证身份、`phase=Running`、`stage=Running`，对象未删除；现有 Job 中止通过 phase 体现。
+4. 通过已配置且受信任的 Gateway 地址读取 `GET /apis/ebs/v1/projects/{project}`，仅获取
+   `metadata.name`、`metadata.deletionTimestamp` 和 `metadata.labels`，确认工程名称匹配、未删除且类型为社区工程。
+   该路由现有规则允许匿名公开读取，但不允许 Runner 身份；本次 Project 查询明确不携带 Runner Token，
+   不修改 Gateway 的身份准入，不将 Job 查询的认证失败降级为匿名。工程类型必须来自该响应，不能信任请求正文或 Job 中的副本。
+5. 确认文件类型受支持、keyName 格式合法。
+
+Job 状态、分配关系和 Project 类型不使用一小时 Token 缓存；每个请求读取当前状态。
+读取失败、响应类型错误或缺少必需身份字段不能降级放行，错误返回见 19.3。
+Artifact Manager 不增加到 apiserver、ES 或 etcd 的直连。
+
+开始签名及发送成功响应头前须重新核验 Job 和 Project，并确认 Job UID 未变化。
+工程改为个人类型后不再接受新签名或返回本次结果；已经返回的签名不能撤销。
+Runner Token 仅保存在请求内存中，不写入文件或日志；失效处理见 19.6。
+授权检查和远端 Job 更新无法组成原子事务；若检查后 Job 中止，可能已有一次远端签名发生，但不得据此跳过返回前复核。
+这不是“撤销已产生密码学签名”的保证。
+
+### 19.3 API 契约
+
+仅提供一个同步接口，要求 Runner Bearer Token。签名服务未启用时返回 `503 FileSigningDisabled`、`retryable=false`，
+不能将其理解为允许无签名打包。
+
+| 方法与路径 | 用途 |
 |---|---|
-| `POST /artifacts/v1/projects/{project}/jobs/{job}/signatures` | Runner Bearer Token；依次接收 JSON metadata 和二进制 file 两个 multipart part，同步返回完整签名文件 |
-| `GET /metrics` | 无 Token 校验的低基数签名指标，仅向监控网络开放 |
+| `POST /artifacts/v1/projects/{project}/jobs/{job}/signatures` | 接收文件、调用 Signatrust 并检查输出，同步返回完整文件及摘要；请求结束后清理临时文件 |
 
-metadata 包含 type、keyName、fileName、size、sha256；type 限定为 efi、kernel-module、ima-digestlist。
-单文件最大 512 MiB，校验输入大小和摘要，拒绝额外 part、未知字段、非法文件名和密钥名。
-成功响应为 200、application/octet-stream，包含 Content-Length、X-Content-SHA256 和下载名；使用 private, no-store，忽略 Range 和条件下载头。
+提交采用 multipart，恰好包含按顺序排列的 `metadata` 和 `file`。复用 6.1.1 的解析和路径安全规则，
+但使用本章的大小限制，元数据只接受以下字段，不接收服务器路径、外部下载 URL 或任意签名工具参数：
 
-接收、执行签名前及返回成功头前分别读取实时 Job/Project：Job 须分配给当前 Runner、phase/stage 均为 Running、未删除且 UID 不变；Project 须为未删除的社区工程。状态不使用 Token 缓存。
-独立开关 `--file-signing-enabled` 默认 false；`--file-signing-workers=8` 和 `--file-signing-timeout=2m` 与 RPM 参数独立。共享配置统一为 `--signatrust-config`，原 RPM 专属配置参数名不再接受。
-最多 Workers + 32 个活动及等待请求，正文接收前等待最多 30 秒；全过程 10 分钟期限，同时设置连接读写 deadline。
-请求使用实例独占的临时目录，默认并发正文预算约 8 GiB；默认失败日志及 v=2 开始/完成审计不输出凭据、正文或工具原始输出。
+```http
+POST /artifacts/v1/projects/{project}/jobs/{job}/signatures
+Authorization: Bearer <runner-token>
+Content-Type: multipart/form-data; boundary=...
+```
 
-未启用、输入错误、Job 不可签名和签名/输出检查失败不可重试；容量耗尽 429、依赖或存储故障 503、超时 504 可重试并返回 Retry-After。具体以错误正文 retryable 为准，重试须重传原始文件。
-信任固定 Signatrust 客户端的成功汇总，验证输出文件类型、大小和 SHA-256，不独立进行文件密码学验签。响应传输失败中断连接，不伪造完整成功正文。
-Job 删除和停机取消活动及排队签名；Job 清理等待最多 5 秒，未排空或清理失败返回可重试 503，不提前确认删除成功。
-测试覆盖三次授权、输入边界、成功摘要和长度、失败分类、断连、删除取消、临时目录回收、脱敏日志及指标。
+```json
+{
+  "type": "kernel-module",
+  "keyName": "openeuler-kernel-module-ee",
+  "fileName": "example.ko",
+  "size": 1048576,
+  "sha256": "<原始文件的完整 SHA-256>"
+}
+```
+
+`fileName` 只用作显示和下载文件名，必须为无路径的安全文件名；磁盘目录由服务端随机生成，不使用客户端文件名拼接路径。
+`keyName` 必填，长度为 1–128 个 ASCII 字符，首字符为字母或数字，其余允许字母、数字、点、下划线和连字符；
+不裁剪或改写输入，缺失或非法返回 `422 InvalidSigningInput`；密钥策略见 19.2，命令传参见 19.5.1。
+读取文件前检查授权、元数据声明的类型及并发容量；文件流式写入临时目录并校验实际长度和摘要，拒绝空文件。
+全请求上限为 `512 MiB + max-metadata-size + 1 MiB`，正文 deadline 见 19.5.2。
+
+完整接收输入后在当前请求内执行签名，确认客户端成功、检查输出并计算摘要后才返回成功响应头。
+成功返回 `200 application/octet-stream`，正文为完整签名文件，不使用 Base64 或 JSON 包装：
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/octet-stream
+Content-Length: 1050624
+Content-Disposition: attachment; filename="example.ko.sig"
+X-Content-SHA256: <签名后文件的完整 SHA-256>
+Cache-Control: private, no-store
+```
+
+服务端流式返回签名后的临时文件，不将完整文件读入内存；响应头值必须经过格式校验，文件名不能注入 header。
+本接口忽略 Range 和条件读取请求头，成功时返回完整正文，不返回异步接受响应；不要求或处理 Idempotency-Key，重复 POST 均视为独立请求。
+不新增查询接口、signatureID 或持久化 contentURL；requestID 仅用于审计关联，结果获取失败按 19.6 重试。
+
+发送成功响应头前的失败使用第五章 JSON APIError，包含 `code`、`message`、`retryable`；
+不得返回 Token、后端配置、私钥路径或原始工具输出。响应正文传输中失败只能关闭连接，不追加 JSON 或回退原文件。
+构建侧客户端的响应核验与文件交付规则见 19.6，Runner 不执行文件替换。
+
+| HTTP / code | 语义及重试 |
+|---|---|
+| 400 / InvalidMultipartRequest | 请求结构错误，不重试 |
+| 401 / Unauthorized | Token 无效；返回 retryable=false，调用方须先恢复有效凭据，再显式重新提交原始文件 |
+| 403 / SigningDenied | 工程正在删除、非社区类型或 Runner 归属不允许，不重试 |
+| 404 / JobNotFound、ProjectNotFound | Job 或工程不存在，不自动创建替代任务 |
+| 409 / JobNotSignable | Job 不处于可签名阶段、正在删除或 UID 不匹配，不重试 |
+| 413 / SigningFileTooLarge | 单文件超过限制，不重试 |
+| 422 / InvalidSigningInput、SigningChecksumMismatch | 类型不受支持、keyName 非法或大小、摘要不符，不重试 |
+| 429 / SigningBusy | 准入总量耗尽或等待并发槽超过 30 秒，携带 `Retry-After: 5`，可重试 |
+| 503 / SigningDependencyUnavailable、SigningStorageUnavailable | 可明确识别的依赖请求失败或本地存储故障，可重试；不根据客户端日志猜测后端原因 |
+| 504 / SigningTimeout | 签名或请求超时，可重新提交原始文件 |
+| 502 / InvalidSigningOutput | Signatrust 报告成功，但输出缺失、为空、不是普通文件或超限，不自动重试 |
+| 502 / SigningFailed | 客户端非零退出、报告文件失败或无法确认成功，不自动重试 |
+
+错误分类按服务端可观察事实执行，优先级为本服务主动取消/超时、已知本地错误、客户端结果、输出检查：
+
+- 本服务签名期限到达并终止子进程后，返回 SigningTimeout；断连和清理规则见 19.6。
+  仅因请求取消或超时而终止的命令不能落成不可重试 SigningFailed。
+- Gateway 查询暂不可用、服务端自身文件读写失败分别使用上述 503；授权拒绝、输入错误沿用表中明确错误码。
+- 当前客户端未提供稳定的结构化逐文件错误协议，远端拒绝密钥、连接失败及其它内部错误可能汇总为
+  `PartialSuccessError` 或文件失败计数。非零退出及不能确认成功的退出 0 均映射为 SigningFailed、`retryable=false`。
+  不从 stderr 中的 `Unavailable`、`PermissionDenied`、`NotFound` 等片段推导 HTTP 状态或重试资格，
+  因此首版不承诺独立的 SigningKeyRejected 错误；客户端自身的远端超时也不等同于本服务可确认的超时。
+- 无效输出返回 InvalidSigningOutput。不可重试错误经排查修复后，可由调用方显式重新提交。
+
+命令 stdout/stderr 只在进程内有界读取，合计最多保留 256 KiB，超过后继续排空但将成功确认判为失败；
+原文不写记录、API 响应或默认日志。日志只记录受控错误码、脱敏原因及请求上下文，不承诺报告客户端原始退出码。
+
+### 19.4 请求生命周期与临时目录
+
+处理顺序为：授权与参数检查 → 获取并发槽 → 创建临时目录 → 接收并校验正文 → 复核授权 →
+调用一次 Signatrust → 检查输出并计算摘要 → 复核授权 → 返回正文 → 清理目录并释放并发槽。
+各退出路径的清理顺序及异常处理统一见 19.6。
+
+临时根目录为 `os.TempDir()/ebs-file-signing`，不在 `dataDir` 中；例如：
+
+```text
+/tmp/ebs-file-signing/                 # 当前 Artifact Manager 实例独占
+├── .lock                           # 实例与签名子进程持有的排他锁
+└── request-{随机值}/
+    ├── payload.efi 或 payload.ko     # 接收的原始正文，由客户端原位替换成签名正文
+    ├── client.toml                   # 私有临时配置，随请求清理
+    └── {uuid}                       # 客户端组装输出的临时文件
+```
+
+目录权限 0700，服务端创建的文件及返回正文权限 0600；客户端组装文件受同一私有目录隔离，其创建权限由客户端决定。
+不得跟随符号链接或复用调用方指定的目录。根目录使用独占文件锁，子进程继承锁描述符，旧进程仍占用时拒绝清理及启动。
+每个请求使用新目录，只把一个 payload 文件传给客户端，不把整个目录作为签名输入。
+不向现有 Job 数据目录增加内容，服务端也不保留第二份正文副本。
+
+临时目录不进入 Artifact 列表、公开下载路径或 dataDir 备份；既有 `.signing/`、`.signed/`、日志和仓库目录保持不变。
+Handler 在请求内保留 Job UID 和 Runner；Manager 维护活动及等待请求、取消函数、临时目录和清理状态，不维护持久化签名任务或后台恢复队列。
+
+### 19.5 执行、输出检查与并发边界
+
+新增 `pkg/filesigning` 管理请求级文件签名及临时文件，`pkg/signing` 负责签名后端调用及既有 RPM 验签，
+`pkg/server` 装配路由、鉴权与 Job 删除协调。业务模块不反向依赖 server，不依赖仓库物化或发布模块。
+
+#### 19.5.1 客户端调用与文件格式
+
+适配基线为 AtomGit 发布的 Signatrust `v1.0.0-rc.4` 客户端，沿用旧架构签名参数，不根据 CLI 帮助中的版本字符串推断兼容性。
+镜像按架构下载 glibc 发布包并校验 SHA-256，安装其所需的 `xz-libs`；发布包为 gzip 压缩 tar，内部程序为 `client`。
+客户端参数如下，不使用 `--detached`，不接受调用方附加命令参数：
+
+```text
+client --config <request-config> add --key-name <metadata.keyName> --key-type x509 \
+  --file-type efi-image --sign-type authenticode <work>/payload.efi
+
+client --config <request-config> add --key-name <metadata.keyName> --key-type x509 \
+  --file-type kernel-module --sign-type cms <work>/payload.ko
+```
+
+上例仅展示参数序列，实现使用 `exec.CommandContext`，不经 shell；keyName 作为独立参数传入，不能覆盖其它参数。
+CLI 的 `x509` 在客户端内部映射为 `x509ee`。
+第二条同时用于 KO 和 IMA digest list：
+
+| 请求 type | 临时文件 | 输入与返回正文 |
+|---|---|---|
+| efi | `payload.efi` | 输入为可由客户端解析的 PE/EFI 镜像；返回嵌入 Authenticode 签名后的完整镜像 |
+| kernel-module | `payload.ko` | 输入为未压缩模块；返回完整正文及追加的 CMS 签名、模块签名结构和尾部标记，不是单独的 `.p7s` |
+| ima-digestlist | `payload.ko` | 原始 digest list 逐字节复制，不转码、不包装成 ELF；沿用旧脚本的 KO 签名通道，返回正文及追加签名，不切换为 IMA/EVM xattr 签名 |
+
+`fileName` 不决定磁盘扩展名；KO/IMA 固定使用 `.ko`，避免客户端按扩展名筛选时找不到候选文件。
+AM 不要求 IMA 正文具备 ELF 头，也不以扩展名证明内容合法；EFI 解析和模块签名处理交给客户端。
+客户端会先在 `working_dir` 组装临时输出，再复制覆盖传入的 payload；服务端直接检查并返回该文件，不再复制一份正文。
+临时 payload 不得硬链接到其它文件；下载名统一为原 `fileName + ".sig"`。
+输出限制独立校验，接近 512 MiB 的输入追加签名后可能超限，不能截断后返回。
+
+每次执行从共享 `--signatrust-config` 生成私有临时 TOML，仅覆盖 `working_dir` 为该请求目录，不另建工作子目录；
+其它连接、TLS、凭据和客户端参数保持原值。引用的相对文件路径按启动时的工作目录解析成绝对路径，避免改变子进程目录后失效。
+不修改原配置，不新增部署参数。临时配置可能包含 Signatrust 凭据，遵守 19.4 的目录隔离与权限要求，
+大小限制及清理分别见 19.5.3、19.6。
+
+该版本的 `handle()` 在逐文件失败时可能返回 `Ok(false)`，入口只检查 `Err`，因此退出 0 不足以证明成功。
+文件签名适配器固定使用 `RUST_LOG=info`、关闭颜色输出，并要求：退出 0、未超时/取消，且完整读取到唯一的最终汇总
+`Successfully signed 1 files failed 0 files`。汇总只从该版本的 `client::client::cmd::add` 日志目标读取，
+不对任意错误正文做子串匹配；汇总缺失、重复、计数不符或输出捕获超限均返回 SigningFailed，不返回文件正文。
+这是固定版本的成功确认适配，不是通用错误文本解析，也不是密码学验签；升级客户端必须重新验证或替换该适配。
+AM 流式处理 HTTP 正文，但该客户端会读取完整文件，部署内存预算须包含子进程的文件及组装缓冲区。
+
+以上依据该版本的 [命令实现](https://atomgit.com/openeuler/signatrust/blob/v1.0.0-rc.4/src/client/cmd/add.rs)、
+[入口](https://atomgit.com/openeuler/signatrust/blob/v1.0.0-rc.4/src/client_entrypoint.rs)、
+[KO 处理器](https://atomgit.com/openeuler/signatrust/blob/v1.0.0-rc.4/src/client/file_handler/kernel_module.rs)、
+[EFI 处理器](https://atomgit.com/openeuler/signatrust/blob/v1.0.0-rc.4/src/client/file_handler/efi.rs)和
+[输出组装器](https://atomgit.com/openeuler/signatrust/blob/v1.0.0-rc.4/src/client/worker/assembler.rs)。
+源码核对不替代发布二进制及目标 Signatrust 环境的 EFI/KO/IMA 联调验收。
+
+#### 19.5.2 并发、超时与输出检查
+
+文件签名使用 `--file-signing-workers` 限定的独立并发槽，默认 8 个，从正文接收至响应传输结束占用一个槽。
+正常并发竞争在接收文件正文前有界等待，空位释放后立即继续；准入总量最多为 workers + 32（执行中及等待中合计），
+等待最长 30 秒，容量耗尽或等待超时才返回 `429 SigningBusy`。等待包含在请求总期限内，不创建临时正文目录，
+也不占用 Signatrust 进程；每个请求独立准入，不合并重复请求。等待中的请求同样受 Job 清理和服务停止取消，
+删除须等待这些请求退出；取得槽后若发现临时文件清理失败，拒绝继续执行。
+后续模块签名脚本按每批 8 个接入，Runner 方案不设置签名并发或准入数量限制，仅负责身份注入与流式转发；文件签名并发及有界等待统一由 Artifact Manager 控制。多个 Runner 共享服务容量时，等待机制吸收短时竞争，
+不以放大重试预算代替后端容量规划。
+RPM 封账继续使用 `--rpm-signing-workers` 控制的独立 worker pool，保留现有有界排队及重试语义。
+两类签名不互相占用或借用并发槽；同时启用且都使用 Signatrust 时，后端签名调用总并发上界为两个上限之和，默认 16。
+部署方须按 Signatrust 容量分别配置；并发槽隔离不代表磁盘、网络或远端签名服务资源完全隔离。
+全局锁只维护活动集合，不包围网络请求、文件复制、摘要计算或外部进程；每个请求独占自己的临时目录。
+
+`--file-signing-timeout` 限制单次文件签名及输出检查，默认 2 分钟；
+`--rpm-signing-timeout` 仅控制 RPM 签名及既有验签，两者独立。
+内部 10 分钟请求期限覆盖授权、排队、上传、签名及返回正文全过程，
+并为正文读取和响应写入设置可执行的 deadline，不能只取消 context 却保留阻塞 I/O。
+外层代理的响应头等待及读写超时应大于 10 分钟并留有余量，上传大小上限应覆盖本章请求上限。
+并发槽释放和取消后的处理见 19.6。
+
+文件签名沿用老架构的信任边界：信任 Signatrust 成功结果，不在 Artifact Manager 中独立验证
+Authenticode/CMS 签名、签名者身份、证书链或签名前后载荷等价性。返回成功响应必须满足：
+
+- Signatrust 满足 19.5.1 的成功确认规则。
+- 输出位于服务端工作目录内，是非空普通文件，不是符号链接，大小未超过限制；路径不能由调用方指定。
+- 服务端流式计算最终输出大小和 SHA-256，响应使用同一文件且不再修改；构建侧客户端按该摘要检查完整性。
+
+SHA-256 只用于检测落盘或传输损坏，不证明文件具有有效签名；Signatrust 若错误地返回未签名文件或使用了错误密钥，
+本层无法可靠识别。独立文件验签暂不实现，也不返回签名证书指纹。现有 RPM 封账验签不受此边界调整影响。
+初始化时检查 Signatrust 配置与工具，不要求额外的文件验签证书或验证器；Signatrust 连接的 TLS 校验保持启用。
+部署方须保证 Signatrust 密钥配置及其证书与发行版内核或 Secure Boot 信任链匹配，并在目标环境验证 EFI/KO/IMA 实际可用性。
+
+#### 19.5.3 临时空间限制
+
+不维护 Job 配额账本、历史请求计数或持久化空间预留。接收正文时严格限制输入长度，
+执行时检查 payload 和客户端组装文件：每份正文不超过 512 MiB，正文总量不超过 1 GiB，临时配置另限 64 KiB。
+客户端输出或工作空间超限返回 InvalidSigningOutput，按 19.6 取消执行并清理。
+外部进程的磁盘增长监测存在检测间隔，不承诺瞬时硬容量隔离；需要硬限制时由部署方配置独立临时卷及文件系统配额。
+
+默认 8 个并发请求的临时正文容量预算约为 8 GiB，部署须另留配置、文件系统开销和异常输出的余量；
+不得假设容器默认临时空间一定足够。临时根目录应由实例独占且可写，不挂到公开文件服务或数据备份目录，
+多个进程不能共享该根目录。磁盘耗尽、只读或清理失败按 SigningStorageUnavailable 处理。
+
+### 19.6 重试、中止和清理
+
+签名发生在构建步骤内，不放进 PostRun 上传阶段。每次请求只执行一次 Signatrust，不在服务端对可能已被修改的临时文件重试。
+构建侧客户端负责原始文件重传、响应长度及摘要校验、签名文件交付；Runner 只在内存中流式转发，不读取宿主机文件、不保存正文、不自动重放请求。
+具体重试、Token 刷新和 `.sig` 交付由后续 Runner 配套定义。有效 APIError 中显式的 `retryable=false` 优先，不能套用普通上传的全部 5xx 重试规则。
+后续 RPM 上传摘要针对打包后的 RPM，Manifest 封账仍独立处理 RPM 签名前后摘要，不修改已有检查规则。
+
+请求结束时统一停止读写并关闭文件，确认子进程退出后清理目录，再释放并发槽；不能边执行边清理。
+正常执行完成后立即删除临时配置，正文保留到响应结束。失败的 payload 即使已被修改也直接清理，不用于下一次请求。
+超时、断连或服务停机先取消请求和子进程，再执行上述清理；断连后不再写响应。
+停机期间未开始执行的新请求按 `503 SigningDependencyUnavailable` 处理，不误判为 Job 已中止；已断开的请求由调用方按网络失败处理。
+后续 Runner 配套须在中止 Job 时关闭签名请求；服务端签名前及返回前的授权复核按 19.2 执行，凭据失效可在恢复后重新提交原始文件。
+Artifact Manager 异常退出后，构建侧客户端经 Runner 重新提交原始文件，从头执行。
+实例启动时仅清理专属临时根目录的遗留请求目录，不扫描 Job 历史或恢复签名结果；清理前必须确认旧实例及其子进程已退出。
+根目录不可安全清理时不得启用文件签名。运行期清理失败记录脱敏错误并暂停新文件签名请求，
+后续请求或重启时重试残留清理，完成后恢复接收，避免失败目录持续累积；不影响已有 RPM、日志和下载能力。
+响应已发出后清理失败不能改写响应，只能记录错误并执行上述暂停与清理流程。
+
+13.1 的 Job DELETE 不增加持久化签名目录的删除步骤，但需按 Job 协调该模块的活动请求：
+阻止新请求、取消活动签名和响应传输，确认读写停止并清理临时目录后再确认删除完成。
+排空等待最长 5 秒；未排空或清理失败返回既有可重试 503，不提前返回 204。失败保留运行期阻止标记，重试完成后释放；该期限不强制中断已进入的磁盘删除操作。
+不持全局锁等待子进程或执行目录清理，也不增加删除墓碑；上层仍须保证普通上传、日志和 RPM 封账停止写入。
+
+### 19.7 Runner 接入与验收
+
+Runner 代理和构建脚本配套尚未随本批合入，不能仅部署 Artifact Manager 就获得自动文件签名。后续采用薄代理方案：构建侧处理文件，Runner 通过每个 Job 独立的 Unix Socket 接收 multipart 正文，固定转发到该 Job 的签名接口并添加 Token。代理不接收宿主机路径或任意 URL，不向容器暴露 Runner Token、Signatrust 凭据或服务器密钥。
+
+实例选择复用 Job 的 `ebs.io/artifacts`、service endpoints 及 internal/external 模式，整个执行尝试及其重试固定同一实例；Artifact Manager 不增加实例标识校验。后续构建侧 `brp-ebs-sign` 临时适配的类型与密钥名使用 19.2 的约定。
+
+本地接口、凭据刷新、并发和取消随 [Runner](runner.md) 与 [Script](data-models~script.md) 配套补充；本章负责服务端协议和以下验收范围。表中为验收要求，不表示所有真实环境场景已验证。
+
+| 验收范围 | 必须覆盖 |
+|---|---|
+| 权限与作用域 | 非 Runner、错误 Job/Runner、删除中或非 Running 阶段、请求期间 UID 变化、个人工程/类型缺失或未知、Token 过期、Gateway 不可达；签名前和返回结果前同样校验 |
+| 社区工程资格 | 社区工程允许签名、Project 查询使用匿名最小字段且 Job 查询保留 Runner Token、Project 不存在或响应异常时拒绝、处理期间社区改个人后不返回签名结果 |
+| 输入与限额 | 不支持类型、keyName 缺失/非法、合法自定义密钥名原样传递、无服务端默认值或密钥映射、Signatrust 明确拒绝密钥、伪造扩展名、空文件、路径穿越、符号链接、大小/摘要错误、畸形 multipart、慢上传/慢读取、临时空间超限和并发槽满 |
+| 签名结果 | EFI/KO/IMA 后端调用参数、非零退出、成功但输出缺失/空文件/符号链接/超限、输入与输出摘要分离、私有结果不可公开读取；不以本层测试承诺独立验签 |
+| 客户端适配 | KO/IMA 使用 `.ko` 和 `cms`，IMA 输入不转码；客户端仅覆盖本次 payload；独立 working_dir、临时配置权限及清理、相对 TLS 路径不漂移、发布二进制成功汇总格式与固定版本一致 |
+| 失败分类 | 退出 0 但失败计数非零、缺失/重复成功汇总、日志捕获超限、未知非零退出均不返回成功正文；远端错误文本不触发错误码猜测；显式 retryable=false 不因 5xx 被重试，原始工具输出不外泄 |
+| 重试与临时文件 | 响应丢失/截断、代理超时、服务重启后重新提交原始文件；重复请求目录互不干扰且不复用结果，单请求只调用一次客户端，失败 payload 不复用，不创建持久化签名记录或幂等索引 |
+| 配置与独立并发 | RPM disabled/local-gpg 时独立启用文件签名、各自并发不超过配置值、文件请求满载不占用 RPM 槽、两组超时独立生效、非正配置拒绝启动、等待释放后推进、排队超时及容量耗尽拒绝、超时/断连释放槽、Job 删除和停止取消排队请求 |
+| 清理与退出 | 成功/失败/断连后清理、上传/签名/返回文件中删除、子进程退出确认、清理失败暂停准入并重试、异常退出后仅清理专属临时目录、不误删活动目录或现有 Job 数据；其它 Job 不被全局锁阻塞 |
+| 业务联调 | 内核和模块签名后正确打包，部署验收在目标环境确认 EFI/KO/IMA 可用，RPM 封账再签名仍可验证，Runner 中止后本地代理退出，不向构建容器泄漏 Token |
+
+审计记录 requestID、工程、Job UID、Runner、类型、keyName、输入/输出摘要、耗时和稳定错误码；
+`--v=2` 在文件签名 Handler 入口立即记录 `File signing request started`（工程、Job），不等待鉴权、正文接收或签名完成；
+通过鉴权、元数据校验及并发准入后，沿用请求结束时的详细审计。默认级别不记录高频成功请求。
+所有失败请求由统一请求日志记录一次 `File signing request failed`，包含 HTTP 状态、稳定错误码、工程、Job、总耗时及脱敏原因，
+覆盖准入前拒绝、签名失败、超时、取消和响应传输失败；客户端断连时 HTTP 状态可能仍为 200，须结合错误码判断。
+不打印请求正文、Token、Signatrust 配置或未经脱敏的命令输出。
+`GET /metrics` 暴露 `ebs_file_signing_active`、`ebs_file_signing_busy_total`、`ebs_file_signing_failures_total`、
+`ebs_file_signing_cleanup_failures_total` 和按 type 汇总的 `ebs_file_signing_duration_seconds`，
+不将 Job、文件名等高基数字段作为指标标签。文件签名关闭时不影响现有 readyz；启用后的配置错误阻止启动，
+远端短暂故障通过任务错误和指标体现，不让 RPM、日志和下载接口一并停止服务。
