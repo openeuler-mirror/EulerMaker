@@ -41,15 +41,17 @@ func failureLogger() gin.HandlerFunc {
 			panicked := false
 			if recovered := recover(); recovered != nil {
 				panicked = true
-				// Panic values can contain request data; record only the type.
-				failure.code, failure.cause = "Panic", fmt.Sprintf("panic type %T", recovered)
 				abort = recovered == http.ErrAbortHandler
+				// Preserve a classified stream failure; arbitrary panic values may contain request data.
+				if !abort || failure.code == "" {
+					failure.code, failure.cause = "Panic", fmt.Sprintf("panic type %T", recovered)
+				}
 				if !abort && !c.Writer.Written() {
 					writeErr(c.Writer, c.Request, http.StatusInternalServerError, "InternalError", "internal error", true, nil)
 				}
 				c.Abort()
 			}
-			if c.Writer.Status() < 400 && failure.cause == "" {
+			if c.Writer.Status() < 400 && failure.cause == "" && failure.code == "" {
 				return
 			}
 			code := failure.code
@@ -74,10 +76,17 @@ func failureLogger() gin.HandlerFunc {
 				"project", resource("project"), "job", resource("job"),
 				"build", resource("build"), "repository", resource("uid"), "cause", failure.cause,
 			}
+			message := "HTTP request rejected"
 			if c.Writer.Status() >= 500 || panicked {
-				klog.ErrorS(nil, "HTTP request failed", fields...)
+				message = "HTTP request failed"
+			}
+			if path == "/artifacts/v1/projects/:project/jobs/:job/signatures" {
+				message = "File signing request failed"
+			}
+			if c.Writer.Status() >= 500 || panicked {
+				klog.ErrorS(nil, message, fields...)
 			} else {
-				klog.InfoS("HTTP request rejected", fields...)
+				klog.InfoS(message, fields...)
 			}
 			if abort {
 				panic(http.ErrAbortHandler)

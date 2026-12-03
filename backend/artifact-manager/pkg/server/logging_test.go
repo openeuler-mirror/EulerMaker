@@ -136,17 +136,30 @@ func TestFailureLoggerFallbacks(t *testing.T) {
 }
 
 func TestFailureLoggerAbortedStream(t *testing.T) {
-	output := captureFailureLogs(t)
-	router := gin.New()
-	router.Use(failureLogger())
-	router.GET("/stream", func(c *gin.Context) { panic(http.ErrAbortHandler) })
-	defer func() {
-		if recovered := recover(); recovered != http.ErrAbortHandler {
-			t.Fatalf("abort panic = %v", recovered)
-		}
-		if !strings.Contains(output.String(), `code="Panic"`) {
-			t.Fatalf("missing stream abort: %s", output.String())
-		}
-	}()
-	router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/stream", nil))
+	for _, code := range []string{"", "SigningResponseInterrupted"} {
+		t.Run("code="+code, func(t *testing.T) {
+			output := captureFailureLogs(t)
+			router := gin.New()
+			router.Use(failureLogger())
+			router.GET("/stream", func(c *gin.Context) {
+				if code != "" {
+					recordFailure(c.Request, code, nil)
+				}
+				panic(http.ErrAbortHandler)
+			})
+			defer func() {
+				if recovered := recover(); recovered != http.ErrAbortHandler {
+					t.Fatalf("abort panic = %v", recovered)
+				}
+				want := code
+				if want == "" {
+					want = "Panic"
+				}
+				if !strings.Contains(output.String(), `code="`+want+`"`) {
+					t.Fatalf("missing stream abort: %s", output.String())
+				}
+			}()
+			router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/stream", nil))
+		})
+	}
 }

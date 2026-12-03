@@ -30,7 +30,7 @@ Runner supports upload recovery, and finalizers coordinate resource cleanup. Com
 | [backend/scheduler](backend/scheduler/README.md) | Job scheduling and Runner binding |
 | [backend/runner](backend/runner/README.md) | Task execution, heartbeats, and log/artifact uploads |
 | [backend/git-server](backend/git-server/README.md) | Git repository synchronization, queries, and cloning |
-| [backend/artifact-manager](backend/artifact-manager/README.md) | Artifacts, logs, process repositories, and formal releases |
+| [backend/artifact-manager](backend/artifact-manager/README.md) | Artifacts, logs, process repositories, formal releases, and file signing |
 | [backend/release-management](backend/release-management/README.md) | Optional periodic package manifest synchronization plugin |
 | [frontend](frontend/README.md) | Vue 3 Web console with Chinese and English localization |
 | [tools/ebsctl](tools/ebsctl/README.md) | Gateway-based command-line client |

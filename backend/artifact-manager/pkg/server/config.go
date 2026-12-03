@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"artifact-manager/pkg/auth"
+	"artifact-manager/pkg/filesigning"
 	"artifact-manager/pkg/release"
 	"artifact-manager/pkg/repository"
 	"artifact-manager/pkg/signing"
@@ -12,12 +13,13 @@ import (
 )
 
 type Config struct {
-	DataDir    string
-	Gateway    auth.Config
-	Upload     upload.Config
-	Repository repository.Config
-	Release    release.Config
-	Signing    signing.Config
+	DataDir     string
+	Gateway     auth.Config
+	Upload      upload.Config
+	Repository  repository.Config
+	Release     release.Config
+	Signing     signing.Config
+	FileSigning filesigning.Config
 }
 
 func DefaultConfig() Config {
@@ -26,7 +28,8 @@ func DefaultConfig() Config {
 		createRepoWorkers = 8
 	}
 	return Config{
-		DataDir: "/var/lib/ebs-artifacts",
+		DataDir:     "/var/lib/ebs-artifacts",
+		FileSigning: filesigning.Config{Workers: 8, Timeout: 2 * time.Minute},
 		Gateway: auth.Config{
 			URL:          "https://ebs-gateway:8443",
 			AuthCacheTTL: time.Hour,

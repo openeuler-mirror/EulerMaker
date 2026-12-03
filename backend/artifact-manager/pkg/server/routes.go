@@ -24,6 +24,7 @@ func (s *Server) newRouter() *gin.Engine {
 	}
 	router.Any("/healthz", health)
 	router.Any("/readyz", health)
+	router.GET("/metrics", s.metrics)
 
 	internal := router.Group("/internal/v1")
 	builds := internal.Group("/projects/:project/builds/:build")
@@ -64,6 +65,7 @@ func (s *Server) newRouter() *gin.Engine {
 		s.download(c.Writer, c.Request, c.Param("project"), c.Param("job"), c.Param("id"))
 	})
 	jobs.Any("/manifest/complete", s.jobMethod(http.MethodPost, s.completeManifest))
+	jobs.Any("/signatures", s.jobMethod(http.MethodPost, s.signFile))
 	jobs.Any("/manifest", s.jobMethod(http.MethodGet, s.getManifest))
 	jobs.Any("/logs/chunks", s.jobMethod(http.MethodPost, s.appendLog))
 	jobs.Any("/logs/status", s.jobMethod(http.MethodGet, s.logStatus))

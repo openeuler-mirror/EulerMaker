@@ -10,6 +10,7 @@ import (
 
 	"artifact-manager/pkg/auth"
 	"artifact-manager/pkg/diagnostics"
+	"artifact-manager/pkg/filesigning"
 	"artifact-manager/pkg/release"
 	"artifact-manager/pkg/repository"
 	"artifact-manager/pkg/signing"
@@ -25,6 +26,8 @@ type Server struct {
 	router        *gin.Engine
 	signer        *signing.Signer
 	sealer        *upload.Sealer
+	files         *filesigning.Manager
+	fileMetrics   signingMetrics
 	cleanupCancel context.CancelFunc
 	cleanupDone   chan struct{}
 }
@@ -55,6 +58,22 @@ func NewHandler(c Config, a auth.Authorizer) (*Server, error) {
 	}
 	s.signer = signer
 	s.sealer = sealer
+	if c.FileSigning.Enabled {
+		if _, ok := a.(auth.SigningAuthorizer); !ok {
+			s.Close()
+			return nil, errors.New("file signing requires live Gateway authorization")
+		}
+		fileSigner, err := signing.NewFileSigner(c.Signing.SignatrustConfig)
+		if err != nil {
+			s.Close()
+			return nil, err
+		}
+		s.files, err = filesigning.New(c.FileSigning, fileSigner)
+		if err != nil {
+			s.Close()
+			return nil, err
+		}
+	}
 	s.startTemporaryCleanup(func(ctx context.Context) error {
 		return st.CleanupTemporary(ctx, c.Upload.TemporaryUploadTTL)
 	})
@@ -74,6 +93,11 @@ func (s *Server) startTemporaryCleanup(cleanup func(context.Context) error) {
 }
 
 func (s *Server) Close() {
+	if s.files != nil {
+		if err := s.files.Close(); err != nil {
+			klog.ErrorS(nil, "File signing shutdown cleanup failed")
+		}
+	}
 	if s.cleanupCancel != nil {
 		s.cleanupCancel()
 		<-s.cleanupDone
@@ -85,6 +109,12 @@ func (s *Server) Close() {
 	s.releases.Stop()
 	if s.signer != nil {
 		_ = s.signer.Close()
+	}
+}
+
+func (s *Server) StopFileSigning() {
+	if s.files != nil {
+		s.files.Stop()
 	}
 }
 
