@@ -847,12 +847,39 @@ secrets:
 
 ## 十三、构建阶段文件签名代理
 
-`pkg/signing` 提供可独立使用的 Unix Socket 代理。Python 客户端分发、容器挂载和执行器生命周期接入尚待完成，当前不会自动启用构建阶段文件签名。
+`pkg/signing` 提供可独立使用的 Unix Socket 代理及内嵌 Python 客户端。容器挂载和执行器生命周期接入尚待完成，当前不会自动启用构建阶段文件签名。
 
 - 每个 Session 固定一个 Artifact Manager 签名 URL，只接受 `POST /sign`，不允许查询参数、动态目标或重定向；构建容器不能提供上游地址或凭据。
 - 代理仅转发 multipart 类型及长度，自行注入 Runner Token 和请求 ID；请求、响应正文流式传输，不在代理中暂存文件或重放请求。
 - 401 刷新 Token 后返回明确的可重试结果，交由调用方重新提交；保留上游结构化错误的重试分类，TLS 验证失败不可重试。
 - 请求大小最多为 512 MiB 文件、64 KiB 元数据及 1 MiB multipart 开销；单次代理请求最长 11 分钟。Runner 不设置签名并发或排队上限，并发准入由 Artifact Manager 负责。
-- Session 使用 `rootDir/signing/job-*` 独立目录。父目录权限为 0700，会话目录为 0755，Socket 为 0666；后续执行器必须只向对应 Job 挂载其会话目录。
+- Session 使用 `rootDir/signing/job-*` 独立目录，并写入内嵌的 `client.py`。父目录权限为 0700，会话目录为 0755，客户端为 0555，Socket 为 0666；后续执行器必须只向对应 Job 挂载其会话目录。
 - 取消或关闭 Session 时中断在途传输，等待处理退出后删除会话目录；启动清理必须在停止旧受管容器后执行，不跟随残留目录中的符号链接。
 - 测试覆盖固定目标和凭据隔离、错误分类、401 不重放、TLS 拒绝、并发转发、取消及阻塞传输退出、请求大小边界和目录清理。
+
+### 13.1 构建侧客户端
+
+客户端仅依赖 Linux 环境的 Python 3 标准库，通过固定的 `/run/ebs-signing/sign.sock` 访问代理，不持有 Runner Token。容器接入完成后，调用形式为：
+
+```sh
+python3 /run/ebs-signing/client.py --type kernel-module \
+  --key-name openeuler-kernel-module-ee --file "$file"
+```
+
+支持 `efi`、`kernel-module` 和 `ima-digestlist` 类型。`--file` 是客户端本地路径，不作为 Runner 打开文件的指令；multipart 元数据只包含 type、keyName、fileName、size、sha256。
+
+- 拒绝空文件、符号链接、特殊文件及超过 512 MiB 的输入；使用非阻塞文件锁防止同一输入并发签名，提交前后检查输入未被修改。
+- 每次尝试从原始输入重新生成 multipart；支持在发送正文期间读取提前返回的 401 等错误，重试前先停止上一次发送。
+- 只接受 200、`application/octet-stream`、合法正值 Content-Length 和 SHA-256。正文流式写入输入同目录的临时文件，验证长度与摘要、保留源文件权限和归属后原子替换 `<原文件>.sig`，不修改原文件，不采信 Content-Disposition 作为输出路径。
+- 不可重试错误、非法响应、摘要不符或输入变化立即失败；异常及 SIGTERM/SIGINT 清理临时输出并退出非零。调用方只能在本次调用成功后消费 `.sig`，不能误用先前遗留的输出。
+
+### 13.2 重试约定与验证
+
+单文件重试预算为 30 分钟，每次请求最多 12 分钟。退避从 1 秒开始、上限 30 秒并增加抖动，遵循 Retry-After；等待会超过剩余预算时直接失败。
+
+- 明确的 `retryable=false` 优先于 HTTP 状态，502/503 也不重试。
+- `retryable=true`、429、无有效错误分类的 502/503/504、连接中断和响应截断在预算内重试原始输入；403、404、409 直接失败。
+- 401 仅在代理返回 `SigningTokenRefreshed` 且允许重试时重新提交，每次客户端调用最多一次；第二次 401 失败。
+- 日志仅输出受限格式的错误代码或通用本地错误，不打印原始响应正文、Token 或文件内容。
+
+客户端测试通过真实 Python 进程和本地 Socket 覆盖成功交付、429、提前 401、响应截断、不可重试错误、摘要及响应头校验、输入变更、非法文件和取消清理。真实容器挂载及 Signatrust 联调不属于本批验证范围。
