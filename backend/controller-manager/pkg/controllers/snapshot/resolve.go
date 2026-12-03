@@ -19,6 +19,7 @@ type resolveState string
 
 const (
 	stateResolved resolveState = "Resolved"
+	stateProgress resolveState = "Progress"
 	stateWaiting  resolveState = "Waiting"
 	stateDeferred resolveState = "Deferred"
 	stateFailed   resolveState = "Failed"
@@ -27,8 +28,9 @@ const (
 )
 
 type resolveTask struct {
-	index int
-	repo  ebsv1.PackageRepo
+	index  int
+	repo   ebsv1.PackageRepo
+	status ebsv1.PackageRepoStatus
 }
 
 type resolveResult struct {
@@ -59,11 +61,11 @@ func (c *Controller) resolveAll(parent context.Context, snapshot *ebsv1.Snapshot
 	for _, repo := range targets {
 		index := indices[repo.Name]
 		repo = effectiveRepo(repo, snapshot.Spec.DefaultRef)
-		if status, ok := snapshot.Status.PackageRepoStatuses[repo.Name]; ok && (status.CommitID != "" || (status.Error != nil && !status.Error.Retryable)) {
+		if status, ok := snapshot.Status.PackageRepoStatuses[repo.Name]; ok && (status.SourcesReady() || (status.Error != nil && !status.Error.Retryable)) {
 			c.failures.set(snapshot.UID, repo.Name, 0)
 			continue
 		}
-		tasks = append(tasks, resolveTask{index: index, repo: repo})
+		tasks = append(tasks, resolveTask{index: index, repo: repo, status: snapshot.Status.PackageRepoStatuses[repo.Name]})
 	}
 	if len(tasks) == 0 {
 		sortResults(results)
@@ -159,6 +161,9 @@ func (c *Controller) resolveOne(ctx context.Context, gitClient gitserver.GitServ
 	if err := ctx.Err(); err != nil {
 		return c.requestFailure(ctx, task, "sync", err)
 	}
+	if task.status.CommitID != "" {
+		return c.resolveSources(ctx, gitClient, task, baseline)
+	}
 	repo := task.repo
 	if repo.Ref == "" && repo.CommitID == "" {
 		return skippedResult(task.index, repo, ebsv1.PackageRepoValidationFailed, "repository commitID, ref and snapshot defaultRef are empty")
@@ -250,7 +255,7 @@ func (c *Controller) mergeResults(snapshot *ebsv1.Snapshot, results []resolveRes
 	for _, result := range results {
 		name := result.repo.Name
 		switch result.state {
-		case stateResolved:
+		case stateResolved, stateProgress:
 			identity := repoIdentity(result.repo)
 			if commit, ok := accepted[identity]; ok && commit != result.status.CommitID {
 				cloneURL := result.status.CloneURL
@@ -270,14 +275,24 @@ func (c *Controller) mergeResults(snapshot *ebsv1.Snapshot, results []resolveRes
 			waiting = true
 		case stateWaiting:
 			waiting = true
-			if old, ok := snapshot.Status.PackageRepoStatuses[name]; ok && old.Error != nil && old.Error.Retryable {
+			if result.status.CommitID != "" {
+				snapshot.Status.PackageRepoStatuses[name] = result.status
+			} else if old, ok := snapshot.Status.PackageRepoStatuses[name]; ok && old.Error != nil && old.Error.Retryable {
 				delete(snapshot.Status.PackageRepoStatuses, name)
 			}
 			changes = append(changes, trackerChange{repo: name})
 		case stateFailed:
 			next := c.failures.count(snapshot.UID, name) + 1
 			if next >= c.config.FailureLimit {
-				result.status.Error = &ebsv1.PackageRepoError{Code: ebsv1.PackageRepoRetryExhausted, Message: "temporary git-server failures exhausted retry budget", Retryable: false}
+				message := "temporary git-server failures exhausted retry budget"
+				for key, source := range result.status.Sources {
+					if source.Error != nil && source.Error.Retryable {
+						message = "source " + key + ": " + message
+						source.Error = &ebsv1.PackageRepoError{Code: ebsv1.PackageRepoRetryExhausted, Message: message}
+						result.status.Sources[key] = source
+					}
+				}
+				result.status.Error = &ebsv1.PackageRepoError{Code: ebsv1.PackageRepoRetryExhausted, Message: message, Retryable: false}
 				changes = append(changes, trackerChange{repo: name})
 			} else {
 				failed = true

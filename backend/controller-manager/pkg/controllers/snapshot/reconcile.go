@@ -101,6 +101,8 @@ func (c *Controller) sync(ctx context.Context, key string) (controller.Reconcile
 			postResult.RequeueAfter = c.config.SyncRequeueDelay
 		} else if failed {
 			postErr = errPackagesRetryable
+		} else {
+			postResult.Requeue = true
 		}
 	}
 	finish := func() (controller.ReconcileResult, error) {
@@ -260,7 +262,7 @@ func selectTargets(repos []ebsv1.PackageRepo, build *ebsv1.Build) ([]ebsv1.Packa
 func allTargetsComplete(snapshot *ebsv1.Snapshot, targets []ebsv1.PackageRepo) bool {
 	for _, repo := range targets {
 		status, ok := snapshot.Status.PackageRepoStatuses[repo.Name]
-		if !ok || (status.CommitID == "" && (status.Error == nil || status.Error.Retryable)) {
+		if !ok || (!status.SourcesReady() && (status.Error == nil || status.Error.Retryable)) {
 			return false
 		}
 	}

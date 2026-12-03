@@ -2,6 +2,8 @@
 
 ## 一、定位与范围
 
+源码清单解析与分阶段持久化见本文[多源码解析](#十二多源码解析)。完整成功由公共 SourcesReady() 方法从已保存的解析结果推导，主包 commit 固定后继续处理清单及关联源。
+
 Snapshot Controller 是 `controller-manager` 中负责将 `Snapshot` 资源沿 `Pending → Processing → Active` 单向推进的控制器，完成 commit 解析。它是 build 流程的前置环节，与 build_controller、build_info_controller 协同工作。
 
 首版职责：
@@ -303,8 +305,8 @@ metadata.deletionTimestamp == nil
 
 | 场景 | 幂等保证 |
 |------|----------|
-| 重复处理同一 Snapshot | 已有 `commitID` 或不可重试 error 的包不重复解析；带可重试 error 的包继续解析 |
-| 部分 repo 解析失败 | 成功包写入 commitID；确定性失败或重试超限写入不可重试 error；未超限失败写入可重试 error，下轮只重试该项 |
+| 重复处理同一 Snapshot | 已完整就绪或存在不可重试 error 的包不重复解析；其他包从已持久化检查点继续 |
+| 部分 repo 解析失败 | 保留主包、清单及已固定关联源；确定性失败或重试超限写入不可重试 error；未超限失败只重试未完成项 |
 | 控制器重启 | 从 `Pending` / `Processing` 状态恢复（HandlerFuncs 放行两者），继续未完成工作；`Processing` 为异常重入，保持不回退（DR-1） |
 
 ## 六、Reconcile 流程
@@ -342,11 +344,13 @@ build_controller 在 Prepared 阶段创建 Snapshot
 
 ### 6.2 每仓库 commit 解析子状态机（reconcile 内瞬时状态，不持久化）
 
-引用或 commitID 非空的未完成包每轮从 `CheckSynced` 开始。已满足 baseline 时解析 ref 或验证固定提交，不再提交 Sync；未就绪时调用 `PublishSyncTask`，成功后立即返回 Waiting 并释放 worker，由下一轮重新检查。git-server 异步完成同步，Controller 不创建脱离 reconcile 的后台轮询 goroutine，也不在 worker 内等待仓库同步完成。
+尚未固定的主包或关联源从 `CheckSynced` 开始。已满足 baseline 时解析 ref 或验证固定提交，不再提交 Sync；未就绪时调用 `PublishSyncTask`，成功后立即返回 Waiting 并释放 worker，由下一轮重新检查。git-server 异步完成同步，Controller 不创建脱离 reconcile 的后台轮询 goroutine，也不在 worker 内等待仓库同步完成。主包固定后改为读取清单、逐项固定关联源，具体见第十二章。
 
 提交输入统一按 `PackageRepo.commitID → PackageRepo.ref → Snapshot.spec.defaultRef` 选择。Build 的引用覆盖由创建方固化到包级 ref，规则见 [Build Controller](controller-manager~build-controller.md)。同步满足 baseline 后，commitID 调用 ResolveCommitID，完整 ref 调用 ResolveFullRef；成功时保存 commitID 和 cloneURL，不存在时记录不可重试 ResolveFailed，不回退其他输入。
 
 成功持久化的 commitID/cloneURL 在后续 reconcile 和重启后沿用。
+
+主包解析成功的内部 Resolved 结果仅代表该步骤完成，不表示包整体就绪；清单或关联源固定返回 Progress。只有完整就绪或不可重试 error 才参与最终完成判定。Progress 确认写入后立即重入，主包已有 commit 也不会跳过未完成的来源。
 
 瞬时状态不持久化；进程重启后从 Snapshot 已持久化结果和 git-server 同步状态恢复，不需要持久化同步请求 ID。
 
@@ -356,6 +360,7 @@ build_controller 在 Prepared 阶段创建 Snapshot
 | `PendingSync` | 注册异步同步任务 | `PublishSyncTask` 成功 → `Waiting`；错误按第二章分类；已排队或执行中的相同请求由 git-server 合并 |
 | `Resolving` | 本地镜像 ref 解析中 | `rev-parse` 成功且无冲突 → `Resolved`；校验失败/ref 不存在/commit 冲突（确定性）→ `Skipped`；解析 I/O 失败（非确定）→ `Failed` |
 | `Resolved` | commit 已解析 | 组装包含 `commitID` 且 `error=nil` 的只读解析结果，进入主 goroutine 的当轮汇总 |
+| `Progress` | 清单或一个关联源已固定 | 确认状态写入后推进下一阶段；不是包级终态 |
 | `Waiting` | git-server 正常同步中 | 不写包级 error、不增加 failure tracker；本轮结束后按 `syncRequeueDelay` 延迟重新入队 |
 | `Deferred` | 未派发或被单轮预算中断 | 保留已有状态及失败次数，不生成 error；按 Waiting 的队列动作延迟重入，但不执行 Waiting 的清理动作 |
 | `Failed` | 本轮失败（可重试） | 组装失败结果；由主 goroutine 根据跨轮失败计数决定继续重试或转为 `Skipped` |
@@ -370,12 +375,12 @@ build_controller 在 Prepared 阶段创建 Snapshot
 - 按 Snapshot UID 保存进程内派发游标，初始为索引 0；每轮从游标开始按稳定索引环形排列尚未完成项。所有 worker 退出后，由主 goroutine 将游标推进到本轮最后领取项的下一原始索引；未领取任何任务则保持不变。游标按领取顺序而非结果完成顺序计算，即使本轮因预算中断或 status 写入冲突也推进，避免队首慢请求长期阻塞队尾。它只影响调度顺序，不代表业务完成；重启丢失游标允许重新扫描，成功/跳过项仍由持久化 status 排除。游标与 failureTracker 使用同样的 UID 隔离、并发锁和对象删除/终态清理规则。
 - 每个 worker 是一个固定 goroutine，循环从 `jobs` 领取任务。领取前以及领取后、发起外部请求前都检查 `budgetCtx.Err()`；context 已取消时立即退出，不再领取或处理后续任务。禁止为单个 PackageRepo 再创建子 goroutine。
 - 每个 worker 只读取不可变的 `PackageRepo`、baseline 和 reconcile 上下文，调用 git-server 后返回一条不可变的 `packageResolveResult`。worker 不得修改 Snapshot、`status.packageRepoStatuses`、conditions、failure tracker、指标计数器或工作队列。
-- 结果至少携带稳定索引、包名、解析状态（Resolved/Waiting/Deferred/Failed/Skipped）、成功时的 `PackageRepoStatus`，以及失败时的分类、reason 和已消毒 message。`results` 容量等于待解析项数量，worker 发送结果不得因主 goroutine 尚未读取而阻塞。
+- 结果至少携带稳定索引、包名、解析状态（Resolved/Progress/Waiting/Deferred/Failed/Skipped）、当前阶段的 `PackageRepoStatus`，以及失败时的分类、reason 和已消毒 message。`results` 容量等于待解析项数量，worker 发送结果不得因主 goroutine 尚未读取而阻塞。
 - 已经启动的 git-server 请求必须遵守 `budgetCtx` 并及时退出。一个专用收尾 goroutine 只负责 `WaitGroup.Wait()` 后关闭 `results`；主 goroutine range 读取结果直至通道关闭。所有 worker 退出前 reconcile 不得返回，不允许遗留 goroutine 在本周期结束后继续执行。
 - 每包每轮最多调用一次 `CheckSynced`，随后根据结果调用一次 `PublishSyncTask`、`ResolveFullRef` 或 `ResolveCommitID`，不进行轮内重复检查。调用间预算到期，或请求因 `budgetCtx` 到期而中断，返回 Deferred；单请求自身超时且非总预算中断才返回 Failed。请求返回时即判定并记录分类，不因之后总预算到期改写已取得的 Resolved、Waiting、Skipped 或真实 Failed 结果。主 goroutine 根据稳定索引与已收到结果的差集为未领取/未返回结果项补充 Deferred，每个目标项恰好汇总一次。Manager context 取消直接结束，不生成业务结果。
 - 主 goroutine 收齐结果后，按稳定索引升序合并，而不是按 goroutine 完成顺序合并。因此相同输入在不同调度时序下必须生成相同的 `packageRepoStatuses`、conditions 和日志结果。
-- 合并以 API GET 得到对象的 DeepCopy 为基础。原始仓库地址始终从不可变的 `Snapshot.spec.packageRepos` 读取，不在 status 中重复保存。已有成功结果或不可重试 error 保持不变；Resolved 结果写入 `commitID` 并清空旧 error；所有引用在 `CheckSynced` 成功后写入其返回的 `cloneURL`；Waiting 结果不创建 `packageRepoStatuses` 条目，并清除该包已有的可重试 error；Skipped 结果写入不可重试 error；Failed 结果写入可重试 error，若此前已经取得 clone URL 则保留该值，达到跨轮预算时改写为不可重试的 `RetryExhausted`。任何 worker 结果都不能覆盖其他组件拥有的字段。
-- 并发结果身份为规范化 URL、有效 ref、commitID。同一身份已有持久化 commitID 时，以该值为基准；本轮解析结果不同则按 `CommitConflict` 跳过，不覆盖已有结果。同一身份在本轮产生多个结果且没有已有基准时，按稳定索引处理：第一个已接受的 commit 作为本轮基准；后续结果相同则正常接受，不同则按 `CommitConflict` 跳过。
+- 合并以 API GET 得到对象的 DeepCopy 为基础。主包 URL 从不可变 spec 读取，关联源 URL 从已冻结清单读取。已有完整成功或不可重试 error 保持不变；Resolved/Progress 保存当前阶段结果并清空顶层旧 error。主包尚未固定时 Waiting 不创建条目，并清除旧可重试 error；关联源等待时保留主包、清单及其他已固定来源，只清除当前来源错误。Skipped/Failed 保留这些检查点，分别记录不可重试/可重试 error；达到跨轮预算时改写为不可重试 RetryExhausted。任何 worker 结果都不能覆盖其他组件拥有的字段。
+- 主包并发结果身份为规范化 URL、有效 ref、commitID。同一身份已有持久化 commitID 时，以该值为基准；本轮解析结果不同则按 `CommitConflict` 跳过，不覆盖已有结果。同一身份在本轮产生多个结果且没有已有基准时，按稳定索引处理：第一个已接受的 commit 作为本轮基准；后续结果相同则正常接受，不同则按 `CommitConflict` 跳过。关联来源按包名与来源名隔离，同 URL 可选择不同提交，不套用主包跨包冲突规则。
 - 主 goroutine 按 4.4 计算 failure tracker 的候选增量及清理项，用于生成目标 status；计数的提交和丢弃同样遵循 4.4。
 - Deferred 不修改该包的 `packageRepoStatuses` 或失败计数，也不能作为 Resolved/Skipped 参与完成判定；它与 Waiting 一起触发延迟重入。
 - 汇总完成后最多执行一次本轮最终 `/status` 写入；并发阶段不得执行状态写入。若在写入前发现 reconcile context 已取消，则丢弃尚未持久化的合并结果，由后续 List 重新触发。
@@ -402,8 +407,9 @@ build_controller 在 Prepared 阶段创建 Snapshot
    - 若 `single` 的全部目标都缺失，则不启动 worker；写入 condition 后直接推进 Active。
 6. 按 6.2 的子状态机解析尚未完成的目标包；已有成功结果或不可重试 error 的包不再解析。并发派发、预算取消和结果合并严格采用 6.2.1 的规则。
 7. 汇总结果并应用 4.4 的跨轮失败计数，同时计算最终写入确认后的 `postWriteResult/postWriteErr`。两者必须满足 BaseController 契约：有 error 时 Result 必须为零值。
-   - 全部已找到目标包 Resolved 或 Skipped，且所有缺失目标已经按 missing set 记为逻辑 Skipped → 推进 Active。包级错误保留在对应 PackageRepoStatus 中，缺失目标仅保留整体 condition，二者共同作为 Active 快照的质量记录。不得因为部分目标缺失而提前跳过仍需解析的已找到目标。
+   - 全部已找到目标包完整就绪或具有不可重试 error，且所有缺失目标已经按 missing set 记为逻辑 Skipped → 推进 Active。包级错误保留在对应 PackageRepoStatus 中，缺失目标仅保留整体 condition，二者共同作为 Active 快照的质量记录。不得因为部分目标缺失而提前跳过仍需解析的已找到目标。
    - 尚有 Waiting、Deferred 或可重试 Failed 时保持 Processing；按第八章计算返回值（Waiting/Deferred 优先）。全部目标完成时返回零值 Result 和 nil。
+   - 仅完成中间步骤、没有等待或失败时，确认写入后返回 Requeue=true，下一轮读取持久化状态再推进。
 8. 回写（updateSnapshot，调用 PUT：PUT /status 写 packageRepoStatuses + phase + conditions）。
    - 脏检查：reconcile 入口 DeepCopy 快照，回写前 `reflect.DeepEqual` 对比 status，无变化跳过 PUT。
    - status 无变化时直接提交候选 failureTracker 变更，并返回第 7 步计算的 `postWriteResult/postWriteErr`。
@@ -432,13 +438,13 @@ build_controller 在 Prepared 阶段创建 Snapshot
 
 `PackageRepoStatus` 必须满足以下约束：
 
-- 原始仓库地址只保留在 `Snapshot.spec.packageRepos[].url`，`PackageRepoStatus` 不重复保存；规范化 URL 仅用于内部比较和缓存；
+- 主包原始仓库地址只保留在 `Snapshot.spec.packageRepos[].url`，关联来源地址由冻结清单及 sources 状态记录；规范化 URL 仅用于内部比较和缓存；
 - 所有引用在 Git Server 客户端确认同步完成后写入其返回的非空逻辑 `cloneURL`；后续解析成功或失败均保留该值；
 - 同步确认前发生的失败允许 `cloneURL` 为空；
-- 成功：`commitID` 非空且 `error=nil`；
-- 失败：`commitID` 为空且 `error!=nil`；
+- 完整成功：主包、清单及全部关联源结果完整且无错误，由 SourcesReady() 方法推导；
+- 失败：`error!=nil`；主包或其他来源已固定时保留其结果，不因关联源失败清空；
 - 尚未处理：map 中不存在该包；
-- 禁止同时设置 `commitID` 和 `error`；
+- 主包 `commitID` 与包级 `error` 可同时存在；单个关联源成功结果的 commitID 与其 error 互斥；
 - `PackageRepoStatus.error.message` 与 Snapshot condition message 均需去除换行和控制字符，并截断至 200 runes；
 - 包解析成功时清空旧 error 并重置跨轮失败计数；可重试 error 在下一轮被新结果替换；不可重试 error 在后续轮次保持不变。
 
@@ -647,7 +653,7 @@ Resolved、Waiting、Deferred、Failed 分别统计本轮解析结果；Deferred
 - Processing Snapshot 继续填充（异常重入）；
 - 已被删除的 Snapshot 静默返回；
 - 父 Build 删除中：覆盖 Pending/Processing，重入时保持 Processing，不启动仓库解析或读取服务配置；仅 Pending 首轮允许入口阶段写入。
-- PackageRepo 已有 commitID 或不可重试 error 时不重复解析，已有可重试 error 时继续解析；
+- PackageRepo 已完整就绪或存在不可重试 error 时不重复解析；主包已固定但计划未完成时继续，不重复解析已确认的提交；
 - 包 ref 与 defaultRef 均使用完整 refs/...，覆盖分支、标签及 PR 引用的同步与解析；
 - 包级确定性失败写入不可重试 error 并跳过；无 packageRepos 写整体 condition；
 - `buildType=single` 部分目标缺失时，缺失目标写整体 condition 且不创建包级状态，已找到目标仍完成解析后才推进 Active；全部目标缺失时不启动 worker 并直接推进 Active；其他 buildType 即使填写 `spec.packages` 也解析全部仓库；
@@ -690,3 +696,25 @@ Resolved、Waiting、Deferred、Failed 分别统计本轮解析结果；Deferred
 - 同名 Snapshot 删除重建时不误更新新对象；
 - 认证失败不产生紧密重试，也不由单个对象错误改变 Controller 健康状态；
 - 临时网络错误能够恢复；
+
+## 十二、多源码解析
+
+主包固定后读取包根目录的清单，同步各关联仓库，优先核验清单指定的 commitID，否则将完整 ref 解析为 commit，持久化完整源码计划；不读取 SOURCE 推导版本，不递归加载关联仓库清单，spec 发现仍只发生在主包。清单输入、来源状态及就绪判定使用[公共源码清单契约](../../../api/ebs/v1/source_manifest.go)。
+
+1. 按现有规则解析主包 commit，确认写入 Snapshot 后，再读取该 commit 的清单；写入结果未知时先 GET 确认，不能重新跟随主分支。
+2. 由本 Controller 的 sources.go 实现 readSourceManifest：调用共享客户端 ExecCommand，先用 git-ls-tree -l -z 核对固定 commit 下的清单路径、普通 blob 类型及大小，再用 git-show 读取正文并核对字节数。只有树查询成功且结果为空才保存空清单；符号链接、gitlink、目录、网络/权限错误、超限或截断不能当作没有清单。文件名及 64 KiB 限制均由 Controller 使用公共契约校验，Git Server 与共享客户端不感知清单语义。
+3. 确认规范化清单持久化，再同步关联仓库：有 commitID 时核验该提交，否则解析完整 ref（标签须解引用到 commit）。将结果 commitID、cloneURL 或错误按来源保存，后续只恢复未完成项。各来源相互独立，不需要拓扑排序；写入结果未知时先 GET 确认，不直接重新解析动态 ref。
+4. 主包或任一关联源出现不可重试错误时，该包整体不可构建，不下发部分源码计划；其他包可继续。确定性清单错误、指定 commit/ref 不存在不回退默认分支或其他提交；commitID 和 ref 同时设置时，commitID 失败也不回退 ref。临时网络错误复用现有重试预算。
+5. 最后一个解析步骤保存后，即可由现有结果判断完整就绪，不再额外写就绪标记。各包完整成功或最终跳过后，Snapshot 才按现有规则进入 Active；Active 仍允许包含失败包。
+6. Snapshot 或父 Build 删除守卫沿用现有生命周期规则，不因父 Build 的 Aborted 状态停止解析；不增加后台解析 goroutine。重启通过状态恢复，所有 Git 任务共享有上限的 worker pool，不能按包再无界放大并发。
+
+每包每轮最多固定一个中间步骤，成功进展确认后立即重入。关联源复用包级连续失败预算，进展或正常等待确认后清零；重启后计数重新开始，已持久化结果不变。当前仅完成公共类型、准入和 Snapshot 解析；Build 增量比较、BuildInfo 下发和 Runner 消费尚待实现，不应据此启用端到端多源码构建。
+
+主包 commit 持久化前崩溃仍可能重新解析主包引用，持久化后只读取同一提交的清单。关联来源指定 commitID 时重试始终核验同一提交；仅指定 ref 时，结果持久化前崩溃可能重新解析，持久化后不再跟随引用变化。跨仓库解析不是上游原子快照；需要协同固定版本时应显式指定各 commitID。多个来源的版本兼容性由包维护者负责，控制器不推导跨仓库版本组合。
+
+Git 对象保留边界见 [Git Server](git-server.md#12-多源码读取与保留边界)。结构与不可变性由 API Server 校验，本 Controller 负责清单专用读取和外部文件输入解析，不重复完整资源校验。共享客户端提供通用 ErrCommandOutput 分类，Controller 将命令失败或截断映射为包级清单错误，不把认证失败混入输入错误。
+
+验证要求：
+
+- Snapshot：主包固定后分支变化不改变清单；指定 commitID 始终不变，ref 成功持久化后漂移不重解析；覆盖分支、标签解引用、PR ref、commitID 优先及失败不回退；SOURCE 存在、缺失或内容变化均不参与版本选择；拒绝短 SHA、非法 ref 及间接引用字段；指定提交不可获取、部分成功、并发冲突、写结果未知、重启恢复和删除守卫。
+- 复用清单格式的边界测试，确认非法清单不可当作不存在、部分成功状态可以恢复，只有完整结果才判定就绪。

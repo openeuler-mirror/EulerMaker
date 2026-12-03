@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 
 	clientpkg "controller-manager/pkg/clients/apiserver"
 	"controller-manager/pkg/clients/gitserver"
+	"controller-manager/pkg/controller"
 	"controller-manager/pkg/source"
 	ebsv1 "ebs-api/ebs/v1"
 )
@@ -79,6 +81,8 @@ type fakeGitClient struct {
 	publishErr, resolveErr      error
 	fullRef, commitID           string
 	check                       func(context.Context) (gitserver.SyncCheckResult, error)
+	exec                        func(context.Context, string, string) (string, error)
+	resolve                     func(string, string) (string, error)
 }
 
 func (g *fakeGitClient) CheckSynced(ctx context.Context, _ string, _ time.Time) (gitserver.SyncCheckResult, error) {
@@ -99,23 +103,35 @@ func (g *fakeGitClient) PublishSyncTask(context.Context, string) error {
 	return g.publishErr
 }
 
-func (g *fakeGitClient) ExecCommand(context.Context, string, string) (string, error) {
-	panic("Snapshot Controller must not execute git commands")
+func (g *fakeGitClient) ExecCommand(ctx context.Context, repo string, command string) (string, error) {
+	if g.exec != nil {
+		return g.exec(ctx, repo, command)
+	}
+	if strings.HasPrefix(command, "git-ls-tree -l -z ") {
+		return "", nil
+	}
+	panic("unexpected Snapshot command: " + command)
 }
 
-func (g *fakeGitClient) ResolveFullRef(_ context.Context, _ string, ref string) (string, error) {
+func (g *fakeGitClient) ResolveFullRef(_ context.Context, repo string, ref string) (string, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.resolves++
 	g.fullRef = ref
+	if g.resolve != nil {
+		return g.resolve(repo, ref)
+	}
 	return resolvedCommit, g.resolveErr
 }
 
-func (g *fakeGitClient) ResolveCommitID(_ context.Context, _ string, commitID string) (string, error) {
+func (g *fakeGitClient) ResolveCommitID(_ context.Context, repo string, commitID string) (string, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.resolves++
 	g.commitID = commitID
+	if g.resolve != nil {
+		return g.resolve(repo, commitID)
+	}
 	return commitID, g.resolveErr
 }
 
@@ -142,6 +158,18 @@ func newTestController(t *testing.T, api *fakeClient, git gitserver.GitServerCli
 		t.Fatal(err)
 	}
 	return c
+}
+
+func reconcileUntilWaiting(t *testing.T, c *Controller) (controller.ReconcileResult, error) {
+	t.Helper()
+	for range ebsv1.SourceMaxCount + 5 {
+		result, err := c.sync(context.Background(), "project-a/build-a")
+		if err != nil || !result.Requeue {
+			return result, err
+		}
+	}
+	t.Fatal("Snapshot did not settle within its source stage bound")
+	return controller.ReconcileResult{}, nil
 }
 
 func baseObjects(repos []ebsv1.PackageRepo) (*ebsv1.Snapshot, *ebsv1.Build) {

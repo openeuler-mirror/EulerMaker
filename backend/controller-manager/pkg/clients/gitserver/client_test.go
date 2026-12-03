@@ -3,6 +3,7 @@ package gitserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -11,6 +12,37 @@ import (
 	"testing"
 	"time"
 )
+
+func TestExecCommandErrorCategories(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		status        int
+		body          string
+		kind          ErrorKind
+		commandOutput bool
+	}{
+		{"command rejected", http.StatusBadRequest, `{}`, ErrorPermanent, true},
+		{"command failed", http.StatusUnprocessableEntity, `{}`, ErrorPermanent, true},
+		{"output limit", http.StatusRequestEntityTooLarge, `{}`, ErrorPermanent, true},
+		{"truncated output", http.StatusOK, `{"stdout_truncated":true}`, ErrorPermanent, true},
+		{"nonzero exit", http.StatusOK, `{"exit_code":1}`, ErrorPermanent, true},
+		{"unauthorized", http.StatusUnauthorized, `{}`, ErrorPermanent, false},
+		{"forbidden", http.StatusForbidden, `{}`, ErrorPermanent, false},
+		{"mirror unavailable", http.StatusNotFound, `{}`, ErrorTemporary, false},
+		{"service unavailable", http.StatusServiceUnavailable, `{}`, ErrorTemporary, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newTestClient(t, func(*http.Request) (*http.Response, error) {
+				return response(tc.status, tc.body), nil
+			})
+			_, err := client.ExecCommand(context.Background(), "https://example.com/repo.git", "git-show HEAD:README.md")
+			assertKind(t, err, tc.kind)
+			if errors.Is(err, ErrCommandOutput) != tc.commandOutput {
+				t.Fatalf("command output classification: %v", err)
+			}
+		})
+	}
+}
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -39,7 +40,7 @@ func TestResolvePackageRefAndReuseCommit(t *testing.T) {
 			api := &fakeClient{snapshot: snapshot, build: build}
 			git := &fakeGitClient{}
 			c := newTestController(t, api, git, Config{})
-			if _, err := c.sync(context.Background(), "project-a/build-a"); err != nil {
+			if _, err := reconcileUntilWaiting(t, c); err != nil {
 				t.Fatal(err)
 			}
 			status := api.snapshot.Status.PackageRepoStatuses["pkg"]
@@ -57,7 +58,7 @@ func TestResolvePackageRefAndReuseCommit(t *testing.T) {
 			if _, err := c.sync(context.Background(), "project-a/build-a"); err != nil {
 				t.Fatal(err)
 			}
-			if git.fullRef != "" || api.snapshot.Status.PackageRepoStatuses["pkg"] != status {
+			if git.fullRef != "" || !reflect.DeepEqual(api.snapshot.Status.PackageRepoStatuses["pkg"], status) {
 				t.Fatal("persisted package commit must be reused after restart")
 			}
 		})
