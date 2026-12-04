@@ -122,6 +122,12 @@ export default {
     unsupported: "目标不再支持或配置尚不可用",
   },
   projects: {
+    allDistros: "全部发行版",
+    sort: "排序",
+    newestFirst: "创建时间：最新优先",
+    nameAscending: "工程名：升序",
+    nameDescending: "工程名：降序",
+
     relatedOnly: "与我相关",
     relatedSignIn: "登录后可筛选拥有或参与的工程",
     type: "工程类型",
@@ -129,7 +135,7 @@ export default {
     personal: "个人工程",
     eyebrow: "工程",
     title: "工程列表",
-    search: "搜索当前页工程",
+    search: "搜索工程",
     loading: "正在加载工程",
     noMatch: "没有匹配的工程",
     noMatchHint: "尝试清除搜索条件或稍后刷新。",

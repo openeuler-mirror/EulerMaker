@@ -29,12 +29,21 @@
 
     <div v-if="loading" class="skeleton-list" :aria-label="t('projects.loading')"><span v-for="item in 6" :key="item"></span></div>
     <div v-else-if="error" class="inline-error">
-      <WarningFilled /><span>{{ error }}</span><button type="button" @click="loadPage(currentToken)">{{ t("common.reload") }}</button>
+      <WarningFilled /><span>{{ error }}</span><button type="button" @click="reload">{{ t("common.reload") }}</button>
     </div>
-    <EmptyState v-else-if="!filtered.length" :title="t('projects.noMatch')" :description="t('projects.noMatchHint')" />
     <div v-else class="project-table-wrap">
       <table class="project-table">
-        <thead><tr><th>{{ t("projects.project") }}</th><th>{{ t("projects.descriptionColumn") }}</th><th>{{ t("projects.targetOS") }}</th><th>{{ t("project.buildTargets") }}</th><th>{{ t("projects.createdAt") }}</th></tr></thead>
+        <thead><tr>
+          <th :aria-sort="sortOrder === 'asc' ? 'ascending' : sortOrder === 'desc' ? 'descending' : 'none'">
+            <button class="project-sort-button" type="button" :aria-label="t(sortOrder === 'asc' ? 'projects.nameDescending' : 'projects.nameAscending')" @click="sortOrder = sortOrder === 'asc' ? 'desc' : 'asc'">
+              {{ t("projects.project") }}<span class="project-sort-arrows" aria-hidden="true"><CaretTop :class="{ active: sortOrder === 'asc' }" /><CaretBottom :class="{ active: sortOrder === 'desc' }" /></span>
+            </button>
+          </th>
+          <th>{{ t("projects.descriptionColumn") }}</th>
+          <th><AppSelect v-model="distroFilter" :options="distroOptions" :label="t('projects.targetOS')" :class="{ 'distro-filter-active': distroFilter }" :title="distroFilter || t('projects.allDistros')" column-header /></th>
+          <th>{{ t("project.buildTargets") }}</th>
+          <th>{{ t("projects.createdAt") }}</th>
+        </tr></thead>
         <tbody>
           <tr v-for="project in filtered" :key="project.metadata?.name">
             <td><RouterLink class="project-name-link" :to="`/projects/${encodeURIComponent(project.metadata?.name || '')}`"><strong>{{ project.spec?.displayName || project.metadata?.name }}</strong><small>{{ project.metadata?.name }}</small></RouterLink></td>
@@ -43,6 +52,7 @@
             <td>{{ (project.spec?.buildArches || []).join(" · ") || t("common.emptyValue") }}</td>
             <td>{{ formatDate(project.metadata?.creationTimestamp) }}</td>
           </tr>
+          <tr v-if="!filtered.length"><td colspan="5"><EmptyState :title="t('projects.noMatch')" :description="t('projects.noMatchHint')" /></td></tr>
         </tbody>
       </table>
     </div>
@@ -57,7 +67,7 @@
             <span v-if="item.page === null" class="page-ellipsis">…</span>
             <button v-else class="page-button" :class="{ active: item.page === currentPage }" type="button" :aria-current="item.page === currentPage ? 'page' : undefined" :disabled="loading" @click="goToPage(item.page)">{{ item.page }}</button>
           </template>
-          <button class="page-button arrow-button" type="button" :aria-label="t('common.next')" :disabled="(relatedOnly ? currentPage >= totalPages : !nextToken) || loading" @click="goToPage(currentPage + 1)"><ArrowRight /></button>
+          <button class="page-button arrow-button" type="button" :aria-label="t('common.next')" :disabled="currentPage >= totalPages || loading" @click="goToPage(currentPage + 1)"><ArrowRight /></button>
         </nav>
       </div>
     </div>
@@ -113,7 +123,7 @@
 </template>
 
 <script setup lang="ts">
-import { ArrowLeft, ArrowRight, Check, CircleCheckFilled, Plus, Refresh, Search, Upload, WarningFilled } from "@element-plus/icons-vue";
+import { ArrowLeft, ArrowRight, CaretTop, CaretBottom, Check, CircleCheckFilled, Plus, Refresh, Search, Upload, WarningFilled } from "@element-plus/icons-vue";
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { RouterLink, useRouter } from "vue-router";
 import { useI18n } from "vue-i18n";
@@ -126,6 +136,7 @@ import { useBuildTargetConfig } from "@/composables/useBuildTargetConfig";
 
 import { useSessionStore } from "@/stores/session";
 import type { Project } from "@/types";
+import { filterProjects } from "@/utils/projectList";
 import { ProjectManifestError, projectFromForm, projectFromYaml } from "@/utils/projectManifest";
 import { projectTypeSelector, PROJECT_TYPE_LABEL, type ProjectType } from "@/utils/projectType";
 import { listRelatedProjects, PROJECT_LIST_INCLUDE_FIELDS } from "@/utils/relatedProjects";
@@ -147,11 +158,9 @@ const loading = ref(true);
 const errorKey = ref("");
 const error = computed(() => (errorKey.value ? t(errorKey.value) : ""));
 const keyword = ref("");
-const currentToken = ref("");
-const nextToken = ref("");
-const pageTokens = ref<string[]>([""]);
+const distroFilter = ref("");
+const sortOrder = ref("created");
 const currentPage = ref(1);
-const remainingCount = ref<number>();
 const pageSizes = [10, 20, 50, 100] as const;
 const pageSize = ref<number>(20);
 const dialog = ref<"create" | "import" | "">("");
@@ -180,61 +189,53 @@ const canCreate = computed(() => {
 const createForbidden = computed(() => session.authenticated && !canCreate.value);
 const canManageType = computed(() => session.role === "ops" || session.role === "admin");
 const requiresOwner = computed(() => session.role === "admin");
-const totalPages = computed(() => {
-  if (relatedOnly.value) return Math.max(1, Math.ceil(matchedProjects.value.length / pageSize.value));
-  const estimated = remainingCount.value === undefined ? 0 : currentPage.value + Math.ceil(remainingCount.value / pageSize.value);
-  return Math.max(1, estimated, pageTokens.value.length, currentPage.value + (nextToken.value ? 1 : 0));
-});
+const totalPages = computed(() => Math.max(1, Math.ceil(matchedProjects.value.length / pageSize.value)));
 const paginationItems = computed(() => buildPaginationItems(totalPages.value, currentPage.value));
-const matchedProjects = computed(() => {
-  const value = keyword.value.toLowerCase();
-  const items = relatedOnly.value ? relatedProjects.value || [] : projects.value;
-  if (!value) return items;
-  return items.filter((item) =>
-    [item.metadata?.name, item.spec?.displayName, item.spec?.description].some((text) => text?.toLowerCase().includes(value)),
-  );
-});
-const filtered = computed(() => relatedOnly.value
-  ? matchedProjects.value.slice((currentPage.value - 1) * pageSize.value, currentPage.value * pageSize.value)
-  : matchedProjects.value);
+const visibleProjects = computed(() => relatedOnly.value ? relatedProjects.value || [] : projects.value);
+const distroOptions = computed(() => [
+  { value: "", label: t("projects.allDistros") },
+  ...[...new Set(visibleProjects.value.map(item => item.spec?.distro).filter((value): value is string => Boolean(value)))].sort().map(value => ({ value, label: value })),
+]);
+const matchedProjects = computed(() => filterProjects(visibleProjects.value, keyword.value, distroFilter.value, sortOrder.value));
+const filtered = computed(() => matchedProjects.value.slice((currentPage.value - 1) * pageSize.value, currentPage.value * pageSize.value));
 
 watch(relatedOnly, reload);
 watch(() => session.username, () => {
   if (!session.authenticated && relatedOnly.value) relatedOnly.value = false;
   else reload();
 });
-watch(keyword, () => { if (relatedOnly.value) resetPagination(); });
+watch([keyword, distroFilter, sortOrder], resetPagination);
 
-onMounted(() => loadPage("", 1));
+onMounted(() => loadProjects());
 
-async function loadPage(token: string, page = currentPage.value): Promise<boolean> {
+async function loadProjects(): Promise<void> {
   const sequence = ++loadSequence;
   loading.value = true;
   errorKey.value = "";
-  const query = new URLSearchParams({ limit: String(pageSize.value), labelSelector: projectTypeSelector(projectType.value), includeFields: PROJECT_LIST_INCLUDE_FIELDS });
-  if (token) query.set("continue", token);
   try {
     if (relatedOnly.value) {
-      const items = relatedProjects.value ?? await listRelatedProjects(session.username, projectTypeSelector(projectType.value), () => sequence === loadSequence);
-      if (sequence !== loadSequence) return false;
+      const items = await listRelatedProjects(session.username, projectTypeSelector(projectType.value), () => sequence === loadSequence);
+      if (sequence !== loadSequence) return;
       relatedProjects.value = items;
-      currentPage.value = Math.min(page, totalPages.value);
-      return true;
+    } else {
+      const items: Project[] = [];
+      const seen = new Set<string>();
+      const query = new URLSearchParams({ limit: "100", labelSelector: projectTypeSelector(projectType.value), includeFields: PROJECT_LIST_INCLUDE_FIELDS });
+      let token = "";
+      do {
+        if (token) query.set("continue", token);
+        const result = await list<Project>(`/apis/ebs/v1/projects?${query}`);
+        if (sequence !== loadSequence) return;
+        items.push(...result.items);
+        token = result.next;
+        if (token && seen.has(token)) throw new Error("Repeated project continuation token");
+        seen.add(token);
+      } while (token);
+      projects.value = items;
     }
-    const result = await list<Project>(`/apis/ebs/v1/projects?${query}`);
-    if (sequence !== loadSequence) return false;
-    projects.value = result.items;
-    nextToken.value = result.next;
-    remainingCount.value = result.remaining;
-    currentToken.value = token;
-    currentPage.value = page;
-    if (result.next) pageTokens.value[page] = result.next;
-    else pageTokens.value = pageTokens.value.slice(0, page);
-    return true;
   } catch (reason) {
-    if (sequence !== loadSequence) return false;
+    if (sequence !== loadSequence) return;
     errorKey.value = errorTranslationKey(reason, "errors.loadProjects");
-    return false;
   } finally {
     if (sequence === loadSequence) loading.value = false;
   }
@@ -250,13 +251,12 @@ function changeProjectType(type: ProjectType): void {
 function reload(): void {
   relatedProjects.value = null;
   resetPagination();
-  void loadPage("", 1);
+  void loadProjects();
 }
 
 function changePageSize(value: string): void {
   pageSize.value = Number(value);
   resetPagination();
-  void loadPage("", 1);
 }
 
 function openDialog(kind: "create" | "import"): void {
@@ -320,7 +320,7 @@ async function submitProject(project: Project, messageKey: string): Promise<void
     successKey.value = messageKey;
     relatedProjects.value = null;
     resetPagination();
-    await loadPage("", 1);
+    await loadProjects();
     if (name) await router.push({ name: "project", params: { name } });
   } finally {
     submitting.value = false;
@@ -344,29 +344,13 @@ async function readYamlFile(event: Event): Promise<void> {
   }
 }
 
-async function goToPage(page: number): Promise<void> {
-  if (page < 1 || page > totalPages.value || page === currentPage.value || loading.value) return;
-  if (relatedOnly.value) {
-    currentPage.value = page;
-    return;
-  }
-  const knownToken = pageTokens.value[page - 1];
-  if (knownToken !== undefined) {
-    await loadPage(knownToken, page);
-    return;
-  }
-  while (currentPage.value < page && nextToken.value) {
-    const nextPage = currentPage.value + 1;
-    if (!(await loadPage(nextToken.value, nextPage))) return;
-  }
+function goToPage(page: number): void {
+  if (page < 1 || page > totalPages.value || loading.value) return;
+  currentPage.value = page;
 }
 
 function resetPagination(): void {
-  pageTokens.value = [""];
   currentPage.value = 1;
-  currentToken.value = "";
-  nextToken.value = "";
-  remainingCount.value = undefined;
 }
 
 function buildPaginationItems(total: number, current: number): Array<{ key: string; page: number | null }> {
@@ -405,6 +389,12 @@ function formatDate(value?: string): string {
 </script>
 
 <style scoped>
+.list-toolbar { flex-wrap: wrap; }
+.project-sort-button { display: inline-flex; align-items: center; gap: 6px; padding: 0; border: 0; color: inherit; background: transparent; font: inherit; cursor: pointer; }
+.project-sort-button:focus-visible { outline: 2px solid #68aaf4; outline-offset: 4px; }
+.project-sort-arrows { display: inline-flex; flex-direction: column; color: #9aa6b6; }
+.project-sort-arrows svg { width: 12px; height: 10px; }
+.project-sort-arrows .active, .distro-filter-active { color: var(--blue); }
 .related-projects-filter { position: relative; display: inline-flex; align-items: center; gap: 8px; margin-right: auto; color: #536176; font-size: 13px; white-space: nowrap; cursor: pointer; }
 .related-projects-filter:hover:not(.disabled), .related-projects-filter.selected { color: var(--blue); }
 .related-projects-filter.disabled { opacity: .5; cursor: not-allowed; }
