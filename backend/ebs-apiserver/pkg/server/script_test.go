@@ -1690,6 +1690,7 @@ func TestDefaultRpmbuildScriptIgnoresOtherInstallErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name, dnfOutput, wantResult string
 	}{
+		{"no binary RPM", "", "Succeeded"},
 		{"other error", "Error: failed to download repository metadata", "Succeeded"},
 		{"missing dependency", "Problem: nothing provides libfoo >= 1 needed by bar-1.x86_64", "InstallFailed"},
 	} {
@@ -1706,8 +1707,10 @@ func TestDefaultRpmbuildScriptIgnoresOtherInstallErrors(t *testing.T) {
 			if err := os.MkdirAll(rpmDir, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(rpmDir, "test.rpm"), nil, 0o644); err != nil {
-				t.Fatal(err)
+			if tc.name != "no binary RPM" {
+				if err := os.WriteFile(filepath.Join(rpmDir, "test.rpm"), nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
 			}
 			resultPath := filepath.Join(dir, "job-result.json")
 			cmd := exec.Command("bash")
@@ -1717,6 +1720,11 @@ func TestDefaultRpmbuildScriptIgnoresOtherInstallErrors(t *testing.T) {
 				"TEST_DNF_OUTPUT="+tc.dnfOutput)
 			if output, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("check installation: %v\n%s", err, output)
+			}
+			if tc.name == "no binary RPM" {
+				if _, err := os.Stat(filepath.Join(dir, "install-check.log")); !os.IsNotExist(err) {
+					t.Fatalf("empty binary RPM list must skip dnf: %v", err)
+				}
 			}
 			data, err := os.ReadFile(resultPath)
 			if err != nil {

@@ -838,12 +838,10 @@ spec:
       fi
     }
     collect_artifacts() {
-      local count=0 rpm
+      local rpm
       while IFS= read -r -d '' rpm; do
         cp -- "$rpm" /results/packages/
-        count=$((count + 1))
       done < <(find "$topdir/RPMS" -type f -name '*.rpm' -print0)
-      test "$count" -gt 0 || { echo "rpmbuild produced no binary RPM" >&2; exit 1; }
       while IFS= read -r -d '' rpm; do
         cp -- "$rpm" /results/packages/
       done < <(find "$topdir/SRPMS" -type f -name '*.rpm' -print0)
@@ -854,6 +852,10 @@ spec:
       local -a binary_rpms
       rm -f "$result_file"
       mapfile -d '' binary_rpms < <(find "$topdir/RPMS" -type f -name '*.rpm' -print0)
+      if [[ ${#binary_rpms[@]} -eq 0 ]]; then
+        printf '{"status":"Succeeded"}\n' > "$result_file"
+        return
+      fi
       if LC_ALL=C dnf "${dnf_args[@]}" --installroot=/workspace/installroot --releasever=/ \
         --setopt=tsflags=test --setopt=install_weak_deps=False --nogpgcheck \
         -y install "${binary_rpms[@]}" > "$install_log" 2>&1; then
