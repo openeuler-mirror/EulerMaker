@@ -185,7 +185,7 @@ Runner 为 Gateway 和 Artifact Manager 分别配置 TLS。`--gateway-ca` 只用
 - `internal`：将 `clone_url` 中的 `git-server:///git/...` 解析为 `gitServer.runnerInternalURL` 下的地址，普通克隆 URL 保持不变。入口不附加 `/git`，拼接保留代理前缀与仓库路径编码。地址在 Job 启动时固定；地址缺失或逻辑路径无效时明确失败，不回退其他模式或管理地址。
 - `external`：只要 payload 存在 `clone_url`，就将其替换为 `origin_url`，不依赖 `gitServer.runnerExternalURL`。`origin_url` 缺失、非字符串或为空白时明确失败，不启动容器；没有 `clone_url` 的自定义任务不受影响。
 
-两种模式均保留 `origin_url`、`origin_ref` 和 `commit_id`，不修改服务端 Job。脚本仍检出固定提交；上游不可达、认证失败或上游已无法提供该提交（例如 PR 引用变化）时构建失败，不回退 Git Server、默认分支或其他提交。`use_git_lfs` 与多源码清单可同时使用；启用后，脚本按 [Script 契约](data-models~script.md#8-多源码清单与脚本消费)在固定提交检出后下载 LFS 对象，每个来源使用自己的 origin_url 和 .lfsconfig，不依赖 Git Server 镜像 LFS。Git 克隆与 HTTPS 信任配置由构建镜像负责，不使用 Runner 的 Artifact Manager CA 配置。
+两种模式均保留 `origin_url`、`origin_ref` 和 `commit_id`，不修改服务端 Job。脚本仍检出固定提交；上游不可达、认证失败或上游已无法提供该提交（例如 PR 引用变化）时构建失败，不回退 Git Server、默认分支或其他提交。`use_git_lfs` 与多源码清单可同时使用；启用后，脚本按 [Script 契约](data-models~script.md#8-多源码清单与脚本消费)在固定提交检出后下载 LFS 对象，每个来源使用自己的 origin_url 和 .lfsconfig，不依赖 Git Server 镜像 LFS。无清单包不下发 source_plan；其 use_git_lfs 路径沿用固定 src-openeuler 包仓库地址，检出 commit_id 后下载 LFS。Git 克隆与 HTTPS 信任配置由构建镜像负责，不使用 Runner 的 Artifact Manager CA 配置。
 
 ## 四、Runner 资源模型
 

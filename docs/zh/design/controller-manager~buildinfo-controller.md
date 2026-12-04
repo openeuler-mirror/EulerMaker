@@ -1169,7 +1169,7 @@ status:                                             # 创建时恒 Pending/Pendi
      - 缺 `repoName` 条目、清单未读取或关联源未就绪时不创建 Job，延迟重试；即使复用 specDepends 缓存也重新检查源码就绪。包级不可重试错误将对应条目标为 `PrepareFailed` 并保留诊断。
    - `specDepends[specName].repoName` 在 `BuildInfo.spec.buildPayload.disable_check_path` 列表中时写入 `disable_check_path: true`，否则不写该键；同仓库的多个 spec 得到相同结果。该字段仅向构建脚本传递意图，构建脚本负责落实 RPATH 检查开关；Runner 不解析它。
    - `use_kmod_libs` 同样按 `specDepends[specName].repoName` 匹配：命中时写入 `use_kmod_libs: true`，否则不写该键；默认脚本在 `dnf builddep` 后、`rpmbuild` 前用 Job 仓库安装 `kmod-libs`，Runner 不解析它。
-   - `use_git_lfs` 同样按 `specDepends[specName].repoName` 匹配：命中时写入 `use_git_lfs: true`，否则不写。该标记与 source_plan 清单独立，可同时启用；脚本在 main 和所有关联来源固定提交检出后下载 LFS 真实内容，再执行 exports，不要求关联源名称出现在包仓库名列表中。Runner 不解析此标记，地址选择及完整性检查见 [Script 契约](data-models~script.md#8-多源码清单与脚本消费)。
+   - `use_git_lfs` 同样按 `specDepends[specName].repoName` 匹配：命中时写入 `use_git_lfs: true`，否则不写。该标记与 source_plan 清单独立，可同时启用；脚本在 main 和所有关联来源固定提交检出后下载 LFS 真实内容，再执行 exports，不要求关联源名称出现在包仓库名列表中。无清单时不下发 source_plan，沿用原有固定 src-openeuler 包仓库检出 commit_id 后下载 LFS 的路径。Runner 不解析此标记，地址选择及完整性检查见 [Script 契约](data-models~script.md#8-多源码清单与脚本消费)。
    - `use_root` 同样按 `specDepends[specName].repoName` 匹配：命中时写入 `use_root: true`，否则不写。默认脚本仅对 `rpmbuild -ba` 切换身份：命中时直接以 root 运行，未命中时以普通用户 `eulermaker` 运行；准备源码、安装依赖和拷贝产物仍以 root 执行。构建目录均为 `/workspace/rpmbuild`，Maven 配置随构建用户写入 `/root/.m2` 或 `/home/eulermaker/.m2`。
    - `use_xz` 同样按 `specDepends[specName].repoName` 匹配：命中时写入 `use_xz: true`，否则不写。默认脚本在构建前把 `SOURCES` 下每个非隐藏目录另打包为同名 `.tar.xz`，未命中时打包为 `.tar.gz`；原目录保留。
    - `unuse_gcc_secure` 同样按 `specDepends[specName].repoName` 匹配：命中时写入 `unuse_gcc_secure: true`，否则不写。默认脚本在预装包和 `dnf builddep` 前安装 `gcc_secure`；标记为 true 或 `package_name` 为 `gcc-10` 时跳过。`gcc-10` 特例只由脚本判断，不由管理面写入标记。
@@ -1214,7 +1214,7 @@ status:                                             # 创建时恒 Pending/Pendi
 
 BuildInfo 仅对 SourcesReady() 判定完整就绪的条目解析 spec、建立依赖关系并下发 Job。源准备失败不混入架构不支持；该包按现有 PrepareFailed 收敛，诊断指明来源。
 
-只消费完整成功的包级 Snapshot，不重读 Project 或仓库清单、不重新解析引用。每轮查询使用 `includeFields=metadata,spec.defaultRef,spec.packageRepos,status.packageRepoStatuses`；其中必须保留 sourceManifest 和 sources。Job 的 `source_plan` 字段、不可变计划和同包多 spec 规则见[数据模型](data-models.md#多源码快照与任务计划)。main 固定排在首位，关联源按名称排序，exports 及 exclude 使用规范化顺序，构造计划不修改 Snapshot。确认无清单的包也下发 main-only 计划并明确 `manifest_present=false`；已读取空清单为 true。Runner 仅转换本地 payload 的访问地址，rpmbuild 脚本在同一业务容器中完成拉取、固定提交检出和 exports。默认 RPM/声明消费协议的 CT 路径使用计划，自定义命令 Job 不自动启用。Runner 地址转换及默认 rpmbuild 消费已实现；启用时须同步升级 Runner 和 Script，不能仅升级 Controller。
+只消费完整成功的包级 Snapshot，不重读 Project 或仓库清单、不重新解析引用。每轮查询使用 `includeFields=metadata,spec.defaultRef,spec.packageRepos,status.packageRepoStatuses`；其中必须保留 sourceManifest 和 sources。Job 的 `source_plan` 字段、不可变计划和同包多 spec 规则见[数据模型](data-models.md#多源码快照与任务计划)。main 固定排在首位，关联源按名称排序，exports 及 exclude 使用规范化顺序，构造计划不修改 Snapshot。确认无清单的包不下发 source_plan，使用顶层 clone_url、commit_id 走原有拉取路径；有清单时下发计划并设置 `manifest_present=true`，包括空清单和仅导出 main 的清单。Runner 仅转换本地 payload 的访问地址，rpmbuild 脚本在同一业务容器中完成拉取、固定提交检出和 exports。默认 RPM/声明消费协议的 CT 路径使用计划，自定义命令 Job 不自动启用。Runner 地址转换及默认 rpmbuild 消费已实现；启用时须同步升级 Runner 和 Script，不能仅升级 Controller。
 
 测试覆盖主包 commit 非空但清单或关联源尚未完整就绪时不派发、包级失败按 PrepareFailed 收敛、用户 buildPayload 不能覆盖计划，以及同一 Snapshot 的多个 spec 和 Job 重试使用相同计划。
 
