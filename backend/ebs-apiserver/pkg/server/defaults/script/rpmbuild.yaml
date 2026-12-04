@@ -212,8 +212,10 @@ spec:
     import subprocess
     import sys
     import tarfile
+    import time
 
     payload_path, source_path, top_path = map(Path, sys.argv[1:])
+    preparation_started = time.monotonic()
     work = source_path.parent / '.ebs-sources'
     child = None
     stage = 'read plan'
@@ -299,7 +301,7 @@ spec:
                 if reject_lfs:
                     with path.open('rb') as stream:
                         if stream.read(128).startswith(b'version https://git-lfs.github.com/spec/v1'):
-                            raise PreparationError('Git LFS is unsupported for declared manifests')
+                            raise PreparationError('Git LFS content is missing; enable use_git_lfs and ensure all objects are available')
             elif not stat.S_ISDIR(mode):
                 raise PreparationError('unsupported source file type')
 
@@ -348,6 +350,7 @@ spec:
             raise PreparationError('invalid source exports')
         if top_path.is_symlink() or top_path.parent.resolve() != source_path.parent.resolve():
             raise PreparationError('unsafe build directory')
+        print(f'Source plan: sources={len(sources)}, exports={len(exports)}, LFS={bool(payload.get("use_git_lfs", False))}', flush=True)
         # Clean only this script's private preparation directories, never a repository-provided path.
         remove_owned(work)
         remove_owned(source_path)
@@ -364,28 +367,43 @@ spec:
             clone = address(source['clone_url'])
             tree = source_path if source_name == 'main' else work / 'checkouts' / source_name
             stage = 'fetch fixed commit'
-            print(f'Preparing source {source_name}: fetch fixed commit', flush=True)
+            source_started = step_started = time.monotonic()
+            print(f'Preparing source {source_name}: fetch fixed commit {commit}', flush=True)
             tree.mkdir(parents=True)
             git(None, 'init', str(tree))
             git(tree, 'remote', 'add', 'origin', clone)
             git(tree, 'fetch', '--no-tags', '--depth=1', 'origin', commit)
+            print(f'Source {source_name}: fetch completed in {time.monotonic() - step_started:.1f}s', flush=True)
             stage = 'checkout fixed commit'
+            print(f'Source {source_name}: checkout fixed commit', flush=True)
             git(tree, 'checkout', '--detach', commit)
             if git(tree, 'rev-parse', 'HEAD', capture=True).decode().strip() != commit:
                 raise PreparationError('checked out commit differs from plan')
+            print(f'Source {source_name}: checkout verified, commit={commit}', flush=True)
             if present and any(line.startswith(b'160000 ') for line in git(tree, 'ls-files', '--stage', capture=True).splitlines()):
                 raise PreparationError('Git submodules are unsupported for declared manifests')
-            if not present and payload.get('use_git_lfs', False):
+            stage = 'validate source tree'
+            check_tree(tree, False)
+            fetch_lfs = payload.get('use_git_lfs', False)
+            if fetch_lfs:
                 stage = 'fetch LFS objects'
+                step_started = time.monotonic()
+                print(f'Source {source_name}: LFS download started', flush=True)
                 # Git Server mirrors Git objects, not LFS storage. Keep the fixed checkout, use its origin for LFS.
                 git(tree, 'remote', 'set-url', 'origin', address(source['origin_url']))
-                git(tree, 'lfs', 'pull')
+                # Honor .lfsconfig's endpoint, but never let include/exclude filters leave partial sources.
+                git(tree, 'lfs', 'pull', '--include=', '--exclude=', 'origin')
+                print(f'Source {source_name}: LFS download completed in {time.monotonic() - step_started:.1f}s', flush=True)
             stage = 'validate source tree'
-            check_tree(tree, present)
+            print(f'Source {source_name}: validating source tree', flush=True)
+            check_tree(tree, present or fetch_lfs)
             trees[source_name] = tree
+            print(f'Source {source_name}: ready in {time.monotonic() - source_started:.1f}s', flush=True)
         if 'main' not in trees:
             raise PreparationError('missing main source')
         stage = 'stage main files'
+        step_started = time.monotonic()
+        print('Staging main source files into SPECS/SOURCES', flush=True)
         sources_dir, specs_dir = work / 'SOURCES', work / 'SPECS'
         sources_dir.mkdir()
         specs_dir.mkdir()
@@ -403,6 +421,7 @@ spec:
                 copy_tree(item, destination)
             else:
                 shutil.copy2(item, destination)
+        print(f'Main source staging completed in {time.monotonic() - step_started:.1f}s', flush=True)
         stage = 'export sources'
         outputs = []
         for index, export in enumerate(exports):
@@ -425,6 +444,9 @@ spec:
                                  for p in destination.parents if p.is_relative_to(sources_dir))
             if os.path.lexists(destination) or blocked_parent:
                 raise PreparationError('export destination conflicts with staged files')
+            step_started = time.monotonic()
+            export_label = f'Export {index + 1}/{len(exports)}: source={source_name}, output={json.dumps(output.as_posix())}'
+            print(f'{export_label}, started', flush=True)
             tree = work / ('export-' + str(index))
             copy_tree(selected, tree)
             for excluded in export.get('exclude', []):
@@ -442,12 +464,15 @@ spec:
             else:
                 prefix = str(relative(spec_archive['prefix'])) if spec_archive.get('prefix') else ''
                 archive(tree, destination, prefix)
+            size = f', bytes={destination.stat().st_size}' if spec_archive else ''
+            print(f'{export_label}, completed in {time.monotonic() - step_started:.1f}s{size}', flush=True)
         stage = 'publish prepared sources'
+        print('Publishing prepared SPECS/SOURCES', flush=True)
         top_path.mkdir(parents=True, exist_ok=True)
         for name in ('SOURCES', 'SPECS'):
             remove_owned(top_path / name)
             (work / name).rename(top_path / name)
-        print('Source plan preparation completed', flush=True)
+        print(f'Source plan preparation completed in {time.monotonic() - preparation_started:.1f}s', flush=True)
     except PreparationError as error:
         print(f'Source {source_label} preparation failed at {stage}: {error}', file=sys.stderr)
         sys.exit(1)

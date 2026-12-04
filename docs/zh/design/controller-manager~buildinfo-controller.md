@@ -1169,7 +1169,7 @@ status:                                             # 创建时恒 Pending/Pendi
      - 缺 `repoName` 条目、清单未读取或关联源未就绪时不创建 Job，延迟重试；即使复用 specDepends 缓存也重新检查源码就绪。包级不可重试错误将对应条目标为 `PrepareFailed` 并保留诊断。
    - `specDepends[specName].repoName` 在 `BuildInfo.spec.buildPayload.disable_check_path` 列表中时写入 `disable_check_path: true`，否则不写该键；同仓库的多个 spec 得到相同结果。该字段仅向构建脚本传递意图，构建脚本负责落实 RPATH 检查开关；Runner 不解析它。
    - `use_kmod_libs` 同样按 `specDepends[specName].repoName` 匹配：命中时写入 `use_kmod_libs: true`，否则不写该键；默认脚本在 `dnf builddep` 后、`rpmbuild` 前用 Job 仓库安装 `kmod-libs`，Runner 不解析它。
-   - `use_git_lfs` 同样按 `specDepends[specName].repoName` 匹配：命中时写入 `use_git_lfs: true`，否则不写。无清单的 source_plan 先使用解析后的 clone_url 检出固定提交，再从 main.origin_url 拉取该提交的 LFS 对象；声明清单时不支持 LFS。Runner 不解析此标记，具体限制见 [Script 契约](data-models~script.md#8-多源码清单与脚本消费)。
+   - `use_git_lfs` 同样按 `specDepends[specName].repoName` 匹配：命中时写入 `use_git_lfs: true`，否则不写。该标记与 source_plan 清单独立，可同时启用；脚本在 main 和所有关联来源固定提交检出后下载 LFS 真实内容，再执行 exports，不要求关联源名称出现在包仓库名列表中。Runner 不解析此标记，地址选择及完整性检查见 [Script 契约](data-models~script.md#8-多源码清单与脚本消费)。
    - `use_root` 同样按 `specDepends[specName].repoName` 匹配：命中时写入 `use_root: true`，否则不写。默认脚本仅对 `rpmbuild -ba` 切换身份：命中时直接以 root 运行，未命中时以普通用户 `eulermaker` 运行；准备源码、安装依赖和拷贝产物仍以 root 执行。构建目录均为 `/workspace/rpmbuild`，Maven 配置随构建用户写入 `/root/.m2` 或 `/home/eulermaker/.m2`。
    - `use_xz` 同样按 `specDepends[specName].repoName` 匹配：命中时写入 `use_xz: true`，否则不写。默认脚本在构建前把 `SOURCES` 下每个非隐藏目录另打包为同名 `.tar.xz`，未命中时打包为 `.tar.gz`；原目录保留。
    - `unuse_gcc_secure` 同样按 `specDepends[specName].repoName` 匹配：命中时写入 `unuse_gcc_secure: true`，否则不写。默认脚本在预装包和 `dnf builddep` 前安装 `gcc_secure`；标记为 true 或 `package_name` 为 `gcc-10` 时跳过。`gcc-10` 特例只由脚本判断，不由管理面写入标记。

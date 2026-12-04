@@ -8,7 +8,7 @@ EulerMaker 是面向 openEuler 及其衍生发行版的软件包构建系统，�
 
 ## 主要能力
 
-- 工程与源码管理：维护发行版、构建架构、软件包仓库和 Bootstrap 仓库；Git Server 同步源码，Snapshot 固定主包及关联源码 commit，[多源码清单](docs/zh/design/data-models~script.md#8-多源码清单与脚本消费)支持目录和源码归档导出。
+- 工程与源码管理：维护发行版、构建架构、软件包仓库和 Bootstrap 仓库；Git Server 同步源码，Snapshot 固定主包及关联源码 commit，[多源码清单](docs/zh/design/data-models~script.md#8-多源码清单与脚本消费)支持固定提交检出后的 LFS 下载、目录和源码归档导出。
 - 构建管理：支持全量、增量、指定增量和 single 构建；single 可选择多个包，仅选择一个包时可通过 `ebs.io/git-ref` 指定 PR 等完整引用；非 single 构建可控制是否发布。
 - 调度与执行：支持构建优先级、资源匹配、标签选择及污点容忍，通过门禁资源池隔离任务；Runner 支持 Docker 和 containerd 原生客户端。
 - 产物与仓库服务：提供日志查看与下载、产物上传、可选 RPM 签名、过程仓物化及正式仓发布。

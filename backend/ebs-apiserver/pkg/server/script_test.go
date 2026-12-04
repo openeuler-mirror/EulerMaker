@@ -81,8 +81,9 @@ func TestDefaultRpmbuildSourcePlan(t *testing.T) {
 	unsafe := commit()
 	git("-C", origin, "rm", "unsafe")
 	write("pointer", "version https://git-lfs.github.com/spec/v1\noid sha256:"+strings.Repeat("a", 64)+"\nsize 1\n")
+	write(".lfsconfig", "[lfs]\nurl = https://lfs.example/objects\nfetchinclude = omitted\n")
 	lfs := commit()
-	git("-C", origin, "rm", "pointer")
+	git("-C", origin, "rm", "pointer", ".lfsconfig")
 	git("-C", origin, "update-index", "--add", "--cacheinfo", "160000,"+fixed+",module")
 	git("-C", origin, "commit", "-m", "gitlink")
 	gitlink := git("-C", origin, "rev-parse", "HEAD")
@@ -157,6 +158,27 @@ PY
 			if err != nil {
 				t.Fatalf("prepare: %v\n%s", err, out)
 			}
+			for _, message := range []string{
+				"Source plan: sources=2, exports=5, LFS=False",
+				"Preparing source main: fetch fixed commit " + fixed,
+				"Source main: fetch completed in ",
+				"Source main: checkout verified, commit=" + fixed,
+				"Source extra: checkout verified, commit=" + newer,
+				"Source extra: ready in ",
+				"Main source staging completed in ",
+				`Export 1/5: source=extra, output="extra-src", started`,
+				`Export 5/5: source=main, output="export.tar.bz2", completed in `,
+				", bytes=",
+				"Publishing prepared SPECS/SOURCES",
+				"Source plan preparation completed in ",
+			} {
+				if !strings.Contains(string(out), message) {
+					t.Fatalf("missing progress %q: %s", message, out)
+				}
+			}
+			if strings.Contains(string(out), url) {
+				t.Fatalf("progress exposed source URL: %s", out)
+			}
 			if _, err := os.Stat(filepath.Join(dir, "rpmbuild/SOURCES/stale")); !os.IsNotExist(err) {
 				t.Fatalf("stale output survived preparation: %v", err)
 			}
@@ -180,7 +202,6 @@ PY
 		"missing commit":  func(p map[string]any) { p["sources"].([]map[string]any)[0]["commit_id"] = strings.Repeat("f", 40) },
 		"unresolved URL":  func(p map[string]any) { p["sources"].([]map[string]any)[0]["clone_url"] = "git-server:///git/r" },
 		"unsafe symlink":  func(p map[string]any) { p["sources"].([]map[string]any)[0]["commit_id"] = unsafe },
-		"LFS pointer":     func(p map[string]any) { p["sources"].([]map[string]any)[0]["commit_id"] = lfs },
 		"gitlink":         func(p map[string]any) { p["sources"].([]map[string]any)[0]["commit_id"] = gitlink },
 		"collision":       func(p map[string]any) { p["exports"] = []map[string]any{{"source": "extra", "directory": "src"}} },
 		"path escape": func(p map[string]any) {
@@ -255,6 +276,116 @@ PY
 			t.Fatalf("LFS preparation: %v\n%s", err, out)
 		}
 	})
+	for _, mode := range []string{"download", "failed", "pointer remains", "unavailable", "disabled", "no pointers"} {
+		t.Run("manifest LFS "+mode, func(t *testing.T) {
+			dir := t.TempDir()
+			payload := makePayload()
+			payload["use_git_lfs"] = mode != "disabled" && mode != "no pointers"
+			plan := payload["source_plan"].(map[string]any)
+			for _, source := range plan["sources"].([]map[string]any) {
+				if mode != "no pointers" {
+					source["commit_id"] = lfs
+				}
+				source["origin_url"] = "https://lfs.example/" + source["name"].(string) + ".git"
+			}
+			plan["exports"] = []map[string]any{
+				{"source": "main", "archive": map[string]any{"path": "main.tar.gz", "prefix": "main"}},
+				{"source": "extra", "archive": map[string]any{"path": "extra.tar.gz", "prefix": "extra"}},
+			}
+			bin := filepath.Join(dir, "bin")
+			if err := os.Mkdir(bin, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			stub := "#!/bin/sh\nset -eu\n" +
+				"test \"$*\" = 'pull --include= --exclude= origin'\n" +
+				"test \"$(git rev-parse HEAD)\" = " + lfs + "\n" +
+				"test \"$(git config -f .lfsconfig lfs.url)\" = https://lfs.example/objects\n" +
+				`case "$(git remote get-url origin)" in
+  https://lfs.example/main.git) name=main ;;
+  https://lfs.example/extra.git) name=extra ;;
+  *) exit 1 ;;
+esac
+touch "$TEST_DIR/lfs-$name"
+`
+			switch mode {
+			case "download":
+				stub += "printf 'downloaded %s content\\n' \"$name\" > pointer\n"
+			case "failed":
+				stub += "echo 'sensitive LFS diagnostic' >&2\nexit 1\n"
+			case "unavailable", "disabled", "no pointers":
+				stub = "#!/bin/sh\ntouch \"$TEST_DIR/lfs-invoked\"\nexit 127\n"
+			}
+			if err := os.WriteFile(filepath.Join(bin, "git-lfs"), []byte(stub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			originalEnv := env
+			env = append(append([]string(nil), env...), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			defer func() { env = originalEnv }()
+			tail := `touch "$TEST_DIR/build-started"`
+			if mode == "download" {
+				tail += `
+test -f "$TEST_DIR/lfs-main"
+test -f "$TEST_DIR/lfs-extra"
+python3 - "$topdir/SOURCES" <<'PY'
+from pathlib import Path
+import sys
+import tarfile
+root = Path(sys.argv[1])
+assert (root / 'pointer').read_bytes() == b'downloaded main content\n'
+for name in ('main', 'extra'):
+    with tarfile.open(root / (name + '.tar.gz')) as archive:
+        assert archive.extractfile(name + '/pointer').read() == ('downloaded ' + name + ' content\n').encode()
+PY
+`
+			}
+			out, err := run(t, dir, payload, tail)
+			if mode == "download" || mode == "no pointers" {
+				if err != nil {
+					t.Fatalf("prepare: %v\n%s", err, out)
+				}
+				if mode == "download" {
+					for _, name := range []string{"main", "extra"} {
+						start := strings.Index(string(out), "Source "+name+": LFS download started")
+						end := strings.Index(string(out), "Source "+name+": LFS download completed in ")
+						export := strings.Index(string(out), "Export 1/2:")
+						if start < 0 || end <= start || export <= end {
+							t.Fatalf("unexpected LFS/export progress order: %s", out)
+						}
+					}
+				}
+				if strings.Contains(string(out), "https://lfs.example") {
+					t.Fatalf("progress exposed LFS URL: %s", out)
+				}
+				if _, err := os.Stat(filepath.Join(dir, "lfs-invoked")); !os.IsNotExist(err) {
+					t.Fatalf("plain Git source invoked LFS: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(string(out), "Source main preparation failed") || strings.Contains(string(out), "sensitive LFS diagnostic") {
+				t.Fatalf("expected sanitized failure: %v\n%s", err, out)
+			}
+			if strings.Contains(string(out), "Source plan preparation completed") ||
+				(mode == "failed" && strings.Contains(string(out), "LFS download completed")) {
+				t.Fatalf("failure logged a successful completion: %s", out)
+			}
+			if mode == "pointer remains" && !strings.Contains(string(out), "Git LFS content is missing") {
+				t.Fatalf("missing pointer diagnostic: %s", out)
+			}
+			if mode == "disabled" {
+				if !strings.Contains(string(out), "enable use_git_lfs") {
+					t.Fatalf("missing enablement diagnostic: %s", out)
+				}
+				if _, err := os.Stat(filepath.Join(dir, "lfs-invoked")); !os.IsNotExist(err) {
+					t.Fatalf("disabled LFS was invoked: %v", err)
+				}
+			}
+			for _, path := range []string{"build-started", ".ebs-sources", "rpmbuild/SOURCES"} {
+				if _, err := os.Lstat(filepath.Join(dir, path)); !os.IsNotExist(err) {
+					t.Fatalf("failure left %s: %v", path, err)
+				}
+			}
+		})
+	}
 	t.Run("cancel stops Git before cleaning preparation directory", func(t *testing.T) {
 		started, release := make(chan struct{}, 1), make(chan struct{})
 		blocked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
