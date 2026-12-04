@@ -1148,7 +1148,7 @@ Snapshot 不持久化就绪标记或派生摘要。公共方法 PackageRepoStatu
 
 Job 执行协议使用公共 `SourcePlan`/`SourcePlanSource` 类型，由 API Server 校验、Controller 下发、Runner 转换地址、rpmbuild 消费：
 
-- Job payload 保留主包 `origin_url`、`origin_ref`、`clone_url`、`commit_id`；新增 `source_plan`，包含 `version`、`manifest_present`、`sources` 和 `exports`；来源字段使用 `name`、`origin_url`、`clone_url`、`commit_id`，sources 包含唯一 main 和关联源，仅下发已核验的固定提交。main 的 origin_url、clone_url、commit_id 与顶层字段保持一致。
+- Job payload 保留主包 `origin_url`、`origin_ref`、`clone_url`、`commit_id`；仅有清单时下发 `source_plan`（包括空清单和仅导出 main），无清单时省略该字段。计划包含 `version`、`manifest_present`、`sources` 和 `exports`；来源字段使用 `name`、`origin_url`、`clone_url`、`commit_id`，sources 包含唯一 main 和关联源，仅下发已核验的固定提交。main 的 origin_url、clone_url、commit_id 与顶层字段保持一致。
 - 完整声明保存在 Snapshot，Job 只携带执行所需的固定计划。origin_ref 只作上下文，不作准备阶段 checkout 依据。禁止用户 buildPayload 覆盖 source_plan。
 - Runner 仅在本地 payload 中转换各来源的 clone_url，并保持 main 与顶层 clone_url 一致；不回写 API 对象，不改 origin_url、commit_id 或 exports。rpmbuild 在同一业务容器内按转换后的地址拉取并检出固定提交，再处理 exports；不重新解析 ref 或读取仓库清单覆盖计划。
 - 同包多个 spec Job 使用相同源码计划，各自独立准备目录；同一 Snapshot 下的 Job 重试复用计划。自定义命令 Job 不自动启用此协议，仅默认 RPM/明确声明消费该计划的 CT 执行路径使用。

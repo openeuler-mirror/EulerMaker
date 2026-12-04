@@ -401,8 +401,8 @@ func TestJobForSpecConstruction(t *testing.T) {
 	if got, want := payload["macros"], []any{"%_vendor openEuler", "%dist .oe2403sp3"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("payload.macros = %v, want %v", got, want)
 	}
-	if len(payload) != 11 {
-		t.Errorf("payload = %v, want only the eleven recognized fields", payload)
+	if len(payload) != 10 {
+		t.Errorf("payload = %v, want only the ten recognized fields", payload)
 	}
 }
 
@@ -664,7 +664,7 @@ func readyJobSnapshot() *ebsv1.Snapshot {
 
 func TestJobPayloadSourcePlan(t *testing.T) {
 	for _, buildType := range ebsv1.BuildTypeValues() {
-		for _, mode := range []string{"absent", "empty", "sources"} {
+		for _, mode := range []string{"absent", "empty", "main export", "sources"} {
 			t.Run(buildType+"/"+mode, func(t *testing.T) {
 				c, _, _, _ := newTestController(t)
 				snapshot := readyJobSnapshot()
@@ -686,8 +686,13 @@ func TestJobPayloadSourcePlan(t *testing.T) {
 							CommitID: "2222222222222222222222222222222222222222",
 						}
 					}
-					snapshot.Status.PackageRepoStatuses["repo1"] = entry
 				}
+				if mode == "main export" {
+					entry.SourceManifest.Exports = []ebsv1.SourceExport{
+						{Source: "main", Archive: &ebsv1.SourceArchive{Path: "main.tar.gz"}},
+					}
+				}
+				snapshot.Status.PackageRepoStatuses["repo1"] = entry
 				before := snapshot.DeepCopy()
 				round := &reconcileRound{current: testBuildInfoObj(ebsv1.BuildInfoProcessing), build: testBuildObj(buildType)}
 				round.current.Spec.BuildPayload = "source_plan: {version: 99}\norigin_url: https://wrong.example/repo\n"
@@ -704,6 +709,22 @@ func TestJobPayloadSourcePlan(t *testing.T) {
 					}
 					if err := json.Unmarshal([]byte(job.Spec.Payload), &payload); err != nil {
 						t.Fatal(err)
+					}
+					if payload.CloneURL != entry.CloneURL || payload.CommitID != entry.CommitID || payload.OriginURL != snapshot.Spec.PackageRepos[0].URL {
+						t.Fatalf("main source fields changed: %+v", payload)
+					}
+					if mode == "absent" {
+						var fields map[string]json.RawMessage
+						if err := json.Unmarshal([]byte(job.Spec.Payload), &fields); err != nil {
+							t.Fatal(err)
+						}
+						if _, exists := fields["source_plan"]; exists {
+							t.Fatal("absent manifest must omit source_plan, including configured overrides")
+						}
+						continue
+					}
+					if mode == "main export" && (len(payload.Plan.Sources) != 1 || len(payload.Plan.Exports) != 1 || payload.Plan.Exports[0].Source != "main") {
+						t.Fatal("main-only export plan lost")
 					}
 					if err := payload.Plan.Validate(); err != nil {
 						t.Fatalf("invalid generated plan: %v; %s", err, job.Spec.Payload)

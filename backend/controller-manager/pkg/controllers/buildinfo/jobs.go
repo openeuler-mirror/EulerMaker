@@ -682,7 +682,9 @@ func (c *Controller) marshalPayload(round *reconcileRound, fields map[string]any
 		c.logf(round.key, "PayloadMarshalFailed", "payload normalization failed: %v", err)
 		return ""
 	}
-	normalized["source_plan"], err = json.Marshal(plan)
+	if plan.ManifestPresent {
+		normalized["source_plan"], err = json.Marshal(plan)
+	}
 	if err == nil {
 		payload, err = json.Marshal(normalized)
 	}

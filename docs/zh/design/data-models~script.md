@@ -22,7 +22,7 @@ PR 引用在 Snapshot 阶段解析，完整引用保留在 Job payload 的 `orig
 
 ### 软件包源码适配
 
-本节的临时包名适配仅用于未携带 source_plan 的任务；携带计划时不执行这些适配，也不读取 SOURCE 推导引用。新任务应使用[多源码清单与脚本消费](#8-多源码清单与脚本消费)，包仓库需随组件升级迁移清单。
+本节的临时包名适配仅用于未携带 source_plan 的任务；携带计划时不执行这些适配，也不读取 SOURCE 推导引用。需要关联源码或额外导出的包应使用[多源码清单与脚本消费](#8-多源码清单与脚本消费)，包仓库需随组件升级迁移清单。
 
 默认脚本按 `package_name` 内置以下规则，不增加 Project 或 Job API 字段。适配在构建依赖安装后、Source/Patch 下载前执行，生成的压缩包写入 `rpmbuild/SOURCES`，普通软件包不受影响。
 
@@ -291,7 +291,7 @@ Build 的 PR annotation 只影响 `main`。若要同时测试关联仓库的 PR�
 
 Git 拉取和检出阶段禁用 LFS 自动 smudge，先核验 HEAD，再下载 LFS。Git Server 只镜像 Git 对象；LFS 阶段将该来源的 origin 设置为计划中的 origin_url，执行 `git lfs pull --include= --exclude= origin`，遵循固定提交中的 `.lfsconfig` 下载地址，并清空 include/exclude 过滤以避免遗漏。主包和关联源分别使用自己的地址，不切换分支、不更新固定提交。构建镜像须安装 Git LFS，并能访问对应 LFS 服务；下载失败、工具缺失或下载后仍有指针残留均终止准备，不执行 exports 或 rpmbuild，不输出 Git/LFS 原始错误中的敏感信息。
 
-无清单的普通包也使用计划中的 main 走同一主仓库拉取路径，manifest_present=false 时仍由 use_git_lfs 控制 LFS 下载，并保留目录打包行为，但必须检出固定 commit。manifest_present=true 的空清单不等同于无清单：不启用隐式额外归档，也不回退旧包名适配。Git 源地址的选择由 Runner 完成，脚本不能再用硬编码源站覆盖 clone_url。自定义命令 Job 不自动执行本流程；声明消费该协议的自定义 Script 必须实现相同约束。
+无清单的普通包不下发 source_plan，按顶层 clone_url、commit_id 走原有主包拉取路径，保留既有 Git LFS、临时包名适配和目录打包行为，仍须检出固定 commit。声明了清单的包始终下发计划，包括空清单和仅导出 main 的清单；这些任务不启用隐式额外归档，也不回退旧包名适配。已有任务携带 manifest_present=false 的计划仍按原计划执行。自定义命令 Job 不自动执行本流程；声明消费该协议的自定义 Script 必须实现相同约束。
 
 准备步骤与正常构建共用容器内的 Git、CA、归档工具和 Job 执行超时；不要求宿主机安装 Git，不额外提供 Runner 准备程序或 `/workspace/prepared-sources` 只读挂载。首版不缓存或恢复部分准备结果，不增加 ready 文件或摘要检查点；重新执行脚本时先清理本次脚本拥有的临时内容，再从固定计划完整准备，不能仅凭目录或归档存在跳过。Runner 恢复已有运行中容器时不得重跑脚本，PostRun 上传重试也不执行此步骤。
 
@@ -318,7 +318,7 @@ Git 拉取和检出阶段禁用 LFS 自动 smudge，先核验 HEAD，再下载 L
 
 正式启用前需要协调 Controller、Runner、Script 的协议升级，不允许旧 Runner 遗漏关联源地址转换，或旧 Script 忽略 source_plan 后执行不完整构建；部署时暂停派发、完成或取消旧任务，统一升级并以新 Snapshot 作为构建基准。具体存量处置在实施前确认，不自动增加旧对象兼容或批量改写逻辑。
 
-未携带计划的任务保留[原有包名适配](#软件包源码适配)，携带计划时完全跳过。Controller 为无清单包也下发 main-only 计划，因此 kernel/Kata/kuasar 等依赖临时适配的包必须先迁移清单，不能期待 main-only 计划隐式获取关联源。
+未携带计划的任务保留[原有包名适配](#软件包源码适配)，携带计划时完全跳过。Controller 对无清单包省略 source_plan，因此 kernel/Kata/kuasar 等尚未迁移清单的包继续走临时适配；迁移后只消费清单中声明的固定源码计划。
 
 ### 8.5 验证要求与参考
 
