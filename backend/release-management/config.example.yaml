@@ -21,12 +21,11 @@ bindings:
       - directory: openEuler-24.03-LTS-Next/baseos
       - directory: openEuler-24.03-LTS-Next/everything-exclude-baseos
     packageURLTemplate: https://atomgit.com/src-openeuler/{name}.git
-  - name: openeuler-24-03-lts-sp4-everything
-    project: openeuler-24-03-lts-sp4-everything
+  - name: openeuler-24-03-lts-next-epol
+    project: openeuler-24-03-lts-next-epol
     source: openeuler-release
     paths:
-      - directory: openEuler-24.03-LTS-SP4/baseos
-      - directory: openEuler-24.03-LTS-SP4/everything-exclude-baseos
+      - directory: openEuler-24.03-LTS-Next/epol
     packageURLTemplate: https://atomgit.com/src-openeuler/{name}.git
   - name: openeuler-24-03-lts-sp5-everything
     project: openeuler-24-03-lts-sp5-everything
@@ -34,6 +33,25 @@ bindings:
     paths:
       - directory: openEuler-24.03-LTS-SP5/baseos
       - directory: openEuler-24.03-LTS-SP5/everything-exclude-baseos
+    packageURLTemplate: https://atomgit.com/src-openeuler/{name}.git
+  - name: openeuler-24-03-lts-sp5-epol
+    project: openeuler-24-03-lts-sp5-epol
+    source: openeuler-release
+    paths:
+      - directory: openEuler-24.03-LTS-SP5/epol
+    packageURLTemplate: https://atomgit.com/src-openeuler/{name}.git
+  - name: openeuler-24-03-lts-sp4-everything
+    project: openeuler-24-03-lts-sp4-everything
+    source: openeuler-release
+    paths:
+      - directory: openEuler-24.03-LTS-SP4/baseos
+      - directory: openEuler-24.03-LTS-SP4/everything-exclude-baseos
+    packageURLTemplate: https://atomgit.com/src-openeuler/{name}.git
+  - name: openeuler-24-03-lts-sp4-epol
+    project: openeuler-24-03-lts-sp4-epol
+    source: openeuler-release
+    paths:
+      - directory: openEuler-24.03-LTS-SP4/epol
     packageURLTemplate: https://atomgit.com/src-openeuler/{name}.git
   - name: openeuler-master-everything
     project: openeuler-master-everything
@@ -56,4 +74,16 @@ bindings:
       - directory: master/openEuler-Python
       - directory: master/openEuler-Qt
       - directory: master/openEuler-Ruby
+    packageURLTemplate: https://atomgit.com/src-openeuler/{name}.git
+  - name: openeuler-master-epol
+    project: openeuler-master-epol
+    source: openeuler-release
+    paths:
+      - directory: master/openEuler-Epol
+    packageURLTemplate: https://atomgit.com/src-openeuler/{name}.git
+  - name: openeuler-master-factory
+    project: openeuler-master-factory
+    source: openeuler-release
+    paths:
+      - directory: master/openEuler-Factory
     packageURLTemplate: https://atomgit.com/src-openeuler/{name}.git

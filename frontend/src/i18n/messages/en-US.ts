@@ -125,6 +125,12 @@ export default {
     unsupported: "Target unsupported or configuration unavailable",
   },
   projects: {
+    allDistros: "All distributions",
+    sort: "Sort",
+    newestFirst: "Newest first",
+    nameAscending: "Project name: ascending",
+    nameDescending: "Project name: descending",
+
     relatedOnly: "My projects",
     relatedSignIn: "Sign in to filter projects you own or belong to",
     type: "Project type",
@@ -132,7 +138,7 @@ export default {
     personal: "Personal projects",
     eyebrow: "Projects",
     title: "Projects",
-    search: "Search this page",
+    search: "Search projects",
     loading: "Loading projects",
     noMatch: "No matching projects",
     noMatchHint: "Clear the search or refresh and try again.",

@@ -1,10 +1,10 @@
 <template>
-  <div ref="root" class="app-select" :class="{ compact }">
+  <div ref="root" class="app-select" :class="{ compact, columnHeader }">
     <button ref="trigger" class="app-select-trigger" type="button" role="combobox" aria-haspopup="listbox"
       :aria-label="label" :aria-required="required || undefined" :aria-expanded="open"
       :aria-controls="open ? listId : undefined" :aria-activedescendant="open && activeIndex >= 0 ? `${listId}-option-${activeIndex}` : undefined"
       :disabled="disabled" @click="toggle" @keydown="onKeydown" @blur="onBlur">
-      <span :class="{ placeholder: !selectedOption }">{{ selectedOption?.label || (modelValue ? String(modelValue) : placeholder) }}</span>
+      <span :class="{ placeholder: !selectedOption }">{{ columnHeader ? label : selectedOption?.label || (modelValue ? String(modelValue) : placeholder) }}</span>
       <ArrowDown class="app-select-chevron" />
     </button>
     <Teleport to="body">
@@ -37,6 +37,7 @@ const props = defineProps<{
   disabled?: boolean;
   required?: boolean;
   compact?: boolean;
+  columnHeader?: boolean;
   searchable?: boolean;
   searchPlaceholder?: string;
   emptyText?: string;
@@ -73,7 +74,7 @@ function positionMenu(): void {
   menuStyle.value = {
     top: `${placeAbove ? Math.max(6, rect.top - Math.min(estimatedHeight, maxHeight) - 6) : rect.bottom + 6}px`,
     left: `${rect.left}px`,
-    width: `${rect.width}px`,
+    width: `${props.columnHeader ? Math.max(rect.width, 240) : rect.width}px`,
     maxHeight: `${maxHeight}px`,
   };
 }
@@ -167,6 +168,9 @@ onBeforeUnmount(() => {
 .app-select-chevron { width: 14px; height: 14px; flex: none; color: #68758a; transition: transform .15s ease; }
 .app-select-trigger[aria-expanded="true"] .app-select-chevron { transform: rotate(180deg); }
 .compact .app-select-trigger { min-width: 150px; height: 34px; padding: 0 10px; color: #45546a; background: #fff; font-size: 13px; }
+.app-select.columnHeader { width: auto; }
+.columnHeader .app-select-trigger { height: auto; padding: 0; border: 0; border-radius: 0; color: inherit; background: transparent; font: inherit; justify-content: flex-start; gap: 6px; }
+.columnHeader .app-select-trigger:focus-visible { outline: 2px solid #68aaf4; outline-offset: 4px; }
 .app-select-menu { position: fixed; z-index: 120; padding: 5px; overflow-y: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 12px 28px rgb(25 54 96 / 14%); }
 .app-select-search { position: sticky; top: -5px; padding: 4px 0 8px; background: var(--surface); }
 .app-select-search input { box-sizing: border-box; width: 100%; min-width: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: 5px; }
