@@ -269,7 +269,7 @@ func writeFetchedSource(sourceDir, name string, fetch func(string) (string, erro
 func missingSourceName(stderr, sourceDir string) string {
 	prefix := sourceDir + string(os.PathSeparator)
 	for _, line := range strings.Split(stderr, "\n") {
-		if !strings.Contains(line, "No such file or directory") {
+		if !strings.Contains(line, "No such file or directory") && !strings.Contains(line, "Unable to open ") {
 			continue
 		}
 		index := strings.Index(line, prefix)
