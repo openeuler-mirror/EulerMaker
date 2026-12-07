@@ -59,7 +59,7 @@ Manager does not interpret business state machines, field ownership, or object s
 
 | Controller | Responsibility | Design |
 | --- | --- | --- |
-| Build | Direct-child orchestration and build terminal state | [Build](../../zh/design/controller-manager~build-controller.md) |
+| Build | Direct-child orchestration and build terminal state | [Build](controller-manager~build-controller.md) |
 | Snapshot | Pin primary and associated source inputs | [Snapshot](../../zh/design/controller-manager~snapshot-controller.md) |
 | BuildInfo | Dependency graph, Job dispatch, and result propagation | [BuildInfo](../../zh/design/controller-manager~buildinfo-controller.md) |
 | RpmRepo | Process repositories, publication, and repository cleanup | [RpmRepo](../../zh/design/controller-manager~rpmrepo-controller.md) |
