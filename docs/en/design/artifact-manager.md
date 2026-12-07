@@ -8,7 +8,7 @@ Artifact Manager is EulerMaker's build-result data service. It receives artifact
 
 The service owns file content and its metadata in local persistent storage. Optional RPM signing belongs to Manifest sealing: the service signs after upload and commits the final manifest only after success. Runner does not invoke a separate RPM signing endpoint.
 
-Build-time EFI, kernel-module and IMA signing is a separate flow in [Section 7](../../zh/design/artifact-manager.md#十九构建阶段文件签名). Its API, Runner proxy and temporary default-script adaptation are implemented; validation against the target signing environment remains pending. Signing takes place before RPM packaging and does not replace RPM signing during sealing.
+Build-time EFI, kernel-module and IMA signing is a separate flow in [Section 7](#7-build-time-file-signing). Its API, Runner proxy and temporary default-script adaptation are implemented; validation against the target signing environment remains pending. Signing takes place before RPM packaging and does not replace RPM signing during sealing.
 
 ### Goals
 
@@ -218,18 +218,12 @@ Acceptance must cover existing-data reads, incomplete upload/seal/log/repository
 
 ## Detailed reference and acceptance
 
-This English edition covers the overview, data models, upload/sealing, live logs, API matrix and configuration. The remaining numbered protocol references use the Chinese sections below until their English translation is published; protocol semantics are unchanged.
+The English reference covers upload/log protocols, build-file signing, repository materialization/publication, lifecycle/deletion, request/response types, configuration and capability status. The remaining numbered references use the published Chinese sections below; protocol semantics are unchanged.
 
 | Reference in this edition | Published detailed contract |
 |---|---|
-| 7.x: build-file signing | [Chinese 19.x](../../zh/design/artifact-manager.md#十九构建阶段文件签名) |
-| 8.x–9.x: materialization and publication | [Chinese 8.x](../../zh/design/artifact-manager.md#八rpm-仓库物化), [9.x](../../zh/design/artifact-manager.md#九正式发布) |
-| 10.1: locking | [Chinese 3.3](../../zh/design/artifact-manager.md#33-并发与锁模型) |
-| 10.2–10.4: lifecycle and deletion | [Chinese 13](../../zh/design/artifact-manager.md#十三清理与保留), [13.1](../../zh/design/artifact-manager.md#131-job-数据同步删除), [13.2](../../zh/design/artifact-manager.md#132-按-build-删除过程仓和发布仓) |
 | 11: authentication and quotas | [Chinese 11](../../zh/design/artifact-manager.md#十一上传-token-校验), [12](../../zh/design/artifact-manager.md#十二配额与安全) |
 | 12.4: acceptance | [Chinese acceptance matrix](../../zh/design/artifact-manager.md#验收矩阵) |
-| 13: capability status | [Chinese limitations and follow-up](../../zh/design/artifact-manager.md#十八当前限制与后续工作) |
-| B: request/response types and errors | [Chinese Appendix B](../../zh/design/artifact-manager.md#附录-b公共请求响应与错误参考) |
 
 The following sections retain protocol numbers. Complete structures, request examples, error cases and configuration are collected here; the overview does not replace these contracts.
 
@@ -873,6 +867,816 @@ For incomplete streams:
 
 No automatic active-log expiry parameter exists. Explicit Job/OldJob deletion follows 10.3; TTL is not safe evidence for deleting running Jobs.
 
+<a id="十九构建阶段文件签名"></a>
+
+### 7. Build-time file signing
+
+<a id="191-目标与边界"></a>
+
+#### 7.1 Goals and boundaries
+
+Artifact Manager receives a file from Runner and returns its signed result synchronously within the same service/request. See 7.7 for integration. No persistent tasks/results, idempotent-result cache, checkpoint or restart-resume exists. The same input can be signed repeatedly, yielding different bytes; neither exactly-once execution nor identical retry output is guaranteed (7.6).
+
+| Capability | Timing | Input/output | Invocation |
+|---|---|---|---|
+| Build-file signing | Before RPM packaging, usually %install | EFI/KO/IMA → signed file | Runner synchronous request/response |
+| RPM signing | Before Manifest completion | Complete RPM → signed RPM | Automatic server-side flow in 5.2 |
+
+Only Signatrust is supported for efi, kernel-module and ima-digestlist. EFI uses Authenticode; modules/IMA use their corresponding CMS packaging. Return complete consumable files. Scripts supply key names but cannot choose detached mode, algorithms or arbitrary command arguments. Formats are in 7.5.1; extensions alone do not prove success. Local GPG remains RPM-only; disabling file signing does not disable sealing.
+
+Flow: build input → client POST through Runner proxy → Signatrust/output validation → proxy response → build-side digest verification/file delivery → RPM packaging → upload/seal. Signing creates no Artifact/Manifest entry or repository input; final RPMs follow normal archival. Failures must fail the build step rather than silently package unsigned content.
+
+<a id="192-授权与策略配置"></a>
+
+#### 7.2 Authorization and policy configuration
+
+Deployment maintains command-line settings, effective after restart, without a separate policy file or Project/Job/RepositoryRecord policy fields. Enablement, concurrency and timeouts are in C.4.
+
+Reuse C.2's signatrust-config. RPM/file signing have independent positive concurrency/timeout parameters. rpm-signing-mode affects only RPMs; disabled/local-gpg still permits independent Signatrust file signing. Do not skip client/config initialization when RPM signing is off or require an RPM GPG public key for file signing. rpm-signing-signatrust-key-name is not a default EFI/KO/IMA key.
+
+Build-side brp-ebs-sign supplies metadata.keyName:
+
+| Script option | Request type | Script keyName |
+|---|---|---|
+| --efi, --kernel | efi | default-x509ee |
+| --module | kernel-module | openeuler-kernel-module-ee |
+| --ima-digestlist | ima-digestlist | openeuler-ima-ee |
+
+This is script behavior, not a server allowlist. Runner forwards keys unchanged; the service validates syntax only and supplies no default/type-to-key mapping. Signatrust enforces existence, type and authorization. Community callers can choose other syntactically valid keys; deployment must restrict service credentials on Signatrust. Eligible community Projects share that key scope; there is no per-Project key isolation.
+
+Eligibility requires current Project label `metadata.labels["ebs.io/project-type"] == "community"`, using ProjectTypeLabel/ProjectTypeCommunity. Reject personal, missing or unknown types. Do not infer type from names/owners/caller labels or add a deployment Project allowlist. Community status does not replace Runner/Job ownership checks. Current configuration/remote keys apply per request; rotation can change retries. Scripts requiring pinned keys must choose distinct key names. Size/request deadlines are internal constants (7.5).
+
+Every POST, including retry:
+
+1. Validate Runner identity through Section 11.
+2. With the Runner Token, GET Job through Gateway, requesting only metadata.name/namespace/uid/deletionTimestamp and status.runner/phase/stage. Retain Gateway assignment checks; verify response identity and pin the initial Job UID in request memory.
+3. Require matching Runner, phase=Running, stage=Running and no deletion. Existing cancellation uses phase.
+4. Through the configured trusted Gateway, GET Project with only metadata.name/deletionTimestamp/labels; verify name, nondeletion and community type. This public route allows anonymous reads but rejects Runner identity, so omit the Token for this Project lookup only. Never fall back to anonymous after failed Job authentication; do not trust a Job/body copy of Project type.
+5. Validate supported type and keyName syntax.
+
+Job state, assignment and Project type bypass the hour-long Token cache and are read each request. Read failure, wrong response type or missing identity fails closed (7.3). Do not add direct API Server/ES/etcd access.
+
+Recheck Job/Project before signing and before successful response headers, including stable UID. Conversion to personal disallows new signing/returning current results; signatures already returned cannot be revoked. Keep Token only in request memory. Authorization and remote state updates are not atomic: cancellation after a check may follow a remote signing operation, but never permits skipping the final check. This does not revoke already-created signatures.
+
+<a id="193-api-契约"></a>
+
+#### 7.3 API contract
+
+One synchronous Runner-authenticated endpoint. Disabled returns `503 FileSigningDisabled`, retryable=false; it does not authorize unsigned packaging.
+
+| Endpoint | Purpose |
+|---|---|
+| POST /artifacts/v1/projects/{project}/jobs/{job}/signatures | Receive input, invoke Signatrust, check output, return complete content/digest, clean temporary files |
+
+Exactly metadata then file multipart parts. Reuse 5.1.1 parsing/path rules with this section's size limits. Accept only the shown metadata, never server paths, remote URLs or arbitrary tool arguments.
+
+```http
+POST /artifacts/v1/projects/{project}/jobs/{job}/signatures
+Authorization: Bearer <runner-token>
+Content-Type: multipart/form-data; boundary=...
+```
+
+```json
+{
+  "type": "kernel-module",
+  "keyName": "openeuler-kernel-module-ee",
+  "fileName": "example.ko",
+  "size": 1048576,
+  "sha256": "<full-SHA-256-of-original-file>"
+}
+```
+
+fileName is a safe path-free display/download name; randomized server directories do not derive from it. keyName is required: 1–128 ASCII characters, first alphanumeric, remaining alphanumeric/dot/underscore/hyphen. Do not trim/rewrite it. Missing/invalid returns `422 InvalidSigningInput`; policy is in 7.2, arguments in 7.5.1.
+
+Before body receipt, validate authorization, declared type and concurrency admission. Stream into temporary storage, verify actual size/digest and reject empty content. Request cap is `512 MiB + max-metadata-size + 1 MiB`; body deadlines are in 7.5.2.
+
+Only after full receipt, successful signing, output checks and digest calculation send success headers:
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/octet-stream
+Content-Length: 1050624
+Content-Disposition: attachment; filename="example.ko.sig"
+X-Content-SHA256: <full-SHA-256-of-signed-file>
+Cache-Control: private, no-store
+```
+
+Return streamed complete content as 200 application/octet-stream, not Base64/JSON. Validate response-header values and prevent filename injection. Ignore Range/conditional-read headers. There is no asynchronous acceptance, Idempotency-Key handling, result query, signatureID or persistent contentURL. Each POST is independent; requestID is audit correlation only.
+
+Pre-header failures use Appendix B APIError with code/message/retryable and no Tokens, backend configuration, key paths or raw output. Transmission failures close the connection without appended JSON or original-file fallback. Build-side delivery checks are in 7.6; Runner does not replace files.
+
+| HTTP/code | Meaning and retry |
+|---|---|
+| 400 InvalidMultipartRequest | Invalid structure; no retry |
+| 401 Unauthorized | Invalid Token; retryable=false; restore credentials before explicit original-input resubmission |
+| 403 SigningDenied | Deleting/noncommunity Project or disallowed ownership; no retry |
+| 404 JobNotFound / ProjectNotFound | Missing identity; do not create a replacement task |
+| 409 JobNotSignable | Wrong phase, deletion or UID mismatch; no retry |
+| 413 SigningFileTooLarge | Over file limit; no retry |
+| 422 InvalidSigningInput / SigningChecksumMismatch | Unsupported type, invalid key, size/digest mismatch; no retry |
+| 429 SigningBusy | Admission full or slot wait over 30 seconds; Retry-After: 5, retryable |
+| 503 SigningDependencyUnavailable / SigningStorageUnavailable | Identifiable dependency/local storage failure; retryable; do not infer backend causes from logs |
+| 504 SigningTimeout | Service signing/request deadline; resubmit original input |
+| 502 InvalidSigningOutput | Reported success but missing/empty/nonregular/oversized output; no automatic retry |
+| 502 SigningFailed | Nonzero exit, reported file failure or unconfirmed success; no automatic retry |
+
+Classify observable facts in order: service cancellation/timeout, known local error, client result, output checks. A command terminated solely for this service's timeout/cancellation must not become nonretryable SigningFailed. Gateway outages and local file I/O use the defined 503s; explicit authorization/input failures keep their codes.
+
+The client has no stable structured per-file error protocol. Key rejection, connection and internal errors may collapse into PartialSuccessError/file failure counts. Nonzero exits and unconfirmed exit-zero results become SigningFailed, retryable=false. Never derive HTTP/retry policy from stderr fragments such as Unavailable, PermissionDenied or NotFound. No independent SigningKeyRejected guarantee exists; a client's remote timeout is not necessarily a service-confirmed timeout. After diagnosing/fixing nonretryable failures, explicit resubmission is allowed.
+
+Capture combined stdout/stderr only in bounded process memory, at most 256 KiB. Continue draining excess but fail success confirmation. Never persist raw output or expose it in responses/default logs. Log controlled codes, sanitized causes and context; raw client exit-code reporting is not guaranteed.
+
+<a id="194-请求生命周期与临时目录"></a>
+
+#### 7.4 Request lifecycle and temporary directories
+
+Order: authorize/validate → acquire slot → create directory → receive/verify → reauthorize → invoke Signatrust once → check/digest output → reauthorize → stream response → cleanup/release slot. See 7.6 for all exit paths.
+
+Use os.TempDir()/ebs-file-signing, outside dataDir:
+
+```text
+/tmp/ebs-file-signing/                 # exclusive to this Artifact Manager instance
+├── .lock                           # exclusive lock held by instance and signing children
+└── request-{random}/
+    ├── payload.efi or payload.ko     # received original content, replaced in place by client
+    ├── client.toml                   # private temporary configuration, cleaned with request
+    └── {uuid}                       # client temporary assembly output
+```
+
+Directories are 0700; server-created files/response bodies 0600. Client-created files remain isolated by the private directory, with client-selected permissions. Do not follow symlinks or reuse caller-selected directories. Hold an exclusive root lock inherited by child processes; refuse startup cleanup while an old process holds it. Create one fresh request directory and pass only one payload, never the directory as signing input. Add nothing to Job directories and retain no second server body copy.
+
+Temporary content is outside Artifact listings, public downloads and dataDir backups; existing signing/log/repository storage is unaffected. Handler keeps Job UID/Runner in memory. Manager tracks active/waiting requests, cancellation, directories and cleanup, not durable tasks or restart queues.
+
+<a id="195-执行输出检查与并发边界"></a>
+
+#### 7.5 Execution, output checks and concurrency
+
+Module responsibilities are in 2.1. This section defines client adaptation, result confirmation and resource use.
+
+<a id="1951-客户端调用与文件格式"></a>
+
+##### 7.5.1 Client invocation and file formats
+
+The compatibility baseline is the AtomGit Signatrust v1.0.0-rc.4 release client with the legacy signing arguments. Do not infer compatibility from the CLI help version string. Images download the architecture-specific glibc release, verify SHA-256 and install xz-libs. The gzip-compressed tar contains the `client` executable.
+
+```text
+client --config <request-config> add --key-name <metadata.keyName> --key-type x509 \
+  --file-type efi-image --sign-type authenticode <work>/payload.efi
+
+client --config <request-config> add --key-name <metadata.keyName> --key-type x509 \
+  --file-type kernel-module --sign-type cms <work>/payload.ko
+```
+
+These are argument sequences for exec.CommandContext, not shell commands. keyName is one separate argument and cannot override other parameters. Do not use --detached or accept extra caller arguments. Client x509 maps internally to x509ee. The second command serves both KO and IMA:
+
+| type | Temporary file | Input and returned content |
+|---|---|---|
+| efi | payload.efi | Parsable PE/EFI image → complete image with embedded Authenticode signature |
+| kernel-module | payload.ko | Uncompressed module → content plus appended CMS signature, module-signature structure and trailer, not standalone .p7s |
+| ima-digestlist | payload.ko | Byte-for-byte original digest list, without conversion/ELF wrapping → content plus appended signature via the legacy KO path, not IMA/EVM xattr signing |
+
+fileName does not select the disk extension. KO/IMA always use .ko for client candidate selection. IMA need not have an ELF header; extensions do not establish validity. The client parses EFI and handles module signing, assembles output in working_dir and overwrites the passed payload. The service checks/returns that file without another content copy. Payloads must not hard-link other files. Download names are original fileName plus `.sig`. Independently enforce output limits; near-512-MiB inputs can exceed the limit after signing and must not be truncated to fit.
+
+Generate private TOML per invocation from shared signatrust-config, overriding only working_dir to the request directory, without a work subdirectory. Preserve other connection, TLS, credential and client settings. Resolve relative file references against the startup working directory before changing the child directory. Do not modify the original configuration or add deployment flags. Temporary credentials follow 7.4 isolation, 7.5.3 size limits and 7.6 cleanup.
+
+In this client version, handle() may return Ok(false) for individual failures while entrypoint checks only Err, so exit zero is insufficient. Set RUST_LOG=info, disable colors, require exit zero without cancellation/timeout and exactly one complete final summary `Successfully signed 1 files failed 0 files` from the `client::client::cmd::add` target. Missing/duplicate/wrong-count summaries or capture overflow mean SigningFailed with no body. This is fixed-version success recognition, not generic error-text parsing or cryptographic verification; upgrading requires revalidation/replacement. The HTTP service streams, but the client reads entire files: budget child-process file/assembly buffers.
+
+Fixed-version implementation references: [command](https://atomgit.com/openeuler/signatrust/blob/v1.0.0-rc.4/src/client/cmd/add.rs), [entrypoint](https://atomgit.com/openeuler/signatrust/blob/v1.0.0-rc.4/src/client_entrypoint.rs), [KO handler](https://atomgit.com/openeuler/signatrust/blob/v1.0.0-rc.4/src/client/file_handler/kernel_module.rs), [EFI handler](https://atomgit.com/openeuler/signatrust/blob/v1.0.0-rc.4/src/client/file_handler/efi.rs) and [assembler](https://atomgit.com/openeuler/signatrust/blob/v1.0.0-rc.4/src/client/worker/assembler.rs). Source inspection does not replace release-binary and target-environment EFI/KO/IMA validation.
+
+<a id="1952-并发超时与输出检查"></a>
+
+##### 7.5.2 Concurrency, deadlines and output validation
+
+Independent file-signing slots default to eight and remain occupied from receipt through response completion. Wait before reading content, bounded to 30 seconds and workers+32 total active/waiting requests. Full admission or expired wait returns 429 SigningBusy. Waiting consumes the overall request deadline, but creates no content directory or Signatrust process. Each request is independent, without coalescing. Job cleanup/shutdown cancels waiters and waits for exit. After acquiring a slot, refuse execution if temporary cleanup is failing.
+
+Default module-signing scripts batch eight files. Runner only injects identity and streams; it adds no concurrency/admission limits. Artifact Manager absorbs short contention with bounded waits; retries do not replace capacity planning. RPM sealing has its own rpm-signing-workers pool/queue. Neither flow borrows slots. If both use Signatrust, maximum backend concurrency is their sum, default 16. Slot separation does not isolate disk/network/remote capacity. Global locks protect active sets only, not network, copying, hashing or commands; directories are private per request.
+
+file-signing-timeout defaults to two minutes for signing/output checks; rpm-signing-timeout independently covers RPM signing/verification. An internal ten-minute request deadline covers authorization, waiting, upload, execution and response, with enforceable read/write deadlines rather than context-only cancellation. Proxy header/read/write timeouts must exceed ten minutes with margin, and body limits must cover the full request cap. Cleanup/release follows 7.6.
+
+Trust Signatrust's successful result under the legacy boundary: Artifact Manager does not independently verify Authenticode/CMS, signer identity, certificate chain or payload equivalence. Success requires:
+
+- Client success under 7.5.1.
+- Nonempty regular nonsymlink output inside the service working directory, below limits, with no caller-selected path.
+- Streaming final size/SHA-256 calculation and return of that same unmodified file; build-side verification uses the digest.
+
+SHA-256 detects storage/transmission damage, not signature validity. This layer cannot reliably detect unsigned output or wrong-key signing falsely reported as success. Independent verification and certificate fingerprints are unimplemented; existing RPM verification is unaffected. Startup checks client/configuration without extra file-verification certificates/tools; keep Signatrust TLS verification enabled. Deployment must align keys/certificates with distribution kernel/Secure Boot trust and validate EFI/KO/IMA usability.
+
+<a id="1953-临时空间限制"></a>
+
+##### 7.5.3 Temporary-space limits
+
+No Job quota ledger, historical request counter or persistent reservation is maintained. Enforce input length and monitor payload/assembly files: each body at most 512 MiB, combined bodies at most 1 GiB, temporary configuration at most 64 KiB. Output/workspace overflow returns InvalidSigningOutput and cancels/cleans under 7.6. Polling external-process growth is not instantaneous hard isolation; deployment needs a dedicated volume/filesystem quota for that.
+
+Eight concurrent requests require roughly 8 GiB of temporary-content budget plus configuration, filesystem and abnormal-output headroom. Do not assume default container temporary capacity is sufficient. The writable root is exclusive to one instance, outside public serving and data backups. Disk exhaustion, readonly storage and cleanup failure become SigningStorageUnavailable.
+
+<a id="196-重试中止和清理"></a>
+
+#### 7.6 Retry, cancellation and cleanup
+
+Signing belongs to the build step, not PostRun upload. Invoke Signatrust once per request; never retry a potentially mutated payload server-side. The build client resends original content, checks response length/digest and delivers the signed file. Runner only streams in memory, without host-file reads, body persistence or automatic replay. [Runner 13.4](../../zh/design/runner.md#134-构建侧客户端与重试) defines retry, Token refresh and .sig delivery. Explicit retryable=false in a valid APIError overrides generic 5xx retry rules. Subsequent RPM digests cover packaged RPMs; Manifest still separates original/final RPM digests.
+
+Stop I/O and close files, confirm child exit, remove the directory, then release the slot. Never clean while execution continues. Remove temporary configuration immediately after normal execution, retaining content through response completion. Delete failed payloads even if mutated; never reuse them. Timeout/disconnect/shutdown first cancels request/child, then cleans; disconnected requests receive no further writes. New unstarted requests during shutdown return 503 SigningDependencyUnavailable, not a false Job-aborted result. Runner abort closes signing requests; authorization rechecks remain required. Refreshed credentials allow explicit original-input resubmission.
+
+After service crash, the build client resubmits through Runner from scratch. Startup cleans only its exclusive temporary root after confirming old instance/children have exited, without scanning Job history or recovering results. Unsafe cleanup prevents enabling file signing. Runtime cleanup failure logs a sanitized error and pauses new file-signing admission; retry leftovers on subsequent requests/restart and resume only after success. RPM/log/download service remains available. Cleanup failure after response cannot rewrite it.
+
+Job DELETE (10.3) blocks new signing requests for the Job, cancels active signing/transmission, confirms I/O stopped and cleans temporary directories before success. Drain waits at most five seconds; incomplete drain/cleanup returns retryable 503, not early 204. Keep the in-memory block on failure until successful retry; the timeout does not interrupt disk deletion already underway. Do not hold global locks while waiting/cleaning or add a durable deletion tombstone. Upstream must still stop ordinary uploads/logs/RPM sealing.
+
+#### 7.7 Runner integration boundary
+
+Runner implements the [build-file signing proxy](../../zh/design/runner.md#十三构建阶段文件签名代理): build-side code handles files; a per-Job Unix socket accepts multipart and forwards only to that Job's signing endpoint with Token injection. It accepts no host path/arbitrary URL and exposes no Runner Token, Signatrust credentials or server keys to containers.
+
+Select instances using Job ebs.io/artifacts, service endpoints and internal/external modes; fix one instance for the execution attempt and retries. Artifact Manager adds no instance-ID validation. Temporary brp-ebs-sign adaptation is in the [Script contract](../../zh/design/data-models~script.md#构建阶段文件签名); types/keys follow 7.2. Runner owns local protocol, refresh, concurrency and cancellation, not this document. File-signing acceptance is in 12.4.1; observability is centralized above.
+
+### 8. RPM repository materialization
+
+#### 8.1 Role
+
+RpmRepo Controller observes build results, selects a base and input Jobs, and updates only RpmRepo.status. Artifact Manager validates fixed Job manifests, arranges RPMs, generates repodata, atomically publishes content and persists local materialization state.
+
+```text
+RpmRepo Controller
+    │ select base repository and Completed manifests
+    ▼
+Artifact Manager
+    │ validate manifests/RPMs, inherit base, replace batch specs
+    │ run createrepo_c, atomically publish immutable local repository
+    ▼
+Repository content URL
+    │
+    └── RpmRepo Controller updates RpmRepo.status
+```
+
+The control plane fixes/drives inputs; the data plane executes explicit requests (8.3).
+
+#### 8.2 Goals
+
+1. Generate a full repository from one explicit base and sealed Job manifests.
+2. Safely retry without duplicate repositories/replacements.
+3. Hide incomplete repositories and make successful versions immutable.
+4. Replace every old RPM for a spec with that spec's new outputs.
+5. Reuse local content without Controller download/reupload.
+6. Distinguish Ready, cleanup/recovery work and failure after a crash.
+7. Avoid writing business API objects and introducing control/data-plane dual writes.
+
+No repomd.xml signing, cross-instance replication, mirrors, delta RPMs or external repository import is provided. Optional RPM signing happens during sealing (5.2); materialization consumes final files under 8.7.1 fingerprint rules.
+
+#### 8.3 Responsibilities
+
+##### 8.3.1 RpmRepo Controller
+
+Select base/Jobs, persist advancement intent and update business status. See [RpmRepo Controller](../../zh/design/controller-manager~rpmrepo-controller.md) for business rules.
+
+##### 8.3.2 Artifact Manager
+
+Validate fixed inputs, execute 8.7, persist local state and serve content; recover under 8.9. Return stable failure when retention has removed inputs/base.
+
+Do not watch Jobs, access API Server/ES/etcd, update RpmRepo/Build/Job or provide implicit latest-repository lookup. Process repositories have no mutable last/current selection. Callers use immutable returned URLs. Formal-release current belongs only to Section 9's stable entry.
+
+##### 8.3.3 Control-plane call contract
+
+Only non-single Build Controllers create RpmRepo. RpmRepo Controller selects/persists inputs and checkpoints before internal calls, then updates RpmRepo.status. Nonpublishing builds, batching, release gates and control-plane recovery are defined in its design.
+
+Validate each input's Completed Manifest. Return identifiable input errors in failure.jobName so callers can skip invalid inputs and construct another batch. State/errors are in 8.5, 8.6.5 and 8.9.
+
+#### 8.4 Identity and storage layout
+
+RpmRepo is a logical advancing repository; its metadata.uid is not a physical version ID. Hash Project, unique nonreused Build name, baseRepositoryUID and all lexicographically sorted Job names using length-prefixed fields. The hexadecimal SHA-256 is repositoryUID. Same batch retries keep the identity; changed base/membership creates a new immutable version. Never concatenate ambiguous strings.
+
+Project-level stop markers live outside architecture directories at `repositories/{project}/.stopped/{buildName}/` and survive repository cleanup:
+
+```text
+${dataDir}/repositories/{project}/{arch}/
+├── current -> releases/{buildName}
+├── Packages -> current/Packages
+├── repodata -> current/repodata
+├── RPM-GPG-KEY-openEuler -> current/RPM-GPG-KEY-openEuler
+├── releases/
+│   ├── .records/
+│   │   └── {buildName}.json
+│   ├── .trash/
+│   │   └── {buildName}-deleting/
+│   ├── .work/
+│   │   └── {buildName}-{random}/
+│   └── {buildName}/
+│       ├── Packages/
+│       ├── repodata/
+│       └── .release.json
+└── history/
+    └── {buildName}/
+        ├── .records/
+        │   └── {repositoryUID}.json
+        ├── .trash/
+        │   └── {repositoryUID}-deleting/
+        ├── .work/
+        │   └── {repositoryUID}-{random}/
+        └── steps/{repositoryUID}/
+            ├── Packages/
+            ├── repodata/
+            └── .repository.json
+```
+
+Validate Project, arch and Build name before using path partitions. repositoryName is metadata only, not a path component. Filesystem protections are in Section 4.
+
+Startup scans only history/{buildName}/.records/ and releases/.records/, skipping content, work, trash and nested directories. Build lightweight repositoryUID→metadata-path and buildName→metadata-path indexes; queries do not scan directories. Update indexes after successful persistence; remove after metadata deletion. Reject duplicate IDs across scopes or records whose Project/Arch/BuildName disagree with paths. Records directories are never public.
+
+Internal .repository.json/.release.json indexes are excluded from their directory digests and public browsing/GET/HEAD. Immutable process versions live at history/{buildName}/steps/{repositoryUID}; only RpmRepo.status.repository.repositoryUID identifies the latest version, never directory scanning, mtime or UID order.
+
+Formal versions live at releases/{buildName}. Architecture-root Packages/repodata links are maintained only by formal release activation. Materialization must not alter releases, root links or RPM-GPG-KEY-openEuler. Reuse already-signed final RPMs without signing again; publication installs matching public keys but does not sign repomd.xml.
+
+Ready directories are immutable. New versions require new repositoryUID and explicit baseRepositoryUID. Resolve base paths from its metadata; callers cannot supply local paths.
+
+#### 8.5 Data model
+
+Control-plane types are in [data models](../../zh/design/data-models.md), advancement/recovery in [RpmRepo Controller](../../zh/design/controller-manager~rpmrepo-controller.md). These local/request/response states are not control-plane RpmRepo states.
+
+```go
+type RepositoryState string
+
+const (
+	RepositoryCreating RepositoryState = "Creating"
+	RepositoryReady    RepositoryState = "Ready"
+	RepositoryFailed   RepositoryState = "Failed"
+	RepositoryDeleting RepositoryState = "Deleting"
+)
+
+type ManifestReference struct {
+	JobName string `json:"jobName"`
+}
+
+type RepositoryRecord struct {
+	SchemaVersion      int                          `json:"schemaVersion"`
+	RepositoryUID      string                       `json:"repositoryUID"`
+	RepositoryName     string                       `json:"repositoryName"`
+	Project            string                       `json:"project"`
+	BuildName          string                       `json:"buildName"`
+	TargetArch         string                       `json:"targetArch"`
+	BaseRepositoryUID  string                       `json:"baseRepositoryUID,omitempty"`
+	Manifests          []ManifestReference          `json:"manifests"`
+	RequestDigest      string                       `json:"requestDigest"`
+	SigningFingerprint string                       `json:"signingFingerprint,omitempty"`
+	State              RepositoryState              `json:"state"`
+	Attempt            int                          `json:"attempt"`
+	RepositoryDigest   string                       `json:"repositoryDigest,omitempty"`
+	ContentURL         string                       `json:"contentURL,omitempty"`
+	RPMs               map[string]RepositoryRPMMeta `json:"rpms,omitempty"`
+	Failure            *FailureInfo                 `json:"failure,omitempty"`
+	CreatedAt          Timestamp                    `json:"createdAt"`
+	UpdatedAt          Timestamp                    `json:"updatedAt"`
+	CompletedAt        *Timestamp                   `json:"completedAt,omitempty"`
+}
+```
+
+Appendix B.3 defines requests/responses. Project/BuildName are injected from the route; HTTP body contains only repositoryUID, repositoryName, targetArch, baseRepositoryUID and manifests. Canonical request digest includes all business fields and scope. Sort Manifests by JobName; duplicates, empty input or invalid Job names return 422. Recompute repositoryUID. Same UID/digest is retry; different digest returns 409 RepositoryIdentityConflict.
+
+RepositoryRPMMeta stores filename, SHA-256, size, RPM name, epoch/version/release, arch, source RPM, specName, provides and requires, keyed by unique filename. Detailed RPM metadata lives in immutable .repository.json; lightweight .records do not duplicate it.
+
+#### 8.6 Internal API
+
+Controllers request materialization, not private-dataDir access or local download/rebuild of RPMs. Success uses RepositoryResponse; business failures use Appendix B APIError. code is machine-readable, message diagnostic, retryable policy. requestID comes from X-Request-ID without automatic generation/uniform response-header injection. Common method checks may return text 405, other routes 404; not all failures are JSON. Queue-full Retry-After is integer seconds, currently 5; prefer it, otherwise use exponential backoff.
+
+attempt starts at one and increments only for a newly accepted execution attempt, not GET, concurrent same-request submission or Ready replay. Creating alone includes pollAfterSeconds=5, a minimum polling interval, not a completion deadline.
+
+##### 8.6.1 Submit materialization
+
+```http
+POST /internal/v1/projects/{project}/builds/{buildName}/repositories
+Content-Type: application/json
+```
+
+repositoryUID is the idempotency key; no extra Idempotency-Key header is required.
+
+| Condition | HTTP | Behavior |
+|---|---|---|
+| First acceptance | 202 | Atomically persist Creating, attempt=1, enqueue, return response and Location ending in repositories/{repositoryUID} |
+| Same queued/running input | 202 | Existing Creating; no duplicate enqueue/attempt increment |
+| Same Ready input | 200 | Existing result |
+| Same retryable Failed input | 202 | Increment attempt, clear Failure, persist Creating, requeue |
+| Same nonretryable Failed input | 200 | Existing failure, no execution |
+| Same UID/different digest | 409 | RepositoryIdentityConflict |
+| Invalid fields/UID/duplicate Manifest refs | 422 | Stable error, no record |
+| Known expired Manifest/Artifact/base before acceptance | 410 | MaterializationInputExpired; no record/attempt advancement |
+| Full pending queue | 429 | RepositoryQueueFull, retryable=true, Retry-After: 5; do not first create Creating |
+| Closing service/transient metadata storage failure | 503 | Stable retryable error and Retry-After |
+
+Persist Creating before successful acceptance/enqueue. These are not one transaction. After startup loads active records, every five seconds Manager requeues in-memory Creating/Deleting entries that are neither queued nor running. Both share bounded workers, never execute concurrently for one ID, and do not require a full disk rescan. Response does not wait for createrepo_c.
+
+##### 8.6.2 Query status
+
+```http
+GET /internal/v1/projects/{project}/builds/{buildName}/repositories/{repositoryUID}
+```
+
+Existing records return 200 RepositoryResponse. Creating includes attempt/pollAfterSeconds; Ready requires immutable contentURL/completedAt, without RPM metadata. Failed includes attempt/Failure with explicit retryability for identical POST; Deleting exposes only identity/state/times, not usable content URL.
+
+Controller confirms expected repositoryUID+Ready; release confirms Build name+Ready. Content digests remain internal for integrity/recovery, absent from responses and RpmRepo status. Missing records or wrong Project/Build scope return 404 RepositoryNotFound. GET never changes state/attempt or implicitly selects latest/last-Ready.
+
+##### 8.6.3 Delete repositories
+
+```http
+DELETE /internal/v1/projects/{project}/builds/{buildName}/repositories
+```
+
+No body. Persistently stop both repository producers for the Build, drain tasks, then clean all its process versions without removing releases or another Build's inherited base. Confirm release deletion first; 10.4 defines scope and 202/204/retries.
+
+##### 8.6.4 Repository content
+
+```http
+GET /repositories/{project}/builds/{buildName}/{repositoryUID}/{path...}
+```
+
+Serve read-only Ready content. Unknown UID/wrong Project/Build returns 404; Creating returns 409 RepositoryNotReady; Failed/Deleting returns 410 RepositoryUnavailable. Normalize/confine paths. Support GET, HEAD, single-range Range, strong file-SHA256 ETag and conditional requests, not multirange or directory listing. Deployment controls public exposure.
+
+Internal management has no Token verification; expose only to trusted components and restrict to Controller Manager through network policy. Future component authentication must preserve business semantics.
+
+##### 8.6.5 Error classes and shutdown
+
+Same-UID automatic retry is disallowed for request/identity conflicts, invalid Manifest/RPM/spec, package conflicts, architecture incompatibility, expired inputs or incompatible hard-link layout. Attribute per-Job input errors to failure.jobName, otherwise leave empty. Command timeouts, temporary createrepo_c/I/O failure and disk shortage are retryable with backoff, not unbounded rapid retries. Never expose absolute local paths, Tokens or command environment.
+
+Shutdown waits for active HTTP requests up to shutdown-timeout, closes service and cancels Manager contexts. It neither waits for every background worker nor guarantees an interrupted terminal record before exit. Restart recovers durable work; see health boundaries.
+
+A crash may leave Creating. Valid complete final directories repair Ready; otherwise requeue Creating. Expired work directories follow recovery grace periods. Scans/initialization precede HTTP listening, but do not wait for requeued work to finish.
+
+#### 8.7 Materialization algorithm
+
+1. Under Repository Manager lock, validate/create/persist Creating. Queue/running markers allow at most one task per UID; generate content outside the lock (10.1).
+2. Require a Ready base with matching Project/architecture.
+3. Read each Job's unique Completed Manifest and recompute its digest.
+4. Each Job must contain at least one packages/ `.rpm`, binary or source; binary output is not mandatory. No RPM returns 422 ManifestContainsNoPackages even after successful build execution. Read Manifest-selected final content and validate its final digest, not the original upload digest. Attribute missing/corrupt/expired inputs to the Job.
+5. Parse RPM headers for specName. Derive binary source name from SOURCERPM's trailing version/release separators, without requiring subpackage versions to match. Source RPM uses its own name and src architecture regardless of target architecture in its header. Unidentifiable ownership fails with Job attribution.
+6. Multiple RPMs per spec are allowed, but each filename maps to one digest. Different content under one filename/NEVRA or incompatible architecture returns 422 PackageConflict. Source and same-name/version binary RPMs have distinct NEVRA identities.
+7. Create history/{buildName}/.work/{repositoryUID}-{random} on the same filesystem as final steps/{repositoryUID}.
+8. Read the base's immutable RPM index; hard-link only RPMs outside this batch's specs and copy repodata for --update reuse. Validate directory entries against metadata without re-parsing/rehashing old RPMs. Never fall back from failed hard links to full copies.
+9. Check fingerprints under 8.7.1 and hard-link final inputs on the same filesystem. Do not sign or mutate originals, final files or base hard links.
+10. Run createrepo_c --update using argument arrays, fixed locale, restricted environment and timeout. Return stable errors, not raw output.
+11. Require regular repodata/repomd.xml.
+12. Compute repositoryDigest from sorted relative paths, sizes and SHA-256. Reuse verified base/Manifest RPM digests; hash other files. Retries use the same sealed version, never regenerate signature bytes.
+13. Write/fsync .repository.json, then atomically rename work to final without overwrite.
+14. Atomically persist Ready and notify waiters.
+
+Failure must not expose work content or change the base/inputs.
+
+##### 8.7.1 Signed-content consistency
+
+Sealing signs/verifies. On first materialization acceptance, freeze the current full public-key fingerprint into RepositoryRecord.SigningFingerprint and .repository.json, empty when disabled. It is not caller-supplied and does not alter UID calculation.
+
+Every Manifest and the base must match that fingerprint, including empty values. Do not mix unsigned/other-key content or sign during materialization. No-base requests may use policy-matching final manifests directly. Validate this batch against final digests, then reuse read-only like the base.
+
+Resume incomplete same-UID work only with matching deployment/frozen fingerprints, otherwise SigningConfigurationChanged with retryable=true awaits configuration restoration. Ready replay returns its result. Formal release checks source fingerprint against configured key without re-signing. Materialization failure cleans its workspace, never sealed inputs.
+
+#### 8.8 Concurrency and consistency
+
+- At most one materialization per UID; Manager locks protect state, deletion follows 8.10. Queries/Ready reads can run alongside content generation.
+- Different repositories may materialize concurrently from the same immutable Ready base.
+- Cleanup/materialization have no reference or lock coordination; lifecycle is in Section 10.
+- Bases must already be Ready, never Creating, Failed or self, keeping dependencies acyclic.
+- One base may produce branches. Control-plane serialized advancement/recovery (8.3.3) selects a Build's unique successor.
+
+#### 8.9 Failure, retry and recovery
+
+| Situation | Handling |
+|---|---|
+| Missing/noncompleted Manifest | Failed/ManifestNotReady, nonretryable, Job name, no publication |
+| Corrupt/misowned Manifest | Failed/ManifestInvalid, nonretryable, Job name |
+| Manifest read I/O failure | Failed/StorageError, retryable, Job name |
+| Missing/not-Ready base | 422 BaseRepositoryNotReady |
+| UID/request conflict | 409 RepositoryIdentityConflict |
+| Invalid RPM/unknown spec | Failed/PackageMetadataInvalid, nonretryable, Job name |
+| Cross-filesystem hard link | Failed/RepositoryFilesystemMismatch, nonretryable |
+| createrepo_c timeout/cancellation | Failed/RepositoryCommandTimeout, retryable, no publication |
+| createrepo_c execution failure | Failed/RepositoryCommandFailed, retryable; no raw stdout/stderr persistence or publication |
+| Manifest/base fingerprint mismatch | ManifestSigningMismatch/BaseRepositorySigningMismatch, nonretryable; attribute Manifest errors, no publication |
+| Changed fingerprint for incomplete task | Failed/SigningConfigurationChanged, retryable; retain fingerprint, no publication |
+| Disk shortage | Failed/InsufficientStorage, retryable, no publication |
+| Input/base removed during work | Failed/MaterializationInputExpired, nonretryable, no publication |
+| Shutdown/crash | No guaranteed uniform interrupted state; recover durable Creating |
+| Lost submission response | Query same UID, never blindly choose another |
+| Temporary GET failure | Controller backs off without submitting changed input |
+| API status update fails | Repository remains Ready; Controller retries status update |
+
+Startup scans history records and retains full Creating/Deleting entries for recovery; Ready/Failed retain only path indexes and load on demand. Reading Ready requires .repository.json; missing returns RepositoryContentMissing and disallows content/base use.
+
+Build Ready/Failed from a record copy and persist before removing active Creating. On persistence failure retain Creating plus a small in-memory result; the five-second compensation loop retries only result writes, not materialization. Release pending result after durable completion or Deleting; DELETE cannot confirm drain early. After restart loses pending memory, recover from durable records/final directories.
+
+For Creating, validate final .repository.json, request and directory digests: repair Ready if valid, otherwise keep Creating/requeue. Continue Deleting. Remove expired .work directories after grace. Do not rehash every historical Ready directory at startup; load its RPM index when needed by publication. Recovery scan precedes listening; probe behavior is defined above.
+
+#### 8.10 Cleanup and retention
+
+This internal per-record deletion protocol also serves release retention; it is not another public DELETE. Build-level APIs are in 10.4; hard-link lifecycle in 10.2.
+
+1. Persist Deleting and reject new content/base use.
+2. Atomically move final content to history/{buildName}/.trash/ or releases/.trash/ on the same target filesystem.
+3. Remove trash content, then metadata/memory records.
+
+Use fixed `.trash/{repositoryUID}-deleting` or `.trash/{buildName}-deleting` paths without persisting random locations. Any staging/move/recursive-delete/metadata-delete failure retains Deleting and its index. Remove metadata only after final/trash cleanup succeeds. Every five seconds requeue nonqueued/nonrunning Deleting tasks; repeat DELETE can also enqueue. Restart reuses the same path. Deletion shares bounded creation workers and waits for same-ID materialization/publication exit before cleaning results.
+
+### 9. Formal releases
+
+#### 9.1 Responsibilities
+
+RpmRepo Controller decides gates, source and excluded specs, persists the fixed request, submits and confirms. See its [design](../../zh/design/controller-manager~rpmrepo-controller.md). Artifact Manager validates, generates content, switches atomically, serves/query results and recovers/retains them under 9.2–9.6.
+
+Do not infer exclusions from Build type. Full/incremental Builds submit their final process repository UID; callers derive excludeSpecs completely from Project, BuildInfo and policy. Artifact Manager does not supplement it. Control plane serializes each Project/arch; the service does not infer order across requests. Process Ready is not release Ready.
+
+#### 9.2 Identity and data model
+
+One stable endpoint per Project/architecture can retain many immutable versions. Unique nonreused Build name identifies its sole formal release directly; no separate release ID. Requests/responses are in B.3.
+
+Build name identifies the version; requestDigest is SHA-256 of canonical fields:
+
+```text
+buildName
+project
+targetArch
+sourceRepositoryUID
+lexicographically sorted excludeSpecs
+```
+
+Use length-prefixed strings. Same Build/digest is replay; a different digest gives 409 ReleaseIdentityConflict. Changing source/exclusions after success requires a new Build. Project/arch determine stable target and storage paths.
+
+```go
+type ReleaseState string
+
+const (
+	ReleaseCreating ReleaseState = "Creating"
+	ReleasePrepared ReleaseState = "Prepared"
+	ReleaseReady    ReleaseState = "Ready"
+	ReleaseFailed   ReleaseState = "Failed"
+	ReleaseDeleting ReleaseState = "Deleting"
+)
+
+type ReleaseRecord struct {
+	SchemaVersion       int          `json:"schemaVersion"`
+	BuildName           string       `json:"buildName"`
+	Project             string       `json:"project"`
+	TargetArch          string       `json:"targetArch"`
+	SourceRepositoryUID string       `json:"sourceRepositoryUID"`
+	ExcludeSpecs        []string     `json:"excludeSpecs,omitempty"`
+	RequestDigest       string       `json:"requestDigest"`
+	State               ReleaseState `json:"state"`
+	ReleaseDigest       string       `json:"releaseDigest,omitempty"`
+	Failure             *FailureInfo `json:"failure,omitempty"`
+	CreatedAt           Timestamp    `json:"createdAt"`
+	UpdatedAt           Timestamp    `json:"updatedAt"`
+	CompletedAt         *Timestamp   `json:"completedAt,omitempty"`
+}
+```
+
+excludeSpecs may be empty, otherwise deduplicate/sort. Source Project, architecture and Build name must match; another Build's repository is not valid release content. Use RPM-header specName, not filenames, to exclude all matching RPMs and retain others. Absent excluded specs are idempotent no-ops. Caller determines the complete set; the service does not query Project/BuildInfo.
+
+Requests contain no public-key path/content/digest. If configured, copy the read-only key to RPM-GPG-KEY-openEuler and record actual SHA-256 in .release.json; otherwise omit it. Server key configuration is outside request identity/digest.
+
+```text
+Creating -> Prepared -> Ready
+    |
+    +----> Failed
+Failed -> Creating (same request and failure.retryable=true)
+Ready -> Failed (recovery finds missing/inconsistent release record or index)
+Prepared -> Failed (recovery finds invalid content or digest)
+Creating/Prepared/Ready/Failed -> Deleting
+```
+
+Prepared means immutable content persisted but stable activation unconfirmed. Expose it as Creating and do not serve content. Workers activate after checkpointing; failures retain Prepared/log errors and retry every five seconds, only switching/persisting Ready, not regenerating content. Stop markers and cleanup reservations take precedence.
+
+Ready means activated at least once, even after replacement. Recovery may mark Failed for missing/inconsistent indexes/identity/digests. Content-generation failure preserves prior current. Deleting is an intermediate cleanup state; current versions cannot be removed.
+
+#### 9.3 Internal API
+
+Project/BuildName come from the route; HTTP body only targetArch, sourceRepositoryUID, excludeSpecs:
+
+```http
+POST /internal/v1/projects/{project}/builds/{buildName}/releases
+Content-Type: application/json
+```
+
+Create/query return ReleaseResponse, not internal records/digests. Public states: Creating, Ready, Failed, Deleting; Prepared projects to Creating. Compute contentURL `/repositories/{project}/{arch}/` only for Ready, without persisting it. Creating has pollAfterSeconds=5. Releases have no attempt count. Retryable content failures accept identical resubmission; activation retries are automatic and do not consume repository attempts. Use B.1 APIError and 8.6 HTTP error boundaries.
+
+First acceptance, Creating, Prepared and retryable failure replay return 202. Ready/nonretryable Failed same-input replay returns 200 without execution. Changed digest gives 409 ReleaseIdentityConflict; Deleting 409 ReleaseDeleting; invalid exclusions/source 422; full queue 429 with Retry-After: 5. Submission still validates source availability, so missing source can prevent replay: prefer GET for known results.
+
+```http
+Location: /internal/v1/projects/{project}/builds/{buildName}/releases
+```
+
+```http
+GET    /internal/v1/projects/{project}/builds/{buildName}/releases
+DELETE /internal/v1/projects/{project}/builds/{buildName}/releases
+```
+
+GET returns persisted state with 200 and no execution; absent/wrong-Project records give 404 ReleaseNotFound. DELETE has no body and removes only that Build's release/records/temporaries, not process repositories; current returns 409 ReleaseInUse. See 10.4.
+
+POST authorizes generation, automatic activation and Ready persistence. Controller only polls GET, which does not advance work. Prepared retries/recovery are in 9.5–9.6; Controller's per-target queue orders releases.
+
+```http
+GET /repositories/{project}/{arch}/{path...}
+```
+
+Typical DNF base URL:
+
+```text
+https://artifact.example/repositories/{project}/{arch}/
+```
+
+Stable URLs hide Build name, so activation requires no DNF reconfiguration. Resolve current to releases/{buildName}; allow GET/HEAD with 8.6.4 content/range/ETag/path rules. Check the link value before path reads, but full directory-FD protection remains absent (Section 4).
+
+Anonymous stable directory browsing lists architectures with a current Ready release under /repositories/{project}/. Target listings expose Packages/, repodata/ and optional key; directories list only regular files from current Ready. Read-only `?page=N` pagination caps pages at 200 entries. Never list history, releases, internal records or unpublished targets. Process repositories have no directory browsing.
+
+The prefix is shared with immutable process URLs. Paths matching builds/{buildName}/{repositoryUID} with a 64-digit lowercase hex UID use the process route; others use the Project/arch stable route. URL routing does not change disk layout or internal queries.
+
+Do not redirect stable URLs to cached Build URLs. Capture current's target at request start and keep all reads in that request in one release. Root Packages, repodata and optional key links point through current, so only one link is replaced. Atomicity is per request, not across HTTP requests: DNF may read old repomd then get 404 for old metadata after activation. Stable paths do not merge historical files; callers may need metadata refresh/retry.
+
+##### Confirming availability at the stable endpoint
+
+Single builds create no RpmRepo. Before dispatch, BuildInfo Controller GETs:
+
+```http
+GET /repositories/{project}/{arch}/repodata/repomd.xml
+```
+
+This does not trigger publication/materialization/state advancement, scan release history or verify all RPMs. It reads only current target state and repomd.xml.
+
+| Situation | Response | Caller action |
+|---|---|---|
+| Matching Ready current and readable repomd | 200 XML with existing ETag/Range behavior | Validate XML, use stable base URL |
+| Valid target has no current | 404 ReleaseNotPublished, retryable=false | Use bootstrapRepos only |
+| Current exists but record missing/mismatched/not Ready or repomd missing/unreadable | 503 ReleaseContentUnavailable, retryable=true | Pause new dispatch and retry; not unpublished |
+| Filesystem failure/incomplete recovery | 503 ReleaseStorageUnavailable, retryable=true | Retry |
+| Invalid parameters | 400 InvalidRequest | Fix request; not unpublished |
+
+Errors use APIError JSON. Only proven current absence means ReleaseNotPublished. Permissions, I/O, broken links or missing targets do not. Other content paths keep ordinary missing-file semantics: generic 404/ReleaseNotFound is not sufficient. Unresolved startup availability returns 503.
+
+Single Jobs receive `artifact://{instance}/repositories/{project}/{arch}/`, not a Build/version URL. It follows current; successful probing does not provide a cross-request version snapshot. Acceptance is in 12.4.
+
+#### 9.4 Publication and atomic activation
+
+1. Canonicalize/validate Build name and requestDigest, persist Creating, enqueue.
+2. Require local Ready source with matching Project, Build and architecture.
+3. Create releases/.work/{buildName}-{random}; final releases/{buildName} is created by whole-directory rename, never populated in place.
+4. Read source index/RPM metadata; exclude every matching specName.
+5. Hard-link selected Packages, preserving source; cross-filesystem failure is explicit, not unbounded copying.
+6. Empty excludeSpecs copies source repodata without createrepo_c; nonempty executes a full createrepo_c generation so excluded RPMs cannot remain in old metadata.
+7. Parse repomd.xml and validate referenced paths/SHA-256. Current implementation does not parse primary to verify RPM set, architecture/count.
+8. Copy configured public key and digest it. Do not sign RPMs, repomd or updateinfo here; verify source fingerprint against key.
+9. Calculate releaseDigest using verified source RPM digests and validate filenames/sizes/count; hash repodata/key from disk. Write .release.json with request digest, source UID and exclusions, fsync files/directories. Recovery fully validates incomplete content only; Ready validates record/index digests without rereading all RPMs.
+10. Atomically rename without overwrite to final and persist Prepared.
+11. Worker acquires Release Manager global mutex and checks activation state without revalidating the entire directory/digest.
+12. If current already targets this Build, treat activation idempotently; otherwise switch.
+13. Create a temporary symlink to releases/{buildName}, rename over current and fsync architecture directory. Directory-open/sync/Ready persistence failures leave Prepared; retries confirm current and repair persistence. Stable component links resolve through current.
+14. Persist Ready and return stable contentURL. Controller status-update failure confirms the same Build rather than regenerating.
+
+Step 13 is the sole activation point. Earlier failure serves the old version; later crash repairs Ready from current/records. Never switch by deleting/recreating Packages and repodata separately, which could expose mixed versions.
+
+#### 9.5 Concurrency and failure recovery
+
+- Global Release Manager mutex protects deduplication/activation, serializing activation even across targets. Same Build uses requestDigest; content generation can run with worker concurrency.
+- Controller serializes each target and retains its checkpoint until GET Ready before advancing. POST authorizes full automatic activation; the service does not infer business order.
+- createrepo_c, disk or key-read failures cannot switch current; persist retryability with Failed.
+- Submission timeout means unknown outcome: GET same Build before retry, never blindly pick another.
+- Ready replay/recovery confirms existing results without switching current back. No independent rollback API exists.
+- Current protection/retention follows 9.6.
+
+#### 9.6 Recovery and retention
+
+Before HTTP listens:
+
+1. Scan release records, build path indexes and keep full Creating/Prepared/Deleting entries only.
+2. Validate current identity/.release.json; Ready checks record/index digests, incomplete versions full directory digests.
+3. If current points to valid Creating/Prepared content, repair Ready.
+4. Requeue valid unactivated Prepared for activation only; committed Creating becomes Prepared first. Invalid Prepared becomes Failed/ReleaseContentInvalid without switching. Stopped Prepared stays for cleanup, not activation.
+5. Invalid current does not select a latest historical version; reads can fail while readyz still succeeds, requiring administrator repair.
+6. Clean expired release work directories not owned by active workers.
+7. Continue Deleting using 8.10's fixed trash paths/retries.
+
+Read Ready/Failed on demand for query/replay/delete. Update caches after persistence: retain active states, remove terminal states. Storage errors are retryable, not absence authorizing a new record.
+
+Run retention once in background after initialization, then hourly, without delaying listening/readiness. Temporarily scan/group Ready records, retain configured newest UpdatedAt count plus current, and delete only noncurrent records beyond both count and TTL. Cancel/wait for scanner on shutdown. Log sanitized disk errors and retry next period. No activation history/replacement timestamp exists; recovery may refresh UpdatedAt. Appendix C configures this. Clean releases only, not sources/Artifacts.
+
+### 10. Concurrency, deletion and lifecycle
+
+#### 10.1 Concurrency and locking
+
+These are single-writer boundaries. Upload storage has a Job lock per `(project,jobName)`; repository/release use their Managers.
+
+| Protected work | Synchronization | Scope |
+|---|---|---|
+| Ordinary upload | Register Pending under Job lock; active same-key requests conflict | Quota/path checks and final commit locked; network receipt unlocked |
+| Artifact/Manifest | Share Job lock with logs; deduplicate sealing | Freeze/commit under lock; sign, verify and hash outside, then recheck frozen inputs |
+| Sealing signatures | Service-wide bounded worker pool, default eight | Bounded queue; retryable overload; do not queue holding Job lock |
+| Log stream | Job lock | Append/recover/finalize locked, never global Store disk I/O; replay captures handles/extent then reads unlocked |
+| File signing | Independent slots, active sets and directories | Bounded pre-body wait; no global lock around I/O/commands; Job cleanup cancels/drains under 7.6 |
+| Job deletion | Job lock after file-signing drain; global lock only for in-memory cleanup | Serial with same-Job logs/metadata; upstream still stops uploads/sealing/input users |
+| Process task | Repository Manager RW lock and queued/running sets | Submit, dedup, persistence/queue markers locked; commands/materialization outside, recheck on completion |
+| Release/current | Release Manager RW lock/task sets | Generate outside; state/activation inside; activation serial across targets |
+| Build deletion | Check tasks/reserve Build under Manager lock | Recursive delete outside; remove indexes inside after success; other Builds progress (10.4) |
+| Build stop | Release Manager then Repository Manager write locks | Persist marker serial with submit/activation; do not hold locks waiting for workers; active work returns 202 |
+| Auth/SSE | Cache internal locks; Store global lock for subscriptions | Serialize publish/close/remove, nonblocking sends only; network outside; disconnect slow clients |
+
+Take source snapshots before entering destination critical sections. Stop markers use Release Manager→Repository Manager; other cross-module calls do not nest both locks. Never execute signing commands holding Store/Repository Manager locks; Store does not call back into higher Managers. No cross-process Job/repository coordination exists; the signing-root lock protects only its own lifecycle.
+
+Store's global lock covers the Job-lock table, log-recovery/sealing flags and SSE, never file operations, hashing or sync. Register a reference then release global lock before waiting for Job lock; unlock Job before decrementing. References include holders/waiters; remove zero-reference entries. Manifest retains its reference while temporarily releasing Job lock. Never wait for Job lock while holding global lock.
+
+Log finalization hashes all bytes under that Job lock to exclude concurrent mutation, without blocking other Jobs. Cross-Job concurrency still shares disk capacity; do not omit fsync. Ordinary upload/RPM sealing rely on upstream shutdown/drain, not a full-duration lock; see 10.2–10.3.
+
+#### 10.2 Cleanup entry points and lifecycle
+
+- After initialization, run CleanupTemporary once in background over Job .uploads/ only. Remove expired regular .tmp files by mtime under temporary-upload-ttl, without following symlinks or scanning other content/metadata. Recheck under Job lock and skip Pending. Concurrent disappearance counts as handled. Log sanitized scan failure, do not block readiness, retry next startup; cancel/wait at shutdown. No periodic scan means TTL is not a strict maximum lifetime.
+- Before workers start, scan only history/{buildName}/.work/ and releases/.work/ per target for expired task directories under WorkTTL. Skip steps, release content, metadata, trash and symlinks. Work/trash are never public.
+- Process repositories have explicit DELETE but no automatic repository TTL; see 8.10.
+- Release retention runs hourly (9.6).
+- RpmRepo deletion uses Build-scoped cleanup (10.4).
+
+Artifacts, Manifests and active logs have no automatic TTL or complete orphan scan. Job Controller integrates synchronous Job deletion through OldJob finalizers (10.3); business-history collection is not log-age cleanup by this service.
+
+Hard links give repositories independent names for final content. Source deletion does not remove already-materialized RPMs, but unopened/unlinked inputs can disappear during materialization and future retries may be unable to read them. Cleanup only unlinks: never truncate/overwrite shared bodies. Reclaim blocks after all hard links/open references disappear.
+
+<a id="131-job-数据同步删除"></a>
+
+#### 10.3 Synchronous Job-data deletion
+
+Job/OldJob share data identified by artifact instance, Project and Job name, regardless of etcd/ES object storage. Read the object's ebs.io/artifacts annotation and resolve Config/services internalURL, following default-instance rules. Missing explicit instance or configuration-read failure stops cleanup, never redirects it to another instance.
+
+```http
+DELETE /internal/v1/projects/{project}/jobs/{job}
+```
+
+- No business body. Invalid identifiers, a body or unknown body length return 400 InvalidRequest. First/repeated/already-absent deletion returns bodyless 204 only after all target data is gone; 202 never means completion.
+- Remove the entire artifacts/{project}/jobs/{job}/, including originals, live/final logs, .artifacts, Manifest/seal, signed/signing/uploads/quarantine, and release subscriptions/recovery markers.
+- Scope is exactly one Job, not repositories/releases/current/other Jobs/Project. Use os.Root to open parents layer by layer, reject symlink parents and compare directory identity before/after open. Unlink symlinks in the Job tree rather than following them. Sync parent afterward. Filesystem checks are not duplicate business validation.
+- Upstream determines deletion eligibility, writer/sealing completion and absence of materialization/retry input users. The service does not query Job/OldJob/Build, check terminal/archive status or count repository references. Upstream also prevents late uploads recreating data.
+- Filesystem errors return 503 JobDataCleanupFailed, retryable=true, Retry-After: 5. Retry the fixed directory after partial cleanup/restart, even if metadata is gone; do not depend on metadata to enumerate temporaries. Unopenable data root is storage failure, not absent Job.
+- Unknown responses permit identical DELETE replay. Absence is expressed by 204; 404 may mean an unsupported route/wrong address and is not success.
+
+Delete under Job lock, not Store global lock. After success briefly lock globally to close SSE and clear recovery/sealing flags. pkg/filesigning blocks/cancels/drains this Job and cleans temporary files before Job-body removal (7.6). There is no durable deletion tombstone or post-completion reupload prevention.
+
+Only Job Controller invokes this for deleting OldJob after original Job disappearance, confirmed archival, writer shutdown and input drain; not from the live-Job branch or dry-run. Only 204 permits removal of ebs.io/job-cleanup. On error/unknown outcome retain object/finalizer. API objects may remain after file deletion; do not recreate data to roll back. Archive intent, migration confirmation and stopped archive writes follow the [API Server archival contract](../../zh/design/ebs-apiserver.md#job-删除与归档-finalizer), not a DELETE/Watch event alone.
+
+API Server never directly calls Artifact Manager. BuildInfo Controller coordinates Job/OldJob deletion and Build Controller waits for BuildInfo cleanup; neither calls this endpoint directly. Acceptance is in 12.4.
+
+<a id="132-按-build-删除过程仓和发布仓"></a>
+
+#### 10.4 Delete process repositories and releases by Build
+
+Both DELETEs include stop-admission → drain → delete, without a separate stop call. Controller confirms release deletion before process cleanup:
+
+```http
+DELETE /internal/v1/projects/{project}/builds/{buildName}/releases
+DELETE /internal/v1/projects/{project}/builds/{buildName}/repositories
+```
+
+Each bodyless DELETE first persists an empty stop-marker directory at repositories/{project}/.stopped/{buildName}/, validates directory components and syncs parents, even if no repository ever existed. Markers are not resident, downloadable, expiring or removed with repositories; Build names are never reused.
+
+Lock Release Manager then Repository Manager to serialize marker creation with both Submit paths and activation. A marker rejects new submissions, idempotent replay, retryable Failed resubmission and automatic activation with 409 BuildStopped. Accepted tasks may finish, but Prepared cannot activate; existing current is not rolled back.
+
+After marker persistence, drain both Managers, reserve this Build's cleanup and synchronously remove files; do not create a background cleanup task or durable completion credential.
+
+| Condition | Response/action |
+|---|---|
+| Either Manager has Creating, Deleting, actual running tasks, or Build is reserved | 202, Retry-After: 5; repeat later |
+| Requested category completely cleaned | Bodyless 204; even absence/replay requires confirmed marker and drain |
+| Any architecture's current references this release | 409 ReleaseInUse; preserve release, do not proceed to process cleanup |
+| Invalid identifiers/body | 400 |
+| Storage failure | Retryable 503, not completion |
+
+Replay identical scope after response loss, partial cleanup or restart, without relying on in-memory completion. DELETE 404 is not success; task GET 404 does not prove late submissions are blocked.
+
+Scan architecture directories under Project for this Build, skipping Project .stopped, without requiring metadata or querying API Server. Do not derive deletion scope from current RpmRepo repositoryUID, which may reference another Build's inherited base. Upstream protects cross-build source usage and stops Job consumers.
+
+- Process DELETE removes history/{buildName}/ across architectures, including all steps, records, work and trash.
+- Release DELETE removes releases/{buildName}, its record/atomic-write temporary files, and matching work/trash directories. Match the full name before the final random or `-deleting` suffix, not a simple prefix.
+- Remove corresponding indexes/nonactive records after deletion. Never remove Job data, other Builds/Projects or inherited bases. Unlink without mutating shared bodies.
+- Check every architecture's current before release deletion; preserve it and the release on conflict, without historical fallback. Upstream determines Build deletion eligibility.
+- Each Manager rechecks tasks/reserves cleanup under its lock to avoid a drain/delete race. Recursive deletion runs outside global locks, allowing other Builds to query/submit/persist.
+- During reservation, same-Build submit/activation/per-repository deletion returns RepositoryDeleting/ReleaseDeleting; retention skips that Build. Remove indexes under lock on success. Release reservations on success/failure, retain indexes on failure for retry. Reservations are not durable; stop markers and active recovery protect restart.
+- Validate parents, reject symlink parents, use os.Root, unlink child symlinks and sync parent. Unopenable data root is storage failure, not absence.
+
+Order is release DELETE 204 → upstream Job/OldJob cleanup → process DELETE. Direct RpmRepo deletion also removes releases first. Only 204 advances deletion; other/unknown results retain progress for retry. Checkpoints, CleanupReady and finalizers follow [RpmRepo deletion coordination](../../zh/design/controller-manager~rpmrepo-controller.md#删除收敛与父资源协作); parent/child order follows [Build Controller 7.7](../../zh/design/controller-manager~build-controller.md#77-build-删除与派生-api-资源清理). See 12.4 for acceptance.
+
+<a id="十八待完善事项"></a>
+
+### 13. Current limitations and follow-up work
+
+#### Current limitations
+
+- Exclusive data-directory writes and local filesystem semantics; incomplete directory-FD traversal cannot prevent hostile parent replacement races.
+- Ordinary Artifact uploads are not resumable; file-signing results are not persisted. Their retry guarantees differ (5 and 7).
+- readyz 200 does not prove dependency health; no online backup barrier or complete drain/shutdown protocol exists. See operating guidance.
+- Materialization/publication collect createrepo_c CombinedOutput without a memory cap or persisted truncated error output; external errors expose stable codes only.
+
+#### Not yet implemented
+
+- Race-resistant file access, bounded external command output, enforceable blocked ordinary-upload read deadlines and minimum rates.
+- Complete service stop-admission/worker-drain/persistence shutdown and dependency/shutdown-aware readiness.
+- Further primary-versus-RPM consistency validation, preactivation content revalidation and audit as needed.
+- Project capacity, files/Job, ordinary-upload concurrency, log-rate and total SSE limits. Existing file-signing concurrency/space limits are already implemented.
+- Artifact/Manifest/log retention, periodic upload-temporary cleanup, orphan scans and Project-deletion coordination. Startup temporary cleanup, release retention and Job deletion already exist (10).
+- Upload/log/repository/capacity metrics; file-signing metrics already exist. Rate-limiting/aggregation for repeated failure logs remains pending.
+- Reject/isolate unsupported durable schemaVersion values.
+- Content scanning, Project-specific retention, cross-instance replication and external mirror publication.
+
+#### Not yet validated
+
+Artifact Manager, Runner signing proxy and temporary default-Script integration are implemented. Target Signatrust EFI/KO/IMA usability, real container isolation and failure recovery still require 12.4.1 integration acceptance. Automated tests do not replace target-environment evidence.
+
+Measure capacity, startup, backup recovery and disk-failure behavior under the operating requirements. Estimates/scenarios are not achieved performance or SLA claims.
+
 ### Appendix A: API communication matrix
 
 Paths below are received by Artifact Manager or Gateway. Frontend may use Nginx; proxy prefixes are not Artifact Manager API paths. Project/Job identify one Job.
@@ -910,6 +1714,178 @@ Paths below are received by Artifact Manager or Gateway. Frontend may use Nginx;
 | Probe → Artifact Manager | `GET /readyz` | Readiness | No authentication |
 
 Sections 5–11 and Appendix B define payloads/errors. Component authentication for management is unimplemented: deployment restricts sources and controls public-read exposure. Signing remains synchronous and authenticated, unlike public artifact downloads.
+
+### Appendix B: Common requests, responses and errors
+
+#### B.1 Failure records, errors and lists
+
+upload, repository and release own separate FailureInfo types. Upload/release use the following fields; repository adds optional `JobName string` with `json:"jobName,omitempty"` to locate invalid input. A model's FailureInfo means its own package's type.
+
+```go
+type FailureInfo struct {
+	Code      string    `json:"code"`
+	Message   string    `json:"message"`
+	Retryable bool      `json:"retryable"`
+	Time      Timestamp `json:"time"`
+}
+
+type APIError struct {
+	Code      string         `json:"code"`
+	Message   string         `json:"message"`
+	Retryable bool           `json:"retryable"`
+	RequestID string         `json:"requestID"`
+	Details   map[string]any `json:"details,omitempty"`
+}
+
+type ArtifactList struct {
+	Items []Artifact `json:"items"`
+}
+```
+
+APIError uses application/json. Depend on stable code/structured details, never parse message. Lists return every Completed Artifact for the Job ordered ascending by `(completedAt,id)`, with category filtering, no pagination cursor or filename filter.
+
+#### B.2 HTTP request and response types
+
+```go
+type UploadArtifactMetadata struct {
+	Category     ArtifactCategory `json:"category"`
+	FileName     string           `json:"fileName"`
+	RelativePath string           `json:"relativePath"`
+	ContentType  string           `json:"contentType,omitempty"`
+	Size         int64            `json:"size"`
+	SHA256       string           `json:"sha256"`
+}
+
+type UploadArtifactResponse struct {
+	Artifact Artifact `json:"artifact"`
+}
+
+type CompleteManifestRequest struct {
+	Files []ManifestFile `json:"files"`
+}
+
+type CompleteManifestResponse struct {
+	State              ManifestState `json:"state"`
+	ArtifactCount      int           `json:"artifactCount"`
+	Digest             string        `json:"digest"`
+	UploadDigest       string        `json:"uploadDigest"`
+	SigningFingerprint string        `json:"signingFingerprint"`
+}
+
+type LogStatusResponse struct {
+	Stream         string         `json:"stream"`
+	State          LogStreamState `json:"state"`
+	NextSequence   int64          `json:"nextSequence"`
+	CommittedBytes int64          `json:"committedBytes"`
+	ArtifactID     string         `json:"artifactID,omitempty"`
+	UpdatedAt      Timestamp      `json:"updatedAt"`
+}
+
+type CompleteLogRequest struct {
+	Stream       string `json:"stream"`
+	LastSequence int64  `json:"lastSequence"`
+	Size         int64  `json:"size"`
+	SHA256       string `json:"sha256"`
+}
+
+type CompleteLogResponse struct {
+	State        LogStreamState `json:"state"`
+	ArtifactID   string         `json:"artifactID"`
+	RelativePath string         `json:"relativePath"`
+	Size         int64          `json:"size"`
+	SHA256       string         `json:"sha256"`
+}
+
+type SSELogData struct {
+	Encoding string `json:"encoding"` // always base64
+	Content  string `json:"content"`
+}
+
+type SSECompleteData struct {
+	ArtifactID string `json:"artifactID"`
+	Size       int64  `json:"size"`
+	SHA256     string `json:"sha256"`
+}
+```
+
+Project/Job ownership comes from paths, not duplicate/overriding metadata. The service fills Artifact ID, state, StorageKey and timestamps; authenticated identity supplies Manifest/LogStream RunnerName. Upload empty files with zero content. Empty-log completion uses lastSequence=-1, size=0 and SHA-256 of empty input. Manifest files cannot be empty; Jobs with no files to archive create no Manifest. Job Status gains no artifactCount/artifactState.
+
+#### B.3 Repository and release requests/responses
+
+These are business-layer structures. Inject Project/BuildName from HTTP routes, never duplicate them in bodies. Field validation and state responses are in 8.5–8.6 and 9.2–9.3.
+
+```go
+type CreateRepositoryRequest struct {
+	RepositoryUID     string              `json:"repositoryUID"`
+	RepositoryName    string              `json:"repositoryName"`
+	Project           string              `json:"project"`
+	BuildName         string              `json:"buildName"`
+	TargetArch        string              `json:"targetArch"`
+	BaseRepositoryUID string              `json:"baseRepositoryUID,omitempty"`
+	Manifests         []ManifestReference `json:"manifests"`
+}
+
+type RepositoryResponse struct {
+	RepositoryUID    string          `json:"repositoryUID"`
+	State            RepositoryState `json:"state"`
+	Attempt          int             `json:"attempt"`
+	PollAfterSeconds int             `json:"pollAfterSeconds,omitempty"`
+	ContentURL       string          `json:"contentURL,omitempty"`
+	Failure          *FailureInfo    `json:"failure,omitempty"`
+	CreatedAt        Timestamp       `json:"createdAt"`
+	UpdatedAt        Timestamp       `json:"updatedAt"`
+	CompletedAt      *Timestamp      `json:"completedAt,omitempty"`
+}
+
+type CreateReleaseRequest struct {
+	BuildName           string   `json:"buildName"`
+	Project             string   `json:"project"`
+	TargetArch          string   `json:"targetArch"`
+	SourceRepositoryUID string   `json:"sourceRepositoryUID"`
+	ExcludeSpecs        []string `json:"excludeSpecs,omitempty"`
+}
+
+type ReleaseResponse struct {
+	BuildName        string       `json:"buildName"`
+	State            ReleaseState `json:"state"`
+	PollAfterSeconds int          `json:"pollAfterSeconds,omitempty"`
+	ContentURL       string       `json:"contentURL,omitempty"`
+	Failure          *FailureInfo `json:"failure,omitempty"`
+	CreatedAt        Timestamp    `json:"createdAt"`
+	UpdatedAt        Timestamp    `json:"updatedAt"`
+	CompletedAt      *Timestamp   `json:"completedAt,omitempty"`
+}
+```
+
+#### B.4 Common errors and caller handling
+
+| Situation | Handling |
+|---|---|
+| Same key/metadata upload | Return existing Completed Artifact or allow whole-file retry after failure |
+| Same key/different metadata | 409 IdempotencyConflict |
+| Same key still uploading | 409 UploadInProgress |
+| Size/SHA-256 mismatch | 422; delete temporary content; Runner retries whole file |
+| Upload body read error | Clean temporary content, 422 ArtifactChecksumMismatch; context timeout may not interrupt blocked reads |
+| Invalid metadata/file part order/type/headers | 400 InvalidMultipartRequest |
+| Metadata decode/size/field failure | 422 InvalidArtifactMetadata |
+| Extra part after file or streamed-body validation failure | 422 ArtifactChecksumMismatch |
+| Job total upload quota | 413 JobQuotaExceeded |
+| Repository/release queue full | 429, Retry-After: 5; not general rate limiting |
+| Temporary creation/upload commit failure | 503 StorageError |
+| Upload disk full | Body-validation or storage error according to phase, not uniformly 507 |
+| Unknown upload outcome | Same-key retry returns original Artifact or receives the whole file again |
+| New/completing upload after Manifest Completed | 409 ManifestAlreadyCompleted; only identical Completed replay returns original |
+| New/completing upload while frozen, not Completed | 409 ManifestSealing; identical already-Completed uploads retain original receipts |
+| Manifest references incomplete/mismatched Artifact | 422, no manifest mutation; caller corrects/retries |
+| Different Manifest after freeze/completion | 409 ManifestConflict; preserve original input/manifest |
+| Unknown sealing outcome | GET unique Manifest; confirm Completed/uploadDigest; 5.2 governs signing/retry |
+| Log sequence gap | 409 with nextSequence; retransmit there |
+| Duplicate log sequence/matching digest | Existing acknowledgement, no append |
+| Duplicate sequence/different digest | 409, no mutation |
+| Final log size/digest mismatch | 422, retain active content for query/retry |
+| SSE replay window exceeded | 409; fill via active-log Range |
+| SSE network interruption | Browser Last-Event-ID reconnect, next sequence |
+| UI cannot establish SSE resume point | Close SSE, Range from saved byte offset, reconnect |
 
 ### Appendix C: Configuration
 
