@@ -79,7 +79,7 @@ See [Controller Manager](../../zh/design/controller-manager.md) for the shared q
 
 ### Identity and access
 
-External users, automation clients, and Runners access resource APIs through Gateway. Gateway authorizes user and machine identities; API Server performs full business validation. See [Gateway](../../zh/design/ebs-gateway.md) for public reads, management permissions, and Runner-scoped access.
+External users, automation clients, and Runners access resource APIs through Gateway. Gateway authorizes user and machine identities; API Server performs full business validation. See [Gateway](ebs-gateway.md) for public reads, management permissions, and Runner-scoped access.
 
 Scheduler, controllers, and Gateway use internal component identities to connect to API Server. **Client-certificate authentication is implemented, but resource and operation permissions are not yet separated by component.** mTLS authentication is not equivalent to least-privilege authorization. Network access to API Server and internal IAM endpoints must be restricted. Development configurations that disable client-certificate verification are not suitable for production. See [API Server internal authentication and authorization](ebs-apiserver.md#internal-mtls-authentication-and-authorization) for the constraints.
 
@@ -119,7 +119,7 @@ References without an English edition link to the Chinese documents:
 | Topic | Documentation |
 | --- | --- |
 | Resource fields, labels, and configuration | [Data models](../../zh/design/data-models.md), [labels](../../zh/design/labels.md), [Config](../../zh/design/data-models~config.md) |
-| APIs, authentication, and authorization | [API Server](ebs-apiserver.md), [Gateway](../../zh/design/ebs-gateway.md) |
+| APIs, authentication, and authorization | [API Server](ebs-apiserver.md), [Gateway](ebs-gateway.md) |
 | Sources and dependency orchestration | [Git Server](../../zh/design/git-server.md), [Snapshot Controller](../../zh/design/controller-manager~snapshot-controller.md), [BuildInfo Controller](../../zh/design/controller-manager~buildinfo-controller.md) |
 | Scheduling and execution recovery | [Scheduler](../../zh/design/scheduler.md), [Runner](../../zh/design/runner.md), [Script](../../zh/design/data-models~script.md) |
 | Artifacts and publication | [Artifact Manager](../../zh/design/artifact-manager.md), [RpmRepo Controller](../../zh/design/controller-manager~rpmrepo-controller.md) |

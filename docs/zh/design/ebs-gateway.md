@@ -1,18 +1,10 @@
 # ebs-gateway 设计
 
-OAuth/OIDC 社区登录和首次注册的 Gateway 后端及前端已实现，社区基本注册和登录已验证，安全及异常场景仍需验收，契约见 [OAuth 登录设计](#oauth-login)。启用 OAuth 后关闭本地密码登录和注册，Runner Token 和授权规则保持不变；首版不提供已有账号关联。
+中文 | [English](../../en/design/ebs-gateway.md)
 
-## 一、定位
+## 职责、目标与非目标
 
-BuildGraph 的字段及生命周期见 [数据模型](data-models.md#buildgraph构建依赖图)。
-
-集群级 Config 仅 Ops/Admin 可读写，不依赖工程成员关系。详见 [构建配置设计](data-models~config.md#11-config-公共资源与访问权限)。
-
-集群级 Script 使用 `/apis/ebs/v1/scripts`：已认证的 User（含 Ops/Admin）和 Runner 身份可读取列表和单个脚本，Service Token 返回 403，匿名请求及无效 Token 返回 401。读写统一使用已认证限流；仅 Ops/Admin 可创建、PUT/PATCH 修改和 DELETE 脚本。Watch、status 子资源和 Project-scoped 路径均不开放。删除请求若携带 UID/resourceVersion 前置条件，由 apiserver 校验；Gateway 不按脚本名称限制删除，也不校验脚本正文。字段校验及更新冲突交给 apiserver。详见 [Script 设计](data-models~script.md)。
-
-Gateway 不开放 Build 对象及其 `/status` 的 PUT/PATCH，任何身份均不得通过 Gateway 更新 Build；Build Controller 直连 apiserver 固化增量构建的 `spec.packages`。用户创建 Build 和使用已有中止接口的权限保持不变。
-
-Project 分类标签 `ebs.io/project-type` 的创建、修改权限及 PATCH 保护规则见 [标签约定](labels.md#33-工程分类)；分类不改变既有访问权限。
+<a id="一定位"></a>
 
 `ebs-gateway` 是 EulerMaker 对外请求入口，位于客户端和 `ebs-apiserver` 之间，负责公开只读访问、令牌认证、用户状态检查、Project 权限校验、审计、限流和请求转发。
 
@@ -35,7 +27,9 @@ etcd / Elasticsearch
 Gateway 注册入口透传 MachineAccount.spec.projects 和 permissions，每次 Service Token 请求按账号当前工程范围和操作权限授权；任一列表为空时无资源操作权限。
 下文一般性的公开读取、用户及 Runner 权限不向 service 继承，授权规则见 4.3.1。
 
-## 二、设计目标
+<a id="二设计目标"></a>
+
+### 目标
 
 | 目标 | 说明 |
 |------|------|
@@ -51,13 +45,151 @@ Gateway 注册入口透传 MachineAccount.spec.projects 和 permissions，每次
 | 写入隔离 | 基于用户身份和 Project labels 限制写入范围，支持 Project 在用户间共享 |
 | 无业务状态 | 不保存业务资源或直接读写其存储；OAuth 短期上下文使用加密 Cookie |
 
-## 三、资源归属边界
+### 非目标
+
+- 不执行构建、调度、源码解析或资源删除调谐；这些由相应 Controller、Scheduler、Runner 和数据服务完成。
+- 不直接读写 etcd/Elasticsearch，不持有 User 密码摘要或维护外部身份唯一性；IAM 负责账号、凭据和注册一致性。
+- 不替代 apiserver 的完整业务校验、存储版本检查和生命周期保护，也不把 Gateway 授权通过解释成资源操作成功。
+- 不提供集群全局限流、跨实例 Watch 连接去重或通用写请求幂等重放；当前实例级约束和接口恢复规则见下文。
+
+详细协议集中在本文后部，资源字段定义引用公共类型和 OpenAPI；本文负责说明权限、写入边界及错误恢复语义。
+
+## 核心请求流程与设计取舍
+
+### 普通资源请求
+
+业务请求的处理链：
+
+```text
+Request
+  -> Audit
+  -> Recovery
+  -> PrepareQuery（Watch 校验及普通列表分页规范化）
+  -> Authenticate（按路由认证模式解析当前身份）
+  -> LimitIdentity（身份/IP 或匿名 IP）
+  -> Authorize（路由身份准入、Service 工程/操作权限、对象归属）
+  -> 请求准备与字段权限校验
+  -> ReverseProxy
+  -> Response
+```
+
+全局 `PrepareQuery` 在认证前检查 Watch 支持；允许的 Watch 保留原查询参数，后续仍须认证和授权。非 Watch 请求仅对显式配置 `ListLimit` 的 GET 列表规范化分页。当前适用于 Project、Build、Job、OldJob、Snapshot、BuildInfo、BuildGraph、RpmRepo 列表；未配置的 Runner、IAM、Config、Script 等列表保持原行为。缺失、非法、重复或超出上限的 `limit` 统一设置为路由上限，合法值及其他查询参数保留。
+
+认证成功只是进入授权的前提。授权继续检查路由允许的身份、对象归属及调用方可修改字段；apiserver 随后执行完整业务校验与持久化。携带无效凭据不能退回匿名读取，Ops/Admin 也不能绕过具体资源规定的归属或字段限制。
+
+### 登录与凭据交换
+
+用户通过当前启用的密码或 OAuth 入口完成 IAM 身份确认后，由 Gateway 签发 JWT。OAuth 将浏览器跳转、短期 Cookie 上下文及 Token 交付留在 Gateway，外部身份唯一性和 User 创建交给 IAM；首次注册结果未知时执行确认流程，不把响应丢失当成账号未创建。MachineAccount 通过独立交换入口获取 Runner/Service Token，账号类型及授权来自 IAM，不能由请求体自报。PAT 每次由 IAM 核验，不作为派生新凭据的入口。
+
+完整步骤、错误分类和重试范围分别见[认证协议](#43-auth)、[OAuth 登录](#oauth-login)及[注册与密码登录](#44-registrationandpasswordlogin)。
+
+### Watch 与请求结束
+
+仅为已授权的工程 Job 列表和具名 Runner Job 列表透传 Watch。建连时完成身份、归属和适用的并发检查，随后流式转发；客户端断开时取消上游请求，连接结束时释放实例计数。重连重新认证和授权；Gateway 不持久化事件游标，不提供跨连接事件补发保证。客户端按上游版本和 410 等错误恢复，详见 [Watch 透传](#52-watch-透传)。
+
+### 关键选择及代价
+
+| 选择 | 目的 | 代价与约束 |
+| --- | --- | --- |
+| Gateway 管调用方权限，apiserver 管完整业务校验 | 对外入口集中校验身份、归属及字段范围 | 直连 apiserver 仍需组件身份和网络隔离，不能靠客户端身份头补齐权限 |
+| 不保存业务资源，实时读取必要身份及授权数据 | 让账号、角色和授权变化影响后续请求 | IAM/资源读取失败必须拒绝相关请求，增加上游依赖与读取成本 |
+| OAuth 上下文放在加密 Cookie | 多副本不依赖粘性会话或共享会话库 | 所有副本须使用一致配置、密钥环和时钟，受 Cookie 大小、期限及重放边界限制 |
+| 限流和 Watch 计数在实例内维护 | 不新增分布式协调服务 | 扩缩容、重启和桶淘汰影响实际限制，不能视为集群总额度 |
+| PATCH 先构造完整候选对象再检查字段权限 | 阻止删除父 map、move/copy 等绕过 | 需要预读和对象大小限制，最终版本冲突仍由 apiserver 裁决，不能自动重放旧决定 |
+
+## 身份、状态与数据归属
+
+| 状态 | 归属与用途 | 重启及多副本边界 |
+| --- | --- | --- |
+| User、MachineAccount、PAT 和 OAuth 身份占位 | apiserver/IAM 持久化；Gateway 调用受控接口 | Gateway 重启不撤销账号或回滚注册；恢复确认由对应 IAM 协议负责 |
+| Project owner/member 和 Service 授权 | 持久化资源定义可访问对象及操作范围 | 后续请求重新校验适用的当前状态；已放行的在途操作不作回滚保证 |
+| JWT | 客户端持有，Gateway 使用配置的 HMAC 密钥验签 | 密钥不变不因单实例重启失效，仍须通过期限和相应身份核验；单密钥轮换使旧 JWT 失效 |
+| OAuth login/register Cookie | 浏览器持有加密短期上下文，不是业务访问凭据 | 相同密钥环和配置的副本可继续流程；期限不续延，配置变更或移除密钥可能终止在途登录 |
+| 限流桶及 Runner Watch 计数 | Gateway 进程内状态 | 不持久化、不跨副本共享；重启后重新计数，不能用于全局配额或业务锁 |
+| Provider Discovery/验证器状态 | 当前进程按需初始化并复用 | 配置通过重启加载；初始化失败后的重试与 JWKS 刷新遵守 OAuth 协议，不作为持久化登录事务 |
+| 在途代理请求和 Watch 流 | 客户端、Gateway 与上游连接协作 | 停机排空有期限，连接中断后由客户端按接口语义确认或重连 |
+
+公开资源、敏感凭据和短期上下文必须分开处理。匿名可读的业务对象不能保存秘密；审计需要的身份信息不等于允许记录 Token、Cookie、密码或请求正文。公开字段与私有认证数据的分界以 [IAM 设计](ebs-apiserver.md#iam-api)为准。
+
+## 一致性与故障恢复
+
+### 请求成功、状态改变与外部副作用
+
+Gateway 的认证和授权成功只允许转发，不代表上游写入已提交，也不代表构建停止或清理结束。普通代理保留 apiserver 的业务错误；传输超时、取消或连接中断可能发生在提交之后，不能推断资源不存在或操作未执行。客户端应使用资源身份与版本查询确认，不对未知结果盲目重放写入。
+
+PUT/PATCH 的预读与转发不是一个原子事务。完整候选对象检查保护字段范围，但不能代替上游 resourceVersion/CAS；遇到冲突重新读取和决策，不以旧授权或旧对象覆盖新状态。
+
+### 身份变化与依赖故障
+
+相关身份或授权读取失败时拒绝请求，不使用匿名降级或历史权限放行。账号禁用、PAT 撤销或 Service 授权变化对后续核验生效；已通过检查的在途操作和已建立的 Watch 不等价于持续重新认证，重连时必须重新核验。
+
+OAuth 的授权码交换、注册和注册结果确认有不同重试边界。授权码响应丢失时重新登录；注册结果未知时按已有上下文确认，不能重新派生身份或覆盖账号。Cookie 清理不撤销已发出的开户请求，也不是服务端一次性消费的证明。详细提交点、重放限制和错误优先级见 [OAuth 恢复协议](#106-iam-调用与失败恢复)。
+
+### 重启与扩缩容
+
+Gateway 无本地业务数据库需要回放；恢复依赖部署配置、密钥和上游持久化资源。重启不会恢复旧连接或实例限流余额。多副本不会自动加强每 Runner 单连接或单 key 限流的约束，客户端也不能依赖固定实例恢复登录。扩缩容与故障切换须验证 Cookie 配置一致性、身份核验、Watch 重连及实际流量分布。
+
+## 安全、运行与升级边界
+
+### 启动与健康检查
+
+启动时逐项校验参数，错误包含参数名和具体约束；数值错误附上当前值，密钥内容不进入错误信息。日志统一接入 klog 标准参数，启动、正常退出及请求审计使用 `InfoS`，进程失败使用 `ErrorS`，正常及错误退出前均执行 `Flush`。verbosity 控制显式 `V(n)` 日志，不是最低严重级别过滤，默认保留请求审计，不记录 Token、请求正文或密钥。Gin 固定使用 release 模式。
+
+`GET /healthz` 仅返回固定 `200` 和 `ok\n`，不检查 apiserver、IAM、OAuth Provider 或业务读写能力。它证明本实例 HTTP 健康处理器可响应，不证明端到端就绪。当前没有独立的上游依赖就绪探针；部署不能将健康检查成功当成认证、权限查询或代理写入已经通过验收。
+
+OAuth Provider 按登录请求需要初始化；提供方暂不可用不阻断普通业务代理，也不自动回退密码登录。IAM/apiserver 故障是否影响请求取决于实际调用链；相关身份校验失败必须拒绝，不能用健康探针替代请求级错误处理。
+
+### 停机与连接排空
+
+成功绑定监听端口后才记录启动成功。收到 SIGINT/SIGTERM 后停止接收新连接，最多等待 15 秒让在途请求排空，等待结束前主流程不退出；超时则强制关闭连接并返回错误。Watch 等持续请求也受此退出期限约束。退出前释放信号订阅并关闭上游空闲连接。
+
+部署的终止宽限时间应容纳排空和退出过程，负载均衡摘流与客户端重连须联调。15 秒是当前退出等待期限，不是所有写入可完成的承诺；被中断请求仍按结果未知规则处理，客户端负责重新建立 Watch。
+
+### 内部身份与网络边界
+
+配置 `--apiserver-client-cert` 和 `--apiserver-client-key` 后，Gateway 使用独立的 mTLS 客户端证书访问 apiserver；启用 `--internal-client-ca-file` 的 apiserver 根据证书 URI SAN 识别 Gateway，不依赖转发的用户身份头。IAM 的 PAT 与 OAuth 内部接口在正常部署中仅允许 Gateway 身份调用；仅当 apiserver 显式开启 `--insecure-allow-unauthenticated-clients=true` 时跳过该检查。其余接口尚未实施完整的按组件授权规则；部署时仍须限制 apiserver 的网络访问。
+
+Gateway 是最终用户授权的信任边界；组件证书不能弥补已被攻陷的 Gateway，也不允许绕过外部入口暴露 apiserver。反向代理后的客户端 IP 当前取直接连接地址，不信任外部转发头；NAT 或共享代理会影响限流聚合，见 [限流协议](#46-ratelimit)。
+
+### 密钥、升级与回滚
+
+当前版本不支持新旧密钥并行验证。轮换密钥需要更新 Secret 并重启所有 gateway 实例，所有旧 token 随即失效，用户必须重新登录。多实例滚动更新期间，不同密钥的实例不能互相验证对方签发的 token，因此应在维护窗口内同步重启、临时缩容为单实例，或明确接受轮换窗口内的 401。密钥文件、解码后的密钥以及完整 token 不得写入日志；配置缺失时不得像旧系统一样动态生成随机密钥。
+
+上述限制针对 JWT 单一签名密钥。OAuth Cookie 使用独立密钥环，支持先加载新旧密钥、切换 activeKeyID、待旧上下文过期后移除旧 key；每步重启加载，详见 [OAuth 配置与部署](#108-配置与部署)。两类密钥不可共用，不能将 Cookie 密钥环能力推断为 JWT 已支持平滑轮换。
+
+升级前核对前端认证入口、Gateway 路由和 Token/Cookie 格式、IAM 接口以及 Secret 配置是否配套。启用 OAuth 会关闭本地密码登录和注册；新旧副本配置不一致可能导致入口或在途上下文失败，不能假定任意版本可安全混跑。
+
+回滚程序不回滚 IAM 中已创建的账号、凭据或身份占位，也不恢复已失效的 Token/Cookie。先验证旧版本能读取现有配置、使用保留密钥并调用当前 IAM；不满足时应制定维护窗口与重新登录方案，不承诺直接降级。Gateway 无业务数据备份，但部署配置与 Secret 需要受控保存和恢复，IAM 数据备份由上游负责，不复制到 Gateway。
+
+### 审计、观测与容量
+
+日志继续遵守 [Audit 协议](#42-audit)及认证响应脱敏规则。运行验收关注请求状态和延迟、上游失败、429、Watch 连接及中断、OAuth/IAM 失败与停机排空；这些是观测需求，不表示已提供统一指标端点或完成告警接入。禁止用用户、Token 或 registrationID 等高基数/敏感值作为指标标签。
+
+容量测试需说明副本数、代理拓扑、身份 key 分布和长连接数量，分别评估请求体上限、实例桶容量及上游读取压力。配置默认值不是吞吐、恢复时间或可用性的 SLA。
+
+## 详细协议与操作参考
+
+下列资源、认证、路由、配置及示例保留各自参考编号；完整输入、错误分类和并发规则以对应协议为准。阅读主流程不能替代字段权限检查或故障恢复细则。
+
+<a id="三资源归属边界"></a>
+
+## 资源归属协议
+
+BuildGraph 的字段及生命周期见 [数据模型](data-models.md#buildgraph构建依赖图)。
+
+集群级 Config 仅 Ops/Admin 可读写，不依赖工程成员关系。详见 [构建配置设计](data-models~config.md#11-config-公共资源与访问权限)。
+
+集群级 Script 使用 `/apis/ebs/v1/scripts`：已认证的 User（含 Ops/Admin）和 Runner 身份可读取列表和单个脚本，Service Token 返回 403，匿名请求及无效 Token 返回 401。读写统一使用已认证限流；仅 Ops/Admin 可创建、PUT/PATCH 修改和 DELETE 脚本。Watch、status 子资源和 Project-scoped 路径均不开放。删除请求若携带 UID/resourceVersion 前置条件，由 apiserver 校验；Gateway 不按脚本名称限制删除，也不校验脚本正文。字段校验及更新冲突交给 apiserver。详见 [Script 设计](data-models~script.md)。
+
+Gateway 不开放 Build 对象及其 `/status` 的 PUT/PATCH，任何身份均不得通过 Gateway 更新 Build；Build Controller 直连 apiserver 固化增量构建的 `spec.packages`。用户创建 Build 和使用已有中止接口的权限保持不变。
+
+Project 分类标签 `ebs.io/project-type` 的创建、修改权限及 PATCH 保护规则见 [标签约定](labels.md#33-工程分类)；分类不改变既有访问权限。
 
 ### 3.1 用户模型
 
 用户以集群级 `User` 对象表示。`User.metadata.name` 是全局唯一的稳定用户标识，与普通用户 JWT 的 `sub` 一致。
 
-User 由 `ebs-apiserver` 的用户管理插件提供，建议使用独立 API group，避免与构建资源耦合：
+User 由 `ebs-apiserver` 的 IAM 模块提供，使用独立 API group，与构建资源分开：
 
 ```text
 /apis/iam.ebs/v1/users
@@ -163,24 +295,11 @@ Gateway 不开放 Project 删除路由，工程删除由内部运维通过 apise
 
 匿名调用方可以读取第 4.1 节定义的公开资源，认证用户通过 Project API 访问 Project 级资源。Runner 使用独立的 runner token。普通用户 token 只有在对应 User 存在且已启用时才有效；gateway 直接使用 JWT `sub` 作为用户身份，并限制用户只能写入自己拥有或被授权为 member 的 Project 和 Project 子资源。
 
-## 四、请求处理流程
+<a id="四请求处理流程"></a>
 
-业务请求的处理链：
+## 认证、授权与代理协议
 
-```text
-Request
-  -> Audit
-  -> Recovery
-  -> PrepareQuery（Watch 校验及普通列表分页规范化）
-  -> Authenticate（按路由认证模式解析当前身份）
-  -> LimitIdentity（身份/IP 或匿名 IP）
-  -> Authorize（路由身份准入、Service 工程/操作权限、对象归属）
-  -> 请求准备与字段权限校验
-  -> ReverseProxy
-  -> Response
-```
-
-全局 `PrepareQuery` 在认证前检查 Watch 支持；允许的 Watch 保留原查询参数，后续仍须认证和授权。非 Watch 请求仅对显式配置 `ListLimit` 的 GET 列表规范化分页。当前适用于 Project、Build、Job、OldJob、Snapshot、BuildInfo、BuildGraph、RpmRepo 列表；未配置的 Runner、IAM、Config、Script 等列表保持原行为。缺失、非法、重复或超出上限的 `limit` 统一设置为路由上限，合法值及其他查询参数保留。
+完整请求链见[普通资源请求](#普通资源请求)。以下定义各阶段的字段、权限和错误契约。
 
 ### 4.1 公开读取
 
@@ -239,7 +358,7 @@ Authorization: Bearer <token>
 Bearer 支持 JWT 和 User 个人访问凭证，后者不解析为 JWT，见
 [个人访问凭证](#personal-access-credentials)。PAT 不改变密码/OAuth 登录开关，也不新增身份类型。
 
-Gateway 的用户认证按部署配置使用密码或 OAuth；OAuth 流程见第十章。MachineAccount 换取 Runner/Service Token 不受此切换影响。密码登录时，Gateway 将账号密码提交给 apiserver IAM 模块验证，认证成功后再读取 User，确认用户存在且 `spec.enabled=true`。Runner 换取 token 时，Gateway 将 MachineAccount client ID 和 client secret 提交给 apiserver IAM 模块验证，并独立校验请求中的 Runner 名称。以上检查通过后，由 gateway 使用同一 HMAC 密钥签发对应的短期 JWT。Apiserver IAM 模块只负责凭据验证，不签发、解析或刷新 JWT。后续业务请求由 gateway 验证 JWT，并根据 token 类型决定是否执行 UserResolve。
+Gateway 的用户认证按部署配置使用密码或 OAuth；OAuth 流程见 [OAuth/OIDC 社区登录](#十补充oauthoidc-社区登录)。MachineAccount 换取 Runner/Service Token 不受此切换影响。密码登录时，Gateway 将账号密码提交给 apiserver IAM 模块验证，认证成功后再读取 User，确认用户存在且 `spec.enabled=true`。Runner 换取 token 时，Gateway 将 MachineAccount client ID 和 client secret 提交给 apiserver IAM 模块验证，并独立校验请求中的 Runner 名称。以上检查通过后，由 gateway 使用同一 HMAC 密钥签发对应的短期 JWT。Apiserver IAM 模块只负责凭据验证，不签发、解析或刷新 JWT。后续业务请求由 gateway 验证 JWT，并根据 token 类型决定是否执行 UserResolve。
 
 普通用户 JWT claims：
 
@@ -503,6 +622,308 @@ POST 超时或响应丢失不自动重试：客户端重新列表，撤销无法
 - 覆盖 JWT/PAT 分流、当前角色变化、OAuth-only 用户、跨用户撤销隔离、PAT 自我撤销、PAT 无法派生新凭证或改密、
   存储不可用不降级、响应脱敏、限流复用，以及撤销后新请求/Watch 重连拒绝、已建立连接不主动中断的边界。
 
+<a id="oauth-login"></a>
+<a id="十补充oauthoidc-社区登录"></a>
+
+#### 4.3.4 OAuth/OIDC 社区登录
+
+<a id="101-范围"></a>
+
+##### 4.3.4.1 范围
+
+支持单个认证源的 Authorization Code + PKCE S256 登录，以及首次登录补全注册。现有 JWT、密码登录和业务授权规则沿用本文前述章节；IAM 身份一致性以 [apiserver OAuth 契约](ebs-apiserver.md#oauth-iam-扩展)为准。
+
+不提供已有账号关联、自动合并、外部角色同步、解绑、统一退出、第三方 Token 长期托管或 CLI Device Flow。社区基本注册和登录已验证，安全及异常场景按 4.3.4.9 验收。
+
+<a id="102-组件职责与流程"></a>
+
+##### 4.3.4.2 组件职责与流程
+
+```text
+前端 → Gateway login：开始登录
+Gateway → 浏览器：设置加密登录 Cookie，302 跳转授权页
+第三方 → 前端 /auth/callback：浏览器携带 code/state 返回
+前端 → Gateway callback：同源 POST code/state，自动携带 Cookie
+Gateway → 第三方：核验上下文后交换授权码、验证身份
+Gateway → apiserver IAM：users/authenticate（method=oauth）
+  已关联：核验当前 User，直接返回 JWT
+  未关联：设置加密注册 Cookie，返回 registrationRequired
+前端 → /auth/register：用户补全本地用户名等资料
+前端 → Gateway register：提交资料，自动携带注册 Cookie
+Gateway → apiserver IAM：users/register，再 authenticate 并核验 User
+Gateway → 前端：直接返回 JWT
+```
+
+第三方登记的 redirectURI 是前端页面，不是 Gateway POST callback API。授权码交换和身份认证仍在 Gateway 执行，浏览器自报的 issuer/subject 不作为身份来源。
+
+<a id="103-对外-api"></a>
+
+##### 4.3.4.3 对外 API
+
+下列接口已在 Gateway 注册，不继承业务代理的匿名读取或 Runner 权限规则。
+
+| 方法与路径 | 输入与行为 |
+| --- | --- |
+| `GET /auth/providers` | 返回本地认证可用性、provider ID 和 loginURL，不暴露凭据 |
+| `GET /auth/oauth/{provider}/login` | 可选站内 returnTo，默认 /；设置登录 Cookie，302 跳转 |
+| `POST /auth/oauth/{provider}/callback` | JSON code/state 或 error/state，校验登录 Cookie、Origin，返回 JWT 或待注册结果 |
+| `POST /auth/oauth/register` | JSON registrationID、action、username，以及 create 时可选 displayName/email；确认账号后直接返回 JWT |
+
+providers 响应：
+
+```json
+{
+  "passwordLoginEnabled": false,
+  "registrationEnabled": false,
+  "providers": [
+    {"id": "community", "loginURL": "/auth/oauth/community/login"}
+  ]
+}
+```
+
+OAuth 关闭时 providers 数组为空，OAuth 路由返回 404，本地密码登录和注册可用。启用 OAuth 后，本地 `/auth/login` 和 `/auth/register` 均返回 403；providers 的两个可用性字段统一为 false，只作为响应信息，不提供独立配置。首次 OAuth 登录未关联账号时统一进入补全注册流程。
+
+<a id="1031-请求和响应细则"></a>
+
+###### 4.3.4.3.1 请求和响应细则
+
+- callback 要求唯一且非空的 state，以及 code 或 error 二选一；前端保留并提交提供方返回的 iss（若有），Gateway 按提供方契约精确校验，不能用它选择请求端点。拒绝重复参数、重复或未知 JSON 字段及类型不符；不接受客户端指定 redirectURI、身份或 Token。
+- 未关联账号返回 `{"registrationRequired":true,"registrationID":"<随机ID>","expiresAt":"<RFC3339>","profile":{"username":"","displayName":"","email":""}}` 并设置注册 Cookie，不返回 JWT。前端将 registrationID、expiresAt 和 profile 保存至 sessionStorage，用于进入注册页及刷新恢复；registrationID 仅用于匹配 Cookie，不是独立身份凭据。
+- register 的 action 必须显式为 create 或 confirm。create 是用户主动提交资料；confirm 只认证查询，不调用 IAM register，也不接受 displayName/email。未知结果处理见 4.3.4.6.3。
+- JSON 请求要求 application/json，正文上限 16 KiB。错误格式为 `{"code":"<stable-code>","error":"<safe-message>"}`，失败不携带 token 或 registrationRequired。
+- 通用错误：400 InvalidRequest、401 OAuthAuthenticationFailed、403 BrowserBindingInvalid、404 ProviderUnavailable、409 OAuthConfigChanged、410 ContextExpired、429 RateLimited、503 OAuthUnavailable。取消授权校验上下文后返回 400 OAuthCancelled，不回显第三方原始错误。IAM 错误见 4.3.4.6.2。
+
+<a id="1032-token-交付"></a>
+
+###### 4.3.4.3.2 Token 交付
+
+callback 和 register 的登录成功响应相同：
+
+```json
+{
+  "token": "<EulerMaker JWT>",
+  "tokenType": "Bearer",
+  "expiresIn": 86400,
+  "returnTo": "/operations"
+}
+```
+
+签发前通过 IAM authenticate 取得 username/UID，再读取相同 UID 的 User，核验 enabled 和唯一合法 scope。register 已返回 UID 时须与认证结果一致；不通过公开 User API 读取私有 externalIdentity。
+
+returnTo 只来自加密上下文。前端成功后才写 sessionStorage，沿用 auth/check、用户资料及路由恢复；失败不覆盖原登录 Token。JWT 只出现在同源 POST 成功 JSON，不进 URL、不缓存供重取。响应丢失不回滚已创建 User，恢复规则见 4.3.4.6.3。
+
+认证响应统一 Cache-Control: no-store；前端回调页使用 Referrer-Policy: no-referrer，不加载第三方脚本。code/state 只在第三方回调 URL 中短暂出现，读取到内存后立即 replaceState 清除，不写持久存储或错误监控。
+
+<a id="104-身份验证与安全边界"></a>
+
+##### 4.3.4.4 身份验证与安全边界
+
+<a id="1041-cookie-上下文与跨副本"></a>
+
+###### 4.3.4.4.1 Cookie 上下文与跨副本
+
+每轮 login 独立生成至少 32 字节安全随机数据的 state、PKCE verifier 和 OIDC nonce。state 格式为 `<providerID>.<random>`，provider ID 仅帮助前端选择固定 callback 路由；可信配置由 Gateway 决定。登录 Cookie 保存 state 摘要、provider、configFingerprint、verifier、nonce 摘要、returnTo、issuedAt、expiresAt。
+
+两种 Cookie 为 `__Host-ebs-oauth-login` 和 `__Host-ebs-oauth-register`，均设置 Secure、HttpOnly、SameSite=Lax、Path=/，不设置 Domain；用途分别为 login、register，不能互换或用于业务鉴权。
+
+首版每个浏览器仅保留一轮流程，新 login 覆盖登录 Cookie 并清除注册 Cookie。多标签并行登录可能使旧流程失效，不承诺并行隔离。两种 Cookie 均使用登录开始后 10 分钟的固定 expiresAt，注册不重新起算，回调、填表、查询及重试不续期。
+
+callback、register 为同源 JSON POST，必须携带精确匹配 publicBaseURL origin 的 Origin；前端显式使用 credentials: same-origin，不沿用普通 API 的 credentials: omit。不开放跨域 Cookie API。缺少 Cookie、解密失败、purpose/provider/configFingerprint/期限不符或 state/registrationID 不符时拒绝，不调用上游；state/registrationID 摘要采用恒定时间比较。
+
+通过绑定校验后的 callback 无论成功失败都在响应中清除登录 Cookie；账号注册或登录成功时清除注册 Cookie。未经绑定校验的请求不清理其他流程。删除 Cookie 仅是浏览器清理，不等于撤销已复制的凭据或阻止在途请求。
+
+短期上下文仅保存在加密 Cookie。使用 AES-256-GCM，封装 keyID、随机 nonce 和密文；每次加密生成新 nonce，AAD 绑定协议版本、Cookie 名称、purpose 和 publicBaseURL。密钥与 JWT 签名密钥、client secret 分离；副本共享密钥环及 provider 配置，不依赖实例会话 Map、粘性会话或共享存储。
+
+每个完整 Set-Cookie 字段最多 3800 字节，实际序列化、加密及 Base64 后检查；优先省略可选 profile，不截断 issuer/subject。必要字段仍超限时返回 400 OAuthContextTooLarge，不静默降级或增加存储。IAM 最大身份字段长度不代表所有组合都能放入 Cookie，提供方联调须验证真实身份长度；代理须容纳两份 Cookie 和其他既有请求头。
+
+多副本同步 UTC 时钟，每个入口、耗时调用结束及签发 JWT 前检查 expiresAt。浏览器未删除 Cookie 也不能过期使用，不需要服务端记录清理任务。
+
+<a id="1042-授权码与-oidc"></a>
+
+###### 4.3.4.4.2 授权码与 OIDC
+
+授权请求固定 response_type=code、PKCE S256、精确登记的 redirect_uri 和最小 scopes；OIDC 至少包含 openid。首版只支持顶层 GET 导航的 query 回调，不接受 form_post。Gateway 核对 Cookie/state 后，使用原 verifier 及配置的客户端认证方式交换 code，不自动重试兑换。
+
+OIDC 验证签名、算法白名单、精确 issuer、audience、必要的 azp、期限及 nonce；60 秒时钟容差仅适用于身份 Token，不延长 Cookie。JWKS 来自可信配置或验证后的 discovery，未知 kid 刷新须合并和限频，不按 Token 自带 URL 访问网络；UserInfo sub 须与 ID Token 相同。[OIDC Core](https://openid.net/specs/openid-connect-core-1_0.html)
+
+普通 OAuth 首版提供 `userinfo-sub` adapter，通过 Bearer access token 调固定用户接口，要求 JSON 的 sub 是不可变且不复用的用户 ID，可选 name、email 和布尔 email_verified；仅已验证邮箱用于预填。该配置必须由运维核对提供方契约，不表示仅返回 username 的社区服务已兼容。缺少稳定身份、授权码/客户端绑定或 PKCE 时不启用，不回退到用户名/邮箱匹配。授权服务器须拒绝重复兑换授权码，Gateway 不另存跨副本消费记录。OIDC discovery 必须声明支持 S256；固定端点模式的 PKCE 能力须在提供方联调中确认。
+
+交换结果未知、身份校验失败或实例退出时重新登录，不自动重发 callback。第三方 Token 只在请求内使用，不进入 Cookie、日志、IAM 或持久化存储。
+
+回调必须 HTTPS 精确路径。returnTo 只接受已知站内相对业务路由，拒绝 scheme、host、双斜线、反斜线、控制字符及编码绕过；不依据不可信 Host/X-Forwarded-* 拼接地址。上述绑定及校验用于防止回调注入和登录 CSRF。[OAuth 安全最佳实践](https://www.rfc-editor.org/rfc/rfc9700.html)
+
+<a id="105-外部身份与本地账号"></a>
+
+##### 4.3.4.5 外部身份与本地账号
+
+身份使用精确的 issuer/subject；OIDC subject 为 sub，普通 OAuth adapter 使用固定认证源命名空间及稳定用户 ID。provider ID 不替代 issuer，不按用户名或邮箱自动匹配已有账号。字段约束见 [apiserver 外部身份契约](ebs-apiserver.md#外部身份校验与身份键)。
+
+User 私有身份存储、跨副本唯一性及占位恢复由 [apiserver IAM](ebs-apiserver.md#oauth-iam-扩展)负责。Gateway 只提交已验证身份，不操作 ES 或释放占位；Cookie 过期、取消或查询未确认均不代表可以撤销已发出的开户请求。
+
+<a id="1051-首次登录补全注册"></a>
+
+###### 4.3.4.5.1 首次登录补全注册
+
+只有 IAM 明确返回 registrationRequired 才创建注册凭据并展示表单。加密注册 Cookie 包含 purpose、provider、configFingerprint、随机 registrationID、已验证 issuer/subject、原 returnTo、固定期限及有限预填资料；不含 code、verifier、第三方 Token 或业务 scopes。
+
+用户填写必填 username，以及可选 displayName/email，遵循 IAM 资料规则。username 默认使用社区返回的
+顶层 `username`，字段缺失或为空时留空，由用户手动填写。该值只用于预填，允许用户修改，
+不做大小写转换或截断；不符合本地格式或名称已占用时由用户修正，不能据此关联已有账号。
+可用昵称及已验证邮箱预填，编辑后的邮箱只是未验证联系资料，不作为身份。表单不要求密码、不允许选择权限。
+
+提交前不创建账号或占位。Gateway 核验 Cookie、registrationID、Origin 和期限后构造 method=oauth 请求，外部身份只取自 Cookie；IAM 成功后再次认证、读取 User 并签发 JWT。
+
+取消或过期不撤销已发出的开户请求。账号成功但响应丢失时不回滚，下次登录复用账号；重试和后续登录不覆盖用户资料。不构造虚假邮箱，无密码账号不接受空密码登录；新增密码、恢复密码不在首版范围。
+
+<a id="1052-权限与管理员边界"></a>
+
+###### 4.3.4.5.2 权限与管理员边界
+
+User 决定 enabled 和唯一 scope，外部角色不映射管理权限。OAuth 注册即使用户名为 admin 也只创建普通用户，不进入密码注册管理员初始化分支；已有密码管理员不自动关联。
+
+JWT sub 为本地用户名、type=user、scopes 为当前权限，有效期沿用 24 小时。OAuth 不读取或清除密码失败计数/锁定，但账号禁用或权限非法仍拒绝。工程归属及机器认证不变。
+
+<a id="106-iam-调用与失败恢复"></a>
+
+##### 4.3.4.6 IAM 调用与失败恢复
+
+<a id="1061-重放及失败边界"></a>
+
+###### 4.3.4.6.1 重放及失败边界
+
+本方案不提供全局一次性消费、注册请求独占或单个凭据即时撤销：
+
+- code 单次兑换由授权服务器保证，PKCE 将其绑定到本轮登录；并发 callback 可能均调用 token endpoint，但重复兑换错误不能当成功。
+- 注册 Cookie 到期前可以重复使用，清除不撤销复制件。其只能用于注册相关操作，不能访问业务 API，仍须核验 Origin、registrationID 和 IAM 状态。
+- 并发 create 可能多次调用 IAM，甚至提出不同用户名，最终由 IAM 唯一性及占位判定；前端禁用按钮或草稿锁定不是一致性保证。
+- IAM 已确认相同账号时，重复 confirm 可以再次签发 JWT，不承诺凭据只签发一次；每次重新读取 UID、enabled、scopes。
+- 结果未知后的正常前端只读确认，但 Gateway 不保存“是否已发出注册”的历史；草稿丢失时不能恢复该事实，不自动重放开户。
+
+若后续要求跨副本独占、严格一次性注册凭据或即时撤销单次登录，需要共享消费记录，不能仅用加密 Cookie 声称实现。
+
+<a id="1062-两个-iam-内部接口"></a>
+
+###### 4.3.4.6.2 两个 IAM 内部接口
+
+| 方法与路径 | 用途 |
+| --- | --- |
+| `POST /internal/iam/v1/users/authenticate` | method=oauth，提交已验证 externalIdentity，只读核验本地账号 |
+| `POST /internal/iam/v1/users/register` | method=oauth，提交资料及注册 Cookie 内身份，创建无密码普通 User |
+
+OAuth 分支只接受 mTLS 验证的 Gateway 身份；普通代理不开放内部 IAM，密码入口不透传浏览器 method/externalIdentity。IAM 不接收 Cookie、code、registrationID 或 Gateway 密钥；公开账号状态通过现有 User API 读取。
+
+| IAM 结果 | Gateway 行为 |
+| --- | --- |
+| authenticated=true、username/UID | 读取同 UID User，核验后允许登录 |
+| registrationRequired=true | callback 可建立注册凭据；confirm 只表示未确认，不自动写入 |
+| InvalidRequest / UsernameAlreadyExists | 确定输入错误或用户名冲突，可修正，不认领已有账号 |
+| RegistrationInProgress | 保留原输入，只读确认或重新登录 |
+| IdentityAlreadyLinked | 提示已有账号，重新登录，不转移身份 |
+| IAMUnavailable | 受控暂时不可用，不自动重放注册 |
+| IdentityStateInvalid | 受控错误并告警，不当成未注册 |
+| AuthenticationFailed / AccountUnavailable | 拒绝 JWT，不另建账号替代 |
+
+仅识别 IAM Handler 已知 code/error；传输错误、非 JSON、未知格式或中间件 Status 不解释成未注册或允许改名。已识别业务错误保留契约状态码；不可识别错误为 503 OAuthUnavailable，不暴露内部 URL、证书及 ES 原始信息。
+
+<a id="1063-注册结果未知与前端恢复"></a>
+
+###### 4.3.4.6.3 注册结果未知与前端恢复
+
+首次 create 发出前，前端将 registrationID、固定 username、资料及“已提交”标记保存至 sessionStorage，再禁用重复提交；本地标记写入失败时不发请求。不同 registrationID 的草稿不得混用。
+
+create 先完整校验 Cookie 及输入，再调用 IAM register。200/201 后 authenticate，比较 username/UID、读取 User 后直接返回 JWT；确定的 InvalidRequest/UsernameAlreadyExists 可解锁修正，其他未知写入结果保持原输入。
+
+confirm 只调用 authenticate，不调用 register。username 必须等于固定提交值，以认证返回 UID 读取 User 并核验后签发 JWT；返回其他用户名时要求重新登录。registrationRequired 或 RegistrationInProgress 返回 409 RegistrationInProgress，不证明旧写入未在执行，不自动解锁或 create。
+
+每个 confirm 请求最多调用一次 authenticate；前端每 3 秒一次、最多 3 次自动确认，之后手动确认或重新登录，不延长期限。sessionStorage 草稿丢失时重新 OAuth 登录，不猜测旧请求，也不释放未决占位。
+
+注册页面从 sessionStorage 恢复回调信息及本地草稿，不提供服务端表单恢复接口或共享 editable/confirming 状态。前端存储仅用于交互，外部身份和有效期仍由 Gateway 校验加密 Cookie；恶意调用仍可重放 create，账号唯一性依靠 IAM。
+
+注册 JWT 响应丢失时，有有效 Cookie 和匹配的已提交草稿可 confirm，否则重新登录；授权码处理响应丢失则重新登录，不重发 code。恢复不回滚或覆盖已创建 User。
+
+<a id="107-前端交互"></a>
+
+##### 4.3.4.7 前端交互
+
+- 登录页读取 providers；本地模式显示密码表单，社区模式显示“社区账号登录”并导航到 Gateway login，隐藏本地注册和密码修改入口。查询失败不回退本地认证。
+- 回调页按 4.3.4.3 处理授权响应：清除 URL 参数，同源 POST 到固定 API，登录成功后验证并保存 JWT。注册信息及草稿按 4.3.4.6.3 保存、恢复和确认。
+- 成功、取消或过期时清理本地注册上下文；OAuth 失败不覆盖既有登录 Token。OAuth 请求携带 Cookie，业务 API 使用 Bearer Token。
+- 已登录用户发起社区登录是账号切换，不是绑定当前账号；退出只清除本地 Token，不保证社区 SSO 退出，第三方退出也不即时撤销本地 JWT。用户禁用沿用 UserResolve。
+
+<a id="108-配置与部署"></a>
+
+##### 4.3.4.8 配置与部署
+
+通过 `--oauth-config-file` 加载配置，认证入口切换规则见 4.3.4.3。启动时拒绝未知字段、空文件、缺少必填字段、无效密钥及不支持的 adapter。配置更新通过重启加载。Provider 在登录和回调请求中按需初始化，不运行后台预热或定时重试任务；首次登录可能等待一次 Discovery 请求。初始化失败后，后续请求在 30 秒重试间隔结束后再次尝试；初始化成功后复用端点及验证器，不定时刷新 Discovery。JWKS 仍由 Token 验证链路按需获取和限频刷新。提供方暂不可用不影响业务代理，也不回退密码认证。
+
+以下为配置示例，并非可用社区地址：
+
+```yaml
+publicBaseURL: https://ebs.example.com
+contextKeys:
+  activeKeyID: key-1
+  keys:
+    key-1: <独立生成的32字节随机密钥的Base64值>
+provider:
+  id: community
+  protocol: oidc
+  issuer: https://id.example.com
+  clientID: eulermaker
+  clientSecret: <第三方应用密钥>
+  tokenEndpointAuthMethod: client_secret_basic
+  scopes: [openid, profile, email]
+  allowedEndpointOrigins: [https://id.example.com]
+  signingAlgorithms: [RS256]
+```
+
+| 配置 | 约束 |
+| --- | --- |
+| provider.id | 首版一个 provider，ID 为 DNS1123 label |
+| publicBaseURL | HTTPS origin，不带路径/query/fragment，redirectURI 固定为 `${publicBaseURL}/auth/callback` |
+| protocol / issuer | 显式 oidc 或 oauth2，不自动降级，issuer 精确匹配 |
+| discovery / 固定端点 | OIDC 用 issuer discovery，或成套 authorizationURL/tokenURL/jwksURL 及可选 userInfoURL，不混用 |
+| oauth2 adapter | 固定授权/Token/用户端点及 userinfo-sub，不允许任意 JSON 表达式代替身份认证 |
+| tokenEndpointAuthMethod | client_secret_basic 或 client_secret_post，与登记一致 |
+| provider.clientSecret | 第三方应用密钥，直接保存在 Secret 内的配置正文，不引用额外文件 |
+| contextKeys | 配置内嵌的共享 Cookie 密钥环，不复用 JWT 密钥，不需要 ES 凭据 |
+| 上下文期限 | 内部常量 10 分钟，从 login 计时，不续期 |
+
+端点为绝对 HTTPS URL，无 userinfo/fragment，origin 位于 allowedEndpointOrigins；后端客户端不跟随重定向。上游调用单次超时 10 秒、响应上限 1 MiB，callback/register 总上限 30 秒且不超过上下文期限。授权码交换和 IAM register 禁用透明自动重试。
+
+returnTo 限制见 4.3.4.4.2，非法值返回 400。
+
+contextKeys 包含 activeKeyID 和 keys 映射，每个 key 为 Base64 编码的独立 32 字节密钥，可用 `openssl rand -base64 32` 生成。各副本先加载新旧密钥，再切 activeKeyID，旧 Cookie 全部过期后移除旧 key；每一步更新配置后重启副本加载。未知 keyID/解密失败重新登录。紧急移除密钥会使对应在途流程失效。
+
+完整 OAuth YAML 作为敏感配置保存在 Secret 中，所有副本使用相同配置、Cookie 密钥环及独立的 JWT 密钥。Gateway 只读挂载文件，不访问 Kubernetes API；配置更新后重启加载，解析错误及日志不回显密钥。具体操作见 [Kubernetes OAuth 部署](../../../deploy/kubernetes/README.md#71-启用社区-oauth-登录)。
+
+Gateway 将 publicBaseURL 和完整 provider 配置确定性序列化后计算 SHA-256 指纹，保存在加密 Cookie 的 configFingerprint 中；不包含 Cookie 密钥环，允许独立轮换密钥。各副本使用相同认证配置；配置指纹不匹配返回 OAuthConfigChanged，不保留旧配置池，接受滚动更新期间部分登录失败。指纹不对外返回或记录日志。前端登录按钮统一显示“社区账号登录”，不配置提供方展示名称。
+
+启用前确认管理员权限和恢复预案，不假定旧密码管理员自动关联。部署须保证 HTTPS、精确回调登记及 Gateway→apiserver mTLS，并按 [ES 初始化契约](ebs-apiserver.md#es-mapping-与初始化)准备 IAM Mapping。前端代理区分回调/注册页面和认证 API，禁止缓存认证响应及记录敏感请求数据。
+
+<a id="109-错误审计与验收"></a>
+
+##### 4.3.4.9 错误、审计与验收
+
+错误响应及恢复行为分别见 4.3.4.3、4.3.4.6。
+
+有界进程内限流：login 每 IP 每分钟 10 次，callback/register 每 IP 每分钟 30 次，已验证注册凭据每 registrationID 每分钟 10 次；429 返回 Retry-After。仅为每副本限制，外层代理补充异常流量防护。
+
+日志只记录 requestID、provider、结果及必要 username/UID，不记录 code、state 原值、Cookie、verifier、第三方 Token 或 secret。监控请求错误数、提供方/IAM 延迟、未决注册、配置及验签失败，不使用用户或 registrationID 等高基数标签。
+
+测试至少覆盖：
+
+1. OIDC PKCE/nonce、issuer/audience/azp/签名/期限、JWKS 轮换、UserInfo sub；OAuth adapter 需真实测试应用验证。
+2. 前端 query 清除后 POST、固定 redirectURI、Origin、Cookie 缺失/篡改/用途混用、state 不符、开放重定向及错误回调。
+3. A 副本开始、B 回调、C 注册；密钥轮换、认证配置指纹变化、过期、Cookie 大小边界、多标签覆盖旧流程。
+4. 不依赖 Gateway ES 连接或上下文索引；关闭 OAuth 不影响密码登录、业务代理或 Runner。
+5. 首次注册提交前不开帐；admin 名称不提权，同名同邮箱不合并，资料不被重试覆盖。
+6. 并发/重放可多次调用 IAM，但身份只关联一个账号；签发前核验当前 UID、enabled、scopes。
+7. code 未知不重发；注册未知只读 confirm；confirm 查无结果不触发 create，不静默接受其他 username。
+8. 账号成功但响应丢失、清 Cookie 响应丢失、进程退出、禁用及同名重建，不接管原身份。
+9. 注册页刷新、已提交草稿锁定、草稿缺失、过期及重新登录；不把前端锁定作为安全保证。
+10. IAM OAuth Gateway-only 授权、密码入口不透传 method/身份；现有 IAM 并发唯一性及未知写入测试继续有效。
+11. Cookie 与 Bearer 请求分离、JWT 仅成功 JSON 交付、代理日志脱敏、OpenAPI 成功分支互斥。
+
 ### 4.4 RegistrationAndPasswordLogin
 
 本节本地密码登录和注册仅在 OAuth 未启用时可用；启用 OAuth 后，`POST /auth/login` 和 `POST /auth/register` 直接返回 403，不调用 IAM。OAuth 提供方故障不会自动恢复本地入口。
@@ -524,7 +945,7 @@ POST /auth/register
 }
 ```
 
-注册请求仅接受 `application/json`，拒绝未知字段，且受 `--max-request-body-bytes` 限制。字段规则如下：
+注册请求仅接受 `application/json`，拒绝未知字段，且受本节所述的固定 64 KiB 认证正文上限限制。字段规则如下：
 
 - `username` 必填，必须原样满足 DNS1123 label 约束且不超过 63 个字符；gateway 不做 trim、大小写折叠或其他规范化，避免多个输入映射到同一账号。
 - `password` 必填，长度为 12 到 128 个字符，按客户端提交的原值处理，不做 trim 或 Unicode 规范化。
@@ -873,7 +1294,9 @@ Watch 请求由全局 `PrepareQuery` 在认证前返回 403；Runner 请求通�
 
 Gateway 仅投影 `runnerInternalURL` 和 `runnerExternalURL`，不返回任何服务的 `internalURL`、原始 `spec.content` 或其他 Config 字段；响应设置 `Cache-Control: no-store`。Config 的完整内容校验由 apiserver 在创建、更新时完成；Gateway 不重复校验实例名和 URL，仅处理读取、响应契约与反序列化错误，这些错误返回服务不可用，不使用旧缓存地址。地址不是凭据，但此接口仍须校验 Runner 身份。上传实例的选择不属于此接口；原 Config 仅运维可读写，不得通过普通 Config GET 向 Runner 放行。Runner 启动时读取此接口，之后约每 600 秒刷新地址表，使用 Job annotation 选择 Artifact Manager 实例；Artifact Manager 按 Runner 网络模式选址；源码在 internal 模式使用 `gitServer.runnerInternalURL`，external 模式直接使用 Job payload 的 `origin_url`，不依赖 Git Server 外网地址。
 
-## 五、路由设计
+<a id="五路由设计"></a>
+
+## 路由与 OpenAPI 参考
 
 `internal/auth` 独立负责密码注册、登录、机器凭据换 Token、Token 检查、密码修改和机器账号注册，持有对应的认证专用限流器；`internal/oauth` 负责第三方登录。启动处分别创建两类 Handler，并传入 Gateway Router。`internal/gateway` 的业务 Handler 不再持有认证接口的 IAM 客户端、Token 签发器和专用限流器；Bearer 认证仍由 `internal/middleware` 负责。密码登录开关由启动参数中 OAuth 配置文件路径是否为空决定，不依赖 OAuth Handler。
 
@@ -992,7 +1415,7 @@ OpenAPI 的 `securitySchemes` 定义 HTTP Bearer JWT/PAT 和 MachineAccount Basi
 [个人访问凭证](#personal-access-credentials)标明仅允许登录 JWT 的管理操作。
 各操作单独声明认证要求：匿名接口使用空 security，允许匿名或 Bearer 的操作列出两种选择，机器账号 token 换取接口使用 Basic。交换正文分别描述 runner 与 service 的输入；注册请求包含 projects/permissions，Project PUT/PATCH、Build POST、Build POST /abort 分别标注所需权限与工程范围，不将其表达为 OAuth scope。Bearer 认证不代表任意主体都可调用。
 
-Bearer scheme 只表达令牌格式，不能表达 owner/member、Ops/Admin 或 Runner 任务归属。各操作的 description 应明确允许的身份与对象关系，沿用 5.1 和第四章的规则。文档向所有查看者展示同一接口集合，接口可见不代表调用获授权；不读取当前用户或 Project 数据来动态裁剪文档。
+Bearer scheme 只表达令牌格式，不能表达 owner/member、Ops/Admin 或 Runner 任务归属。各操作的 description 应明确允许的身份与对象关系，沿用 5.1 和[认证、授权与代理协议](#四请求处理流程)的规则。文档向所有查看者展示同一接口集合，接口可见不代表调用获授权；不读取当前用户或 Project 数据来动态裁剪文档。
 
 #### 生成与发布
 
@@ -1022,7 +1445,9 @@ bash backend/ebs-gateway/hacks/update-openapi.sh --check
 - 验证匿名获取、JSON 响应和无上游依赖；检查文档不包含内部路由、真实凭据或集群内部地址。
 - UI 的只读限制不是服务端安全控制；现有接口仍须独立通过权限测试。在线调试、自动带入会话 Token 和写操作确认另行设计，不属于首版。
 
-## 六、配置
+<a id="六配置"></a>
+
+## 配置参考
 
 启动配置：
 
@@ -1031,8 +1456,8 @@ bash backend/ebs-gateway/hacks/update-openapi.sh --check
 | `--port` | `8080` | 否 | gateway 监听端口 |
 | `--apiserver-addr` | `https://ebs-apiserver:8443` | 是 | 上游 apiserver 地址 |
 | `--jwt-secret-file` | 空 | 是 | 保存单个 base64 HMAC 密钥的文件路径，解码后至少 32 字节 |
-| `--oauth-config-file` | 空 | 否 | OAuth 配置文件；指定后关闭本地密码登录和注册，详见 10.8 |
-| `--max-request-body-bytes` | `1048576` | 否 | 登录和代理写请求的最大请求体，以及 PATCH 后候选对象的最大字节数 |
+| `--oauth-config-file` | 空 | 否 | OAuth 配置文件；指定后关闭本地密码登录和注册，详见 4.3.4.8 |
+| `--max-request-body-bytes` | `1048576` | 否 | 4.9.1 节由 Gateway 准备的资源写请求及 PATCH 后候选对象的最大字节数；认证接口使用独立固定上限 |
 | `--insecure-skip-verify` | `false` | 否 | 是否跳过 apiserver TLS 校验，仅测试环境使用 |
 | `--apiserver-ca` | 空 | 否 | apiserver CA 文件路径 |
 | `--apiserver-client-cert` / `--apiserver-client-key` | 空 | 否 | apiserver 客户端证书与私钥，启用内部证书认证时成对提供 |
@@ -1042,21 +1467,15 @@ bash backend/ebs-gateway/hacks/update-openapi.sh --check
 | `--vmodule` | 空 | 否 | 按 Go 文件名模式配置 klog verbosity |
 | `--logtostderr` | `true` | 否 | klog 日志输出到 stderr |
 
-启动时逐项校验参数，错误包含参数名和具体约束；数值错误附上当前值，密钥内容不进入错误信息。日志统一接入 klog 标准参数，启动、正常退出及请求审计使用 `InfoS`，进程失败使用 `ErrorS`，正常及错误退出前均执行 `Flush`。verbosity 控制显式 `V(n)` 日志，不是最低严重级别过滤，默认保留请求审计，不记录 Token、请求正文或密钥。Gin 固定使用 release 模式。
-
-成功绑定监听端口后才记录启动成功。收到 SIGINT/SIGTERM 后停止接收新连接，最多等待 15 秒让在途请求排空，等待结束前主流程不退出；超时则强制关闭连接并返回错误。Watch 等持续请求也受此退出期限约束。退出前释放信号订阅并关闭上游空闲连接。
-
-配置 `--apiserver-client-cert` 和 `--apiserver-client-key` 后，Gateway 使用独立的 mTLS 客户端证书访问 apiserver；启用 `--internal-client-ca-file` 的 apiserver 根据证书 URI SAN 识别 Gateway，不依赖转发的用户身份头。IAM 的 PAT 与 OAuth 内部接口在正常部署中仅允许 Gateway 身份调用；仅当 apiserver 显式开启 `--insecure-allow-unauthenticated-clients=true` 时跳过该检查。其余接口尚未实施完整的按组件授权规则；部署时仍须限制 apiserver 的网络访问。
-
 密钥文件由 Secret 以只读方式挂载，文件权限应限制为 `0600`，内容为单个 base64 字符串，例如：
 
 ```text
 MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
 ```
 
-当前版本不支持新旧密钥并行验证。轮换密钥需要更新 Secret 并重启所有 gateway 实例，所有旧 token 随即失效，用户必须重新登录。多实例滚动更新期间，不同密钥的实例不能互相验证对方签发的 token，因此应在维护窗口内同步重启、临时缩容为单实例，或明确接受轮换窗口内的 401。密钥文件、解码后的密钥以及完整 token 不得写入日志；配置缺失时不得像旧系统一样动态生成随机密钥。
+<a id="七调用示例"></a>
 
-## 七、调用示例
+## 调用示例
 
 ### 7.1 健康检查
 
@@ -1134,7 +1553,9 @@ curl -N 'http://localhost:8080/apis/ebs/v1/runners/runner-001/jobs?watch=true&al
   -H "Authorization: Bearer ${RUNNER_TOKEN}"
 ```
 
-## 八、安全边界
+<a id="八安全边界"></a>
+
+## 安全风险与防护参考
 
 | 风险 | 处理 |
 |------|------|
@@ -1144,7 +1565,7 @@ curl -N 'http://localhost:8080/apis/ebs/v1/runners/runner-001/jobs?watch=true&al
 | 注册接口被滥用或批量占用用户名 | 全局匿名 IP 限流；限制请求体和字段；跨账号、跨副本的异常流量由外层统一防护 |
 | User凭据泄漏 | User REST响应不包含credential字段，密码和哈希不写入日志、审计事件或错误响应 |
 | 登录接口泄漏密码 | 登录请求体不记录日志，gateway 与 apiserver 之间使用 TLS，错误响应不回显输入 |
-| 密码暴力尝试 | gateway 按账号和客户端地址限流，IAM 模块维护失败次数和临时锁定状态 |
+| 密码暴力尝试 | Gateway 组合全局身份/IP 限流与按用户名的登录专用限制，具体计数边界见 4.6；IAM 模块维护失败次数和临时锁定状态 |
 | MachineAccount凭据泄漏 | 删除账号并使用新secret创建账号；每个Runner或受控站点使用独立账号和随机secret，secret只从受限文件读取且不写日志 |
 | MachineAccount提升权限 | 按已认证账号类型签发 Runner/Service Token；调用方不能在换 Token 时声明权限、主体或 TTL，service 逐请求核验账号、工程范围和显式操作权限 |
 | 已删除或禁用的用户访问 | UserResolve 返回 403，不进入业务鉴权 |
@@ -1160,9 +1581,11 @@ curl -N 'http://localhost:8080/apis/ebs/v1/runners/runner-001/jobs?watch=true&al
 | 上游 TLS 风险 | 生产环境启用 TLS 校验或配置 CA |
 | watch 长连接占用 | 限制单调用方并发 watch 数，保留合理超时 |
 
-## 九、测试设计
+<a id="九测试设计"></a>
 
-测试覆盖：
+## 测试与验收
+
+以下是按模块组织的验证场景，不代表每项均已自动化覆盖或通过真实部署验收。已有测试、集成记录与待验证项目应分别核对；本章不以测试清单代替验证证据。
 
 | 模块 | 场景 |
 |------|------|
@@ -1192,267 +1615,26 @@ curl -N 'http://localhost:8080/apis/ebs/v1/runners/runner-001/jobs?watch=true&al
 | Watch | 已授权用户的 Project 范围 Job Watch 和 Runner Token 自身的 Runner 范围 Job Watch 能够流式转发；校验强制过滤、fieldSelector 注入、BOOKMARK、410 重建、timeoutSeconds 和每 Runner 单连接限制；Runner 列表及其他非允许列表路由的 Watch 均拒绝 |
 | Audit | 请求结束后记录 method/path/status/latency/user |
 
-<a id="oauth-login"></a>
 
-## 十、补充：OAuth/OIDC 社区登录
+## 当前限制、待实现与待验证
 
-### 10.1 范围
+### 当前限制
 
-支持单个认证源的 Authorization Code + PKCE S256 登录，以及首次登录补全注册。现有 JWT、密码登录和业务授权规则沿用本文前述章节；IAM 身份一致性以 [apiserver OAuth 契约](ebs-apiserver.md#oauth-iam-扩展)为准。
-
-不提供已有账号关联、自动合并、外部角色同步、解绑、统一退出、第三方 Token 长期托管或 CLI Device Flow。社区基本注册和登录已验证，安全及异常场景按 10.9 验收。
-
-### 10.2 组件职责与流程
-
-```text
-前端 → Gateway login：开始登录
-Gateway → 浏览器：设置加密登录 Cookie，302 跳转授权页
-第三方 → 前端 /auth/callback：浏览器携带 code/state 返回
-前端 → Gateway callback：同源 POST code/state，自动携带 Cookie
-Gateway → 第三方：核验上下文后交换授权码、验证身份
-Gateway → apiserver IAM：users/authenticate（method=oauth）
-  已关联：核验当前 User，直接返回 JWT
-  未关联：设置加密注册 Cookie，返回 registrationRequired
-前端 → /auth/register：用户补全本地用户名等资料
-前端 → Gateway register：提交资料，自动携带注册 Cookie
-Gateway → apiserver IAM：users/register，再 authenticate 并核验 User
-Gateway → 前端：直接返回 JWT
-```
-
-第三方登记的 redirectURI 是前端页面，不是 Gateway POST callback API。授权码交换和身份认证仍在 Gateway 执行，浏览器自报的 issuer/subject 不作为身份来源。
-
-### 10.3 对外 API
-
-下列接口已在 Gateway 注册，不继承业务代理的匿名读取或 Runner 权限规则。
-
-| 方法与路径 | 输入与行为 |
+| 边界 | 影响 |
 | --- | --- |
-| `GET /auth/providers` | 返回本地认证可用性、provider ID 和 loginURL，不暴露凭据 |
-| `GET /auth/oauth/{provider}/login` | 可选站内 returnTo，默认 /；设置登录 Cookie，302 跳转 |
-| `POST /auth/oauth/{provider}/callback` | JSON code/state 或 error/state，校验登录 Cookie、Origin，返回 JWT 或待注册结果 |
-| `POST /auth/oauth/register` | JSON registrationID、action、username，以及 create 时可选 displayName/email；确认账号后直接返回 JWT |
+| 实例级限流和 Watch 计数 | 不提供集群总额度，扩缩容和重启改变实际限制；桶淘汰可能恢复额度 |
+| JWT 单密钥验证 | 轮换旧 JWT 失效，滚动期间存在副本验签不一致风险 |
+| Cookie 上下文有大小与固定期限 | 单浏览器多标签登录可能互相覆盖，无法放入的上下文明确失败，不降级到共享存储 |
+| 逐请求上游身份/授权核验 | 依赖失败影响相关请求；已通过检查的在途操作没有自动回滚保证 |
+| 健康响应不检查依赖 | `/healthz` 不能证明 IAM、Provider 或业务 API 可用 |
+| API Server 组件授权尚未完整细分 | Gateway 仍需独立权限校验和内部网络隔离，组件 mTLS 不代表已实现最小权限 |
 
-providers 响应：
+### 待实现的能力
 
-```json
-{
-  "passwordLoginEnabled": false,
-  "registrationEnabled": false,
-  "providers": [
-    {"id": "community", "loginURL": "/auth/oauth/community/login"}
-  ]
-}
-```
+当前未提供集群全局限流、JWT 新旧签名密钥并行验证或独立的依赖就绪检查；是否引入须单独设计，不把外部代理的能力写成 Gateway 已实现。OAuth 首版不提供已有账号关联、自动合并、解绑、统一退出及 CLI Device Flow，范围见 [OAuth 协议](#101-范围)。
 
-OAuth 关闭时 providers 数组为空，OAuth 路由返回 404，本地密码登录和注册可用。启用 OAuth 后，本地 `/auth/login` 和 `/auth/register` 均返回 403；providers 的两个可用性字段统一为 false，只作为响应信息，不提供独立配置。首次 OAuth 登录未关联账号时统一进入补全注册流程。
+### 待验证的场景
 
-#### 10.3.1 请求和响应细则
+OAuth/OIDC 社区登录和首次注册的 Gateway 后端及前端已实现，社区基本注册和登录已验证，安全及异常场景仍需验收，契约见 [OAuth 登录设计](#oauth-login)。启用 OAuth 后关闭本地密码登录和注册，Runner Token 和授权规则保持不变；首版不提供已有账号关联。
 
-- callback 要求唯一且非空的 state，以及 code 或 error 二选一；前端保留并提交提供方返回的 iss（若有），Gateway 按提供方契约精确校验，不能用它选择请求端点。拒绝重复参数、重复或未知 JSON 字段及类型不符；不接受客户端指定 redirectURI、身份或 Token。
-- 未关联账号返回 `{"registrationRequired":true,"registrationID":"<随机ID>","expiresAt":"<RFC3339>","profile":{"username":"","displayName":"","email":""}}` 并设置注册 Cookie，不返回 JWT。前端将 registrationID、expiresAt 和 profile 保存至 sessionStorage，用于进入注册页及刷新恢复；registrationID 仅用于匹配 Cookie，不是独立身份凭据。
-- register 的 action 必须显式为 create 或 confirm。create 是用户主动提交资料；confirm 只认证查询，不调用 IAM register，也不接受 displayName/email。未知结果处理见 10.6.3。
-- JSON 请求要求 application/json，正文上限 16 KiB。错误格式为 `{"code":"<stable-code>","error":"<safe-message>"}`，失败不携带 token 或 registrationRequired。
-- 通用错误：400 InvalidRequest、401 OAuthAuthenticationFailed、403 BrowserBindingInvalid、404 ProviderUnavailable、409 OAuthConfigChanged、410 ContextExpired、429 RateLimited、503 OAuthUnavailable。取消授权校验上下文后返回 400 OAuthCancelled，不回显第三方原始错误。IAM 错误见 10.6.2。
-
-#### 10.3.2 Token 交付
-
-callback 和 register 的登录成功响应相同：
-
-```json
-{
-  "token": "<EulerMaker JWT>",
-  "tokenType": "Bearer",
-  "expiresIn": 86400,
-  "returnTo": "/operations"
-}
-```
-
-签发前通过 IAM authenticate 取得 username/UID，再读取相同 UID 的 User，核验 enabled 和唯一合法 scope。register 已返回 UID 时须与认证结果一致；不通过公开 User API 读取私有 externalIdentity。
-
-returnTo 只来自加密上下文。前端成功后才写 sessionStorage，沿用 auth/check、用户资料及路由恢复；失败不覆盖原登录 Token。JWT 只出现在同源 POST 成功 JSON，不进 URL、不缓存供重取。响应丢失不回滚已创建 User，恢复规则见 10.6.3。
-
-认证响应统一 Cache-Control: no-store；前端回调页使用 Referrer-Policy: no-referrer，不加载第三方脚本。code/state 只在第三方回调 URL 中短暂出现，读取到内存后立即 replaceState 清除，不写持久存储或错误监控。
-
-### 10.4 身份验证与安全边界
-
-#### 10.4.1 Cookie 上下文与跨副本
-
-每轮 login 独立生成至少 32 字节安全随机数据的 state、PKCE verifier 和 OIDC nonce。state 格式为 `<providerID>.<random>`，provider ID 仅帮助前端选择固定 callback 路由；可信配置由 Gateway 决定。登录 Cookie 保存 state 摘要、provider、configFingerprint、verifier、nonce 摘要、returnTo、issuedAt、expiresAt。
-
-两种 Cookie 为 `__Host-ebs-oauth-login` 和 `__Host-ebs-oauth-register`，均设置 Secure、HttpOnly、SameSite=Lax、Path=/，不设置 Domain；用途分别为 login、register，不能互换或用于业务鉴权。
-
-首版每个浏览器仅保留一轮流程，新 login 覆盖登录 Cookie 并清除注册 Cookie。多标签并行登录可能使旧流程失效，不承诺并行隔离。两种 Cookie 均使用登录开始后 10 分钟的固定 expiresAt，注册不重新起算，回调、填表、查询及重试不续期。
-
-callback、register 为同源 JSON POST，必须携带精确匹配 publicBaseURL origin 的 Origin；前端显式使用 credentials: same-origin，不沿用普通 API 的 credentials: omit。不开放跨域 Cookie API。缺少 Cookie、解密失败、purpose/provider/configFingerprint/期限不符或 state/registrationID 不符时拒绝，不调用上游；state/registrationID 摘要采用恒定时间比较。
-
-通过绑定校验后的 callback 无论成功失败都在响应中清除登录 Cookie；账号注册或登录成功时清除注册 Cookie。未经绑定校验的请求不清理其他流程。删除 Cookie 仅是浏览器清理，不等于撤销已复制的凭据或阻止在途请求。
-
-短期上下文仅保存在加密 Cookie。使用 AES-256-GCM，封装 keyID、随机 nonce 和密文；每次加密生成新 nonce，AAD 绑定协议版本、Cookie 名称、purpose 和 publicBaseURL。密钥与 JWT 签名密钥、client secret 分离；副本共享密钥环及 provider 配置，不依赖实例会话 Map、粘性会话或共享存储。
-
-每个完整 Set-Cookie 字段最多 3800 字节，实际序列化、加密及 Base64 后检查；优先省略可选 profile，不截断 issuer/subject。必要字段仍超限时返回 400 OAuthContextTooLarge，不静默降级或增加存储。IAM 最大身份字段长度不代表所有组合都能放入 Cookie，提供方联调须验证真实身份长度；代理须容纳两份 Cookie 和其他既有请求头。
-
-多副本同步 UTC 时钟，每个入口、耗时调用结束及签发 JWT 前检查 expiresAt。浏览器未删除 Cookie 也不能过期使用，不需要服务端记录清理任务。
-
-#### 10.4.2 授权码与 OIDC
-
-授权请求固定 response_type=code、PKCE S256、精确登记的 redirect_uri 和最小 scopes；OIDC 至少包含 openid。首版只支持顶层 GET 导航的 query 回调，不接受 form_post。Gateway 核对 Cookie/state 后，使用原 verifier 及配置的客户端认证方式交换 code，不自动重试兑换。
-
-OIDC 验证签名、算法白名单、精确 issuer、audience、必要的 azp、期限及 nonce；60 秒时钟容差仅适用于身份 Token，不延长 Cookie。JWKS 来自可信配置或验证后的 discovery，未知 kid 刷新须合并和限频，不按 Token 自带 URL 访问网络；UserInfo sub 须与 ID Token 相同。[OIDC Core](https://openid.net/specs/openid-connect-core-1_0.html)
-
-普通 OAuth 首版提供 `userinfo-sub` adapter，通过 Bearer access token 调固定用户接口，要求 JSON 的 sub 是不可变且不复用的用户 ID，可选 name、email 和布尔 email_verified；仅已验证邮箱用于预填。该配置必须由运维核对提供方契约，不表示仅返回 username 的社区服务已兼容。缺少稳定身份、授权码/客户端绑定或 PKCE 时不启用，不回退到用户名/邮箱匹配。授权服务器须拒绝重复兑换授权码，Gateway 不另存跨副本消费记录。OIDC discovery 必须声明支持 S256；固定端点模式的 PKCE 能力须在提供方联调中确认。
-
-交换结果未知、身份校验失败或实例退出时重新登录，不自动重发 callback。第三方 Token 只在请求内使用，不进入 Cookie、日志、IAM 或持久化存储。
-
-回调必须 HTTPS 精确路径。returnTo 只接受已知站内相对业务路由，拒绝 scheme、host、双斜线、反斜线、控制字符及编码绕过；不依据不可信 Host/X-Forwarded-* 拼接地址。上述绑定及校验用于防止回调注入和登录 CSRF。[OAuth 安全最佳实践](https://www.rfc-editor.org/rfc/rfc9700.html)
-
-### 10.5 外部身份与本地账号
-
-身份使用精确的 issuer/subject；OIDC subject 为 sub，普通 OAuth adapter 使用固定认证源命名空间及稳定用户 ID。provider ID 不替代 issuer，不按用户名或邮箱自动匹配已有账号。字段约束见 [apiserver 外部身份契约](ebs-apiserver.md#外部身份校验与身份键)。
-
-User 私有身份存储、跨副本唯一性及占位恢复由 [apiserver IAM](ebs-apiserver.md#oauth-iam-扩展)负责。Gateway 只提交已验证身份，不操作 ES 或释放占位；Cookie 过期、取消或查询未确认均不代表可以撤销已发出的开户请求。
-
-#### 10.5.1 首次登录补全注册
-
-只有 IAM 明确返回 registrationRequired 才创建注册凭据并展示表单。加密注册 Cookie 包含 purpose、provider、configFingerprint、随机 registrationID、已验证 issuer/subject、原 returnTo、固定期限及有限预填资料；不含 code、verifier、第三方 Token 或业务 scopes。
-
-用户填写必填 username，以及可选 displayName/email，遵循 IAM 资料规则。username 默认使用社区返回的
-顶层 `username`，字段缺失或为空时留空，由用户手动填写。该值只用于预填，允许用户修改，
-不做大小写转换或截断；不符合本地格式或名称已占用时由用户修正，不能据此关联已有账号。
-可用昵称及已验证邮箱预填，编辑后的邮箱只是未验证联系资料，不作为身份。表单不要求密码、不允许选择权限。
-
-提交前不创建账号或占位。Gateway 核验 Cookie、registrationID、Origin 和期限后构造 method=oauth 请求，外部身份只取自 Cookie；IAM 成功后再次认证、读取 User 并签发 JWT。
-
-取消或过期不撤销已发出的开户请求。账号成功但响应丢失时不回滚，下次登录复用账号；重试和后续登录不覆盖用户资料。不构造虚假邮箱，无密码账号不接受空密码登录；新增密码、恢复密码不在首版范围。
-
-#### 10.5.2 权限与管理员边界
-
-User 决定 enabled 和唯一 scope，外部角色不映射管理权限。OAuth 注册即使用户名为 admin 也只创建普通用户，不进入密码注册管理员初始化分支；已有密码管理员不自动关联。
-
-JWT sub 为本地用户名、type=user、scopes 为当前权限，有效期沿用 24 小时。OAuth 不读取或清除密码失败计数/锁定，但账号禁用或权限非法仍拒绝。工程归属及机器认证不变。
-
-### 10.6 IAM 调用与失败恢复
-
-#### 10.6.1 重放及失败边界
-
-本方案不提供全局一次性消费、注册请求独占或单个凭据即时撤销：
-
-- code 单次兑换由授权服务器保证，PKCE 将其绑定到本轮登录；并发 callback 可能均调用 token endpoint，但重复兑换错误不能当成功。
-- 注册 Cookie 到期前可以重复使用，清除不撤销复制件。其只能用于注册相关操作，不能访问业务 API，仍须核验 Origin、registrationID 和 IAM 状态。
-- 并发 create 可能多次调用 IAM，甚至提出不同用户名，最终由 IAM 唯一性及占位判定；前端禁用按钮或草稿锁定不是一致性保证。
-- IAM 已确认相同账号时，重复 confirm 可以再次签发 JWT，不承诺凭据只签发一次；每次重新读取 UID、enabled、scopes。
-- 结果未知后的正常前端只读确认，但 Gateway 不保存“是否已发出注册”的历史；草稿丢失时不能恢复该事实，不自动重放开户。
-
-若后续要求跨副本独占、严格一次性注册凭据或即时撤销单次登录，需要共享消费记录，不能仅用加密 Cookie 声称实现。
-
-#### 10.6.2 两个 IAM 内部接口
-
-| 方法与路径 | 用途 |
-| --- | --- |
-| `POST /internal/iam/v1/users/authenticate` | method=oauth，提交已验证 externalIdentity，只读核验本地账号 |
-| `POST /internal/iam/v1/users/register` | method=oauth，提交资料及注册 Cookie 内身份，创建无密码普通 User |
-
-OAuth 分支只接受 mTLS 验证的 Gateway 身份；普通代理不开放内部 IAM，密码入口不透传浏览器 method/externalIdentity。IAM 不接收 Cookie、code、registrationID 或 Gateway 密钥；公开账号状态通过现有 User API 读取。
-
-| IAM 结果 | Gateway 行为 |
-| --- | --- |
-| authenticated=true、username/UID | 读取同 UID User，核验后允许登录 |
-| registrationRequired=true | callback 可建立注册凭据；confirm 只表示未确认，不自动写入 |
-| InvalidRequest / UsernameAlreadyExists | 确定输入错误或用户名冲突，可修正，不认领已有账号 |
-| RegistrationInProgress | 保留原输入，只读确认或重新登录 |
-| IdentityAlreadyLinked | 提示已有账号，重新登录，不转移身份 |
-| IAMUnavailable | 受控暂时不可用，不自动重放注册 |
-| IdentityStateInvalid | 受控错误并告警，不当成未注册 |
-| AuthenticationFailed / AccountUnavailable | 拒绝 JWT，不另建账号替代 |
-
-仅识别 IAM Handler 已知 code/error；传输错误、非 JSON、未知格式或中间件 Status 不解释成未注册或允许改名。已识别业务错误保留契约状态码；不可识别错误为 503 OAuthUnavailable，不暴露内部 URL、证书及 ES 原始信息。
-
-#### 10.6.3 注册结果未知与前端恢复
-
-首次 create 发出前，前端将 registrationID、固定 username、资料及“已提交”标记保存至 sessionStorage，再禁用重复提交；本地标记写入失败时不发请求。不同 registrationID 的草稿不得混用。
-
-create 先完整校验 Cookie 及输入，再调用 IAM register。200/201 后 authenticate，比较 username/UID、读取 User 后直接返回 JWT；确定的 InvalidRequest/UsernameAlreadyExists 可解锁修正，其他未知写入结果保持原输入。
-
-confirm 只调用 authenticate，不调用 register。username 必须等于固定提交值，以认证返回 UID 读取 User 并核验后签发 JWT；返回其他用户名时要求重新登录。registrationRequired 或 RegistrationInProgress 返回 409 RegistrationInProgress，不证明旧写入未在执行，不自动解锁或 create。
-
-每个 confirm 请求最多调用一次 authenticate；前端每 3 秒一次、最多 3 次自动确认，之后手动确认或重新登录，不延长期限。sessionStorage 草稿丢失时重新 OAuth 登录，不猜测旧请求，也不释放未决占位。
-
-注册页面从 sessionStorage 恢复回调信息及本地草稿，不提供服务端表单恢复接口或共享 editable/confirming 状态。前端存储仅用于交互，外部身份和有效期仍由 Gateway 校验加密 Cookie；恶意调用仍可重放 create，账号唯一性依靠 IAM。
-
-注册 JWT 响应丢失时，有有效 Cookie 和匹配的已提交草稿可 confirm，否则重新登录；授权码处理响应丢失则重新登录，不重发 code。恢复不回滚或覆盖已创建 User。
-
-### 10.7 前端交互
-
-- 登录页读取 providers；本地模式显示密码表单，社区模式显示“社区账号登录”并导航到 Gateway login，隐藏本地注册和密码修改入口。查询失败不回退本地认证。
-- 回调页按 10.3 处理授权响应：清除 URL 参数，同源 POST 到固定 API，登录成功后验证并保存 JWT。注册信息及草稿按 10.6.3 保存、恢复和确认。
-- 成功、取消或过期时清理本地注册上下文；OAuth 失败不覆盖既有登录 Token。OAuth 请求携带 Cookie，业务 API 使用 Bearer Token。
-- 已登录用户发起社区登录是账号切换，不是绑定当前账号；退出只清除本地 Token，不保证社区 SSO 退出，第三方退出也不即时撤销本地 JWT。用户禁用沿用 UserResolve。
-
-### 10.8 配置与部署
-
-通过 `--oauth-config-file` 加载配置，认证入口切换规则见 10.3。启动时拒绝未知字段、空文件、缺少必填字段、无效密钥及不支持的 adapter。配置更新通过重启加载。Provider 在登录和回调请求中按需初始化，不运行后台预热或定时重试任务；首次登录可能等待一次 Discovery 请求。初始化失败后，后续请求在 30 秒重试间隔结束后再次尝试；初始化成功后复用端点及验证器，不定时刷新 Discovery。JWKS 仍由 Token 验证链路按需获取和限频刷新。提供方暂不可用不影响业务代理，也不回退密码认证。
-
-以下为配置示例，并非可用社区地址：
-
-```yaml
-publicBaseURL: https://ebs.example.com
-contextKeys:
-  activeKeyID: key-1
-  keys:
-    key-1: <独立生成的32字节随机密钥的Base64值>
-provider:
-  id: community
-  protocol: oidc
-  issuer: https://id.example.com
-  clientID: eulermaker
-  clientSecret: <第三方应用密钥>
-  tokenEndpointAuthMethod: client_secret_basic
-  scopes: [openid, profile, email]
-  allowedEndpointOrigins: [https://id.example.com]
-  signingAlgorithms: [RS256]
-```
-
-| 配置 | 约束 |
-| --- | --- |
-| provider.id | 首版一个 provider，ID 为 DNS1123 label |
-| publicBaseURL | HTTPS origin，不带路径/query/fragment，redirectURI 固定为 `${publicBaseURL}/auth/callback` |
-| protocol / issuer | 显式 oidc 或 oauth2，不自动降级，issuer 精确匹配 |
-| discovery / 固定端点 | OIDC 用 issuer discovery，或成套 authorizationURL/tokenURL/jwksURL 及可选 userInfoURL，不混用 |
-| oauth2 adapter | 固定授权/Token/用户端点及 userinfo-sub，不允许任意 JSON 表达式代替身份认证 |
-| tokenEndpointAuthMethod | client_secret_basic 或 client_secret_post，与登记一致 |
-| provider.clientSecret | 第三方应用密钥，直接保存在 Secret 内的配置正文，不引用额外文件 |
-| contextKeys | 配置内嵌的共享 Cookie 密钥环，不复用 JWT 密钥，不需要 ES 凭据 |
-| 上下文期限 | 内部常量 10 分钟，从 login 计时，不续期 |
-
-端点为绝对 HTTPS URL，无 userinfo/fragment，origin 位于 allowedEndpointOrigins；后端客户端不跟随重定向。上游调用单次超时 10 秒、响应上限 1 MiB，callback/register 总上限 30 秒且不超过上下文期限。授权码交换和 IAM register 禁用透明自动重试。
-
-returnTo 限制见 10.4.2，非法值返回 400。
-
-contextKeys 包含 activeKeyID 和 keys 映射，每个 key 为 Base64 编码的独立 32 字节密钥，可用 `openssl rand -base64 32` 生成。各副本先加载新旧密钥，再切 activeKeyID，旧 Cookie 全部过期后移除旧 key；每一步更新配置后重启副本加载。未知 keyID/解密失败重新登录。紧急移除密钥会使对应在途流程失效。
-
-完整 OAuth YAML 作为敏感配置保存在 Secret 中，所有副本使用相同配置、Cookie 密钥环及独立的 JWT 密钥。Gateway 只读挂载文件，不访问 Kubernetes API；配置更新后重启加载，解析错误及日志不回显密钥。具体操作见 [Kubernetes OAuth 部署](../../../deploy/kubernetes/README.md#71-启用社区-oauth-登录)。
-
-Gateway 将 publicBaseURL 和完整 provider 配置确定性序列化后计算 SHA-256 指纹，保存在加密 Cookie 的 configFingerprint 中；不包含 Cookie 密钥环，允许独立轮换密钥。各副本使用相同认证配置；配置指纹不匹配返回 OAuthConfigChanged，不保留旧配置池，接受滚动更新期间部分登录失败。指纹不对外返回或记录日志。前端登录按钮统一显示“社区账号登录”，不配置提供方展示名称。
-
-启用前确认管理员权限和恢复预案，不假定旧密码管理员自动关联。部署须保证 HTTPS、精确回调登记及 Gateway→apiserver mTLS，并按 [ES 初始化契约](ebs-apiserver.md#es-mapping-与初始化)准备 IAM Mapping。前端代理区分回调/注册页面和认证 API，禁止缓存认证响应及记录敏感请求数据。
-
-### 10.9 错误、审计与验收
-
-错误响应及恢复行为分别见 10.3、10.6。
-
-有界进程内限流：login 每 IP 每分钟 10 次，callback/register 每 IP 每分钟 30 次，已验证注册凭据每 registrationID 每分钟 10 次；429 返回 Retry-After。仅为每副本限制，外层代理补充异常流量防护。
-
-日志只记录 requestID、provider、结果及必要 username/UID，不记录 code、state 原值、Cookie、verifier、第三方 Token 或 secret。监控请求错误数、提供方/IAM 延迟、未决注册、配置及验签失败，不使用用户或 registrationID 等高基数标签。
-
-测试至少覆盖：
-
-1. OIDC PKCE/nonce、issuer/audience/azp/签名/期限、JWKS 轮换、UserInfo sub；OAuth adapter 需真实测试应用验证。
-2. 前端 query 清除后 POST、固定 redirectURI、Origin、Cookie 缺失/篡改/用途混用、state 不符、开放重定向及错误回调。
-3. A 副本开始、B 回调、C 注册；密钥轮换、认证配置指纹变化、过期、Cookie 大小边界、多标签覆盖旧流程。
-4. 不依赖 Gateway ES 连接或上下文索引；关闭 OAuth 不影响密码登录、业务代理或 Runner。
-5. 首次注册提交前不开帐；admin 名称不提权，同名同邮箱不合并，资料不被重试覆盖。
-6. 并发/重放可多次调用 IAM，但身份只关联一个账号；签发前核验当前 UID、enabled、scopes。
-7. code 未知不重发；注册未知只读 confirm；confirm 查无结果不触发 create，不静默接受其他 username。
-8. 账号成功但响应丢失、清 Cookie 响应丢失、进程退出、禁用及同名重建，不接管原身份。
-9. 注册页刷新、已提交草稿锁定、草稿缺失、过期及重新登录；不把前端锁定作为安全保证。
-10. IAM OAuth Gateway-only 授权、密码入口不透传 method/身份；现有 IAM 并发唯一性及未知写入测试继续有效。
-11. Cookie 与 Bearer 请求分离、JWT 仅成功 JSON 交付、代理日志脱敏、OpenAPI 成功分支互斥。
+除上述已有基本登录/注册验证外，按测试与验收章节核对自动化证据，并在目标环境补齐：多副本配置及密钥切换、Provider/IAM 故障与结果未知、代理/NAT 下限流、并发 Watch 重连、滚动升级和停机中断、回滚可读性及容量压力。每项记录版本、环境、操作与结果，未执行时保持待验证状态，不宣称已满足生产 SLA。
