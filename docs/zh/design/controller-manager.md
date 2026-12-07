@@ -146,7 +146,7 @@ BuildInfo 的 spec 解析目前仍在 Controller Manager 容器内执行。计�
 
 ### 写入结果与外部副作用
 
-共享 Client 只区分 NotSent、Rejected 和 Unknown；具体重试、业务成功及操作意图由 Controller 判断。结果未知时先确认，不能因超时就重建子对象或重复发起外部操作。正常等待、临时故障与永久错误使用不同队列终结规则；永久错误只结束当前周期，不永久屏蔽对象。完整规则见 [Worker](#5-workqueue-与-worker) 与 [Client 写入契约](#34-api-client-与写入结果)。
+共享 Client 只区分 NotSent、Rejected 和 Unknown；具体重试、业务成功及操作意图由 Controller 判断。结果未知时先确认，不能因超时就重建子对象或重复发起外部操作。正常等待、临时故障与永久错误使用不同队列终结规则；永久错误只结束当前周期，不永久屏蔽对象。完整规则见 [Worker](#4-workqueue-与-worker) 与 [Client 写入契约](#5-api-client-与写入结果)。
 
 ### 重启、停止与删除
 
@@ -200,270 +200,17 @@ Manager 的队列、缓存和退避记录不作为备份对象。资源与业务
 
 恢复后重新同步对象，通过 UID、检查点及外部状态确认未完成操作。仅恢复 Manager 镜像或进程不能保证资源与外部文件一致；跨服务恢复点、缺失外部数据和无法识别的 finalizer 须按业务 Controller 协议处置，不能通过清空队列或删除 finalizer 宣称恢复完成。
 
-## 3. 包结构与公共接口
+## 详细协议与操作参考
 
-当前实现按以下职责组织，完整文件列表以源码为准：
+以下保留原参考章节编号，定义 Source、Worker、Client、生命周期及配置的具体契约；前面的流程与恢复说明不替代错误分支和字段约束。接口示例用于解释语义，完整实现以源码为准。
 
-```text
-backend/controller-manager/
-  cmd/controller-manager/
-  pkg/options/           # 参数解析与静态校验
-  pkg/manager/           # 初始化、Source/Worker 生命周期
-  pkg/controller/
-    controller.go
-  pkg/source/
-    watch.go
-    polling.go
-  pkg/clients/           # apiserver、git-server 客户端
-  pkg/serviceconfig/     # 按轮服务地址配置
-  pkg/metrics/
-  pkg/health/
-  pkg/controllers/
-    build/
-    buildinfo/
-    snapshot/
-    rpmrepo/
-    job/
-    runner/
-```
+<a id="4-事件源"></a>
 
-公共 API 类型继续来自独立的 `api` module。框架包不得依赖任何具体 Controller 包；`cmd/controller-manager/main.go` 负责显式装配具体 Controller，`pkg/manager` 运行公共生命周期。
+## 3. 事件源
 
-### 3.1 Controller
+<a id="41-通用约束"></a>
 
-```go
-type Controller interface {
-    Name() string
-    Run(ctx context.Context, workers int) error
-}
-
-type HealthChecker interface {
-    Check(ctx context.Context) error
-}
-
-type HealthCheckable interface {
-    HealthChecker() HealthChecker
-}
-```
-
-- `Name` 返回稳定且唯一的名称，用于配置、日志和指标标签；
-- `Run` 启动 Worker 并阻塞到 `ctx` 取消或发生不可恢复错误；
-- 同一个 Controller 实例的 `Run` 只允许调用一次。
-
-与 Kubernetes controller-manager 一致，健康检查是 Controller 的可选扩展，而不是 `Controller` 的必选方法。Manager 在 initializer 全部完成后检查 Controller 是否实现 `HealthCheckable`：实现且返回非 nil checker 时，以 Controller 名称注册该检查；否则注册同名且恒成功的 ping checker。Controller 名称重复、checker 名称冲突或健康服务已经启动后继续注册均属于启动错误。
-
-健康检查只读取 Controller 原子维护的内存状态，不得执行 API 请求、等待队列或获取可能长期阻塞的业务锁。每个 checker 使用健康服务派生的短超时 context；超时等同检查失败。Controller 若没有独立于 `Run` 的关键后台状态，不应实现 `HealthCheckable`。
-
-Controller 的标准实现持有：
-
-```go
-type ReconcileResult struct {
-    Requeue      bool
-    RequeueAfter time.Duration
-}
-
-type SyncFunc func(ctx context.Context, key string) (ReconcileResult, error)
-
-type BaseController struct {
-    name         string
-    queue        workqueue.TypedRateLimitingInterface[string]
-    sync         SyncFunc
-    maxRetries   int
-    slowBackoff  workqueue.RateLimiter
-    slowKeys     map[string]struct{}
-    slowKeysLock sync.Mutex
-}
-```
-
-`BaseController` 只实现 Worker、队列终结、两阶段错误退避和停止逻辑，不解释业务对象。业务 `Sync` 只返回结构化结果和错误，不得直接调用 `Done`、`Forget`、`AddRateLimited` 或 `AddAfter`。`slowKeys` 和 `slowBackoff` 仅由 BaseController 管理；锁内不得调用队列、RateLimiter 或业务 `Sync`。
-
-`ReconcileResult` 语义如下：
-
-| 返回值 | 含义 |
-|--------|------|
-| 零值 | 本周期完成，等待新事件 |
-| `Requeue=true` | 清除本次退避后立即重新入队 |
-| `RequeueAfter>0` | 清除本次退避后，在指定时长后重新入队 |
-
-`Requeue` 与 `RequeueAfter` 互斥；`RequeueAfter` 不得为负数。违反约束属于 Controller 编程错误，BaseController 记录错误并结束该 key 的本周期，不能猜测业务意图。返回非 nil error 时结果必须为零值；若同时返回结果和错误，BaseController 忽略结果并按错误处理，同时记录 invalid-result 指标。
-
-### 3.2 Initializer
-
-```go
-type Dependencies struct {
-    Client         Client
-    WatchFactory   WatchSourceFactory
-    PollingFactory PollingSourceFactory
-    Recorder       EventRecorder
-}
-
-type InitContext struct {
-    Dependencies Dependencies
-    Config       ControllerConfig
-}
-
-type InitFunc func(ctx context.Context, init InitContext) (Controller, bool, error)
-```
-
-返回值语义：
-
-- `(controller, true, nil)`：Controller 已成功构造；
-- `(nil, false, nil)`：Controller 被配置显式禁用；
-- 其他组合均视为初始化失败。
-
-Initializer 只能构造和注册事件处理器，不得启动 goroutine。Controller 名称到 `InitFunc` 的映射由 `NewControllerInitializers` 显式创建，不使用导入副作用或全局可变注册表。
-
-### 3.3 Manager
-
-```go
-type Manager struct {
-    controllers []Controller
-    sources     []Source
-    health      HealthServer
-}
-
-func (m *Manager) Run(ctx context.Context) error
-```
-
-Manager 不知道业务 Controller 的类型，也不调用其 `Sync`。首次同步由 Manager 对所有已创建 Source 统一等待，不在 Controller 上重复暴露同步状态。
-
-Manager 只负责注册和调用显式 HealthChecker，不根据 Reconcile 返回值、队列重试次数、HTTP 状态码或指标自动推导 Controller 健康状态。Controller 顶层 `Run` 在 context 未取消时返回仍属于不可恢复的生命周期错误，直接终止进程，不依赖健康检查发现。
-
-### 3.4 API Client 与写入结果
-
-Controller Manager 共享的 API Client 提供 Source 所需的 List/Watch 能力，以及业务 Controller 所需的 Get、普通更新、status 更新和带前置条件删除能力：
-
-```go
-type DeletePreconditions struct {
-    UID             types.UID
-    ResourceVersion string
-}
-
-type Interface interface {
-    ListPage(
-        ctx context.Context,
-        gvr schema.GroupVersionResource,
-        options metav1.ListOptions,
-    ) (source.ListPage, error)
-
-    ListProjectPage(
-        ctx context.Context,
-        gvr schema.GroupVersionResource,
-        project string,
-        options metav1.ListOptions,
-    ) (source.ListPage, error)
-
-    ResolveWatch(
-        ctx context.Context,
-        gvr schema.GroupVersionResource,
-    ) (source.WatchResource, error)
-
-    Get(
-        ctx context.Context,
-        gvr schema.GroupVersionResource,
-        namespace, name string,
-    ) (runtime.Object, error)
-
-    GetWithFields(
-        ctx context.Context,
-        gvr schema.GroupVersionResource,
-        namespace, name, includeFields string,
-    ) (runtime.Object, error)
-
-    PostSubresource(
-        ctx context.Context,
-        gvr schema.GroupVersionResource,
-        namespace, name, subresource string,
-        body any,
-    ) (runtime.Object, error)
-
-    Create(
-        ctx context.Context,
-        gvr schema.GroupVersionResource,
-        namespace string,
-        obj runtime.Object,
-    ) (runtime.Object, error)
-
-    Update(
-        ctx context.Context,
-        gvr schema.GroupVersionResource,
-        namespace string,
-        obj runtime.Object,
-    ) (runtime.Object, error)
-
-    UpdateStatus(
-        ctx context.Context,
-        gvr schema.GroupVersionResource,
-        namespace string,
-        obj runtime.Object,
-    ) (runtime.Object, error)
-
-    Delete(
-        ctx context.Context,
-        gvr schema.GroupVersionResource,
-        namespace, name string,
-        preconditions DeletePreconditions,
-    ) error
-}
-```
-
-`ListPage` 读取资源的集群范围集合路径；`ListProjectPage` 仅接受 namespace-scoped 资源和非空 Project，并读取 `/projects/{project}/{resource}`。两者都完整传递分页和 selector 相关的 `ListOptions`。
-
-Job 的集群范围 `ListPage` 用于历史清理，投影 `metadata,status.phase,status.endTime`；Project-scoped Job List 仍返回完整对象。Job 的 Watch 初始 List 和增量 Watch 均过滤掉 `Succeeded`、`Failed`、`Aborted`，不缓存历史对象。历史清理独立按日分页执行，见 Job Controller 设计。
-
-namespace-scoped 写资源要求 `namespace` 非空；cluster-scoped 写资源要求为空。`name`、GVR、对象类型和删除前置条件必须在发起请求前校验。Create 请求对象的 namespace 必须与目标一致，并且不得预填 UID 或 resourceVersion；Update 请求必须携带服务端返回的 UID 和 resourceVersion。首版 Controller 发起的删除必须同时提供非空 UID 和 resourceVersion，不提供无条件删除接口。
-
-所有非 Watch 请求使用共享 `--request-timeout` 派生子 context；调用方 context 更早取消时必须立即返回。Watch 不使用该短超时，由 `ListOptions.timeoutSeconds` 和生命周期 context 控制。
-
-`Get` 成功必须返回 apiserver 响应对象；404 等读取错误使用 Kubernetes `apierrors` 保留状态码和 Reason，不包装成 WriteError。`Create`、`Update` 和 `UpdateStatus` 成功必须返回 apiserver 持久化后的对象，不能用请求对象构造成功结果，并校验响应对象身份符合请求。`Create` 向资源集合路径发送 POST，`Update` 向资源主路径发送 PUT，`UpdateStatus` 向 `/status` 子资源发送 PUT。`Delete` 收到完整 2xx 响应即可视为成功；资源包含 finalizer 时只表示删除已经被接受，调用方仍通过后续 Get/Watch 观察最终消失。
-
-写操作错误统一实现以下接口：
-
-```go
-type WriteOutcome string
-
-const (
-    WriteNotSent  WriteOutcome = "NotSent"
-    WriteRejected WriteOutcome = "Rejected"
-    WriteUnknown  WriteOutcome = "Unknown"
-)
-
-type WriteError struct {
-    Operation  string
-    Resource   schema.GroupResource
-    Outcome    WriteOutcome
-    StatusCode int
-    RetryAfter time.Duration
-    Err        error
-}
-
-func (e *WriteError) Error() string
-func (e *WriteError) Unwrap() error
-
-func RetryAfter(err error) time.Duration
-```
-
-分类只回答“服务端是否可能已经接受预期写入”，不直接决定是否重试：
-
-| Outcome | 判定条件 | 调用方约束 |
-|---------|----------|------------|
-| `WriteNotSent` | 本地参数、序列化或请求构造失败，能够证明请求未交给 transport | 可以在修正本地问题后重试；永久输入错误不得重试 |
-| `WriteRejected` | 收到完整且可识别的非 2xx HTTP 响应，例如 401、403、404、409、422、429、5xx | 预期写入没有被接受，根据状态码决定结束、立即重读或限速重试 |
-| `WriteUnknown` | 请求可能已经发送，但没有取得可证明结果的响应，例如 deadline、EOF、连接重置、截断或无法解码的 2xx 响应 | 不得立即重放写操作，必须先通过 Get/List/Watch 确认 |
-
-为保证安全，无法证明 `NotSent` 或 `Rejected` 的错误一律归为 `WriteUnknown`。DNS、连接建立、TLS 和代理错误只有在 transport 能可靠证明未发送请求时才可归为 `NotSent`；否则保守归为 `WriteUnknown`。context 已取消也不能单独证明请求没有发送。
-
-收到非 2xx 响应即为 `WriteRejected`，包括 5xx；“Rejected”不代表永久失败。`StatusCode` 在存在 HTTP 响应时填写，429 和 503 的合法 `Retry-After` 解析到 `RetryAfter`。原始 Kubernetes StatusError 必须可由 `errors.Is`/`errors.As` 或 `apierrors.IsConflict` 等方法穿透识别。
-
-收到 2xx 但对象响应为空、解码失败，或者成功对象缺少 UID/resourceVersion，Client 返回 `WriteUnknown`。资源特有的成功条件由对应业务适配器继续验证；例如 Job status 更新响应与请求 Job UID 不同，必须包装为 `WriteUnknown`，不能当作普通业务校验失败。
-
-每个 Controller 应在自己的包中声明所需的最小 typed client 接口，并由共享 `apiserver.Interface` 适配实现，便于单元测试且避免业务代码重复传递 GVR。`GetWithFields` 的 includeFields 为空时读取完整对象，非空时返回只读投影，不可直接用于完整对象更新；投影字段须包含调用方身份校验所需的 metadata。业务接口仍必须保留上述 WriteError，不得把结果未知压缩为普通 error。
-
-`PostSubresource` 将 body 编码为 JSON，向指定资源的单段子资源路径发送 POST，返回与父资源类型相同的 `runtime.Object`。公共层检查响应名称、命名空间和 UID/resourceVersion 的完整性，沿用 NotSent/Rejected/Unknown 分类；业务响应语义由类型化适配层检查。BuildInfo 的 `AbortJob` 在该适配层组装 `/abort` 的 uid/reason 请求，检查响应 UID 与 Job 终态；成功响应不满足这些条件时返回 WriteUnknown。
-
-## 4. 事件源
-
-### 4.1 通用约束
+### 3.1 通用约束
 
 ```go
 type Source interface {
@@ -516,7 +263,9 @@ Source 在调用 Handler 时必须隔离订阅者异常：一个 Handler 的 pan
 
 Handler 方法不返回 error，这是有意遵循 informer event handler 的通知语义。对象类型错误、key 提取失败或事件映射失败由 Handler 记录日志和指标后丢弃本次通知，不得阻塞或终止 Source；后续 relist/resync 负责再次触发。
 
-### 4.2 Source Factory 与共享规则
+<a id="42-source-factory-与共享规则"></a>
+
+### 3.2 Source Factory 与共享规则
 
 Source 使用 Kubernetes 的 `schema.GroupVersionResource` 标识，不以 Go 类型名或 URL 字符串作为共享键：
 
@@ -549,7 +298,9 @@ Factory 契约：
 
 Manager 合并两个 Factory 的 `Sources`，只启动已被启用 Controller 请求的 Source，并等待这些 Source 全部 `HasSynced`。因此不需要维护 Controller 到 Source 的依赖图，也不会为未启用的 Controller 启动事件源。
 
-### 4.3 Job 和 Runner WatchSource
+<a id="43-job-和-runner-watchsource"></a>
+
+### 3.3 Job 和 Runner WatchSource
 
 `Job`、`Runner` 使用 `client-go` 的 Reflector/SharedIndexInformer 语义：
 
@@ -562,7 +313,9 @@ Manager 合并两个 Factory 的 `Sources`，只启动已被启用 Controller �
 
 共享 WatchSource 可以被多个 Controller 订阅，但每个 Controller 使用自己的事件映射器和队列。业务代码不得修改 informer cache 返回的对象；需要保留或修改时必须 `DeepCopy`。
 
-#### 4.3.1 只读缓存接口
+<a id="431-只读缓存接口"></a>
+
+#### 3.3.1 只读缓存接口
 
 Controller 只能通过 `CachedSource` 读取 WatchSource 的本地缓存，不得依赖 `*source.WatchSource` 具体类型，也不得直接取得 SharedIndexInformer、Indexer 或 Store。这样可以把缓存所有权、对象复制和同步状态检查统一留在 Source 内部。
 
@@ -633,7 +386,9 @@ func (s *WatchSource) ByIndex(indexName, indexedValue string) ([]runtime.Object,
 
 WatchSource 在 `Run` 内启动底层 SharedIndexInformer 并等待 context 取消。List/Watch 临时失败交由 Reflector 的退避和 relist 机制恢复，普通 Watch 断线不导致 `Run` 返回错误。与 Kubernetes informer 一致，首次同步后 `Ready` 保持 true；底层 Reflector 没有把安静但健康的 Watch 与断连重试区分为可靠的 stale 信号，因此不对 WatchSource 应用时间阈值。仅当 informer 主 goroutine 在 context 未取消时意外结束，`Run` 才返回带 Source 名称的不可恢复错误。
 
-### 4.4 非 Watch 资源 PollingSource
+<a id="44-非-watch-资源-pollingsource"></a>
+
+### 3.4 非 Watch 资源 PollingSource
 
 不支持 Watch 的资源使用统一 `PollingSource`。每种资源可以共享一个 PollingSource，多个 Controller 注册独立事件映射器。
 
@@ -680,7 +435,9 @@ PollingSource 对临时 List 失败持续退避重试；超过 stale threshold �
 
 对于非 Watch 资源，Worker 收到 key 后应通过 API `Get` 读取最新对象；PollingSource 快照只用于变化检测、索引和事件映射，不作为业务写入的并发前提。若 API 不提供对应 Get，业务 Controller 才可读取快照，并必须在设计中明确其最终一致性限制。
 
-## 5. WorkQueue 与 Worker
+<a id="5-workqueue-与-worker"></a>
+
+## 4. WorkQueue 与 Worker
 
 每个 Controller 使用独立的 client-go 限速队列。当前仓库固定使用 `client-go v0.28.4`，该版本尚未提供泛型 Typed WorkQueue，因此首版使用：
 
@@ -698,73 +455,18 @@ workqueue.RateLimitingInterface
 
 `client-go` workqueue 的 dirty/processing 语义保证：同一 key 不会被同一队列的多个 Worker 同时处理；处理期间再次 Add 会在当前处理结束后重新入队一次。
 
-### 5.1 标准 Worker 循环
+<a id="51-标准-worker-循环"></a>
 
-```go
-func (c *BaseController) processNext(ctx context.Context) bool {
-    key, shutdown := c.queue.Get()
-    if shutdown {
-        return false
-    }
-    defer c.queue.Done(key)
+### 4.1 标准 Worker 循环
 
-    result, err := c.sync(ctx, key)
-    retryAfter := RetryAfter(err)
-    switch {
-    case ctx.Err() != nil:
-        c.queue.Forget(key)
-        return false
-    case IsPermanent(err):
-        c.clearSlowRetry(key)
-        c.queue.Forget(key)
-    case err != nil && retryAfter > 0:
-        c.queue.Forget(key)
-        c.queue.AddAfter(key, retryAfter)
-    case err != nil && c.isSlowRetry(key):
-        c.queue.Forget(key)
-        c.addSlowRetry(key)
-    case err != nil && c.queue.NumRequeues(key) < c.maxRetries:
-        c.queue.AddRateLimited(key)
-    case err != nil:
-        c.queue.Forget(key)
-        c.enterSlowRetry(key)
-        c.addSlowRetry(key)
-    case !result.Valid():
-        c.clearSlowRetry(key)
-        c.queue.Forget(key)
-        // 记录 Controller 编程错误和 invalid-result 指标。
-    case result.RequeueAfter > 0:
-        c.clearSlowRetry(key)
-        c.queue.Forget(key)
-        c.queue.AddAfter(key, result.RequeueAfter)
-    case result.Requeue:
-        c.clearSlowRetry(key)
-        c.queue.Forget(key)
-        c.queue.Add(key)
-    default:
-        c.clearSlowRetry(key)
-        c.queue.Forget(key)
-    }
-    return true
-}
-```
-
-其中：
-
-```go
-func (r ReconcileResult) Valid() bool {
-    return r.RequeueAfter >= 0 && !(r.Requeue && r.RequeueAfter > 0)
-}
-```
-
-终结规则：
+Worker 通过 Get 领取 key，并在所有退出路径恰好调用一次 Done；context 取消时停止重入。具体实现见 [BaseController](../../../backend/controller-manager/pkg/controller/controller.go)，结果合法性见附录 A，终结规则如下：
 
 - 成功且返回零值：`Forget`；
 - `Requeue=true`：先 `Forget` 再 `Add`，作为一次没有旧退避的新调谐；
 - `RequeueAfter>0`：先 `Forget` 再 `AddAfter`，延迟等待不计为失败重试；
 - 对象已删除且无需清理：视为成功；
 - API Conflict 如果业务需要立即读取最新版本，返回 `ReconcileResult{Requeue: true}, nil`；如果冲突持续发生可能形成竞争，则允许返回错误进入 `AddRateLimited`；
-- 暂时性网络错误、依赖未就绪：返回错误并 `AddRateLimited`；
+- 暂时性网络或依赖读取错误：返回错误并 `AddRateLimited`；已确认的正常未就绪由业务返回延迟重入或等待下一轮事件，不以错误表示；
 - 输入永久无效：记录 condition/event 后返回永久错误并 `Forget`；
 - 达到快速重试上限：清除快速 RateLimiter 计数，进入慢速指数退避并通过 `AddAfter` 持续重新入队，不能静默丢弃 key；
 - 无论任何结果都必须且只能调用一次 `Done`。
@@ -781,9 +483,11 @@ func (r ReconcileResult) Valid() bool {
 - context 取消时不再入队；Controller 退出后慢速状态随实例释放；
 - 慢速状态必须在终结路径及时删除，不能因已删除对象或成功调谐造成无界增长。
 
-抖动函数和时钟必须可注入，以便单元测试精确验证延迟。慢速 RateLimiter 自身的计数与 `slowKeys` 的阶段标记必须并发安全；多个 worker 可以操作不同 key，同一 key 仍由 workqueue 的 dirty/processing 语义串行化。慢速退避是最终收敛保障，不替代 Watch/Polling resync。
+抖动函数和时钟必须可注入，以便单元测试精确验证延迟。慢速计数与阶段标记必须并发安全；多个 worker 可以操作不同 key，同一 key 仍由 workqueue 的 dirty/processing 语义串行化。慢速退避是最终收敛保障，不替代 Watch/Polling resync。
 
-### 5.2 错误分类
+<a id="52-错误分类"></a>
+
+### 4.2 错误分类
 
 框架提供可被 `errors.Is`/`errors.As` 穿透包装识别的永久错误：
 
@@ -803,7 +507,9 @@ func IsPermanent(err error) bool
 
 框架不负责为永久错误写 condition。业务 `Sync` 必须先完成必要且幂等的状态或 Event 写入，再返回永久错误；如果这次写入本身失败，应返回可重试错误。context cancellation 不计入重试，Controller 正在停止时直接结束当前 Worker。
 
-### 5.3 最新状态与并发写
+<a id="53-最新状态与并发写"></a>
+
+### 4.3 最新状态与并发写
 
 - Watch 资源由 Worker 通过 lister 获取最新 cache 对象；
 - 非 Watch 资源由 Worker 通过 API Get 获取最新对象；
@@ -811,6 +517,92 @@ func IsPermanent(err error) bool
 - Conflict 应重新读取对象并重算结果，不能盲目重放旧 patch；
 - 创建确定性名称的子对象遇到 AlreadyExists 时，应读取并确认其 owner/UID 等幂等标识；
 - API 写入请求已发送但响应超时时，业务 Controller 必须先通过 Get/List 确认结果，不能直接重复产生外部副作用。
+
+<a id="34-api-client-与写入结果"></a>
+
+## 5. API Client 与写入结果
+
+Controller Manager 共享的 API Client 提供 Source 所需的 List/Watch 能力，以及业务 Controller 所需的 Get、普通更新、status 更新和带前置条件删除能力：
+
+```go
+type DeletePreconditions struct {
+    UID             types.UID
+    ResourceVersion string
+}
+```
+
+共享接口的完整签名见 [apiserver client](../../../backend/controller-manager/pkg/clients/apiserver/client.go)。它提供分页 List、字段投影 GET、Watch 解析、Create/Update/UpdateStatus、子资源 POST 和条件 DELETE；业务适配器只暴露自身需要的方法。
+
+`ListPage` 读取资源的集群范围集合路径；`ListProjectPage` 仅接受 namespace-scoped 资源和非空 Project，并读取 `/projects/{project}/{resource}`。两者都完整传递分页和 selector 相关的 `ListOptions`。
+
+Job 的集群范围 `ListPage` 用于历史清理，投影 `metadata,status.phase,status.endTime`；Project-scoped Job List 仍返回完整对象。Job 的 Watch 初始 List 和增量 Watch 均过滤掉 `Succeeded`、`Failed`、`Aborted`，不缓存历史对象。历史清理独立按日分页执行，见 Job Controller 设计。
+
+namespace-scoped 写资源要求 `namespace` 非空；cluster-scoped 写资源要求为空。`name`、GVR、对象类型和删除前置条件必须在发起请求前校验。Create 请求对象的 namespace 必须与目标一致，并且不得预填 UID 或 resourceVersion；Update 请求必须携带服务端返回的 UID 和 resourceVersion。首版 Controller 发起的删除必须同时提供非空 UID 和 resourceVersion，不提供无条件删除接口。
+
+所有非 Watch 请求使用共享 `--request-timeout` 派生子 context；调用方 context 更早取消时必须立即返回。Watch 不使用该短超时，由 `ListOptions.timeoutSeconds` 和生命周期 context 控制。
+
+`Get` 成功必须返回 apiserver 响应对象；404 等读取错误使用 Kubernetes `apierrors` 保留状态码和 Reason，不包装成 WriteError。`Create`、`Update` 和 `UpdateStatus` 成功必须返回 apiserver 持久化后的对象，不能用请求对象构造成功结果，并校验响应对象身份符合请求。`Create` 向资源集合路径发送 POST，`Update` 向资源主路径发送 PUT，`UpdateStatus` 向 `/status` 子资源发送 PUT。`Delete` 收到完整 2xx 响应即可视为成功；资源包含 finalizer 时只表示删除已经被接受，调用方仍通过后续 Get/Watch 观察最终消失。
+
+写操作错误统一实现以下接口：
+
+```go
+type WriteOutcome string
+
+const (
+    WriteNotSent  WriteOutcome = "NotSent"
+    WriteRejected WriteOutcome = "Rejected"
+    WriteUnknown  WriteOutcome = "Unknown"
+)
+
+type WriteError struct {
+    Operation  string
+    Resource   schema.GroupResource
+    Outcome    WriteOutcome
+    StatusCode int
+    RetryAfter time.Duration
+    Err        error
+}
+
+func (e *WriteError) Error() string
+func (e *WriteError) Unwrap() error
+
+func RetryAfter(err error) time.Duration
+```
+
+分类只回答“服务端是否可能已经接受预期写入”，不直接决定是否重试：
+
+| Outcome | 判定条件 | 调用方约束 |
+|---------|----------|------------|
+| `WriteNotSent` | 本地参数、序列化或请求构造失败，能够证明请求未交给 transport | 可以在修正本地问题后重试；永久输入错误不得重试 |
+| `WriteRejected` | 收到完整且可识别的非 2xx HTTP 响应，例如 401、403、404、409、422、429、5xx | 预期写入没有被接受，根据状态码决定结束、立即重读或限速重试 |
+| `WriteUnknown` | 请求可能已经发送，但没有取得可证明结果的响应，例如 deadline、EOF、连接重置、截断或无法解码的 2xx 响应 | 不得立即重放写操作，必须先通过 Get/List/Watch 确认 |
+
+为保证安全，无法证明 `NotSent` 或 `Rejected` 的错误一律归为 `WriteUnknown`。DNS、连接建立、TLS 和代理错误只有在 transport 能可靠证明未发送请求时才可归为 `NotSent`；否则保守归为 `WriteUnknown`。context 已取消也不能单独证明请求没有发送。
+
+收到非 2xx 响应即为 `WriteRejected`，包括 5xx；“Rejected”不代表永久失败。`StatusCode` 在存在 HTTP 响应时填写，429 和 503 的合法 `Retry-After` 解析到 `RetryAfter`。原始 Kubernetes StatusError 必须可由 `errors.Is`/`errors.As` 或 `apierrors.IsConflict` 等方法穿透识别。
+
+收到 2xx 但对象响应为空、解码失败，或者成功对象缺少 UID/resourceVersion，Client 返回 `WriteUnknown`。资源特有的成功条件由对应业务适配器继续验证；例如 Job status 更新响应与请求 Job UID 不同，必须包装为 `WriteUnknown`，不能当作普通业务校验失败。
+
+每个 Controller 应在自己的包中声明所需的最小 typed client 接口，并由共享 `apiserver.Interface` 适配实现，便于单元测试且避免业务代码重复传递 GVR。`GetWithFields` 的 includeFields 为空时读取完整对象，非空时返回只读投影，不可直接用于完整对象更新；投影字段须包含调用方身份校验所需的 metadata。业务接口仍必须保留上述 WriteError，不得把结果未知压缩为普通 error。
+
+`PostSubresource` 将 body 编码为 JSON，向指定资源的单段子资源路径发送 POST，返回与父资源类型相同的 `runtime.Object`。公共层检查响应名称、命名空间和 UID/resourceVersion 的完整性，沿用 NotSent/Rejected/Unknown 分类；业务响应语义由类型化适配层检查。BuildInfo 的 `AbortJob` 在该适配层组装 `/abort` 的 uid/reason 请求，检查响应 UID 与 Job 终态；成功响应不满足这些条件时返回 WriteUnknown。
+
+### 5.1 通用错误分流与业务确认边界
+
+Outcome 由共享客户端判断，重试决策由业务 Controller 决定。Job 与 Snapshot 的状态写入共用下列分流；Build、BuildInfo 的延迟重入及 RpmRepo 的外部重试预算以各自协议为准。
+
+| 结果 | 公共处理 |
+| --- | --- |
+| NotSent：确定性参数、对象类型、路径或序列化错误 | PermanentError，记录客户端契约错误 |
+| NotSent：transport 可证明未发送的临时连接错误 | 临时错误退避；无法证明未发送则必须归 Unknown |
+| Rejected：400/405/410/422、其他未单列 4xx 或最终 3xx | PermanentError；401/403 同样记录鉴权失败，不改变健康状态 |
+| Rejected：408、5xx | 临时错误退避 |
+| Rejected：429/503 | 有合法 RetryAfter 时由框架延迟重入，否则临时错误退避 |
+| 409/412 | 放弃旧对象与决策，重新读取后重算；具体重入延迟由 Controller 决定 |
+| 完整 2xx | 仍须通过业务成功响应校验，否则 Unknown |
+| Manager context 取消 | 停止当前周期，不新建脱离生命周期的确认任务 |
+
+404、成功后的内存状态提交及 Unknown 的意图比较不能全局推断：目标对象消失、依赖缺失和远端操作未创建是不同语义，必须保留在业务文档中。正常等待不计失败，永久错误也只终结当前周期；修复后由后续事件或扫描重新激活。
 
 ## 6. 生命周期
 
@@ -920,7 +712,7 @@ PollingSource 的有效 stale threshold 为 `max(--source-stale-threshold, 3 × 
 
 ## 10. 测试要求
 
-以下清单是验收要求，不代表已经自动化覆盖或通过部署验证；应分别记录版本、环境、测试结果和待验证场景。
+以下清单是验证场景与验收要求，不代表每项均已自动化覆盖或通过真实部署验收。应分别核对现有测试、执行记录和目标环境验证，记录版本、环境与结果；未执行的场景保持待验证状态。
 
 ### 10.1 框架单元测试
 
@@ -964,7 +756,7 @@ PollingSource 的有效 stale threshold 为 `max(--source-stale-threshold, 3 × 
 - Update、UpdateStatus 异常 2xx 响应和 Delete 结果未知时不会被当作成功或直接重放；
 - 进程重启后的状态恢复。
 
-涉及实现修改时，在 `backend/controller-manager` module 执行以下检查；仅修改文档时检查内容、链接及格式。命令从仓库根目录开始：
+涉及框架或业务实现修改时，在 `backend/controller-manager` module 中执行以下检查；仅修改文档时检查内容、链接和格式，不以本清单声称运行了业务测试。以下命令从仓库根目录开始：
 
 ```bash
 cd backend/controller-manager
@@ -996,3 +788,135 @@ go vet ./...
 按测试章节核对自动化证据，并在目标部署补齐：首次同步失败与恢复、Watch 断连和版本过期、Polling 分页中断与陈旧恢复、API 限流和远端结果未知、同名对象重建、进程强制终止后的恢复、无重叠升级、旧版本读取已写入状态、跨服务备份恢复，以及对象规模增长时的队列、内存和 API 压力。
 
 每项记录部署版本、数据规模、故障注入方式、关键不变量和结果；没有记录时不宣称已经满足容量、恢复时间或生产 SLA。框架测试通过也不替代各业务 Controller 的状态机和外部副作用验收。
+
+<a id="3-包结构与公共接口"></a>
+
+## 附录 A：包结构与装配接口
+
+当前实现按以下职责组织，完整文件列表以源码为准：
+
+```text
+backend/controller-manager/
+  cmd/controller-manager/
+  pkg/options/           # 参数解析与静态校验
+  pkg/manager/           # 初始化、Source/Worker 生命周期
+  pkg/controller/
+    controller.go
+  pkg/source/
+    watch.go
+    polling.go
+  pkg/clients/           # apiserver、git-server 客户端
+  pkg/serviceconfig/     # 按轮服务地址配置
+  pkg/metrics/
+  pkg/health/
+  pkg/controllers/
+    build/
+    buildinfo/
+    snapshot/
+    rpmrepo/
+    job/
+    runner/
+```
+
+公共 API 类型继续来自独立的 `api` module。框架包不得依赖任何具体 Controller 包；`cmd/controller-manager/main.go` 负责显式装配具体 Controller，`pkg/manager` 运行公共生命周期。
+
+<a id="31-controller"></a>
+
+### A.1 Controller
+
+```go
+type Controller interface {
+    Name() string
+    Run(ctx context.Context, workers int) error
+}
+
+type HealthChecker interface {
+    Check(ctx context.Context) error
+}
+
+type HealthCheckable interface {
+    HealthChecker() HealthChecker
+}
+```
+
+- `Name` 返回稳定且唯一的名称，用于配置、日志和指标标签；
+- `Run` 启动 Worker 并阻塞到 `ctx` 取消或发生不可恢复错误；
+- 同一个 Controller 实例的 `Run` 只允许调用一次。
+
+与 Kubernetes controller-manager 一致，健康检查是 Controller 的可选扩展，而不是 `Controller` 的必选方法。Manager 在 initializer 全部完成后检查 Controller 是否实现 `HealthCheckable`：实现且返回非 nil checker 时，以 Controller 名称注册该检查；否则注册同名且恒成功的 ping checker。Controller 名称重复、checker 名称冲突或健康服务已经启动后继续注册均属于启动错误。
+
+健康检查只读取 Controller 原子维护的内存状态，不得执行 API 请求、等待队列或获取可能长期阻塞的业务锁。每个 checker 使用健康服务派生的短超时 context；超时等同检查失败。Controller 若没有独立于 `Run` 的关键后台状态，不应实现 `HealthCheckable`。
+
+Controller 的标准实现持有：
+
+```go
+type ReconcileResult struct {
+    Requeue      bool
+    RequeueAfter time.Duration
+}
+
+type SyncFunc func(ctx context.Context, key string) (ReconcileResult, error)
+
+type BaseController struct {
+    // 内部持有非泛型 workqueue.RateLimitingInterface；仅允许 string key 入队。
+    // 队列、慢速退避计数及锁属于框架实现，不构成业务接口。
+}
+```
+
+`BaseController` 只实现 Worker、队列终结、两阶段错误退避和停止逻辑，不解释业务对象。业务 `Sync` 只返回结构化结果和错误，不得直接调用 `Done`、`Forget`、`AddRateLimited` 或 `AddAfter`。慢速阶段标记和失败计数仅由 BaseController 管理；锁内不得调用队列、RateLimiter 或业务 `Sync`。
+
+`ReconcileResult` 语义如下：
+
+| 返回值 | 含义 |
+|--------|------|
+| 零值 | 本周期完成，等待新事件 |
+| `Requeue=true` | 清除本次退避后立即重新入队 |
+| `RequeueAfter>0` | 清除本次退避后，在指定时长后重新入队 |
+
+`Requeue` 与 `RequeueAfter` 互斥；`RequeueAfter` 不得为负数。违反约束属于 Controller 编程错误，BaseController 记录错误并结束该 key 的本周期，不能猜测业务意图。返回非 nil error 时结果必须为零值；若同时返回结果和错误，BaseController 忽略结果并按错误处理，同时记录 invalid-result 指标。
+
+<a id="32-initializer"></a>
+
+### A.2 Initializer
+
+```go
+type Dependencies struct {
+    Client         Client
+    WatchFactory   WatchSourceFactory
+    PollingFactory PollingSourceFactory
+    Recorder       EventRecorder
+}
+
+type InitContext struct {
+    Dependencies Dependencies
+    Config       ControllerConfig
+}
+
+type InitFunc func(ctx context.Context, init InitContext) (Controller, bool, error)
+```
+
+返回值语义：
+
+- `(controller, true, nil)`：Controller 已成功构造；
+- `(nil, false, nil)`：Controller 被配置显式禁用；
+- 其他组合均视为初始化失败。
+
+Initializer 只能构造和注册事件处理器，不得启动 goroutine。Controller 名称到 `InitFunc` 的映射由 `NewControllerInitializers` 显式创建，不使用导入副作用或全局可变注册表。
+
+<a id="33-manager"></a>
+
+### A.3 Manager
+
+```go
+type Manager struct {
+    controllers []Controller
+    sources     []Source
+    health      HealthServer
+}
+
+func (m *Manager) Run(ctx context.Context) error
+```
+
+Manager 不知道业务 Controller 的类型，也不调用其 `Sync`。首次同步由 Manager 对所有已创建 Source 统一等待，不在 Controller 上重复暴露同步状态。
+
+Manager 只负责注册和调用显式 HealthChecker，不根据 Reconcile 返回值、队列重试次数、HTTP 状态码或指标自动推导 Controller 健康状态。Controller 顶层 `Run` 在 context 未取消时返回仍属于不可恢复的生命周期错误，直接终止进程，不依赖健康检查发现。
