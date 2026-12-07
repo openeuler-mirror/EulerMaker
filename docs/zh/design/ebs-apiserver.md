@@ -133,6 +133,264 @@ GET /apis/ebs/v1/runners/{runner}/jobs?watch=true
 
 Project API 内部会重写为 scoped storage 请求，因此 Project 名需要满足 DNS1123 label 约束，只能使用小写字母、数字和 `-`，不能包含 `.`。`default` 保留给全局默认资源，apiserver 拒绝创建同名 Project。页面展示名称使用 `Project.spec.displayName`。
 
+<a id="存储设计"></a>
+
+## 存储与一致性
+
+### 存储路由
+
+REST storage 按 API 与资源契约中的资源矩阵静态路由：etcd 使用 generic store，ES 业务资源使用 ESStore；User 和 MachineAccount 使用专用 IAM store，在同一 ES 文档中保存公开对象和私有认证数据，接口范围见 [IAM API](#iam-api)。
+
+Job、Runner 的 `/status` 子资源必须使用对应的 etcd store；ES-only 资源的 `/status` 和 Build 的 `/abort` 必须使用对应的 ESStore。子资源不能回退到另一种存储。
+
+Job、Runner 与 Project、Script 等资源通过 `scopedresource.Config` 声明默认值、字段保护和校验规则，统一返回 `Resource`、`Status`。Job、Runner 调用公共 `CompleteWithOptions` 装配原生 etcd store，沿用配置的资源 key 前缀、List/Watch 和版本控制；主资源与受限的 `/status` 共享底层存储，仅由主资源负责销毁。Job 通过公共 `AttrFunc` 配置向 List/Watch predicate 和底层缓存提供相同的字段集合，装配时不修改共享 StoreOptions；其 `/status` 保留 spec 和受保护 metadata，`/abort`、`/archive` 仍由 Job 资源包提供。Runner 删除状态校验通过公共 `ValidateDelete` 回调接入实际删除路径，Job 的终态删除限制由生命周期包装器在同一次 etcd CAS 中校验。Project、Script 等资源继续由 ESStore 装配，不改变存储后端。
+
+Job etcd store的 selection predicate至少暴露 `metadata.name`、`metadata.namespace`、`status.runner` 和 `status.phase`。Runner范围 Job路由使用该 predicate对 list和 watch执行相同过滤；Job从其他 Runner转入当前 Runner时产生 ADDED，从当前 Runner转出时产生 DELETED，仍匹配时的变化产生 MODIFIED。过滤在 apiserver/watch cache中完成，不能把全局事件流转发给 gateway或 Runner后再过滤。
+
+ESStore 不实现 `rest.Watcher`，API discovery 不为 ES-only 资源声明 `watch` verb。对这些资源请求 `watch=true` 应返回不支持该操作的错误，而不是轮询 ES 模拟 watch。
+
+### etcd 存储
+
+apiserver 使用 `k8s.io/apiserver/pkg/registry/generic/registry.Store` 将资源对象写入 etcd，默认前缀为：
+
+```text
+/registry/ebs
+```
+
+只有 Job 和 Runner 写入 etcd：
+
+```text
+/registry/ebs/jobs/{project}/{name}
+/registry/ebs/runners/{name}
+```
+
+Job 按 `{project}/{name}` 存在全局资源前缀下。全局 list/watch 监听 `/registry/ebs/jobs`，Project API 的 list/watch 监听 `/registry/ebs/jobs/{project}`。Runner 是集群级资源，list/watch 监听 `/registry/ebs/runners`。
+
+etcd store 继续使用 Kubernetes 原生 label selector、field selector、resourceVersion、冲突检测和 watch 语义。
+
+### etcd 传输与客户端证书认证
+
+本节定义 `ebs-apiserver` 与 etcd 的存储连接，以及 etcd 成员间通信的证书边界；不改变 Job、Runner 的存储路径或 API 语义。基础 Compose 使用 HTTP 明文 etcd，TLS 覆盖配置启用双向 TLS；Kubernetes Manifest 已为 apiserver → etcd 的客户端入口和成员间 peer 连接启用双向 TLS。此处的 etcd CA 和客户端证书与前述 Gateway 等组件访问 apiserver 的内部 mTLS 证书相互独立，不复用私钥或信任域。
+
+| 连接 | 服务端证书与信任 | 客户端证书与信任 |
+| --- | --- | --- |
+| apiserver → etcd `:2379` | 三个 etcd 成员共用一套由 etcd 服务端 CA 签发的 `serverAuth` 证书；apiserver 信任该 CA 并校验连接地址的 DNS SAN | apiserver 持有 `clientAuth` 证书，由专用 etcd 客户端 CA 签发；etcd 用该 CA 强制验证客户端证书 |
+| etcd 成员 ↔ 成员 `:2380` | 三个成员共用一套 `serverAuth`、`clientAuth` 双用途 peer 证书，由专用 peer CA 签发；双向验证 peer 证书与连接地址 | 同左；peer CA 不签发 apiserver 客户端证书 |
+
+- apiserver 使用 `https://etcd-0.etcd:2379`、`https://etcd-1.etcd:2379`、`https://etcd-2.etcd:2379` 连接三个成员。共用服务端证书和 peer 证书均包含 `etcd-N.etcd`、`etcd-N.etcd.ebs.svc`、`etcd-N.etcd.ebs.svc.cluster.local` DNS SAN（N 为 0、1、2）；不带 Namespace 的短名仅用于同 Namespace 内访问。若使用其他 Namespace、集群域名或 IP 直连，必须按实际连接地址签发相应 SAN，不关闭主机名校验。CA 私钥不进入 Pod。
+- [签发脚本](../../../deploy/kubernetes/generate-etcd-apiserver-certs.sh)已覆盖客户端入口服务端、apiserver 客户端及成员间 peer 的三套 CA 和对应证书；[CCE Manifest](../../../deploy/kubernetes/README.md#22-创建-secret)通过 Secret 挂载。脚本固定 `ebs` Namespace 与 `cluster.local` 域名，适配其他环境时须调整 SAN。
+- CCE Manifest 的 etcd 客户端入口和成员间 peer URL 均使用 `https://`。客户端入口配置 `--cert-file`、`--key-file`、`--trusted-ca-file`、`--client-cert-auth=true`；成员间配置 `--peer-cert-file`、`--peer-key-file`、`--peer-trusted-ca-file`、`--peer-client-cert-auth=true`。三个 Pod 共用客户端入口及 peer 私钥；任一副本泄露时须轮换全部成员对应的密钥。共用 peer 证书只能认证集群身份，不能区分具体成员；按成员隔离私钥需另行设计每个 Pod 独立的 Secret 分发。
+- apiserver 已通过 `RecommendedOptions.Etcd.AddFlags` 暴露 `--etcd-servers`、`--etcd-cafile`、`--etcd-certfile`、`--etcd-keyfile`，无需新增 etcd 客户端参数。Compose 可继续使用 HTTP；CCE Manifest 已配置 HTTPS 地址、etcd 服务端 CA、apiserver 客户端证书及私钥，不跳过服务端证书校验。入站的 `--insecure-allow-unauthenticated-clients` 与 etcd 连接无关。
+- etcd 客户端证书证明连接者持有受信任的密钥，但**不提供逐 key 的访问授权**：获信任的客户端实际上可读写 etcd 数据。客户端 CA 只给 apiserver 和受控的备份/恢复任务签发证书；备份凭据单独保管，etcd `:2379` 只允许 apiserver 和受控运维任务访问。健康与 metrics 端口不作为业务数据入口，限制在内部网络。
+
+Kubernetes 部署中，CA bundle 与叶子证书/私钥分别以只读 Secret 或受控证书卷挂载；apiserver 只挂载 etcd 服务端 CA 和自己的客户端证书/私钥，不挂载任何签发 CA 私钥。证书到期前轮换：先让服务端和客户端同时信任新旧 CA，再换发各成员及 apiserver 证书，确认新连接与 watch 重连正常，最后撤销旧 CA；首版允许逐实例重启加载，不要求热更新。三个 etcd 成员逐个重启并保持多数派，apiserver 在成员轮换期间应通过其他成员地址重连。
+
+新集群先部署具备证书的 etcd，再启动仅使用 HTTPS 的 apiserver。存量明文集群切换前暂停写入并取得可验证的 etcd snapshot；优先恢复到独立的 TLS 集群，校验 `/registry/ebs` 下的 Job、Runner、List/Watch 后切换 apiserver，最后关闭旧明文入口。不要对运行中的三成员集群直接批量替换 peer URL、证书或 PVC，也不要用空集群覆盖原数据。
+
+验收至少覆盖：正常读写与 List/Watch；无客户端证书、错误客户端 CA、过期或错误用途证书被拒；apiserver 对错误服务端 CA、错误 DNS SAN 拒绝连接；无 peer 证书或错误 peer CA 不能入群；单成员轮换后集群仍有 quorum；备份和恢复任务在 TLS 下可执行。证书错误应体现在就绪状态和结构化日志中，但日志不得输出私钥、证书正文或 Job/Runner 数据。etcd [传输安全模型](https://etcd.io/docs/v3.5/op-guide/security/)与 Kubernetes [etcd 安全配置](https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/)是上述参数的依据。
+
+### Elasticsearch 存储
+
+ESStore 直接实现 GenericAPIServer 所需的 REST storage 接口：
+
+- `Get/Create/Update/Delete` 直接读写 Elasticsearch。
+- `List` 将 `ListOptions` 转换为 ES 查询，并还原为对应的 Kubernetes List 对象。
+- 根据资源策略实现 `/status` 和 `/abort`，继续保证普通更新保留旧 `status`、`/status` 更新保留旧 `spec`。
+- 不实现 Watch。
+
+Project scoped 对象写入 ES 时使用 `{project}/{name}` 作为文档 ID，HTTP 请求中会对 `/` 做 URL escape。
+
+ES-only 资源使用以下索引：
+
+```text
+# 全局资源
+ebs-projects
+ebs-configs
+ebs-scripts
+ebs-users
+ebs-machineaccounts
+
+# 工程级资源
+ebs-builds
+ebs-snapshots
+ebs-buildinfos
+ebs-buildgraphs
+ebs-rpmrepos
+ebs-oldjobs
+```
+
+此外，内部索引 `ebs-build-target-claims` 用于构建目标互斥，`ebs-oauth-identity-claims` 用于外部身份唯一性占位，均不作为 API 资源暴露。物理索引使用 `-v1` 后缀，业务请求通过同名无版本别名访问。
+
+`ebs-users` 使用 User 名称作为文档 ID，公开对象存放在 data 中，credential 与 externalIdentity 为同层私有字段。密码注册仅创建 credential，OAuth 注册仅创建 externalIdentity，后续设置密码可使两者并存。
+个人访问凭证保存在 `credential.personalCredentials`，不新增顶层字段，见[个人访问凭证](#personal-access-credentials)。
+以下为同时具备密码和外部身份的文档示意：
+
+```json
+{
+  "apiVersion": "iam.ebs/v1",
+  "kind": "User",
+  "documentID": "alice",
+  "metadata": {
+    "name": "alice"
+  },
+  "data": {
+    "apiVersion": "iam.ebs/v1",
+    "kind": "User",
+    "metadata": {"name": "alice", "uid": "<user-uuid>"},
+    "spec": {
+      "enabled": true,
+      "scopes": ["ebs:ops"],
+      "displayName": "Alice",
+      "email": "alice@example.com"
+    }
+  },
+  "credential": {
+    "passwordHash": "$argon2id$...",
+    "passwordUpdatedAt": "2026-08-08T00:00:00Z",
+    "failedAttempts": 0,
+    "lockedUntil": null
+  },
+  "externalIdentity": {
+    "issuer": "https://provider.example.com",
+    "subject": "123",
+    "linkedAt": "2026-11-07T00:00:00Z"
+  }
+}
+```
+
+User 复用 ES REST Storage；GET/LIST 只返回 data 中的公开对象，PUT/PATCH 保留私有字段。密码设置、失败计数及锁定更新保留 externalIdentity，并使用 ES 的 `seq_no`、`primary_term` 执行乐观并发更新。DELETE 删除 User 文档，但保留外部身份占位，具体约束见“私有存储与一致性”。
+
+`ebs-machineaccounts` 使用 MachineAccount 名称作为文档 ID，公开对象保存在 `data` 中，`credential` 为同层私有字段：
+
+```json
+{
+  "apiVersion": "iam.ebs/v1",
+  "kind": "MachineAccount",
+  "documentID": "runner-site-a",
+  "metadata": {
+    "name": "runner-site-a"
+  },
+  "data": {
+    "apiVersion": "iam.ebs/v1",
+    "kind": "MachineAccount",
+    "metadata": {"name": "runner-site-a", "uid": "<machine-account-uuid>"},
+    "spec": {
+      "type": "runner",
+      "tokenTTLSeconds": 3600
+    }
+  },
+  "credential": {
+    "secretHash": "$argon2id$...",
+    "secretCreatedAt": "2026-08-08T00:00:00Z",
+    "failedAttempts": 0,
+    "lockedUntil": null
+  }
+}
+```
+
+MachineAccount 的 REST Storage 复用 ESStore，并限制公共创建入口。内部注册写入完整文档，认证读取 `credential`；GET/List 仅返回 `data` 中的公开对象，PUT/PATCH 保留私有凭据。资源更新、认证失败计数和锁定时间更新均使用 ES 的 `seq_no`、`primary_term` 执行乐观并发控制。DELETE 删除单个文档，删除成功后账号不能继续认证。
+
+apiserver 启动时检查并创建全部 ES-only 资源索引。RpmRepo 使用独立 mapping，Build 等其余业务资源使用基础 mapping；内部构建目标互斥索引使用专用协调 mapping。User 和 MachineAccount 使用独立的 IAM mapping，单独定义不建立索引的 `credential` 字段，避免认证数据字段出现在业务资源 mapping 中。
+物理索引使用 `-v1` 版本后缀，例如 `ebs-builds-v1`，并在创建时绑定无版本的稳定 alias `ebs-builds`。alias 设置 `is_write_index: true`，所有读写和 PIT 操作只使用 alias。生产环境不依赖动态 mapping 或首次写入自动建索引。
+
+#### ES 文档与 mapping
+
+ES 文档在 `data` 中保存完整 API 对象，并对需要过滤的字段建立显式 mapping：
+
+```json
+{
+  "apiVersion": "ebs/v1",
+  "kind": "Build",
+  "documentID": "openeuler-22-03-lts/123e4567-e89b-42d3-a456-426614174000",
+  "metadata": {
+    "name": "123e4567-e89b-42d3-a456-426614174000",
+    "namespace": "openeuler-22-03-lts",
+    "labels": [
+      {"key": "arch", "value": "x86_64"}
+    ],
+    "creationTimestamp": "2026-01-01T00:00:00Z"
+  },
+  "data": {
+    "apiVersion": "ebs/v1",
+    "kind": "Build",
+    "metadata": {"...": "完整对象元数据"},
+    "spec": {
+      "arch": "x86_64"
+    },
+    "status": {
+      "phase": "Processing",
+      "stage": "build"
+    }
+  }
+}
+```
+
+mapping 约束：
+
+- `documentID`、`metadata.name`、`metadata.namespace`、`kind`、`apiVersion` 使用 `keyword`。
+- `metadata.creationTimestamp` 使用 `date`。
+- `metadata.labels` 使用包含 `key/value` 两个 `keyword` 字段的 `nested` 数组。这样既避免 label key 动态展开导致 mapping 膨胀，也能正确处理包含 `.`、`/` 的 Kubernetes label key。
+- 所有 ES 文档的 `data` 使用 `object` 且 `dynamic: false`：完整对象保留在 `_source` 中。通用 mapping 将 `data.status.phase`、`data.status.stage` 建立为 `keyword`；RpmRepo 使用独立 mapping，仅将 `data.status.release.phase` 建立为 `keyword`。Build 的构建目标暂不建立字段 mapping，调用方通过 Build label 表达并过滤架构；Project.spec.distro 保存构建环境的发行版标识，不作为目标互斥或仓库分区条件。
+- GET/LIST 的字段选择可在查询时使用 ES `_source` filtering；它只控制本次响应中的字段，不修改 mapping 或已存文档，无需重建索引。`dynamic: false` 不影响保留在 `_source` 中的字段被选择。
+- 需要查询的业务字段必须显式定义 mapping，禁止将整个 `spec/status` 动态索引。
+
+Build 查询字段直接来自待持久化的完整 API 对象，不生成额外的查询投影。Create、Update、Patch、`/status` 和 `/abort` 更新 `data` 后，对应的索引字段随同一次 ES 写入更新。`status.stage` 为空时不写 `data.status.stage`。
+
+#### Label 和 field selector
+
+EulerMaker 系统保留标签及其适用对象见 [EulerMaker 标签约定](./labels.md)。
+
+ESStore 从 `internalversion.ListOptions` 读取已经解析的 selector，并转换为 ES bool query。基础 label selector 支持：
+
+| Selector | ES 查询 |
+|----------|---------|
+| `key=value`、`key==value` | 同一 nested 元素内匹配 `key` 和 `value` |
+| `key!=value` | 排除同一 nested 元素内的 `key/value` 匹配，并遵循 Kubernetes 对缺失 label 的语义 |
+| `key in (a,b)` | 同一 nested 元素内匹配 `key` 和 `terms(value)` |
+| `key notin (a,b)` | 排除对应 nested 匹配，并遵循 Kubernetes 对缺失 label 的语义 |
+| `key` | nested 查询匹配 `key` |
+| `!key` | `must_not` nested 查询匹配 `key` |
+
+Project、Snapshot、Build 和 BuildInfo 使用通用状态字段；Config 无 status，RpmRepo 的过程仓与正式发布各自使用独立状态字段：
+
+| API 字段 | ES 字段 | 操作符 |
+|----------|---------|--------|
+| `status.phase` | `data.status.phase` | `=`、`==`、`!=` |
+| `status.release.phase`（仅 RpmRepo） | `data.status.release.phase` | `=`、`==`、`!=` |
+| `status.stage` | `data.status.stage` | `=`、`==`、`!=` |
+
+IAM 资源和 BuildGraph 不支持 `status.phase` 和 `status.stage`。多个 requirement 以及 label selector、Project 路径隐含的 namespace 条件均按 AND 组合；客户端提供与路径不同的 namespace 时返回空列表，不能查询到其他 Project。无法识别或不支持的字段、操作符和语法必须返回 `BadRequest`，不能静默忽略。
+
+BuildGraph 复用通用资源 mapping，别名 `ebs-buildgraphs` 指向初始索引 `ebs-buildgraphs-v1`；图存储在 `_source.data.status.nodes`，不为 spec 名或图的边动态建索引。支持通用 metadata/label 查询及 `includeFields=metadata` 投影，查询不支持按节点或边过滤。
+
+`status.stage` 具有特殊的存在性语义：只有字段存在且非空的对象才参与 stage requirement 匹配。`status.stage=publish` 只匹配明确处于 publish 阶段的对象；`status.stage!=publish` 也只匹配 stage 存在、非空且不等于 publish 的对象。缺少 stage、值为 `null` 或空字符串的对象对两种查询都不匹配。ES 查询必须为两种操作符都附加 `exists(data.status.stage)`；不等值查询不能只生成 `must_not term`。
+
+#### 分页、版本与一致性
+
+- `ListOptions.limit` 映射为 ES `size`。
+- `continue` token 封装排序字段和 `search_after`，禁止使用深分页 `from + size`。
+- 所有 ES-backed 资源默认按 `metadata.creationTimestamp desc` 排序，缺少创建时间的历史对象排在最后；时间相同时按 `documentID desc` 稳定决胜。
+- continue token 保存创建时间和 documentID 两个 `search_after` 值；排序策略版本必须进入 token fingerprint，分页 token 还必须带格式版本并进行完整性校验。
+- List 返回值设置 `metadata.continue`；可可靠取得时设置 `remainingItemCount`。
+- Create/Update 使用 `refresh=wait_for`，保证写请求成功后紧随其后的 List/Search 能看到结果。
+- ES-only 对象的 `metadata.resourceVersion` 由 ES `_seq_no` 和 `_primary_term` 编码生成；OldJob 同样使用 ES 编码，归档快照通过 UID 和摘要确认，见归档章节。
+- Update、Patch、Delete 使用 `if_seq_no` 和 `if_primary_term` 做乐观并发控制，版本不匹配返回 `409 Conflict`。
+- `resourceVersion` 只用于单对象并发控制，不承诺 etcd watch revision 语义；ES-only 资源不接受基于 resourceVersion 的 watch。
+- ES 批量查询应使用 Point in Time 与 `search_after` 保持同一分页过程的一致视图；PIT 标识封装在 continue token 中并设置有限有效期。
+
+#### 字段投影
+
+GET/LIST 的 `includeFields` 先选择、`excludeFields` 再排除，路径相对于单个 API 对象。两者均未指定时返回完整对象；不存在的路径略过，数组内对象支持字段选择。保留类型信息及 List 顶层 metadata（含分页 token）。Watch 和非 JSON 表格响应不支持投影；投影不等同于服务端过滤用的 `fieldSelector`。
+
+安全的投影下推到 ES `_source` filtering，响应端仍执行最终裁剪：
+
+1. 请求进入存储前解析只读投影计划。无投影及写入、删除、校验所用读取保持完整；Job/Runner 的 etcd 读取与 IAM 资源暂不下推。
+2. API 字段映射到 `data.*`，GET 使用 `_source_includes/excludes`，PIT Search 使用 `_source.includes/excludes`。ES 版本、排序值、总数和分页 token 不受投影影响。
+3. 保留解码所需的类型与身份字段，resourceVersion 仍由 ES 版本生成。响应端移除仅为解码而读取的字段，不将排除字段重新输出为零值；不修改 ES 原始文档。
+4. 支持下推顶层 `spec` 排除，以及 `apiVersion`、`kind`、`metadata`、顶层 `spec/status` 和 `status.phase/stage` 的选择。`metadata` 完整读取后再裁剪；数组内对象、含点号的 map key、其他嵌套路径及不安全组合回退为完整读取。
+
+扩展下推范围须验证与完整读取后的响应等价，覆盖空值、数组、组合投影、Config、分页和选择器，并确认写入路径不受影响。`_source` filtering 减少响应传输及解码量，不承诺减少 ES 对完整 `_source` 的加载和解析。
+
 ## IAM 与内部安全边界
 
 本章定义公开资源、内部认证和组件访问契约；职责分工见概述。
@@ -676,264 +934,6 @@ Gateway 不注入最终用户或 Runner 身份头。用户、Runner 和 Project 
 - 使用 `hacks/generate-internal-certs.sh` 可为开发验证签发有效期均为 3650 天（约 10 年）的内部组件、etcd 和 Elasticsearch 证书。`hacks/docker-compose.tls.yml` 覆盖基础 Compose，启用内部组件到 apiserver、apiserver 到 etcd 的 mTLS，以及 apiserver 到 ES 的 HTTPS/API Key；部署顺序见 [Compose TLS 部署说明](../../../hacks/README.md)。生成的 CA 私钥不得挂载到容器，运行时私钥按服务单独挂载。生产环境应使用受控 CA 签发，不使用该脚本生成的长期共享测试 CA。
 - 先签发证书并让三个客户端使用 `--apiserver-ca` 验证服务端，再部署客户端证书，最后通过 `--internal-client-ca-file` 启用 apiserver 的强制认证。过渡期间保持 apiserver 网络隔离；细粒度授权上线前，不得将“持证可调用所有业务 API”视为最小权限。最终移除生产部署中的 `--insecure-skip-verify=true` 和对外端口映射。
 - 集成测试覆盖三类组件的实际 API 请求、证书轮换及 Watch 重连；无证书、错误 CA、错误 URI SAN、过期证书和组件越权均必须失败。apiserver 不得把请求头当作组件或最终用户身份。审计日志记录组件身份、资源、verb 和授权结果，不记录私钥、JWT、密码或 client secret。
-
-<a id="存储设计"></a>
-
-## 存储与一致性
-
-### 存储路由
-
-REST storage 按 API 与资源契约中的资源矩阵静态路由：etcd 使用 generic store，ES 业务资源使用 ESStore；User 和 MachineAccount 使用专用 IAM store，在同一 ES 文档中保存公开对象和私有认证数据，接口范围见 [IAM API](#iam-api)。
-
-Job、Runner 的 `/status` 子资源必须使用对应的 etcd store；ES-only 资源的 `/status` 和 Build 的 `/abort` 必须使用对应的 ESStore。子资源不能回退到另一种存储。
-
-Job、Runner 与 Project、Script 等资源通过 `scopedresource.Config` 声明默认值、字段保护和校验规则，统一返回 `Resource`、`Status`。Job、Runner 调用公共 `CompleteWithOptions` 装配原生 etcd store，沿用配置的资源 key 前缀、List/Watch 和版本控制；主资源与受限的 `/status` 共享底层存储，仅由主资源负责销毁。Job 通过公共 `AttrFunc` 配置向 List/Watch predicate 和底层缓存提供相同的字段集合，装配时不修改共享 StoreOptions；其 `/status` 保留 spec 和受保护 metadata，`/abort`、`/archive` 仍由 Job 资源包提供。Runner 删除状态校验通过公共 `ValidateDelete` 回调接入实际删除路径，Job 的终态删除限制由生命周期包装器在同一次 etcd CAS 中校验。Project、Script 等资源继续由 ESStore 装配，不改变存储后端。
-
-Job etcd store的 selection predicate至少暴露 `metadata.name`、`metadata.namespace`、`status.runner` 和 `status.phase`。Runner范围 Job路由使用该 predicate对 list和 watch执行相同过滤；Job从其他 Runner转入当前 Runner时产生 ADDED，从当前 Runner转出时产生 DELETED，仍匹配时的变化产生 MODIFIED。过滤在 apiserver/watch cache中完成，不能把全局事件流转发给 gateway或 Runner后再过滤。
-
-ESStore 不实现 `rest.Watcher`，API discovery 不为 ES-only 资源声明 `watch` verb。对这些资源请求 `watch=true` 应返回不支持该操作的错误，而不是轮询 ES 模拟 watch。
-
-### etcd 存储
-
-apiserver 使用 `k8s.io/apiserver/pkg/registry/generic/registry.Store` 将资源对象写入 etcd，默认前缀为：
-
-```text
-/registry/ebs
-```
-
-只有 Job 和 Runner 写入 etcd：
-
-```text
-/registry/ebs/jobs/{project}/{name}
-/registry/ebs/runners/{name}
-```
-
-Job 按 `{project}/{name}` 存在全局资源前缀下。全局 list/watch 监听 `/registry/ebs/jobs`，Project API 的 list/watch 监听 `/registry/ebs/jobs/{project}`。Runner 是集群级资源，list/watch 监听 `/registry/ebs/runners`。
-
-etcd store 继续使用 Kubernetes 原生 label selector、field selector、resourceVersion、冲突检测和 watch 语义。
-
-### etcd 传输与客户端证书认证
-
-本节定义 `ebs-apiserver` 与 etcd 的存储连接，以及 etcd 成员间通信的证书边界；不改变 Job、Runner 的存储路径或 API 语义。基础 Compose 使用 HTTP 明文 etcd，TLS 覆盖配置启用双向 TLS；Kubernetes Manifest 已为 apiserver → etcd 的客户端入口和成员间 peer 连接启用双向 TLS。此处的 etcd CA 和客户端证书与前述 Gateway 等组件访问 apiserver 的内部 mTLS 证书相互独立，不复用私钥或信任域。
-
-| 连接 | 服务端证书与信任 | 客户端证书与信任 |
-| --- | --- | --- |
-| apiserver → etcd `:2379` | 三个 etcd 成员共用一套由 etcd 服务端 CA 签发的 `serverAuth` 证书；apiserver 信任该 CA 并校验连接地址的 DNS SAN | apiserver 持有 `clientAuth` 证书，由专用 etcd 客户端 CA 签发；etcd 用该 CA 强制验证客户端证书 |
-| etcd 成员 ↔ 成员 `:2380` | 三个成员共用一套 `serverAuth`、`clientAuth` 双用途 peer 证书，由专用 peer CA 签发；双向验证 peer 证书与连接地址 | 同左；peer CA 不签发 apiserver 客户端证书 |
-
-- apiserver 使用 `https://etcd-0.etcd:2379`、`https://etcd-1.etcd:2379`、`https://etcd-2.etcd:2379` 连接三个成员。共用服务端证书和 peer 证书均包含 `etcd-N.etcd`、`etcd-N.etcd.ebs.svc`、`etcd-N.etcd.ebs.svc.cluster.local` DNS SAN（N 为 0、1、2）；不带 Namespace 的短名仅用于同 Namespace 内访问。若使用其他 Namespace、集群域名或 IP 直连，必须按实际连接地址签发相应 SAN，不关闭主机名校验。CA 私钥不进入 Pod。
-- [签发脚本](../../../deploy/kubernetes/generate-etcd-apiserver-certs.sh)已覆盖客户端入口服务端、apiserver 客户端及成员间 peer 的三套 CA 和对应证书；[CCE Manifest](../../../deploy/kubernetes/README.md#22-创建-secret)通过 Secret 挂载。脚本固定 `ebs` Namespace 与 `cluster.local` 域名，适配其他环境时须调整 SAN。
-- CCE Manifest 的 etcd 客户端入口和成员间 peer URL 均使用 `https://`。客户端入口配置 `--cert-file`、`--key-file`、`--trusted-ca-file`、`--client-cert-auth=true`；成员间配置 `--peer-cert-file`、`--peer-key-file`、`--peer-trusted-ca-file`、`--peer-client-cert-auth=true`。三个 Pod 共用客户端入口及 peer 私钥；任一副本泄露时须轮换全部成员对应的密钥。共用 peer 证书只能认证集群身份，不能区分具体成员；按成员隔离私钥需另行设计每个 Pod 独立的 Secret 分发。
-- apiserver 已通过 `RecommendedOptions.Etcd.AddFlags` 暴露 `--etcd-servers`、`--etcd-cafile`、`--etcd-certfile`、`--etcd-keyfile`，无需新增 etcd 客户端参数。Compose 可继续使用 HTTP；CCE Manifest 已配置 HTTPS 地址、etcd 服务端 CA、apiserver 客户端证书及私钥，不跳过服务端证书校验。入站的 `--insecure-allow-unauthenticated-clients` 与 etcd 连接无关。
-- etcd 客户端证书证明连接者持有受信任的密钥，但**不提供逐 key 的访问授权**：获信任的客户端实际上可读写 etcd 数据。客户端 CA 只给 apiserver 和受控的备份/恢复任务签发证书；备份凭据单独保管，etcd `:2379` 只允许 apiserver 和受控运维任务访问。健康与 metrics 端口不作为业务数据入口，限制在内部网络。
-
-Kubernetes 部署中，CA bundle 与叶子证书/私钥分别以只读 Secret 或受控证书卷挂载；apiserver 只挂载 etcd 服务端 CA 和自己的客户端证书/私钥，不挂载任何签发 CA 私钥。证书到期前轮换：先让服务端和客户端同时信任新旧 CA，再换发各成员及 apiserver 证书，确认新连接与 watch 重连正常，最后撤销旧 CA；首版允许逐实例重启加载，不要求热更新。三个 etcd 成员逐个重启并保持多数派，apiserver 在成员轮换期间应通过其他成员地址重连。
-
-新集群先部署具备证书的 etcd，再启动仅使用 HTTPS 的 apiserver。存量明文集群切换前暂停写入并取得可验证的 etcd snapshot；优先恢复到独立的 TLS 集群，校验 `/registry/ebs` 下的 Job、Runner、List/Watch 后切换 apiserver，最后关闭旧明文入口。不要对运行中的三成员集群直接批量替换 peer URL、证书或 PVC，也不要用空集群覆盖原数据。
-
-验收至少覆盖：正常读写与 List/Watch；无客户端证书、错误客户端 CA、过期或错误用途证书被拒；apiserver 对错误服务端 CA、错误 DNS SAN 拒绝连接；无 peer 证书或错误 peer CA 不能入群；单成员轮换后集群仍有 quorum；备份和恢复任务在 TLS 下可执行。证书错误应体现在就绪状态和结构化日志中，但日志不得输出私钥、证书正文或 Job/Runner 数据。etcd [传输安全模型](https://etcd.io/docs/v3.5/op-guide/security/)与 Kubernetes [etcd 安全配置](https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/)是上述参数的依据。
-
-### Elasticsearch 存储
-
-ESStore 直接实现 GenericAPIServer 所需的 REST storage 接口：
-
-- `Get/Create/Update/Delete` 直接读写 Elasticsearch。
-- `List` 将 `ListOptions` 转换为 ES 查询，并还原为对应的 Kubernetes List 对象。
-- 根据资源策略实现 `/status` 和 `/abort`，继续保证普通更新保留旧 `status`、`/status` 更新保留旧 `spec`。
-- 不实现 Watch。
-
-Project scoped 对象写入 ES 时使用 `{project}/{name}` 作为文档 ID，HTTP 请求中会对 `/` 做 URL escape。
-
-ES-only 资源使用以下索引：
-
-```text
-# 全局资源
-ebs-projects
-ebs-configs
-ebs-scripts
-ebs-users
-ebs-machineaccounts
-
-# 工程级资源
-ebs-builds
-ebs-snapshots
-ebs-buildinfos
-ebs-buildgraphs
-ebs-rpmrepos
-ebs-oldjobs
-```
-
-此外，内部索引 `ebs-build-target-claims` 用于构建目标互斥，`ebs-oauth-identity-claims` 用于外部身份唯一性占位，均不作为 API 资源暴露。物理索引使用 `-v1` 后缀，业务请求通过同名无版本别名访问。
-
-`ebs-users` 使用 User 名称作为文档 ID，公开对象存放在 data 中，credential 与 externalIdentity 为同层私有字段。密码注册仅创建 credential，OAuth 注册仅创建 externalIdentity，后续设置密码可使两者并存。
-个人访问凭证保存在 `credential.personalCredentials`，不新增顶层字段，见[个人访问凭证](#personal-access-credentials)。
-以下为同时具备密码和外部身份的文档示意：
-
-```json
-{
-  "apiVersion": "iam.ebs/v1",
-  "kind": "User",
-  "documentID": "alice",
-  "metadata": {
-    "name": "alice"
-  },
-  "data": {
-    "apiVersion": "iam.ebs/v1",
-    "kind": "User",
-    "metadata": {"name": "alice", "uid": "<user-uuid>"},
-    "spec": {
-      "enabled": true,
-      "scopes": ["ebs:ops"],
-      "displayName": "Alice",
-      "email": "alice@example.com"
-    }
-  },
-  "credential": {
-    "passwordHash": "$argon2id$...",
-    "passwordUpdatedAt": "2026-08-08T00:00:00Z",
-    "failedAttempts": 0,
-    "lockedUntil": null
-  },
-  "externalIdentity": {
-    "issuer": "https://provider.example.com",
-    "subject": "123",
-    "linkedAt": "2026-11-07T00:00:00Z"
-  }
-}
-```
-
-User 复用 ES REST Storage；GET/LIST 只返回 data 中的公开对象，PUT/PATCH 保留私有字段。密码设置、失败计数及锁定更新保留 externalIdentity，并使用 ES 的 `seq_no`、`primary_term` 执行乐观并发更新。DELETE 删除 User 文档，但保留外部身份占位，具体约束见“私有存储与一致性”。
-
-`ebs-machineaccounts` 使用 MachineAccount 名称作为文档 ID，公开对象保存在 `data` 中，`credential` 为同层私有字段：
-
-```json
-{
-  "apiVersion": "iam.ebs/v1",
-  "kind": "MachineAccount",
-  "documentID": "runner-site-a",
-  "metadata": {
-    "name": "runner-site-a"
-  },
-  "data": {
-    "apiVersion": "iam.ebs/v1",
-    "kind": "MachineAccount",
-    "metadata": {"name": "runner-site-a", "uid": "<machine-account-uuid>"},
-    "spec": {
-      "type": "runner",
-      "tokenTTLSeconds": 3600
-    }
-  },
-  "credential": {
-    "secretHash": "$argon2id$...",
-    "secretCreatedAt": "2026-08-08T00:00:00Z",
-    "failedAttempts": 0,
-    "lockedUntil": null
-  }
-}
-```
-
-MachineAccount 的 REST Storage 复用 ESStore，并限制公共创建入口。内部注册写入完整文档，认证读取 `credential`；GET/List 仅返回 `data` 中的公开对象，PUT/PATCH 保留私有凭据。资源更新、认证失败计数和锁定时间更新均使用 ES 的 `seq_no`、`primary_term` 执行乐观并发控制。DELETE 删除单个文档，删除成功后账号不能继续认证。
-
-apiserver 启动时检查并创建全部 ES-only 资源索引。RpmRepo 使用独立 mapping，Build 等其余业务资源使用基础 mapping；内部构建目标互斥索引使用专用协调 mapping。User 和 MachineAccount 使用独立的 IAM mapping，单独定义不建立索引的 `credential` 字段，避免认证数据字段出现在业务资源 mapping 中。
-物理索引使用 `-v1` 版本后缀，例如 `ebs-builds-v1`，并在创建时绑定无版本的稳定 alias `ebs-builds`。alias 设置 `is_write_index: true`，所有读写和 PIT 操作只使用 alias。生产环境不依赖动态 mapping 或首次写入自动建索引。
-
-#### ES 文档与 mapping
-
-ES 文档在 `data` 中保存完整 API 对象，并对需要过滤的字段建立显式 mapping：
-
-```json
-{
-  "apiVersion": "ebs/v1",
-  "kind": "Build",
-  "documentID": "openeuler-22-03-lts/123e4567-e89b-42d3-a456-426614174000",
-  "metadata": {
-    "name": "123e4567-e89b-42d3-a456-426614174000",
-    "namespace": "openeuler-22-03-lts",
-    "labels": [
-      {"key": "arch", "value": "x86_64"}
-    ],
-    "creationTimestamp": "2026-01-01T00:00:00Z"
-  },
-  "data": {
-    "apiVersion": "ebs/v1",
-    "kind": "Build",
-    "metadata": {"...": "完整对象元数据"},
-    "spec": {
-      "arch": "x86_64"
-    },
-    "status": {
-      "phase": "Processing",
-      "stage": "build"
-    }
-  }
-}
-```
-
-mapping 约束：
-
-- `documentID`、`metadata.name`、`metadata.namespace`、`kind`、`apiVersion` 使用 `keyword`。
-- `metadata.creationTimestamp` 使用 `date`。
-- `metadata.labels` 使用包含 `key/value` 两个 `keyword` 字段的 `nested` 数组。这样既避免 label key 动态展开导致 mapping 膨胀，也能正确处理包含 `.`、`/` 的 Kubernetes label key。
-- 所有 ES 文档的 `data` 使用 `object` 且 `dynamic: false`：完整对象保留在 `_source` 中。通用 mapping 将 `data.status.phase`、`data.status.stage` 建立为 `keyword`；RpmRepo 使用独立 mapping，仅将 `data.status.release.phase` 建立为 `keyword`。Build 的构建目标暂不建立字段 mapping，调用方通过 Build label 表达并过滤架构；Project.spec.distro 保存构建环境的发行版标识，不作为目标互斥或仓库分区条件。
-- GET/LIST 的字段选择可在查询时使用 ES `_source` filtering；它只控制本次响应中的字段，不修改 mapping 或已存文档，无需重建索引。`dynamic: false` 不影响保留在 `_source` 中的字段被选择。
-- 需要查询的业务字段必须显式定义 mapping，禁止将整个 `spec/status` 动态索引。
-
-Build 查询字段直接来自待持久化的完整 API 对象，不生成额外的查询投影。Create、Update、Patch、`/status` 和 `/abort` 更新 `data` 后，对应的索引字段随同一次 ES 写入更新。`status.stage` 为空时不写 `data.status.stage`。
-
-#### Label 和 field selector
-
-EulerMaker 系统保留标签及其适用对象见 [EulerMaker 标签约定](./labels.md)。
-
-ESStore 从 `internalversion.ListOptions` 读取已经解析的 selector，并转换为 ES bool query。基础 label selector 支持：
-
-| Selector | ES 查询 |
-|----------|---------|
-| `key=value`、`key==value` | 同一 nested 元素内匹配 `key` 和 `value` |
-| `key!=value` | 排除同一 nested 元素内的 `key/value` 匹配，并遵循 Kubernetes 对缺失 label 的语义 |
-| `key in (a,b)` | 同一 nested 元素内匹配 `key` 和 `terms(value)` |
-| `key notin (a,b)` | 排除对应 nested 匹配，并遵循 Kubernetes 对缺失 label 的语义 |
-| `key` | nested 查询匹配 `key` |
-| `!key` | `must_not` nested 查询匹配 `key` |
-
-Project、Snapshot、Build 和 BuildInfo 使用通用状态字段；Config 无 status，RpmRepo 的过程仓与正式发布各自使用独立状态字段：
-
-| API 字段 | ES 字段 | 操作符 |
-|----------|---------|--------|
-| `status.phase` | `data.status.phase` | `=`、`==`、`!=` |
-| `status.release.phase`（仅 RpmRepo） | `data.status.release.phase` | `=`、`==`、`!=` |
-| `status.stage` | `data.status.stage` | `=`、`==`、`!=` |
-
-IAM 资源和 BuildGraph 不支持 `status.phase` 和 `status.stage`。多个 requirement 以及 label selector、Project 路径隐含的 namespace 条件均按 AND 组合；客户端提供与路径不同的 namespace 时返回空列表，不能查询到其他 Project。无法识别或不支持的字段、操作符和语法必须返回 `BadRequest`，不能静默忽略。
-
-BuildGraph 复用通用资源 mapping，别名 `ebs-buildgraphs` 指向初始索引 `ebs-buildgraphs-v1`；图存储在 `_source.data.status.nodes`，不为 spec 名或图的边动态建索引。支持通用 metadata/label 查询及 `includeFields=metadata` 投影，查询不支持按节点或边过滤。
-
-`status.stage` 具有特殊的存在性语义：只有字段存在且非空的对象才参与 stage requirement 匹配。`status.stage=publish` 只匹配明确处于 publish 阶段的对象；`status.stage!=publish` 也只匹配 stage 存在、非空且不等于 publish 的对象。缺少 stage、值为 `null` 或空字符串的对象对两种查询都不匹配。ES 查询必须为两种操作符都附加 `exists(data.status.stage)`；不等值查询不能只生成 `must_not term`。
-
-#### 分页、版本与一致性
-
-- `ListOptions.limit` 映射为 ES `size`。
-- `continue` token 封装排序字段和 `search_after`，禁止使用深分页 `from + size`。
-- 所有 ES-backed 资源默认按 `metadata.creationTimestamp desc` 排序，缺少创建时间的历史对象排在最后；时间相同时按 `documentID desc` 稳定决胜。
-- continue token 保存创建时间和 documentID 两个 `search_after` 值；排序策略版本必须进入 token fingerprint，分页 token 还必须带格式版本并进行完整性校验。
-- List 返回值设置 `metadata.continue`；可可靠取得时设置 `remainingItemCount`。
-- Create/Update 使用 `refresh=wait_for`，保证写请求成功后紧随其后的 List/Search 能看到结果。
-- ES-only 对象的 `metadata.resourceVersion` 由 ES `_seq_no` 和 `_primary_term` 编码生成；OldJob 同样使用 ES 编码，归档快照通过 UID 和摘要确认，见归档章节。
-- Update、Patch、Delete 使用 `if_seq_no` 和 `if_primary_term` 做乐观并发控制，版本不匹配返回 `409 Conflict`。
-- `resourceVersion` 只用于单对象并发控制，不承诺 etcd watch revision 语义；ES-only 资源不接受基于 resourceVersion 的 watch。
-- ES 批量查询应使用 Point in Time 与 `search_after` 保持同一分页过程的一致视图；PIT 标识封装在 continue token 中并设置有限有效期。
-
-#### 字段投影
-
-GET/LIST 的 `includeFields` 先选择、`excludeFields` 再排除，路径相对于单个 API 对象。两者均未指定时返回完整对象；不存在的路径略过，数组内对象支持字段选择。保留类型信息及 List 顶层 metadata（含分页 token）。Watch 和非 JSON 表格响应不支持投影；投影不等同于服务端过滤用的 `fieldSelector`。
-
-安全的投影下推到 ES `_source` filtering，响应端仍执行最终裁剪：
-
-1. 请求进入存储前解析只读投影计划。无投影及写入、删除、校验所用读取保持完整；Job/Runner 的 etcd 读取与 IAM 资源暂不下推。
-2. API 字段映射到 `data.*`，GET 使用 `_source_includes/excludes`，PIT Search 使用 `_source.includes/excludes`。ES 版本、排序值、总数和分页 token 不受投影影响。
-3. 保留解码所需的类型与身份字段，resourceVersion 仍由 ES 版本生成。响应端移除仅为解码而读取的字段，不将排除字段重新输出为零值；不修改 ES 原始文档。
-4. 支持下推顶层 `spec` 排除，以及 `apiVersion`、`kind`、`metadata`、顶层 `spec/status` 和 `status.phase/stage` 的选择。`metadata` 完整读取后再裁剪；数组内对象、含点号的 map key、其他嵌套路径及不安全组合回退为完整读取。
-
-扩展下推范围须验证与完整读取后的响应等价，覆盖空值、数组、组合投影、Config、分页和选择器，并确认写入路径不受影响。`_source` filtering 减少响应传输及解码量，不承诺减少 ES 对完整 `_source` 的加载和解析。
 
 ## 默认值、校验及生命周期协议
 
