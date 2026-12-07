@@ -4,7 +4,7 @@
 
 EulerMaker organizes package builds around resource objects and asynchronous control loops. The API stores build intent and state, controllers orchestrate the workflow, Scheduler allocates execution resources, and Runners execute jobs. Source and artifact services supply the data needed for builds.
 
-This document describes system-level boundaries and the complete build lifecycle. Resource definitions are covered in the [data model](../../zh/design/data-models.md); component references are listed at the end. The linked component documents are currently in Chinese.
+This document describes system-level boundaries and the complete build lifecycle. Resource definitions are covered in the [data model](../../zh/design/data-models.md); component references are listed at the end. Component documents without English editions link to the Chinese originals.
 
 ## 1. Goals and principles
 
@@ -81,7 +81,7 @@ See [Controller Manager](../../zh/design/controller-manager.md) for the shared q
 
 External users, automation clients, and Runners access resource APIs through Gateway. Gateway authorizes user and machine identities; API Server performs full business validation. See [Gateway](../../zh/design/ebs-gateway.md) for public reads, management permissions, and Runner-scoped access.
 
-Scheduler, controllers, and Gateway use internal component identities to connect to API Server. **Client-certificate authentication is implemented, but resource and operation permissions are not yet separated by component.** mTLS authentication is not equivalent to least-privilege authorization. Network access to API Server and internal IAM endpoints must be restricted. Development configurations that disable client-certificate verification are not suitable for production. See [API Server internal authentication and authorization](../../zh/design/ebs-apiserver.md#内部-mtls-认证与授权) for the constraints.
+Scheduler, controllers, and Gateway use internal component identities to connect to API Server. **Client-certificate authentication is implemented, but resource and operation permissions are not yet separated by component.** mTLS authentication is not equivalent to least-privilege authorization. Network access to API Server and internal IAM endpoints must be restricted. Development configurations that disable client-certificate verification are not suitable for production. See [API Server internal authentication and authorization](ebs-apiserver.md#internal-mtls-authentication-and-authorization) for the constraints.
 
 Artifact Manager verifies caller identities through Gateway and enforces its own endpoint-specific authorization. Ordinary uploads and build-time signing have different rules: file signing also checks the Job identity, Runner assignment, running state, and Project conditions. See [Artifact Manager](../../zh/design/artifact-manager.md). Runner does not expose machine-account credentials to build containers; build-time signing uses a controlled proxy.
 
@@ -114,12 +114,12 @@ See the [deployment guide](../../../deploy/kubernetes/README.md) for procedures.
 - **Pinned source code does not guarantee reproducible builds**: scripts, images, dependency repositories, and external downloads may still change.
 - **Control-plane state is not immediate proof of external side effects**: process termination, file sealing, release activation, and deletion have separate confirmation points.
 
-The following references are currently in Chinese:
+References without an English edition link to the Chinese documents:
 
 | Topic | Documentation |
 | --- | --- |
 | Resource fields, labels, and configuration | [Data models](../../zh/design/data-models.md), [labels](../../zh/design/labels.md), [Config](../../zh/design/data-models~config.md) |
-| APIs, authentication, and authorization | [API Server](../../zh/design/ebs-apiserver.md), [Gateway](../../zh/design/ebs-gateway.md) |
+| APIs, authentication, and authorization | [API Server](ebs-apiserver.md), [Gateway](../../zh/design/ebs-gateway.md) |
 | Sources and dependency orchestration | [Git Server](../../zh/design/git-server.md), [Snapshot Controller](../../zh/design/controller-manager~snapshot-controller.md), [BuildInfo Controller](../../zh/design/controller-manager~buildinfo-controller.md) |
 | Scheduling and execution recovery | [Scheduler](../../zh/design/scheduler.md), [Runner](../../zh/design/runner.md), [Script](../../zh/design/data-models~script.md) |
 | Artifacts and publication | [Artifact Manager](../../zh/design/artifact-manager.md), [RpmRepo Controller](../../zh/design/controller-manager~rpmrepo-controller.md) |
