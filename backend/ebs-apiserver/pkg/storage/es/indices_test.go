@@ -33,15 +33,15 @@ func TestEnsureIndicesOnlyCreatesESPrimaryResources(t *testing.T) {
 	}
 	want := map[string]bool{
 		"ebs-projects-v1":            true,
-		"ebs-snapshots-v1":           true,
+		"ebs-configs-v1":             true,
+		"ebs-scripts-v1":             true,
 		"ebs-builds-v1":              true,
+		"ebs-snapshots-v1":           true,
 		"ebs-buildinfos-v1":          true,
 		"ebs-buildgraphs-v1":         true,
 		"ebs-rpmrepos-v1":            true,
-		"ebs-configs-v1":             true,
-		"ebs-scripts-v1":             true,
-		"ebs-build-target-claims-v1": true,
 		"ebs-oldjobs-v1":             true,
+		"ebs-build-target-claims-v1": true,
 	}
 	if !maps.Equal(created, want) {
 		t.Fatalf("created indices = %v, want %v", created, want)

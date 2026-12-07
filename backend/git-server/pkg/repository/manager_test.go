@@ -1,20 +1,27 @@
 package repository
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"flag"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"k8s.io/klog/v2"
 
 	"git-server/pkg/gitops"
 	"git-server/pkg/storage"
 )
 
 type fakeGit struct {
-	origin string
+	origin   string
+	cloneErr error
+	fetchErr error
 }
 
 func TestClonePathPreservesRepositoryKey(t *testing.T) {
@@ -46,10 +53,13 @@ func TestCloneRepositoryWaitHonorsCancellation(t *testing.T) {
 }
 
 func (f *fakeGit) Clone(_ context.Context, remote gitops.Remote, destination, _ string) error {
+	if f.cloneErr != nil {
+		return f.cloneErr
+	}
 	f.origin = remote.URL
 	return os.WriteFile(filepath.Join(destination, "HEAD"), []byte("ref: refs/heads/main\n"), 0600)
 }
-func (f *fakeGit) Fetch(context.Context, gitops.Remote, string, string) error { return nil }
+func (f *fakeGit) Fetch(context.Context, gitops.Remote, string, string) error { return f.fetchErr }
 func (f *fakeGit) ValidateBare(context.Context, string) error                 { return nil }
 func (f *fakeGit) Origin(context.Context, string) (string, error)             { return f.origin, nil }
 
@@ -139,4 +149,104 @@ func waitFor(t *testing.T, condition func() bool) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatal("condition was not satisfied")
+}
+
+func TestManagerFailureLogs(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		existing  bool
+		retryable bool
+		canceled  bool
+	}{
+		{name: "clone retry exhaustion", retryable: true},
+		{name: "fetch retry exhaustion", existing: true, retryable: true},
+		{name: "nonretryable failure"},
+		{name: "shutdown cancellation", canceled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var output bytes.Buffer
+			logging := klog.CaptureState()
+			t.Cleanup(func() { klog.Flush(); logging.Restore() })
+			flags := flag.NewFlagSet("logging-test", flag.ContinueOnError)
+			klog.InitFlags(flags)
+			for name, value := range map[string]string{"logtostderr": "false", "alsologtostderr": "false", "stderrthreshold": "FATAL", "one_output": "true"} {
+				if err := flags.Set(name, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			klog.SetOutput(&output)
+			store, err := storage.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			client := &fakeGit{}
+			manager, err := NewManager(context.Background(), store, client, ManagerConfig{
+				Workers: 1, MaxRetries: 1, RetryBase: time.Millisecond, RetryMax: time.Millisecond,
+				CleanupPeriod: time.Hour,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer manager.queue.ShutDown()
+			origin := "ssh://private-user:private-password@example.com/team/repo.git"
+			if tc.existing {
+				if _, err := manager.Sync(origin); err != nil {
+					t.Fatal(err)
+				}
+				manager.processNext(context.Background())
+				if output.Len() != 0 {
+					t.Fatalf("successful sync logged: %s", &output)
+				}
+			}
+			failure := &gitops.OperationError{Code: "RemoteUnavailable", Message: "private-token private-stderr", Retryable: tc.retryable}
+			client.cloneErr, client.fetchErr = failure, failure
+			if _, err := manager.Sync(origin); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.canceled {
+				cancel()
+			}
+			manager.processNext(ctx)
+			if strings.Contains(output.String(), "Repository retries exhausted") {
+				t.Fatalf("exhaustion logged before retry: %s", &output)
+			}
+			attempts := 1
+			if tc.retryable {
+				manager.processNext(ctx)
+				attempts++
+			}
+			klog.Flush()
+			logs := output.String()
+			if tc.canceled {
+				if logs != "" {
+					t.Fatalf("shutdown logged as failure: %s", logs)
+				}
+				return
+			}
+			if strings.Count(logs, "Repository operation failed") != attempts ||
+				strings.Contains(logs, "Repository retries exhausted") != tc.retryable {
+				t.Fatalf("unexpected failure logs: %s", logs)
+			}
+			for _, field := range []string{`key="example.com/team/repo.git"`, `operation="Sync"`, `code="RemoteUnavailable"`, "retryCount=0", "maxRetries=1", "revision=", "duration="} {
+				if !strings.Contains(logs, field) {
+					t.Errorf("missing %s in logs: %s", field, logs)
+				}
+			}
+			if tc.retryable && !strings.Contains(logs, "retryCount=1") {
+				t.Errorf("missing final retry count: %s", logs)
+			}
+			for _, secret := range []string{origin, "private-user", "private-password", "private-token", "private-stderr"} {
+				if strings.Contains(logs, secret) {
+					t.Errorf("sensitive data logged: %s", secret)
+				}
+			}
+			state := manager.states["example.com/team/repo.git"]
+			if state.OperationPending || state.Error == nil || state.Error.Code != failure.Code {
+				t.Fatalf("failure did not settle: %+v", state)
+			}
+		})
+	}
 }

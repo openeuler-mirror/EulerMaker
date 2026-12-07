@@ -1,6 +1,24 @@
 package options
 
-import "testing"
+import (
+	"testing"
+
+	"k8s.io/klog/v2"
+)
+
+func TestLoggingOptions(t *testing.T) {
+	state := klog.CaptureState()
+	t.Cleanup(state.Restore)
+	if _, err := Parse([]string{"--v=2", "--logtostderr=true"}); err != nil {
+		t.Fatal(err)
+	}
+	if !klog.V(2).Enabled() || klog.V(3).Enabled() {
+		t.Fatal("klog verbosity was not configured")
+	}
+	if _, err := Parse([]string{"--v=invalid"}); err == nil {
+		t.Fatal("invalid klog verbosity accepted")
+	}
+}
 
 func TestDataDirOptions(t *testing.T) {
 	for _, dataDir := range []string{"", "/tmp/git-repositories"} {

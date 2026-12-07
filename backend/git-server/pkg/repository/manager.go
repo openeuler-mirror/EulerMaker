@@ -6,12 +6,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log"
 	"net/url"
 	"sync"
 	"time"
 
 	"k8s.io/client-go/util/workqueue"
+	"k8s.io/klog/v2"
 
 	"git-server/pkg/gitops"
 	"git-server/pkg/storage"
@@ -87,17 +87,17 @@ func (m *Manager) recover(ctx context.Context) error {
 			continue
 		}
 		if err := m.git.ValidateBare(ctx, path); err != nil {
-			log.Printf("component=git-server operation=recover key=%q error=%q", key, err)
+			klog.ErrorS(nil, "Repository recovery failed", "component", "git-server", "operation", "recover", "key", key, "code", gitops.AsOperationError(err).Code)
 			continue
 		}
 		origin, err := m.git.Origin(ctx, path)
 		if err != nil {
-			log.Printf("component=git-server operation=recover key=%q error=%q", key, err)
+			klog.ErrorS(nil, "Repository recovery failed", "component", "git-server", "operation", "recover", "key", key, "code", gitops.AsOperationError(err).Code)
 			continue
 		}
 		parsed, err := ParseURL(origin)
 		if err != nil || parsed.Key != key {
-			log.Printf("component=git-server operation=recover key=%q error=%q", key, "origin does not match repository key")
+			klog.ErrorS(nil, "Repository recovery failed", "component", "git-server", "operation", "recover", "key", key, "code", "OriginMismatch")
 			continue
 		}
 		m.states[key] = &state{Key: key, OriginURL: origin, Available: true}
@@ -139,7 +139,7 @@ func (m *Manager) cleanupLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			if err := m.store.CleanupOrphans(); err != nil {
-				log.Printf("component=git-server operation=temp-cleanup error=%q", err)
+				klog.ErrorS(nil, "Temporary directory cleanup failed", "component", "git-server", "operation", "temp-cleanup", "code", "LocalStorageError")
 			}
 		}
 	}
@@ -262,6 +262,7 @@ func (m *Manager) processNext(ctx context.Context) bool {
 		return true
 	}
 	snap := snapshot{action: s.DesiredAction, originURL: s.OriginURL, revision: s.Revision, reset: s.ResetBackoff}
+	retryCount := s.RetryCount
 	s.ResetBackoff = false
 	m.mu.Unlock()
 	if snap.reset {
@@ -285,6 +286,11 @@ func (m *Manager) processNext(ctx context.Context) bool {
 	s.operationLock.Unlock()
 	m.metrics.active.Add(-1)
 	duration := uint64(time.Since(started))
+	if operationErr != nil && ctx.Err() == nil {
+		klog.ErrorS(nil, "Repository operation failed", "component", "git-server", "operation", snap.action,
+			"key", key, "revision", snap.revision, "retryCount", retryCount, "maxRetries", m.config.MaxRetries,
+			"code", gitops.AsOperationError(operationErr).Code, "duration", time.Duration(duration))
+	}
 	if snap.action == ActionSync {
 		m.metrics.syncDurationNS.Add(duration)
 		m.metrics.syncDurationN.Add(1)
@@ -304,7 +310,7 @@ func (m *Manager) processNext(ctx context.Context) bool {
 	}
 	if quarantine != "" {
 		if err := m.store.Cleanup(quarantine); err != nil {
-			log.Printf("component=git-server operation=delete-cleanup key=%q error=%q", key, err)
+			klog.ErrorS(nil, "Repository cleanup failed", "component", "git-server", "operation", "delete-cleanup", "key", key, "code", "LocalStorageError")
 		}
 	}
 
@@ -341,6 +347,10 @@ func (m *Manager) processNext(ctx context.Context) bool {
 	}
 	current.OperationPending = false
 	m.mu.Unlock()
+	if opErr.Retryable && ctx.Err() == nil {
+		klog.ErrorS(nil, "Repository retries exhausted", "component", "git-server", "operation", snap.action,
+			"key", key, "revision", snap.revision, "retryCount", retryCount, "maxRetries", m.config.MaxRetries, "code", opErr.Code)
+	}
 	m.queue.Forget(item)
 	return true
 }
@@ -369,7 +379,7 @@ func (m *Manager) sync(ctx context.Context, key, requestedOrigin string) (*time.
 	defer func() {
 		if !published {
 			if cleanupErr := m.store.Cleanup(tempName); cleanupErr != nil {
-				log.Printf("component=git-server operation=clone-cleanup key=%q error=%q", key, cleanupErr)
+				klog.ErrorS(nil, "Repository cleanup failed", "component", "git-server", "operation", "clone-cleanup", "key", key, "code", "LocalStorageError")
 			}
 		}
 	}()

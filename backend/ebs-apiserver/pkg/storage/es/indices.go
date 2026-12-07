@@ -18,8 +18,8 @@ var indices = map[string]string{
 	"machineaccount": "ebs-machineaccounts",
 
 	// Project-scoped resources.
-	"snapshot":   "ebs-snapshots",
 	"build":      "ebs-builds",
+	"snapshot":   "ebs-snapshots",
 	"buildinfo":  "ebs-buildinfos",
 	"buildgraph": "ebs-buildgraphs",
 	"rpmrepo":    "ebs-rpmrepos",
@@ -30,7 +30,12 @@ var indices = map[string]string{
 	"oauthidentityclaim": "ebs-oauth-identity-claims",
 }
 
-var coreResources = []string{"project", "snapshot", "build", "buildinfo", "buildgraph", "rpmrepo", "config", "script", "buildclaim", "oldjob"}
+var coreResources = []string{
+	"project", "config", "script",
+	"build", "snapshot", "buildinfo", "buildgraph", "rpmrepo", "oldjob",
+	"buildclaim",
+}
+
 var iamResources = []string{"user", "machineaccount", "oauthidentityclaim"}
 
 const defaultIndexMapping = `{
