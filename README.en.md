@@ -49,12 +49,13 @@ Jobs and Runners are stored in etcd and support List/Watch. Other business resou
 
 ## Documentation
 
-The architecture design is available in English; most other detailed guides are currently in Chinese.
+English documentation includes the architecture and Artifact Manager overview, upload/log protocols, and configuration; remaining Artifact Manager protocols link to the Chinese design.
 
 | Reading goal | Entry points |
 | --- | --- |
 | Understand the system and build workflow | [Architecture](docs/en/design/architecture.md) and [complete build lifecycle](docs/en/design/architecture.md#4-complete-build-lifecycle) |
 | Explore resource models and component internals | [Data models](docs/zh/design/data-models.md) and [Controller Manager](docs/zh/design/controller-manager.md); see the directory table above for other components |
+| Understand artifact uploads, logs, and operating boundaries | [Artifact Manager design](docs/en/design/artifact-manager.md) |
 | Deploy and upgrade | [Kubernetes deployment](deploy/kubernetes/README.md), including storage, certificates, and mapping upgrades |
 | Develop locally and test TLS | [Compose guide](hacks/README.md); use the [TLS override](hacks/docker-compose.tls.yml) together with the base Compose file |
 | Use the command line | [ebsctl](tools/ebsctl/README.md), including personal access credential login and resource operations |
