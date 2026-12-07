@@ -758,7 +758,7 @@ Verify owner/member differences, deleting projects, same-name users, accepted co
 
 #### Machine accounts
 
-MachineAccount stores purpose, token lifetime, and service authorization; Gateway handles [token exchange](../../zh/design/ebs-gateway.md#machine-token).
+MachineAccount stores purpose, token lifetime, and service authorization; Gateway handles [token exchange](ebs-gateway.md#machine-token).
 
 ```yaml
 apiVersion: iam.ebs/v1
@@ -936,7 +936,7 @@ Verify the five-token limit across replicas, exact expiry, quota release, concur
 
 #### OAuth responsibilities and endpoints
 
-Accept only Gateway-verified external identities, not authorization codes, third-party tokens, or browser-asserted issuer/subject. IAM does not connect to providers. See [Gateway's login/registration context](../../zh/design/ebs-gateway.md#1041-cookie-上下文与跨副本). Gateway does not guarantee one-time registration-ticket consumption; IAM uniqueness/retry rules must prevent duplicate accounts.
+Accept only Gateway-verified external identities, not authorization codes, third-party tokens, or browser-asserted issuer/subject. IAM does not connect to providers. See [Gateway's login/registration context](ebs-gateway.md#cookie-context). Gateway does not guarantee one-time registration-ticket consumption; IAM uniqueness/retry rules must prevent duplicate accounts.
 
 | Method/path | Responsibility |
 | --- | --- |
@@ -1015,7 +1015,7 @@ Successful retries still validate account availability; unavailable returns 403 
 
 OAuth IAM Handler errors use `{"code":"<stable-code>","error":"<safe-message>"}` without provider credentials, raw ES responses, or other users' profiles. Invalid requests return 400 InvalidRequest. Authentication shares pending/inconsistent/storage categories and uses 401 AuthenticationFailed for unavailable accounts. Errors never contain registrationRequired; only confirmed absent-claim authentication may return it.
 
-Failures before the IAM Handler use the rejecting layer's native response format: authentication, authorization, body limits, or other middleware need not return code/error. Missing valid internal identity returns HTTP 401; authenticated non-Gateway returns 403; failed TLS produces no IAM HTTP response. Gateway checks transport/HTTP status before parsing known business codes. Kubernetes Status, non-JSON, missing/unknown code become controlled upstream failures, not evidence of absent identity or released claims. See [Gateway IAM integration](../../zh/design/ebs-gateway.md#1062-两个-iam-内部接口) for form/login/error handling.
+Failures before the IAM Handler use the rejecting layer's native response format: authentication, authorization, body limits, or other middleware need not return code/error. Missing valid internal identity returns HTTP 401; authenticated non-Gateway returns 403; failed TLS produces no IAM HTTP response. Gateway checks transport/HTTP status before parsing known business codes. Kubernetes Status, non-JSON, missing/unknown code become controlled upstream failures, not evidence of absent identity or released claims. See [Gateway IAM integration](ebs-gateway.md#43462-internal-iam-endpoints) for form/login/error handling.
 
 #### Private storage and consistency
 
