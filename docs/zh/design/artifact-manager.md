@@ -114,9 +114,9 @@ RpmRepo Controller 根据 Job phase 与 labels 选批，不预查 Manifest；Art
 
 | 对象 | 状态含义与持久化依据 | 归属与详细定义 |
 |---|---|---|
-| Artifact | Pending 表示尚未完成上传，Completed 表示单文件可下载，Failed 可按原上传元数据重试；最终正文与 `.artifacts/` 元数据共同用于恢复 | 上传管理层按 Project、JobName 定位；[第四章、5.1](#四文件归属与存储键) |
-| JobUploadManifest | 仅发布 Completed 清单；`.seal.json` 冻结输入并记录签名进度，`.manifest.json` 确认最终文件集合 | 不写入 Job Status；[5.2](#52-jobuploadmanifest) |
-| LogStream | Open 接收追加，Finalizing 表示封账中，Completed 表示最终日志已完成，Failed 表示失败；正文、追加索引和汇总分别持久化 | 索引界定已提交范围，汇总可恢复；[5.3](#53-logstream) |
+| Artifact | Pending 表示尚未完成上传，Completed 表示单文件可下载，Failed 可按原上传元数据重试；最终正文与 `.artifacts/` 元数据共同用于恢复 | 上传管理层按 Project、JobName 定位；[第四章、4.2](#四文件归属与存储键) |
+| JobUploadManifest | 仅发布 Completed 清单；`.seal.json` 冻结输入并记录签名进度，`.manifest.json` 确认最终文件集合 | 不写入 Job Status；[4.3](#52-jobuploadmanifest) |
+| LogStream | Open 接收追加，Finalizing 表示封账中，Completed 表示最终日志已完成，Failed 表示失败；正文、追加索引和汇总分别持久化 | 索引界定已提交范围，汇总可恢复；[4.4](#53-logstream) |
 | 过程仓 | Creating 为处理中，Ready 为可消费，Failed 记录失败，Deleting 为删除中；轻量记录与不可变仓库索引分开保存 | 按 repositoryUID 确认同一请求；[8.4–8.5](#84-标识与存储布局) |
 | 正式发布 | Creating 生成正文，Prepared 等待激活，Ready 表示发布已确认，Failed/Deleting 记录失败或删除；发布记录、正文索引和 current 共同参与恢复 | Ready 历史记录不等于当前入口；[9.2](#92-标识与数据模型) |
 | 构建文件签名 | 请求级处理，不保存可重放的签名结果或持久化幂等记录 | 临时文件只服务当前请求；[19.4](#194-请求生命周期与临时目录) |
@@ -132,8 +132,8 @@ RpmRepo Controller 根据 Job phase 与 labels 选批，不预查 Manifest；Art
 
 | 流程 | 持久化与确认边界 | 响应丢失或重启后的处理 |
 |---|---|---|
-| 普通上传 | 临时正文同步后 rename 提交最终正文，再完成元数据及目录同步 | 原幂等键重试；Pending 有最终正文时复核大小和摘要后补齐状态，不能删除已提交正文；[6.1.2](#612-可恢复提交顺序) |
-| Manifest 封账 | 先冻结输入，再提交已核验的签名副本；原子写入最终 Manifest 是唯一发布点 | 先 GET 确认 uploadDigest；不存在时按原请求恢复，不能替换冻结输入或签名指纹；[6.2.1](#621-签名提交与恢复) |
+| 普通上传 | 临时正文同步后 rename 提交最终正文，再完成元数据及目录同步 | 原幂等键重试；Pending 有最终正文时复核大小和摘要后补齐状态，不能删除已提交正文；[5.1.2](#612-可恢复提交顺序) |
+| Manifest 封账 | 先冻结输入，再提交已核验的签名副本；原子写入最终 Manifest 是唯一发布点 | 先 GET 确认 uploadDigest；不存在时按原请求恢复，不能替换冻结输入或签名指纹；[5.2.1](#621-签名提交与恢复) |
 | 日志追加与封账 | 正文与完整索引同步后确认追加；封账按 Finalizing 记录完成最终 Artifact | 按原 sequence 确认，恢复截断未提交尾部，正文短缺按损坏处理；[10.2](#102-实时日志) |
 | 构建文件签名 | 检查输出后直接返回，没有持久化结果查询 | 超时或断连不能判断远端未执行；重试原始文件，不承诺恰好执行一次；[19.6](#196-重试中止和清理) |
 | 过程仓物化 | Creating 先落盘；最终目录及索引校验通过后持久化 Ready | 按同 UID 查询或重试；恢复可补写 Ready 或重新入队，结果落盘失败不得提前确认排空；[8.9](#89-失败重试和恢复) |
@@ -246,37 +246,17 @@ GET /readyz    # HTTP 监听后固定返回 200
 
 以下保留原有协议编号，便于按接口、状态和故障场景定位；完整结构、请求样例、错误分支及配置集中在此分区。前部概览不替代这些协议，也不改变调用方契约。
 
-### 架构详细参考
+<a id="架构详细参考"></a>
 
-#### 3.3 并发与锁模型
+<a id="五数据模型"></a>
 
-以下为单可写实例的并发边界。上传存储按 `(project, jobName)` 使用独立 Job 锁；仓库与发布模块仍使用各自 Manager 的锁。
+### 四、数据模型与存储布局
 
-| 保护对象 | 当前同步方式 | 锁内操作与边界 |
-|---|---|---|
-| 普通上传请求 | Job 锁下登记 Pending，相同幂等作用域的进行中请求返回冲突 | 配额与路径检查、最终提交在 Job 锁内；网络正文流式写入不持锁 |
-| Artifact / Manifest 元数据 | 与日志共用对应 Job 锁；同一 Job 的封账执行去重 | 锁内冻结输入及提交清单；签名、验签和清单文件摘要计算在锁外执行，完成后重新核验冻结输入 |
-| 封账签名 | 服务级有界 worker pool，默认 8 个 worker | 所有 Job 共用并发上限；队列有界，满载返回可重试错误，不持 Job 锁排队 |
-| 日志流 | 对应 Job 锁 | 追加、恢复和封账在 Job 锁内，磁盘 I/O 不持 Store 全局锁；重放取得已提交边界和文件句柄后释放 Job 锁读取 |
-| Job 数据删除 | 持对应 Job 锁删除文件，全局锁仅用于清理内存状态 | 与同 Job 的日志追加、日志封账和元数据提交串行；调用方仍须先停止写入和签名等依赖任务 |
-| 过程仓任务 | Repository Manager 全局读写锁及 `queued/running` 集合 | 提交、去重、状态落盘和队列标记受锁保护；物化和外部命令在锁外运行，完成后重新检查状态 |
-| 发布任务与 current | Release Manager 全局读写锁及任务集合 | 正文生成在锁外；状态提交与 current 切换在锁内，不同目标的激活也串行 |
-| 按 Build 删除仓库 | Manager 锁内检查活动任务并登记 Build 清理占用，递归文件删除在锁外执行 | 清理完成后锁内移除索引，其他 Build 可继续处理；完整协议见 13.2 |
-| 按 Build 停止仓库操作 | 依次持 Release Manager、Repository Manager 写锁持久化停止标记 | 与提交及激活串行；不持锁等待后台任务结束，尚有活动任务时返回 202 |
-| 鉴权、SSE | 认证缓存内部同步；订阅集合由 Store 全局锁保护 | 发布、关闭和移除 channel 串行；只做非阻塞发送，网络写入在锁外，慢订阅者断开 |
+本章定义产物与日志记录；仓库和发布模型分别见 8.5、9.2，公共请求响应类型见附录 B。
 
-跨模块调用先获取源数据快照，再进入本模块的状态临界区；13.2 的停止标记操作按 Release Manager → Repository Manager 固定顺序加锁，其余跨模块操作不嵌套持有两个 Manager 的锁。不在持有 Store 或 Repository Manager 锁时执行签名命令；Store 不回调上层 Manager。当前不存在跨进程锁，多个可写实例不能共享同一数据目录。
+<a id="四文件归属与存储键"></a>
 
-Store 全局锁只保护 Job 锁表、日志恢复标记、封账执行标记和 SSE 订阅，不执行文件读写、摘要计算或磁盘同步。
-获取 Job 锁前先登记引用并释放全局锁，再等待 Job 锁；释放时先解锁 Job，再减少引用。引用计数包含持有者和等待者，
-归零即移除锁条目，不因历史 Job 增多而常驻全部锁。需要临时释放 Job 锁的 Manifest 封账在整个调用期间保留引用。
-禁止持全局锁等待 Job 锁，避免与 Job 锁内更新内存状态形成反向锁顺序。
-
-日志封账仍持对应 Job 锁校验全量 SHA-256，防止校验期间同 Job 追加或删除改变正文，但不再阻塞其他 Job。
-不同 Job 可并发执行，不代表磁盘吞吐没有上限；日志追加仍逐块同步，不能通过省略 fsync 换取并发。
-正文上传和签名不通过持有全程锁与删除协调，调用方的停止写入责任不变，具体竞态边界见 8.10。
-
-### 四、文件归属与存储键
+#### 4.1 文件归属与存储布局
 
 产物由上传管理层关联到具体的一次 Job 执行。`project` 和 `jobName` 来自请求路径，唯一标识一次 Job，确定正文目录、Manifest 和日志流。Runner Token 用于上传认证；Artifact 本身只记录文件信息，不保存 Project、JobName 或 RunnerName。
 
@@ -286,7 +266,7 @@ Store 全局锁只保护 Job 锁表、日志恢复标记、封账执行标记和
 artifacts/{project}/jobs/{jobName}/{safeRelativePath}
 ```
 
-服务对 `relativePath` 进行词法规范化后生成 `safeRelativePath`，具体校验见 5.6。同一个 Job 中的 `safeRelativePath` 必须唯一，已存在时只有上传元数据相同的幂等重试可以返回原 Artifact。
+服务对 `relativePath` 进行词法规范化后生成 `safeRelativePath`，具体校验见 4.6。同一个 Job 中的 `safeRelativePath` 必须唯一，已存在时只有上传元数据相同的幂等重试可以返回原 Artifact。
 
 本地后端以 `--data-dir` 为根目录，将存储键映射为正文路径。上传中的文件写入 `${dataDir}/artifacts/{project}/jobs/{jobName}/.uploads/{artifactID}.tmp`，校验完成后在同一文件系统内原子重命名到最终路径。当前使用路径拼接及普通文件系统调用，部分读取会检查末级文件类型，但未实现以目录 FD 为根的全链路解析；父目录符号链接和检查后替换的竞态仍需加固。数据目录必须由服务独占写入，不允许不可信进程修改目录结构。
 
@@ -313,19 +293,17 @@ ${dataDir}/artifacts/{project}/jobs/{jobName}/
     └── {artifactID}.json            # 产物元数据
 ```
 
-Job 内的 `.artifacts/` 为服务保留目录，上传的规范化 `relativePath` 不得指向该目录或其子路径。下载接口按 Artifact 记录读取正文，不直接开放整个 Job 目录。过程仓和发布仓的状态记录分别归入对应 `repositories/{project}/{arch}/history/{buildName}/.records/` 和 `releases/.records/`，布局见 8.4。
+Job 的内部路径统一保留给服务使用，普通上传不得占用这些路径或其子路径，也不得占用对应的原子写入临时文件名：
 
-Job 内的 `.uploads/` 同样为保留目录，普通上传不得占用该目录及其子路径。上传临时正文、失败重试清理和重启恢复均按 Project、JobName 和 artifactID 定位。
+| 路径 | 用途与读取边界 |
+|---|---|
+| `.artifacts/`、`.uploads/` | Artifact 元数据与上传临时正文，按 Project、JobName、artifactID 定位 |
+| `.manifest.json`、`.seal.json` | 最终清单与封账恢复进度；清单经 API 查询，检查点在封账成功后移除 |
+| `.signing/`、`.signed/` | 不共享原始 inode 的签名工作副本及核验后的最终 RPM；仅成功封账的清单可公开其正文 |
+| `.quarantine/` | Pending Artifact 恢复时发现损坏正文的隔离目录，不提供下载 |
+| `logs/combined.log`、`logs/container.log`、`logs/.combined.json`、`logs/.combined.index.jsonl` | 日志流正文、索引与状态；禁止将 `logs` 本身写成文件，其它日志文件仍可普通上传 |
 
-Job 根目录的 `.manifest.json` 保存上传清单；该路径、其子路径及 `.manifest.json.tmp-*` 原子写入临时路径均为服务保留路径。清单按需读取，通过 Manifest API 查询，不作为普通产物列出或下载。
-
-Job 根目录的 `.seal.json` 保存封账检查点，封账成功后移除；该路径、其子路径及 `.seal.json.tmp-*` 原子写入临时路径同样禁止普通上传占用，不作为普通产物列出或下载。
-
-启动恢复发现 Pending Artifact 的最终正文损坏时，将其隔离到该 Job 的 `.quarantine/{artifactID}.corrupted`。`.quarantine/` 为服务保留目录，普通上传不得占用该目录及其子路径，隔离文件不对外提供下载。
-
-`logs/combined.log`、`logs/container.log`、`logs/.combined.json` 和 `logs/.combined.index.jsonl` 由日志流服务管理；普通上传不得占用这些路径、其子路径或原子写入临时路径，也不能将 `logs` 本身写成文件。其它日志文件仍可通过普通上传保存到 `logs/`。隐藏元数据不生成 Artifact 记录，不出现在产物列表中，也不通过下载接口开放。
-
-签名不覆盖原始上传正文。临时副本放在 `${dataDir}/artifacts/{project}/jobs/{jobName}/.signing/`，验签并持久化后以不覆盖方式提交到同一 Job 下的 `.signed/{artifactID}.rpm`。`.signing/` 和 `.signed/` 均为保留目录，普通上传不得占用这两个目录及其子路径；两者与仓库位于同一文件系统，均不是公开目录，最终清单决定下载和物化选择原始正文还是签名正文。封账发布边界及清理见 6.2.1。
+隐藏元数据不作为 Artifact 列出或下载，下载接口按 Artifact 记录定位正文，不开放整个 Job 目录。签名不覆盖原始上传正文；最终清单决定下载和物化使用原始正文还是 `.signed/{artifactID}.rpm`，提交及恢复见 5.2.1。仓库与发布记录的布局见 8.4，文件签名临时目录另见 19.4。
 
 Artifact 元数据按 Project、JobName、artifactID 直接定位文件，不保留全局 Artifact 缓存、归属索引或上传幂等索引。查询、配额、路径冲突和上传幂等判断只读取当前 Job 的 `.artifacts/` 目录；Manifest 封账和物化读取按清单中的 ID 读取对应文件。元数据仅在本次调用期间保留，读写及检查后写入仍由 Job 锁串行保护。
 
@@ -333,13 +311,11 @@ Artifact 元数据按 Project、JobName、artifactID 直接定位文件，不保
 
 上传前及提交正文前，在 Job 锁内检查 Manifest 和封账记录；输入冻结后不再允许增加或完成新的上传，已完成 Artifact 的相同上传请求仍返回原始回执。只有文件不存在才视为无记录，JSON 损坏、归属不匹配和 I/O 错误均阻止写入。清单 GET 对尚未成功封账返回 404，对读取失败返回存储错误，不返回空清单。
 
-元数据先写入临时文件并 `fsync`，再原子重命名，最后 `fsync` 父目录。首版只运行一个可写实例，避免在没有分布式锁的情况下并发修改同一 Artifact 或 Job 上传清单。
+元数据先写入临时文件并 `fsync`，再原子重命名，最后 `fsync` 父目录；单可写实例是该本地一致性模型的前提。
 
 RPM 路径使用 `packages/{fileName}`，例如 `packages/kernel-6.6.rpm`。日志使用 `logs/` 作为一级目录。
 
-### 五、数据模型
-
-以下结构是首版持久化格式和 HTTP JSON 契约的基准。Go 实现可以增加不序列化的锁、文件句柄和内存索引字段，但不得改变已持久化字段的语义。请求 JSON 解码拒绝未知字段；持久化记录读取的校验范围见 5.6。
+以下结构说明持久化字段和 JSON 契约；名称用于设计表达，不要求实现新增同名包装类型。Go 实现可以增加不序列化的锁、文件句柄和内存索引字段，但不得改变已持久化字段的语义。请求 JSON 解码拒绝未知字段；持久化记录读取的校验范围见 4.6。
 
 公共类型：
 
@@ -362,7 +338,9 @@ const (
 )
 ```
 
-#### 5.1 Artifact
+<a id="51-artifact"></a>
+
+#### 4.2 Artifact
 
 ```go
 type Artifact struct {
@@ -403,12 +381,14 @@ Failed -> Pending（相同上传元数据重试）
 ```
 
 `Pending` 表示上传尚未完成，接收正文期间也保持该状态。
-最终正文已提交但元数据未完成时，重试或启动恢复可补写 `Completed`，详见 6.1.2。
+最终正文已提交但元数据未完成时，重试或启动恢复可补写 `Completed`，详见 5.1.2。
 只有 `Completed` Artifact 可以公开下载。
 
 `ID`、路径、大小、摘要、`StorageKey` 和 `IdempotencyKey` 创建后不可变；上传管理层维护的 Job 归属也不可变。`IdempotencyKey` 仅用于普通文件上传，由服务端根据请求填写；日志流封账产生的 Artifact 不设置。`Size` 必须大于等于 0；`SHA256` 是 64 位小写十六进制，不带 `sha256:` 前缀。`FileName` 用于展示，当前不校验其是否等于 `RelativePath` 的最后一段。`StorageKey` 仅由服务端生成，不接受客户端赋值，也不在普通列表响应中用于构造本地路径。
 
-#### 5.2 JobUploadManifest
+<a id="52-jobuploadmanifest"></a>
+
+#### 4.3 JobUploadManifest
 
 Artifact Manager 使用本地持久化的 Job 上传清单记录一次 Job 的完整文件集合，不在 ebs-apiserver 中新增资源。单个 Artifact 的 `Completed` 只表示原始文件上传完整；`JobUploadManifest.Completed` 表示全部文件可用，且已完成部署配置要求的 RPM 签名和验签。
 
@@ -451,7 +431,7 @@ type JobUploadManifest struct {
 Completed -> Completed（相同原始上传集合的幂等请求）
 ```
 
-每个 `(project, jobName)` 最多只能有一个 Manifest 成功进入 `Completed`；清单完成后不可增加、删除或替换文件。封账校验及重复请求行为见 6.2。
+每个 `(project, jobName)` 最多只能有一个 Manifest 成功进入 `Completed`；清单完成后不可增加、删除或替换文件。封账校验及重复请求行为见 5.2。
 
 `uploadDigest` 对 Runner 提交的原始上传集合计算，用于完成请求重放和结果未知确认；`digest` 对最终 `files` 计算，用于验证封账内容。两者使用下述相同规范化算法；未启用签名时两者相等。`signingFingerprint` 是冻结输入时确定的部署公钥完整指纹，关闭签名时为空，调用方不能指定或覆盖。`Files` 中 RPM 的大小和摘要描述最终签名文件，其他条目保持原上传值；Artifact ID、路径、类别和 required 不变。原始 Artifact 元数据和上传回执保持不变，不用最终摘要覆盖上传幂等依据。
 
@@ -467,7 +447,9 @@ relativePath\0artifactID\0category\0size\0sha256\0required\n
 
 `Digest` 和 `UploadDigest` 均表示为 `sha256:<64位小写十六进制>`。
 
-#### 5.3 LogStream
+<a id="53-logstream"></a>
+
+#### 4.4 LogStream
 
 ```go
 type LogStreamState string
@@ -516,15 +498,19 @@ type LogStream struct {
 
 字段顺序不是读取协议的一部分；实现必须按 JSON 字段名解析并拒绝未知字段。`sha256` 是对应 chunk 解压后正文的 64 位小写十六进制摘要。索引只能追加，不能就地修改已有记录。
 
-#### 5.4 上传幂等
+<a id="54-上传幂等"></a>
+
+#### 4.5 上传幂等
 
 整文件上传的幂等键保存在 Artifact 元数据中，不创建独立幂等记录。上传时在 Job 锁内读取当前 Job 的 Artifact 元数据，按 `idempotencyKey` 查找已有记录；相同作用域和 key 只能对应一个 Artifact，重启后仍能识别重复请求。
 
 重复请求须与原 Artifact 的 `category`、`fileName`、规范化后的 `relativePath`、`contentType`、`size` 和 `sha256` 逐项一致；不比较 multipart boundary、header 顺序或文件正文。
 
-创建 `Pending` Artifact 时必须持有 `(project,jobName,idempotencyKey)` 进程内锁，并先持久化元数据再读取正文。相同作用域和 key 的并发请求只能有一个进入正文读取阶段。`Failed` Artifact 保留幂等键，允许上传元数据相同的请求复用原 Artifact ID 整文件重传。
+创建 `Pending` Artifact 时必须持有 `(project,jobName)` 对应的 Job 锁，并先持久化元数据再读取正文。相同作用域和 key 的并发请求只能有一个进入正文读取阶段。`Failed` Artifact 保留幂等键，允许上传元数据相同的请求复用原 Artifact ID 整文件重传。
 
-#### 5.6 通用格式与校验约束
+<a id="56-通用格式与校验约束"></a>
+
+#### 4.6 通用格式与校验约束
 
 | 字段 | 约束 |
 |------|------|
@@ -541,7 +527,9 @@ type LogStream struct {
 
 持久化记录的不可变字段不得通过更新接口修改。状态更新必须验证合法状态转换；失败记录不得包含 Token、文件正文、绝对本地路径或敏感签名材料。
 
-### 六、上传 API
+<a id="六上传-api"></a>
+
+### 五、上传、封账与下载
 
 Artifact API 使用独立前缀：
 
@@ -549,7 +537,9 @@ Artifact API 使用独立前缀：
 /artifacts/v1
 ```
 
-#### 6.1 上传 Artifact
+<a id="61-上传-artifact"></a>
+
+#### 5.1 上传 Artifact
 
 ```http
 POST /artifacts/v1/projects/{project}/jobs/{job}/artifacts
@@ -585,13 +575,15 @@ Content-Type: multipart/form-data; boundary=...
 }
 ```
 
-服务先验证 Runner Token、上传元数据和配额，再按 6.1.2 登记 Pending、流式接收并提交正文。普通上传不提供进度查询、断点续传或中止接口；Runner 保留本地文件，使用相同 `Idempotency-Key` 整文件重传。提交前后的失败处理以 6.1.2 为准，不能统一删除已经提交的最终正文。
+服务先验证 Runner Token、上传元数据和配额，再按 5.1.2 登记 Pending、流式接收并提交正文。普通上传不提供进度查询、断点续传或中止接口；Runner 保留本地文件，使用相同 `Idempotency-Key` 整文件重传。提交前后的失败处理以 5.1.2 为准，不能统一删除已经提交的最终正文。
 
 Artifact 元数据持久化 `idempotencyKey` 和上传元数据，所在目录提供 Project 和 JobName，共同确定幂等作用域。相同键且上传元数据逐项一致时：已有 Artifact 为 `Completed` 则直接返回原结果；仍有上传请求进行中则返回 409 `UploadInProgress`；前次失败或中断则清理旧临时文件并允许整文件重传。相同键但上传元数据不一致时返回 409 `IdempotencyConflict`。
 
 返回原 Completed Artifact 时无需读取本次重复上传的完整正文。Runner 校验成功回执后可以接受发送管道被提前关闭；遇到 `UploadInProgress` 时使用原幂等键和元数据退避重试，不将其他 409 一律视为可重试错误。回执校验和重试规则见 [Runner 设计 8.3.4、8.5](runner.md)。
 
-##### 6.1.1 Multipart 解析限制
+<a id="611-multipart-解析限制"></a>
+
+##### 5.1.1 Multipart 解析限制
 
 首版 multipart 请求必须满足：
 
@@ -600,7 +592,7 @@ Artifact 元数据持久化 `idempotencyKey` 和上传元数据，所在目录�
 - `metadata` 的 `Content-Type` 必须是 `application/json`，解码时拒绝未知字段和尾随 JSON 数据；正文大小不得超过 `--max-metadata-size`。
 - `file` 的 `Content-Type` 必须是 `application/octet-stream`。multipart 文件名仅用于协议兼容，不能覆盖 metadata 中的 `fileName`。
 - 单个 part 的 header 数量、单行长度和总大小受附录 C的内部常量限制，拒绝重复的 `Content-Disposition` 及 header 中的 NUL、CR、LF。
-- 整个请求使用 `MaxBytesReader`，上限为 `max-file-size + max-metadata-size + 1 MiB`；文件正文最多读取声明大小加 1 字节，再核对实际大小和摘要。校验错误的 HTTP 分类见[附录 B.4](#b4-常见错误与调用方处理)。
+- 整个请求使用 `MaxBytesReader`，上限为 `max-file-size + max-metadata-size + 1 MiB`；文件正文最多读取声明大小加 1 字节，再核对实际大小和摘要。校验错误的 HTTP 分类见附录 B.4。
 - 请求可以不带总 `Content-Length`，服务以实际流式读取和校验为准。
 - file 正文允许为 0 字节；到达 multipart 结尾时实际大小必须严格等于 metadata.size。
 - 临时文件使用服务端生成的 Artifact ID 并以独占方式创建，禁止覆盖现有临时文件，不使用客户端文件名拼接路径。
@@ -608,7 +600,9 @@ Artifact 元数据持久化 `idempotencyKey` 和上传元数据，所在目录�
 
 首个 metadata 或第二个 file part 的格式、顺序、header 校验失败返回 `400 InvalidMultipartRequest`；metadata 解码或字段校验失败返回 `422 InvalidArtifactMetadata`。文件读取异常、大小或摘要不符，以及 file 后仍有额外 part，返回 `422 ArtifactChecksumMismatch`，不统一返回 413。
 
-##### 6.1.2 可恢复提交顺序
+<a id="612-可恢复提交顺序"></a>
+
+##### 5.1.2 可恢复提交顺序
 
 整文件上传不是跨多个文件的原子事务。实现必须使用以下固定、可重放的提交顺序，以最终正文的原子 rename 作为正文提交点：
 
@@ -631,7 +625,9 @@ Artifact 元数据持久化 `idempotencyKey` 和上传元数据，所在目录�
 
 已完成上传的幂等重放仍须校验最终正文，不得仅凭 Completed 状态返回成功。全面历史完整性检查不阻塞启动；隔离目录中的正文只能由后台审计或管理员处理。
 
-#### 6.2 提交并完成 Job 上传清单
+<a id="62-提交并完成-job-上传清单"></a>
+
+#### 5.2 提交并完成 Job 上传清单
 
 Runner 完成全部单文件上传后提交最终清单：
 
@@ -659,12 +655,12 @@ Content-Type: application/json
 请求中的大小和 SHA-256 始终来自原始上传回执，Runner 不负责生成或预测签名后的摘要。服务先在 Job 锁内对 `(project, jobName)` 执行输入校验，锁模型见 3.3：
 
 1. Runner Token 仍然有效；使用 URL 的 Project 和 Job 定位元数据目录，已有 Manifest 的归属与该作用域一致。
-2. 清单内路径唯一，每个 Artifact ID 均在该 Job 的 `artifacts/` 目录中解析；Artifact 本身不包含 project、jobName 字段。
+2. 清单内路径唯一，每个 Artifact ID 均在该 Job 的 `.artifacts/` 目录中解析；Artifact 本身不包含 project、jobName 字段。
 3. 所有列入清单的 Artifact 均为 `Completed`，没有仍在提交的上传。
 4. Artifact 的路径、大小和 SHA-256 与清单一致。
 5. 该 Job 尚未由不同内容完成 Manifest。
 
-验证成功后按 5.2 计算 `uploadDigest`，冻结输入与当前签名指纹，再按 6.2.1 完成签名和最终清单提交。请求同步等待，只有 `Completed` 落盘后返回 HTTP 200；不返回表示已封账的提前成功响应，也不增加独立签名接口或 Runner 签名开关。无 RPM 或关闭签名时直接完成普通封账。
+验证成功后按 4.3 计算 `uploadDigest`，冻结输入与当前签名指纹，再按 5.2.1 完成签名和最终清单提交。请求同步等待，只有 `Completed` 落盘后返回 HTTP 200；不返回表示已封账的提前成功响应，也不增加独立签名接口或 Runner 签名开关。无 RPM 或关闭签名时直接完成普通封账。
 
 相同 Job、相同 `uploadDigest` 的已完成请求返回原结果，不再次签名；不同输入返回 `409 ManifestConflict`。正在执行的同输入请求返回 `409 ManifestInProgress / retryable=true`，附 `Retry-After: 5`。签名队列满时返回 `503 SigningBusy / retryable=true`，同样附带重试提示。完成接口以 Project 与 Job 名称为幂等作用域，不增加独立幂等键。调用方退避重试仍受自身后处理总期限限制。
 
@@ -680,7 +676,9 @@ Content-Type: application/json
 
 清单完成后禁止为该 Job 创建或完成新的 Artifact 上传。该接口是一次 Job 产物集合的唯一封账边界，不能通过扫描当前已有 Artifact 推断上传是否结束。
 
-##### 6.2.1 签名、提交与恢复
+<a id="621-签名提交与恢复"></a>
+
+##### 5.2.1 签名、提交与恢复
 
 1. 校验通过后先原子持久化 `.seal.json`，记录规范化的原始文件集合、`uploadDigest`、签名指纹及已完成文件的最终大小和摘要。它是内部恢复记录，不是另一个可选 Manifest；同一 Job 仅一个冻结输入，同输入失败可重试，不允许替换输入或密钥。
 2. 释放 Job 锁，将 `category=artifact`、位于 `packages/` 下且扩展名为 `.rpm`（不区分大小写）的二进制 RPM 和 SRPM 纳入签名。其他产物和日志不签名；格式非法的 RPM 明确失败。只包含日志的清单无需调用签名后端。
@@ -701,7 +699,9 @@ Content-Type: application/json
 
 签名失败不改变业务执行结果，但 Runner 在后处理期限内不能确认封账成功时按现有规则将 Job 标记为失败。成功封账后清理 `.seal.json` 和临时目录，不能清理仍被最终 Manifest 使用的 `.signed` 文件；失败时保留原始正文、已核验副本及恢复记录供重试。未登记成功的临时副本在请求结束时清理，崩溃遗留在同 Job 下次恢复时清理。此流程不新增 Artifact/Manifest TTL；按 Job 删除的范围、调用前提和并发边界统一见 13.1。已建硬链接的仓库不受原始或签名产物目录后续删除影响。
 
-##### 6.2.2 签名后端
+<a id="622-签名后端"></a>
+
+##### 5.2.2 签名后端
 
 签名策略仅由 Artifact Manager 部署配置决定，Job、Project、Runner 和封账请求不能指定后端、程序或密钥。模式为 `disabled`（默认）、`local-gpg` 或 `signatrust`；不签名 `repomd.xml`、updateinfo 或任意代码文件。
 
@@ -709,7 +709,9 @@ Content-Type: application/json
 
 `--release-public-key` 提供签名验证使用的公钥。启动配置无效时拒绝启动；签名结果必须使用该公钥验证并核对完整指纹。指纹在封账时冻结，后端名称不写入 Manifest；相同指纹允许切换实现后端。密钥轮换应等待在途 Build 结束，跨密钥继承需从空基础仓重新完整构建。物化及正式发布的指纹一致性规则见 8.7.1。
 
-#### 6.3 查询 Job 上传清单
+<a id="63-查询-job-上传清单"></a>
+
+#### 5.3 查询 Job 上传清单
 
 ```http
 GET /artifacts/v1/projects/{project}/jobs/{job}/manifest
@@ -717,21 +719,23 @@ GET /artifacts/v1/projects/{project}/jobs/{job}/manifest
 
 接口返回该 Job 唯一清单的状态、最终文件列表、`uploadDigest`、`digest` 和签名指纹。仓库物化只使用 `Completed` 清单；RpmRepo Controller 不预查该接口，也无需记录摘要。Runner 使用 `uploadDigest` 确认原始封账意图，其他消费者使用最终文件元数据。消费者不得直接读取本地元数据文件。
 
-### 七、查询与下载 API
+<a id="七查询与下载-api"></a>
 
-Artifact 查询、列表和下载不要求登录，也不执行 Project 权限检查。任何能够访问 Artifact Manager 的客户端都可以查询 Completed Artifact 并获取下载地址。
+<a id="71-查询-job-产物"></a>
 
-#### 7.1 查询 Job 产物
+#### 5.4 查询 Job 产物
 
 ```http
 GET /artifacts/v1/projects/{project}/jobs/{job}/artifacts
 ```
 
-返回该 Job 的全部 Completed Artifact，支持按 `category` 过滤；排序和列表结构见[附录 B.1](#b1-失败记录错误和列表结构)。
+返回该 Job 的全部 Completed Artifact，支持按 `category` 过滤；排序和列表结构见 B.1。
 
 已封账 Job 的列表按 Manifest 投影：签名 RPM 保持 Artifact ID 和逻辑路径，大小、SHA-256 使用最终值；非签名文件不变。未封账时仍可查询、下载已上传的原始文件，但这些文件尚不具备封账可用性。普通上传接口的重复请求始终返回原始上传回执，与封账后的下载投影区分。
 
-#### 7.2 下载文件
+<a id="72-下载文件"></a>
+
+#### 5.5 下载文件
 
 ```http
 GET /artifacts/v1/projects/{project}/jobs/{job}/artifacts/{artifactID}/content
@@ -742,6 +746,224 @@ GET /artifacts/v1/projects/{project}/jobs/{job}/artifacts/{artifactID}/content
 封账后，签名 RPM 的相同下载 URL 读取 `.signed` 中的最终文件，`Content-Length`、Range 和 ETag 均依据该文件；每个请求固定正文和元数据快照，禁止混用签名前后的大小和摘要。最终文件缺失或损坏时返回错误，不回退未签名正文。过程仓产物读取接口使用相同的最终内容选择规则。
 
 公开查询和下载是系统明确的数据访问策略。部署方必须通过网络边界决定 Artifact Manager 是否向公网开放，并为公开接口配置请求速率和下载带宽限制。
+
+### 十、日志处理
+
+#### 10.1 最终日志文件
+
+容器运行期间的实时日志和 Job 结束后的最终日志使用同一份活动日志正文。Artifact Manager 持续追加实时日志；Runner 封账后，服务原子移动正文，再分别提交 Artifact 和日志流元数据，形成 `relativePath=logs/container.log`、`category=log` 的普通 `Completed` Artifact，用于归档、查询和下载，不再要求 Runner 重复上传完整日志文件。整个封账并非跨文件原子事务，恢复规则见 10.2.6。
+
+#### 10.2 实时日志
+
+实时日志使用独立于 Artifact 分片上传的追加协议。每个 Job 首版只允许一个 `stream=combined` 的日志流，按 Runner 捕获顺序合并 stdout 和 stderr。服务端以 `(project, jobName, stream)` 唯一标识日志流。
+
+日志流的正常封账路径：
+
+```text
+Open -> Finalizing -> Completed
+```
+
+封账前的 sequence、大小或摘要校验失败只返回错误，不把日志流改为 Failed。
+启动恢复时，Finalizing 的最终正文有效则补写 Completed；仍有活动正文则回退 Open 供重试。
+检测到索引、正文损坏或 Completed 对应产物缺失时写入 Failed/Corrupted，具体条件见 10.2.6。
+
+本地持久化布局：
+
+```text
+${dataDir}/artifacts/{project}/jobs/{jobName}/logs/combined.log
+${dataDir}/artifacts/{project}/jobs/{jobName}/logs/.combined.index.jsonl
+${dataDir}/artifacts/{project}/jobs/{jobName}/logs/.combined.json
+```
+
+日志始终使用 Job 名目录；服务重启时从该目录恢复未封账的日志。
+
+`.combined.index.jsonl` 是 sequence、字节范围和 chunk 摘要的持久化索引；`.combined.json` 只保存 `LogStream` 的小型汇总状态，不重复保存最近 chunk 列表。日志正文只追加到一个活动文件，不把每个 chunk 保存成长期独立对象。
+
+查询、追加、重放和封账按需读取 `.combined.json`，在 Job 锁内完成读取、校验及状态写入。首次追加前先持久化 Open 元数据，保证正文或索引写入中断后仍可恢复。内存只保留写入中断的轻量恢复标记；下一次访问先按索引校准正文和进度，恢复成功后删除标记。正常请求不重复扫描完整索引，Finalizing 状态按封账恢复规则处理。
+
+正文查询在 Job 锁内取得元数据并打开对应正文，避免读取元数据后正文被封账 rename 导致短暂 404；
+释放锁后仅发送快照中的 `committedBytes`。重放同样在锁内打开正文和索引，锁外最多读取快照中的 `nextSequence` 条索引，
+不混入随后追加或未提交的块。已打开文件允许本次读取继续完成，网络传输不阻塞同 Job 的追加、封账或删除。
+
+SSE 仅保留活跃连接的订阅通道，最后一个连接退出或被移除后删除对应订阅条目，不保留历史 Job 的空订阅表。
+
+接收新 chunk 时，提交顺序固定为：
+
+1. 将解压后的正文追加到 `combined.log`，执行 `fsync`。
+2. 将一条带换行符的完整 JSON 记录追加到 `.combined.index.jsonl`，执行 `fsync`。
+3. 将 `.combined.json` 的新 `nextSequence`、`committedBytes` 和 `updatedAt` 写入临时文件并 `fsync`，原子 rename 后 `fsync` 父目录。
+4. 只有以上步骤全部成功后才向 Runner 返回确认。
+
+`.combined.index.jsonl` 是已提交 chunk 边界的事实来源，`.combined.json` 是可重建的汇总和状态来源。只有正文已写入、对应完整索引未持久化的尾部才需要截断。完整索引落盘后，即使步骤 3 未完成或响应丢失，也保留该 chunk 并从索引重建汇总；Runner 重试时按 sequence、大小和摘要确认幂等结果。索引残缺和正文短缺的处理统一见 10.2.6。
+
+##### 10.2.1 追加日志块
+
+```http
+POST /artifacts/v1/projects/{project}/jobs/{job}/logs/chunks
+Authorization: Bearer <runner-token>
+Content-Type: application/octet-stream
+Content-Encoding: identity | gzip
+X-Log-Stream: combined
+X-Log-Sequence: 100
+X-Content-SHA256: <解压后正文的sha256>
+```
+
+请求体是一个 sequence 对应的原始日志字节，可选使用 gzip 传输压缩。sequence 从 `0` 开始且每个请求递增 `1`；sequence 标识日志块而不是日志行。`X-Content-SHA256` 始终针对解压后的字节计算。服务端分别限制压缩请求和解压后正文大小，达到上限即停止读取，不单独计算解压比例，具体限额见第十二章。
+
+成功返回：
+
+```json
+{
+  "stream": "combined",
+  "acceptedSequence": 100,
+  "nextSequence": 101,
+  "committedBytes": 18743291
+}
+```
+
+服务端按以下规则处理 sequence：
+
+| 请求情况 | 处理 |
+|----------|------|
+| `sequence == nextSequence` | 校验摘要后追加、持久化并返回 200 |
+| `sequence < nextSequence` 且已记录摘要相同 | 视为幂等重试，不重复追加，返回 200 |
+| `sequence < nextSequence` 但摘要不同 | 返回 409 `SequenceConflict` |
+| `sequence > nextSequence` | 返回 409 `SequenceGap`，响应携带期望的 `nextSequence` |
+| 日志流已经 Completed | 返回 409 `LogAlreadyFinalized` |
+| URL、请求或已有日志流中的 Job 标识不一致 | 返回 409 `JobIdentityConflict` |
+
+服务端不接受乱序缓存。Runner 收到 `SequenceGap` 后，从服务端返回的 `nextSequence` 开始重传，避免服务端持有无界乱序数据。为了判定旧 sequence 的幂等重试，服务端保留最近 1024 个 chunk 的 sequence、大小和 SHA-256；早于窗口的重复请求返回 409，Runner 应先查询状态并从 `nextSequence` 继续。
+
+客户端对同一日志流串行提交 chunk，只在确认后释放待确认字节；结果未知时使用相同 sequence 和正文重试。429、503 按 `Retry-After` 和指数退避处理。发送周期、本地缓冲与溢写策略统一见 [Runner 设计](runner.md)。
+
+##### 10.2.2 查询日志流状态
+
+```http
+GET /artifacts/v1/projects/{project}/jobs/{job}/logs/status?stream=combined
+Authorization: Bearer <runner-token>
+```
+
+```json
+{
+  "stream": "combined",
+  "state": "Open",
+  "nextSequence": 101,
+  "committedBytes": 18743291,
+  "updatedAt": "2026-08-12T10:30:00Z"
+}
+```
+
+Runner 启动、重连或遇到结果未知时查询该接口，并以 `nextSequence` 作为恢复点。Runner 必须在本地保留尚未被服务端确认的日志；如果服务端请求的 sequence 已不在 Runner 本地缓冲或落盘文件中，Runner 将 Job 标记为日志不完整，不能伪造缺失数据继续封账。
+
+##### 10.2.3 SSE 实时读取
+
+```http
+GET /artifacts/v1/projects/{project}/jobs/{job}/logs/stream?stream=combined&afterSequence=100
+Accept: text/event-stream
+Last-Event-ID: 100
+```
+
+响应事件：
+
+```text
+id: 101
+event: log
+data: {"encoding":"base64","content":"Li4u"}
+
+event: complete
+data: {"artifactID":"art-log-01","size":18743291,"sha256":"..."}
+```
+
+事件 ID 是 chunk sequence。恢复位置的优先级为 `Last-Event-ID` 请求头、`afterSequence` 查询参数、当前最新 sequence。浏览器原生 `EventSource` 首次连接不能自行设置 `Last-Event-ID`，因此首次从历史日志衔接实时流时必须使用 `afterSequence`；浏览器自动重连时会携带最后收到的 `Last-Event-ID`。服务端总是从恢复位置的下一 sequence 推送。两者同时存在时必须优先使用 `Last-Event-ID`，避免代理或客户端重连时退回旧位置。
+
+未提供恢复位置时只推送连接建立后的新日志。重放扫描磁盘上的 `.combined.index.jsonl`，再按 offset 读取正文，不使用内存环形缓冲区。提供的 sequence 已超出 1024 条重放窗口时返回 409 `ReplayWindowExceeded`，客户端改用活动日志读取接口补齐后重连。服务端在 SSE 流开始处发送 `retry: 2000`，建议浏览器断线 2 秒后重连。
+
+SSE 只是展示通道，不参与持久化确认。慢客户端使用有界发送队列；队列溢出时断开连接，让客户端通过 `Last-Event-ID` 恢复，不能阻塞 Runner 写入。服务端定期发送注释心跳，建议间隔 15 秒。SSE 响应必须禁用代理缓冲和中间缓存，例如返回 `Cache-Control: no-cache, no-transform` 和 `X-Accel-Buffering: no`。
+
+活动日志读取接口：
+
+```http
+GET /artifacts/v1/projects/{project}/jobs/{job}/logs/content?stream=combined
+Range: bytes=<start>-<end>
+```
+
+只读取已提交的 `committedBytes`，支持 `Range`、`ETag` 和 `If-None-Match`。处理请求时，服务端必须在同一个一致性快照中读取 `snapshotCommittedBytes` 和 `snapshotNextSequence`，响应正文不得超过该快照的字节边界，不能在正文读取结束后再获取最新 sequence。
+
+响应头至少包含：
+
+```http
+X-Log-State: Open | Completed | Failed
+X-Log-Next-Sequence: 101
+X-Committed-Bytes: 18743291
+X-Artifact-ID: art-log-01
+```
+
+`X-Artifact-ID` 只在日志已经封账时返回。日志流完成后，接口继续返回相同正文和这些响应头，避免 Web UI 因重定向产生不同处理流程；最终日志的独立下载仍使用 Artifact 内容接口。
+
+##### 10.2.4 日志客户端接入
+
+当前 Web UI 使用末尾 Range 轮询，见 [前端日志设计](frontend.md#八实时日志与产物)。服务端同时提供 10.2.3 的 SSE 接口，接入方可按以下规则实现增量读取：
+
+1. 先读取 Range 一致性快照，保存 `X-Committed-Bytes` 与 `X-Log-Next-Sequence-1`；Completed 时无需建立 SSE。
+2. 使用该 sequence 作为 `afterSequence`，按事件 ID 更新进度；Base64 解码后按字节累计 offset，以流式 UTF-8 解码处理跨 chunk 字符。
+3. 回放窗口失效时关闭 SSE，从已读取的 byte offset 发起 Range 补齐，再使用新快照的 sequence 重连。不能依赖原生 EventSource 读取 409 响应正文。
+4. 收到 complete 后刷新解码器并关闭连接；完整日志下载使用带 Project、Job 和 Artifact ID 的内容接口。
+
+##### 10.2.5 日志封账
+
+Job 执行结束且全部日志 chunk 已确认后，Runner 调用：
+
+```http
+POST /artifacts/v1/projects/{project}/jobs/{job}/logs/complete
+Authorization: Bearer <runner-token>
+Idempotency-Key: <jobName>-log-complete
+Content-Type: application/json
+```
+
+```json
+{
+  "stream": "combined",
+  "lastSequence": 100,
+  "size": 18743291,
+  "sha256": "..."
+}
+```
+
+服务端在 Job 锁内对目标日志流封账（锁范围见 3.3），并执行：
+
+1. 重新校验 Runner Token 的签名、有效期和 `type=runner`。
+2. 检查 `nextSequence == lastSequence + 1`，且没有 sequence 缺口。
+3. 检查已提交字节数等于 `size`，重新流式计算完整正文 SHA-256。
+4. 创建 `category=log`、`relativePath=logs/container.log` 的 Pending Artifact，持久化其元数据及引用该 Artifact 的 Finalizing 日志流，再把活动日志正文原子移动到 Artifact 的最终存储键。
+5. 先持久化 Completed Artifact，再持久化 Completed 日志流；这两次元数据写入不是跨文件原子事务，中断后按 10.2.6 恢复。
+
+成功返回：
+
+```json
+{
+  "state": "Completed",
+  "artifactID": "art-log-01...",
+  "relativePath": "logs/container.log",
+  "size": 18743291,
+  "sha256": "..."
+}
+```
+
+重复完成请求必须返回同一个 Artifact；相同幂等键或已完成日志流携带不同的 `lastSequence`、大小或摘要时返回 409。最终日志 Artifact 可以加入 JobUploadManifest；日志是否为必需文件由 Job 类型决定。日志封账失败时保留活动正文和可恢复状态，不能要求 Runner 从头上传。
+
+##### 10.2.6 崩溃恢复和清理
+
+服务启动时逐条读取日志元数据后释放，不建立 LogStream 常驻缓存。Completed 日志仅校验元数据身份，不读取正文或索引、不重新计算 SHA-256，也不因正文缺失或损坏改写终态；内容请求按需打开文件，缺失时返回读取错误。完整性校验仍在首次封账和 Finalizing 恢复时执行；历史正文审计由运维另行安排。其余未完成日志按以下规则恢复：
+
+- 逐行解析 `.combined.index.jsonl`；最后一行不是完整 JSON 或缺少结尾换行时，删除该残缺尾行并 `fdatasync`，文件中部存在无效 JSON 时标记为 `Failed/Corrupted`。
+- 验证索引从 sequence 0 开始连续，首条 `startOffset=0`，且每条 `startOffset` 等于上一条的 `startOffset+size`；不满足时标记为 `Failed/Corrupted`。
+- 以最后一条有效索引的 `startOffset+size` 作为恢复后的 `committedBytes`，以最后 sequence 加 1 作为 `nextSequence`；空索引对应两个值均为 0。
+- 正文长度大于索引得出的 `committedBytes` 时，截断未提交尾部并 `fdatasync`。
+- 正文长度小于索引得出的 `committedBytes` 时，将日志流标记为 `Failed/Corrupted`，禁止继续追加和封账。
+- `.combined.json` 与索引汇总不一致且日志仍为 Open 时，以索引为准原子重建汇总字段；终态和失败信息仍以 `.combined.json` 为准。
+- `Finalizing` 状态根据最终 Artifact 元数据和正文是否存在幂等完成或回退到可重试状态。
+
+活动日志无自动过期清理参数；Job/OldJob 生命周期通过 13.1 的显式删除处理，不能把 TTL 当成仍在运行的 Job 的安全删除依据。
 
 ### 八、RPM 仓库物化
 
@@ -774,7 +996,7 @@ Repository content URL
 6. 进程崩溃后能够区分 Ready、可继续清理的临时状态和失败状态。
 7. 仓库生成不直接修改业务 API 对象，避免数据面与控制面形成双写事务。
 
-当前实现不提供 `repomd.xml` 签名、跨 Artifact Manager 实例复制、镜像同步、增量 delta RPM 或外部仓库导入。可选 RPM 签名在 Manifest 封账时按 6.2 执行；物化只消费最终产物，指纹约束见 8.7.1。
+当前实现不提供 `repomd.xml` 签名、跨 Artifact Manager 实例复制、镜像同步、增量 delta RPM 或外部仓库导入。可选 RPM 签名在 Manifest 封账时按 5.2 执行；物化只消费最终产物，指纹约束见 8.7.1。
 
 #### 8.3 职责边界
 
@@ -987,7 +1209,7 @@ GET /repositories/{project}/builds/{buildName}/{repositoryUID}/{path...}
 
 ##### 8.7.1 已签名产物的一致性
 
-签名与验签在 6.2 的封账流程中完成。首次接受物化时仍将当前配置公钥的完整指纹冻结到 `RepositoryRecord.SigningFingerprint` 与 `.repository.json`，关闭签名时为空；它不由请求提供，也不改变 `repositoryUID` 计算规则。
+签名与验签在 5.2 的封账流程中完成。首次接受物化时仍将当前配置公钥的完整指纹冻结到 `RepositoryRecord.SigningFingerprint` 与 `.repository.json`，关闭签名时为空；它不由请求提供，也不改变 `repositoryUID` 计算规则。
 
 本批每个 Manifest 的签名指纹以及基础仓指纹必须与记录一致，包括空指纹；不允许混入未签名产物、其他密钥签名产物，或在物化时临时补签。首次无基础仓可直接使用符合策略的最终清单。所有本批文件按 Manifest 最终摘要校验，之后与基础仓文件一样只读复用。
 
@@ -1237,224 +1459,6 @@ Ready、Failed 记录在查询、重复提交或删除时按需从磁盘读取�
 
 历史保留扫描由后台任务在初始化完成后执行首轮，之后每小时执行一次；首次扫描不阻塞 HTTP 监听和就绪。扫描磁盘上的 Ready 记录并临时分组，处理后释放扫描结果。按 `UpdatedAt` 倒序保留指定数量，并额外保护当前版本；非当前且超出数量的记录，只有 `UpdatedAt` 距今超过 TTL 才可删除。服务停止时取消扫描并等待扫描任务退出；磁盘错误记录脱敏日志，后续周期重新尝试。当前没有独立激活历史，也不以被替换时刻计时；恢复可能刷新 `UpdatedAt`。配置统一见附录 C。清理只处理 `releases`，不连带删除源过程仓或 Artifact。
 
-### 十、日志处理
-
-#### 10.1 最终日志文件
-
-容器运行期间的实时日志和 Job 结束后的最终日志使用同一份活动日志正文。Artifact Manager 持续追加实时日志；Runner 封账后，服务原子移动正文，再分别提交 Artifact 和日志流元数据，形成 `relativePath=logs/container.log`、`category=log` 的普通 `Completed` Artifact，用于归档、查询和下载，不再要求 Runner 重复上传完整日志文件。整个封账并非跨文件原子事务，恢复规则见 10.2.6。
-
-#### 10.2 实时日志
-
-实时日志使用独立于 Artifact 分片上传的追加协议。每个 Job 首版只允许一个 `stream=combined` 的日志流，按 Runner 捕获顺序合并 stdout 和 stderr。服务端以 `(project, jobName, stream)` 唯一标识日志流。
-
-日志流的正常封账路径：
-
-```text
-Open -> Finalizing -> Completed
-```
-
-封账前的 sequence、大小或摘要校验失败只返回错误，不把日志流改为 Failed。
-启动恢复时，Finalizing 的最终正文有效则补写 Completed；仍有活动正文则回退 Open 供重试。
-检测到索引、正文损坏或 Completed 对应产物缺失时写入 Failed/Corrupted，具体条件见 10.2.6。
-
-本地持久化布局：
-
-```text
-${dataDir}/artifacts/{project}/jobs/{jobName}/logs/combined.log
-${dataDir}/artifacts/{project}/jobs/{jobName}/logs/.combined.index.jsonl
-${dataDir}/artifacts/{project}/jobs/{jobName}/logs/.combined.json
-```
-
-日志始终使用 Job 名目录；服务重启时从该目录恢复未封账的日志。
-
-`.combined.index.jsonl` 是 sequence、字节范围和 chunk 摘要的持久化索引；`.combined.json` 只保存 `LogStream` 的小型汇总状态，不重复保存最近 chunk 列表。日志正文只追加到一个活动文件，不把每个 chunk 保存成长期独立对象。
-
-查询、追加、重放和封账按需读取 `.combined.json`，在 Job 锁内完成读取、校验及状态写入。首次追加前先持久化 Open 元数据，保证正文或索引写入中断后仍可恢复。内存只保留写入中断的轻量恢复标记；下一次访问先按索引校准正文和进度，恢复成功后删除标记。正常请求不重复扫描完整索引，Finalizing 状态按封账恢复规则处理。
-
-正文查询在 Job 锁内取得元数据并打开对应正文，避免读取元数据后正文被封账 rename 导致短暂 404；
-释放锁后仅发送快照中的 `committedBytes`。重放同样在锁内打开正文和索引，锁外最多读取快照中的 `nextSequence` 条索引，
-不混入随后追加或未提交的块。已打开文件允许本次读取继续完成，网络传输不阻塞同 Job 的追加、封账或删除。
-
-SSE 仅保留活跃连接的订阅通道，最后一个连接退出或被移除后删除对应订阅条目，不保留历史 Job 的空订阅表。
-
-接收新 chunk 时，提交顺序固定为：
-
-1. 将解压后的正文追加到 `combined.log`，执行 `fsync`。
-2. 将一条带换行符的完整 JSON 记录追加到 `.combined.index.jsonl`，执行 `fsync`。
-3. 将 `.combined.json` 的新 `nextSequence`、`committedBytes` 和 `updatedAt` 写入临时文件并 `fsync`，原子 rename 后 `fsync` 父目录。
-4. 只有以上步骤全部成功后才向 Runner 返回确认。
-
-`.combined.index.jsonl` 是已提交 chunk 边界的事实来源，`.combined.json` 是可重建的汇总和状态来源。只有正文已写入、对应完整索引未持久化的尾部才需要截断。完整索引落盘后，即使步骤 3 未完成或响应丢失，也保留该 chunk 并从索引重建汇总；Runner 重试时按 sequence、大小和摘要确认幂等结果。索引残缺和正文短缺的处理统一见 10.2.6。
-
-##### 10.2.1 追加日志块
-
-```http
-POST /artifacts/v1/projects/{project}/jobs/{job}/logs/chunks
-Authorization: Bearer <runner-token>
-Content-Type: application/octet-stream
-Content-Encoding: identity | gzip
-X-Log-Stream: combined
-X-Log-Sequence: 100
-X-Content-SHA256: <解压后正文的sha256>
-```
-
-请求体是一个 sequence 对应的原始日志字节，可选使用 gzip 传输压缩。sequence 从 `0` 开始且每个请求递增 `1`；sequence 标识日志块而不是日志行。`X-Content-SHA256` 始终针对解压后的字节计算。服务端分别限制压缩请求和解压后正文大小，达到上限即停止读取，不单独计算解压比例，具体限额见第十二章。
-
-成功返回：
-
-```json
-{
-  "stream": "combined",
-  "acceptedSequence": 100,
-  "nextSequence": 101,
-  "committedBytes": 18743291
-}
-```
-
-服务端按以下规则处理 sequence：
-
-| 请求情况 | 处理 |
-|----------|------|
-| `sequence == nextSequence` | 校验摘要后追加、持久化并返回 200 |
-| `sequence < nextSequence` 且已记录摘要相同 | 视为幂等重试，不重复追加，返回 200 |
-| `sequence < nextSequence` 但摘要不同 | 返回 409 `SequenceConflict` |
-| `sequence > nextSequence` | 返回 409 `SequenceGap`，响应携带期望的 `nextSequence` |
-| 日志流已经 Completed | 返回 409 `LogAlreadyFinalized` |
-| URL、请求或已有日志流中的 Job 标识不一致 | 返回 409 `JobIdentityConflict` |
-
-服务端不接受乱序缓存。Runner 收到 `SequenceGap` 后，从服务端返回的 `nextSequence` 开始重传，避免服务端持有无界乱序数据。为了判定旧 sequence 的幂等重试，服务端保留最近 1024 个 chunk 的 sequence、大小和 SHA-256；早于窗口的重复请求返回 409，Runner 应先查询状态并从 `nextSequence` 继续。
-
-客户端对同一日志流串行提交 chunk，只在确认后释放待确认字节；结果未知时使用相同 sequence 和正文重试。429、503 按 `Retry-After` 和指数退避处理。发送周期、本地缓冲与溢写策略统一见 [Runner 设计](runner.md)。
-
-##### 10.2.2 查询日志流状态
-
-```http
-GET /artifacts/v1/projects/{project}/jobs/{job}/logs/status?stream=combined
-Authorization: Bearer <runner-token>
-```
-
-```json
-{
-  "stream": "combined",
-  "state": "Open",
-  "nextSequence": 101,
-  "committedBytes": 18743291,
-  "updatedAt": "2026-08-12T10:30:00Z"
-}
-```
-
-Runner 启动、重连或遇到结果未知时查询该接口，并以 `nextSequence` 作为恢复点。Runner 必须在本地保留尚未被服务端确认的日志；如果服务端请求的 sequence 已不在 Runner 本地缓冲或落盘文件中，Runner 将 Job 标记为日志不完整，不能伪造缺失数据继续封账。
-
-##### 10.2.3 SSE 实时读取
-
-```http
-GET /artifacts/v1/projects/{project}/jobs/{job}/logs/stream?stream=combined&afterSequence=100
-Accept: text/event-stream
-Last-Event-ID: 100
-```
-
-响应事件：
-
-```text
-id: 101
-event: log
-data: {"encoding":"base64","content":"Li4u"}
-
-event: complete
-data: {"artifactID":"art-log-01","size":18743291,"sha256":"..."}
-```
-
-事件 ID 是 chunk sequence。恢复位置的优先级为 `Last-Event-ID` 请求头、`afterSequence` 查询参数、当前最新 sequence。浏览器原生 `EventSource` 首次连接不能自行设置 `Last-Event-ID`，因此首次从历史日志衔接实时流时必须使用 `afterSequence`；浏览器自动重连时会携带最后收到的 `Last-Event-ID`。服务端总是从恢复位置的下一 sequence 推送。两者同时存在时必须优先使用 `Last-Event-ID`，避免代理或客户端重连时退回旧位置。
-
-未提供恢复位置时只推送连接建立后的新日志。重放扫描磁盘上的 `.combined.index.jsonl`，再按 offset 读取正文，不使用内存环形缓冲区。提供的 sequence 已超出 1024 条重放窗口时返回 409 `ReplayWindowExceeded`，客户端改用活动日志读取接口补齐后重连。服务端在 SSE 流开始处发送 `retry: 2000`，建议浏览器断线 2 秒后重连。
-
-SSE 只是展示通道，不参与持久化确认。慢客户端使用有界发送队列；队列溢出时断开连接，让客户端通过 `Last-Event-ID` 恢复，不能阻塞 Runner 写入。服务端定期发送注释心跳，建议间隔 15 秒。SSE 响应必须禁用代理缓冲和中间缓存，例如返回 `Cache-Control: no-cache, no-transform` 和 `X-Accel-Buffering: no`。
-
-活动日志读取接口：
-
-```http
-GET /artifacts/v1/projects/{project}/jobs/{job}/logs/content?stream=combined
-Range: bytes=<start>-<end>
-```
-
-只读取已提交的 `committedBytes`，支持 `Range`、`ETag` 和 `If-None-Match`。处理请求时，服务端必须在同一个一致性快照中读取 `snapshotCommittedBytes` 和 `snapshotNextSequence`，响应正文不得超过该快照的字节边界，不能在正文读取结束后再获取最新 sequence。
-
-响应头至少包含：
-
-```http
-X-Log-State: Open | Completed | Failed
-X-Log-Next-Sequence: 101
-X-Committed-Bytes: 18743291
-X-Artifact-ID: art-log-01
-```
-
-`X-Artifact-ID` 只在日志已经封账时返回。日志流完成后，接口继续返回相同正文和这些响应头，避免 Web UI 因重定向产生不同处理流程；最终日志的独立下载仍使用 Artifact 内容接口。
-
-##### 10.2.4 日志客户端接入
-
-当前 Web UI 使用末尾 Range 轮询，见 [前端日志设计](frontend.md#八实时日志与产物)。服务端同时提供 10.2.3 的 SSE 接口，接入方可按以下规则实现增量读取：
-
-1. 先读取 Range 一致性快照，保存 `X-Committed-Bytes` 与 `X-Log-Next-Sequence-1`；Completed 时无需建立 SSE。
-2. 使用该 sequence 作为 `afterSequence`，按事件 ID 更新进度；Base64 解码后按字节累计 offset，以流式 UTF-8 解码处理跨 chunk 字符。
-3. 回放窗口失效时关闭 SSE，从已读取的 byte offset 发起 Range 补齐，再使用新快照的 sequence 重连。不能依赖原生 EventSource 读取 409 响应正文。
-4. 收到 complete 后刷新解码器并关闭连接；完整日志下载使用带 Project、Job 和 Artifact ID 的内容接口。
-
-##### 10.2.5 日志封账
-
-Job 执行结束且全部日志 chunk 已确认后，Runner 调用：
-
-```http
-POST /artifacts/v1/projects/{project}/jobs/{job}/logs/complete
-Authorization: Bearer <runner-token>
-Idempotency-Key: <jobName>-log-complete
-Content-Type: application/json
-```
-
-```json
-{
-  "stream": "combined",
-  "lastSequence": 100,
-  "size": 18743291,
-  "sha256": "..."
-}
-```
-
-服务端在 Job 锁内对目标日志流封账（锁范围见 3.3），并执行：
-
-1. 重新校验 Runner Token 的签名、有效期和 `type=runner`。
-2. 检查 `nextSequence == lastSequence + 1`，且没有 sequence 缺口。
-3. 检查已提交字节数等于 `size`，重新流式计算完整正文 SHA-256。
-4. 创建 `category=log`、`relativePath=logs/container.log` 的 Pending Artifact，持久化其元数据及引用该 Artifact 的 Finalizing 日志流，再把活动日志正文原子移动到 Artifact 的最终存储键。
-5. 先持久化 Completed Artifact，再持久化 Completed 日志流；这两次元数据写入不是跨文件原子事务，中断后按 10.2.6 恢复。
-
-成功返回：
-
-```json
-{
-  "state": "Completed",
-  "artifactID": "art-log-01...",
-  "relativePath": "logs/container.log",
-  "size": 18743291,
-  "sha256": "..."
-}
-```
-
-重复完成请求必须返回同一个 Artifact；相同幂等键或已完成日志流携带不同的 `lastSequence`、大小或摘要时返回 409。最终日志 Artifact 可以加入 JobUploadManifest；日志是否为必需文件由 Job 类型决定。日志封账失败时保留活动正文和可恢复状态，不能要求 Runner 从头上传。
-
-##### 10.2.6 崩溃恢复和清理
-
-服务启动时逐条读取日志元数据后释放，不建立 LogStream 常驻缓存。Completed 日志仅校验元数据身份，不读取正文或索引、不重新计算 SHA-256，也不因正文缺失或损坏改写终态；内容请求按需打开文件，缺失时返回读取错误。完整性校验仍在首次封账和 Finalizing 恢复时执行；历史正文审计由运维另行安排。其余未完成日志按以下规则恢复：
-
-- 逐行解析 `.combined.index.jsonl`；最后一行不是完整 JSON 或缺少结尾换行时，删除该残缺尾行并 `fdatasync`，文件中部存在无效 JSON 时标记为 `Failed/Corrupted`。
-- 验证索引从 sequence 0 开始连续，首条 `startOffset=0`，且每条 `startOffset` 等于上一条的 `startOffset+size`；不满足时标记为 `Failed/Corrupted`。
-- 以最后一条有效索引的 `startOffset+size` 作为恢复后的 `committedBytes`，以最后 sequence 加 1 作为 `nextSequence`；空索引对应两个值均为 0。
-- 正文长度大于索引得出的 `committedBytes` 时，截断未提交尾部并 `fdatasync`。
-- 正文长度小于索引得出的 `committedBytes` 时，将日志流标记为 `Failed/Corrupted`，禁止继续追加和封账。
-- `.combined.json` 与索引汇总不一致且日志仍为 Open 时，以索引为准原子重建汇总字段；终态和失败信息仍以 `.combined.json` 为准。
-- `Finalizing` 状态根据最终 Artifact 元数据和正文是否存在幂等完成或回退到可重试状态。
-
-活动日志过期清理尚未实现，当前没有对应命令行参数。后续接入 Job 生命周期后，再区分终态未封账日志与仍可运行的 Job；最终日志 Artifact 的保留策略见第十三章。
-
 ### 十一、上传 Token 校验
 
 #### 11.1 Runner 上传
@@ -1509,7 +1513,7 @@ SSE 和活动日志正文读取遵循第七章的公开查询策略，不使用 
 |------|------|
 | 单文件大小 | 防止异常大文件耗尽存储 |
 | 单 Job 总大小 | 控制单次构建产物规模 |
-| 请求体大小和上传 context 超时 | 有界读取；阻塞正文读取的超时缺口见 6.1.1 |
+| 请求体大小和上传 context 超时 | 有界读取；阻塞正文读取的超时缺口见 5.1.1 |
 | Multipart metadata 和 header | 防止解析器被超大元数据或 header 耗尽内存 |
 | 日志 chunk 大小 | 限制压缩请求和解压后正文大小，不单独计算解压比例 |
 | 单 Job 日志总大小 | 限制活动日志规模，不包含日志速率限制 |
@@ -1519,7 +1523,7 @@ Project 配额、单 Job 文件数、服务端 Runner 上传并发、速率和 S
 
 安全要求：
 
-- 标识符和相对路径按 5.6 校验；文件系统访问边界见第四章。
+- 标识符和相对路径按 4.6 校验；文件系统访问边界见第四章。
 - storage key 由服务端结合通过校验的 Project、Job 名及相对路径生成。
 - Content-Type 只用于展示，不能作为可信文件类型。
 - 完成上传前验证 SHA-256。
@@ -1529,6 +1533,34 @@ Project 配额、单 Job 文件数、服务端 Runner 上传并发、速率和 S
 
 ### 十三、清理与保留
 
+#### 3.3 并发与锁模型
+
+以下为单可写实例的并发边界。上传存储按 `(project, jobName)` 使用独立 Job 锁；仓库与发布模块仍使用各自 Manager 的锁。
+
+| 保护对象 | 当前同步方式 | 锁内操作与边界 |
+|---|---|---|
+| 普通上传请求 | Job 锁下登记 Pending，相同幂等作用域的进行中请求返回冲突 | 配额与路径检查、最终提交在 Job 锁内；网络正文流式写入不持锁 |
+| Artifact / Manifest 元数据 | 与日志共用对应 Job 锁；同一 Job 的封账执行去重 | 锁内冻结输入及提交清单；签名、验签和清单文件摘要计算在锁外执行，完成后重新核验冻结输入 |
+| 封账签名 | 服务级有界 worker pool，默认 8 个 worker | 所有 Job 共用并发上限；队列有界，满载返回可重试错误，不持 Job 锁排队 |
+| 日志流 | 对应 Job 锁 | 追加、恢复和封账在 Job 锁内，磁盘 I/O 不持 Store 全局锁；重放取得已提交边界和文件句柄后释放 Job 锁读取 |
+| Job 数据删除 | 持对应 Job 锁删除文件，全局锁仅用于清理内存状态 | 与同 Job 的日志追加、日志封账和元数据提交串行；调用方仍须先停止写入和签名等依赖任务 |
+| 过程仓任务 | Repository Manager 全局读写锁及 `queued/running` 集合 | 提交、去重、状态落盘和队列标记受锁保护；物化和外部命令在锁外运行，完成后重新检查状态 |
+| 发布任务与 current | Release Manager 全局读写锁及任务集合 | 正文生成在锁外；状态提交与 current 切换在锁内，不同目标的激活也串行 |
+| 按 Build 删除仓库 | Manager 锁内检查活动任务并登记 Build 清理占用，递归文件删除在锁外执行 | 清理完成后锁内移除索引，其他 Build 可继续处理；完整协议见 13.2 |
+| 按 Build 停止仓库操作 | 依次持 Release Manager、Repository Manager 写锁持久化停止标记 | 与提交及激活串行；不持锁等待后台任务结束，尚有活动任务时返回 202 |
+| 鉴权、SSE | 认证缓存内部同步；订阅集合由 Store 全局锁保护 | 发布、关闭和移除 channel 串行；只做非阻塞发送，网络写入在锁外，慢订阅者断开 |
+
+跨模块调用先获取源数据快照，再进入本模块的状态临界区；13.2 的停止标记操作按 Release Manager → Repository Manager 固定顺序加锁，其余跨模块操作不嵌套持有两个 Manager 的锁。不在持有 Store 或 Repository Manager 锁时执行签名命令；Store 不回调上层 Manager。Job 与仓库数据不提供跨进程协调，多个可写实例不能共享同一数据目录；文件签名临时根目录的排他锁只保护其自身生命周期。
+
+Store 全局锁只保护 Job 锁表、日志恢复标记、封账执行标记和 SSE 订阅，不执行文件读写、摘要计算或磁盘同步。
+获取 Job 锁前先登记引用并释放全局锁，再等待 Job 锁；释放时先解锁 Job，再减少引用。引用计数包含持有者和等待者，
+归零即移除锁条目，不因历史 Job 增多而常驻全部锁。需要临时释放 Job 锁的 Manifest 封账在整个调用期间保留引用。
+禁止持全局锁等待 Job 锁，避免与 Job 锁内更新内存状态形成反向锁顺序。
+
+日志封账仍持对应 Job 锁校验全量 SHA-256，防止校验期间同 Job 追加或删除改变正文，但不再阻塞其他 Job。
+不同 Job 可并发执行，不代表磁盘吞吐没有上限；日志追加仍逐块同步，不能通过省略 fsync 换取并发。
+正文上传和签名不通过持有全程锁与删除协调，调用方的停止写入责任不变，具体竞态边界见 8.10。
+
 当前清理入口如下：
 
 - 初始化完成后在后台调用一次 `CleanupTemporary`，仅扫描各 Job 的 `.uploads/`，按修改时间清理超过 `--temporary-upload-ttl` 的普通 `.tmp` 文件，跳过其它正文和元数据目录，不跟随符号链接。删除前在 Job 锁内复查文件及 Artifact 状态，跳过 Pending 上传，避免与在线上传冲突；并发删除导致文件或目录消失视为已处理。扫描失败记录脱敏日志，不阻止 HTTP 就绪，下次启动再次尝试；服务停止时取消扫描并等待退出。没有周期扫描，因此该值不是严格的最长存活时间。
@@ -1537,7 +1569,7 @@ Project 配额、单 Job 文件数、服务端 Runner 上传并发、速率和 S
 - 正式发布每小时执行历史保留清理，规则见 9.6。
 - RpmRepo 删除通过 13.2 的构建级接口清理该 Build 的所有过程仓版本及发布仓。
 
-Artifact、Manifest 和活动日志尚无自动 TTL 清理，也没有完整的孤儿文件扫描。已提供 13.1 的按 Job 同步删除接口，上层 Job/OldJob 删除联动仍待接入；当前不存在日志默认保留 30 天的实现。
+Artifact、Manifest 和活动日志尚无自动 TTL 清理，也没有完整的孤儿文件扫描。Job Controller 已通过 OldJob finalizer 接入 13.1 的按 Job 同步删除接口；业务历史回收不等同于 Artifact Manager 自行按日志年龄清理。
 
 过程仓中的硬链接与最终 Artifact 正文有独立目录项，删除原产物不会移除已物化的 RPM。删除与物化并发时，尚未打开或链接的输入可能消失；任务会失败，不能保证后续重试仍可读取原输入。删除只能移除目录项，不能通过截断或覆盖正文释放空间；最后一个硬链接及打开引用释放后才实际回收数据块。
 
@@ -1646,7 +1678,7 @@ Artifact Manager 在同一服务内提供构建文件签名能力，Runner 接�
 | 能力 | 执行时机 | 输入和输出 | 调用方式 |
 |---|---|---|---|
 | 构建文件签名 | RPM 打包前，通常在 `%install` 阶段 | EFI、KO 或 IMA 文件 → 已签名文件 | Runner 同步提交并接收签名文件 |
-| RPM 签名 | Manifest 封账前 | 完整 RPM → 已签名 RPM | 沿用 6.2 的服务端自动签名 |
+| RPM 签名 | Manifest 封账前 | 完整 RPM → 已签名 RPM | 沿用 5.2 的服务端自动签名 |
 
 首版文件签名仅支持 Signatrust，类型限定为 `efi`、`kernel-module`、`ima-digestlist`。
 EFI 使用 Authenticode；内核模块和 IMA 使用对应的 CMS 签名封装。各类型返回可供构建脚本直接消费的完整文件，
@@ -1723,7 +1755,7 @@ Runner Token 仅保存在请求内存中，不写入文件或日志；失效处�
 |---|---|
 | `POST /artifacts/v1/projects/{project}/jobs/{job}/signatures` | 接收文件、调用 Signatrust 并检查输出，同步返回完整文件及摘要；请求结束后清理临时文件 |
 
-提交采用 multipart，恰好包含按顺序排列的 `metadata` 和 `file`。复用 6.1.1 的解析和路径安全规则，
+提交采用 multipart，恰好包含按顺序排列的 `metadata` 和 `file`。复用 5.1.1 的解析和路径安全规则，
 但使用本章的大小限制，元数据只接受以下字段，不接收服务器路径、外部下载 URL 或任意签名工具参数：
 
 ```http
@@ -1949,18 +1981,18 @@ Runner 已实现 [Runner 第十三章](runner.md#十三构建阶段文件签名�
 
 实例选择复用 Job 的 `ebs.io/artifacts`、service endpoints 及 internal/external 模式，整个执行尝试及其重试固定同一实例；Artifact Manager 不增加实例标识校验。构建侧 `brp-ebs-sign` 的临时适配见 [Script 契约](data-models~script.md#构建阶段文件签名)，类型与密钥名仍使用 19.2 的约定。
 
-本地接口、凭据刷新、并发和取消由 Runner 文档定义；本章负责服务端协议及[文件签名验收](#文件签名验收)中的服务端范围，不重复定义构建侧重试或文件替换流程。
+本地接口、凭据刷新、并发和取消由 Runner 文档定义；本章负责服务端协议及[文件签名验收](#1741-文件签名)中的服务端范围，不重复定义构建侧重试或文件替换流程。
 
-验收场景集中见[文件签名验收](#文件签名验收)。
+验收场景集中见[文件签名验收](#1741-文件签名)。
 
 文件签名的审计、指标及健康边界见[可观测性与健康检查](#可观测性与健康检查)。
 
 
+<a id="十二容量运维与验收"></a>
+
 <a id="十七容量运维与验收"></a>
 
 ### 验收矩阵
-
-容量、健康检查与备份恢复见前部[安全与运行边界](#安全与运行边界)。
 
 #### 17.4 验收矩阵
 
@@ -1968,18 +2000,38 @@ Runner 已实现 [Runner 第十三章](runner.md#十三构建阶段文件签名�
 
 | 场景 | 验证依据与结果 |
 |---|---|
-| 上传成功、重试、并发重复 | 6.1：同一幂等作用域至多一个正文结果，相同输入返回原结果，不同输入冲突 |
-| 上传中断与提交崩溃 | 6.1.2：在临时文件同步、正文 rename、元数据写入前后注入故障，恢复后不重复或丢弃已提交正文 |
-| Manifest 封账与在途上传竞争 | 6.2：输入冻结、原始/最终摘要分离、同输入重试、不同输入冲突、签名失败不封账及只含日志的清单 |
-| 签名与封账恢复 | 6.2.1：签名副本落盘前后崩溃、响应丢失、重启恢复、指纹变化、全局并发上限、队列满载、下载使用最终正文及清理竞争 |
+| 上传成功、重试、并发重复 | 5.1：同一幂等作用域至多一个正文结果，相同输入返回原结果，不同输入冲突 |
+| 上传中断与提交崩溃 | 5.1.2：在临时文件同步、正文 rename、元数据写入前后注入故障，恢复后不重复或丢弃已提交正文 |
+| Manifest 封账与在途上传竞争 | 5.2：输入冻结、原始/最终摘要分离、同输入重试、不同输入冲突、签名失败不封账及只含日志的清单 |
+| 签名与封账恢复 | 5.2.1：签名副本落盘前后崩溃、响应丢失、重启恢复、指纹变化、全局并发上限、队列满载、下载使用最终正文及清理竞争 |
 | 日志追加与丢失响应 | 10.2：同 sequence 相同内容可重放，完整索引已落盘而汇总未更新时能恢复确认 |
 | Job 锁隔离与生命周期 | 3.3：同 Job 的追加、查询、封账和删除串行；另一 Project 的同名 Job 不受阻塞；等待者计入引用，空闲锁条目释放；并发测试通过 race 检查 |
 | 日志并发读取与 SSE | 10.2：重放只返回捕获的已提交索引范围；已打开正文在追加、封账和删除后仍按快照边界读取；并发重试只发布一次 chunk 事件，订阅退出后移除 |
 | 日志异常与封账崩溃 | 10.2.5、10.2.6：覆盖残缺索引、正文短缺、空日志及正文移动后的中断，按既定规则恢复或标记损坏 |
 | 鉴权与缓存过期 | 第十一章：有效 Runner Token 可上传，过期缓存不能延长 Token 有效期；Gateway 暂不可达不能伪造认证成功 |
 | 队列满、重启与删除竞争 | 8.6、8.9、8.10：结果落盘失败保留 Creating 且不能提前确认排空；Deleting 失败运行期重试、队列去重、等待同标识运行任务退出，以及固定 trash 路径恢复 |
-| 物化与发布 | 8.11、9.7：验证复用封账产物而不重复签名、指纹一致性、固定输入、失败不暴露半成品和发布切换边界 |
-| 容量与备份演练 | 17.1、17.3：记录峰值与恢复时间，验证整目录恢复后的内容及元数据一致性 |
+| 稳定发布入口确认 | 9.3：未发布返回专用错误码；current、记录或 repomd 损坏、权限和恢复异常不能当作未发布；确认不触发写入或全量扫描 |
+| Job 数据删除 | 精确作用域、重复删除、完整目录清理、硬链接不变、符号链接防护、残留重启及订阅释放；源 Job 归档不清数据，仅 OldJob 清理成功后移除 finalizer |
+| Build 仓库删除 | 跨架构、多版本、Prepared 发布及继承基线保留、current 保护、精确临时目录匹配、部分删除与重启；慢删除不持全局锁，同 Build 互斥、其他 Build 继续执行，失败释放占用后可重试 |
+| 持久停止标记 | 无任务时也落盘；拒绝跨架构迟到提交、可重试 Failed 重放及后台激活；重启和清理后仍有效，标记写入失败不得确认停止 |
+| 容量与备份演练 | [容量与性能模型](#容量与性能模型)、[备份、恢复与磁盘故障](#备份恢复与磁盘故障)：记录峰值与恢复时间，验证整目录恢复后的内容及元数据一致性 |
+
+<a id="文件签名验收"></a>
+
+##### 17.4.1 文件签名
+
+| 验收范围 | 必须覆盖 |
+|---|---|
+| 权限与作用域 | 非 Runner、错误 Job/Runner、删除中或非 Running 阶段、请求期间 UID 变化、个人工程/类型缺失或未知、Token 过期、Gateway 不可达；签名前和返回结果前同样校验 |
+| 社区工程资格 | 社区工程允许签名、Project 查询使用匿名最小字段且 Job 查询保留 Runner Token、Project 不存在或响应异常时拒绝、处理期间社区改个人后不返回签名结果 |
+| 输入与限额 | 不支持类型、keyName 缺失/非法、合法自定义密钥名原样传递、无服务端默认值或密钥映射、Signatrust 明确拒绝密钥、伪造扩展名、空文件、路径穿越、符号链接、大小/摘要错误、畸形 multipart、慢上传/慢读取、临时空间超限和并发槽满 |
+| 签名结果 | EFI/KO/IMA 后端调用参数、非零退出、成功但输出缺失/空文件/符号链接/超限、输入与输出摘要分离、私有结果不可公开读取；不以本层测试承诺独立验签 |
+| 客户端适配 | KO/IMA 使用 `.ko` 和 `cms`，IMA 输入不转码；客户端仅覆盖本次 payload；独立 working_dir、临时配置权限及清理、相对 TLS 路径不漂移、发布二进制成功汇总格式与固定版本一致 |
+| 失败分类 | 退出 0 但失败计数非零、缺失/重复成功汇总、日志捕获超限、未知非零退出均不返回成功正文；远端错误文本不触发错误码猜测；显式 retryable=false 不因 5xx 被重试，原始工具输出不外泄 |
+| 重试与临时文件 | 响应丢失/截断、代理超时、服务重启后重新提交原始文件；重复请求目录互不干扰且不复用结果，单请求只调用一次客户端，失败 payload 不复用，不创建持久化签名记录或幂等索引 |
+| 配置与独立并发 | RPM disabled/local-gpg 时独立启用文件签名、各自并发不超过配置值、文件请求满载不占用 RPM 槽、两组超时独立生效、非正配置拒绝启动、等待释放后推进、排队超时及容量耗尽拒绝、超时/断连释放槽、Job 删除和停止取消排队请求 |
+| 清理与退出 | 成功/失败/断连后清理、上传/签名/返回文件中删除、子进程退出确认、清理失败暂停准入并重试、异常退出后仅清理专属临时目录、不误删活动目录或现有 Job 数据；其它 Job 不被全局锁阻塞 |
+| 业务联调 | 内核和模块签名后正确打包，部署验收在目标环境确认 EFI/KO/IMA 可用，RPM 封账再签名仍可验证，Runner 中止后本地代理退出，不向构建容器泄漏 Token |
 
 #### 8.11 验收场景
 
@@ -2010,20 +2062,7 @@ Runner 已实现 [Runner 第十三章](runner.md#十三构建阶段文件签名�
 7. 配置公钥时 release 包含该公钥且 `.release.json` 记录实际摘要；未配置公钥时仓库仍可正常使用。
 8. 激活失败、current 已切换但 Ready 落盘失败均能后台重试；重启后从 Prepared 或已提交目录恢复，无需再次 POST；重复提交和 Ready 恢复不会覆盖较新的 current。
 
-#### 文件签名验收
-
-| 验收范围 | 必须覆盖 |
-|---|---|
-| 权限与作用域 | 非 Runner、错误 Job/Runner、删除中或非 Running 阶段、请求期间 UID 变化、个人工程/类型缺失或未知、Token 过期、Gateway 不可达；签名前和返回结果前同样校验 |
-| 社区工程资格 | 社区工程允许签名、Project 查询使用匿名最小字段且 Job 查询保留 Runner Token、Project 不存在或响应异常时拒绝、处理期间社区改个人后不返回签名结果 |
-| 输入与限额 | 不支持类型、keyName 缺失/非法、合法自定义密钥名原样传递、无服务端默认值或密钥映射、Signatrust 明确拒绝密钥、伪造扩展名、空文件、路径穿越、符号链接、大小/摘要错误、畸形 multipart、慢上传/慢读取、临时空间超限和并发槽满 |
-| 签名结果 | EFI/KO/IMA 后端调用参数、非零退出、成功但输出缺失/空文件/符号链接/超限、输入与输出摘要分离、私有结果不可公开读取；不以本层测试承诺独立验签 |
-| 客户端适配 | KO/IMA 使用 `.ko` 和 `cms`，IMA 输入不转码；客户端仅覆盖本次 payload；独立 working_dir、临时配置权限及清理、相对 TLS 路径不漂移、发布二进制成功汇总格式与固定版本一致 |
-| 失败分类 | 退出 0 但失败计数非零、缺失/重复成功汇总、日志捕获超限、未知非零退出均不返回成功正文；远端错误文本不触发错误码猜测；显式 retryable=false 不因 5xx 被重试，原始工具输出不外泄 |
-| 重试与临时文件 | 响应丢失/截断、代理超时、服务重启后重新提交原始文件；重复请求目录互不干扰且不复用结果，单请求只调用一次客户端，失败 payload 不复用，不创建持久化签名记录或幂等索引 |
-| 配置与独立并发 | RPM disabled/local-gpg 时独立启用文件签名、各自并发不超过配置值、文件请求满载不占用 RPM 槽、两组超时独立生效、非正配置拒绝启动、等待释放后推进、排队超时及容量耗尽拒绝、超时/断连释放槽、Job 删除和停止取消排队请求 |
-| 清理与退出 | 成功/失败/断连后清理、上传/签名/返回文件中删除、子进程退出确认、清理失败暂停准入并重试、异常退出后仅清理专属临时目录、不误删活动目录或现有 Job 数据；其它 Job 不被全局锁阻塞 |
-| 业务联调 | 内核和模块签名后正确打包，部署验收在目标环境确认 EFI/KO/IMA 可用，RPM 封账再签名仍可验证，Runner 中止后本地代理退出，不向构建容器泄漏 Token |
+上层删除协作另按 [Job Controller 验收矩阵](controller-manager~job-controller.md#113-删除与归档协议验收) 验证；Artifact Manager 的 204 是数据清理确认，不代表 API 对象及其 finalizer 已同时提交。
 
 <a id="31-api-通信矩阵"></a>
 
@@ -2237,7 +2276,7 @@ type ReleaseResponse struct {
 | 已冻结封账输入但尚未 Completed 时新增或完成上传 | 返回 409 `ManifestSealing`；已完成文件的相同上传请求仍返回原始回执 |
 | 清单包含未完成或不匹配的 Artifact | 返回 422，不创建或修改清单，Runner 修正后重试 |
 | 已冻结或已完成 Job 收到不同清单 | 返回 409 `ManifestConflict`，不修改冻结输入或已有清单 |
-| 清单完成请求结果未知 | Runner 查询该 Job 唯一清单，以 Completed 和 uploadDigest 确认；签名及重试规则见 6.2 |
+| 清单完成请求结果未知 | Runner 查询该 Job 唯一清单，以 Completed 和 uploadDigest 确认；签名及重试规则见 5.2 |
 | 日志 sequence 存在缺口 | 返回 409 和期望的 `nextSequence`，Runner 从该位置重传 |
 | 日志 sequence 重复且摘要一致 | 幂等返回原确认，不重复追加 |
 | 日志 sequence 重复但摘要不同 | 返回 409，不修改已提交日志 |
