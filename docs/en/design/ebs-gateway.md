@@ -77,7 +77,7 @@ Password or OAuth login confirms identity through IAM before Gateway issues a JW
 
 ### Watch and completion
 
-Only authorized Project Job lists and named Runner Job lists support Watch. Connection establishment checks identity, ownership, and applicable concurrency limits; data then streams. Client disconnect cancels upstream work; completion releases local counts. Reconnection reauthenticates and reauthorizes. Gateway persists no event cursor and guarantees no replay across connections. Clients recover using upstream versions and errors such as 410; see [Watch forwarding](../../zh/design/ebs-gateway.md#52-watch-透传).
+Only authorized Project Job lists and named Runner Job lists support Watch. Connection establishment checks identity, ownership, and applicable concurrency limits; data then streams. Client disconnect cancels upstream work; completion releases local counts. Reconnection reauthenticates and reauthorizes. Gateway persists no event cursor and guarantees no replay across connections. Clients recover using upstream versions and errors such as 410; see [Watch forwarding](#52-watch-forwarding).
 
 ### Key choices and costs
 
@@ -1114,9 +1114,231 @@ Unlisted resources/subresources, /api/* aliases, and native global paths for Pro
 
 [oldjobs](ebs-apiserver.md#job-archival-and-deletion-ebs-oldjobs) joins the public-read allowlist with ordinary Job Token validation, limiting, pagination, and field-selection forwarding. No /status, Watch, or writes. Global oldjobs and Job /archive are internal-only. Existing jobs routes do not fall back to archived data.
 
-## Additional operational reference
+<a id="additional-operational-reference"></a>
 
-Watch, OpenAPI, configuration, examples, security safeguards, and acceptance scenarios remain available in the [Chinese protocol reference](../../zh/design/ebs-gateway.md#五路由设计).
+### 5.2 Watch forwarding
+
+Supported streams:
+
+```text
+GET /apis/ebs/v1/runners/{runner}/jobs?watch=true
+GET /apis/ebs/v1/projects/{project}/jobs?watch=true
+```
+
+PrepareQuery matches these exact GET templates by c.FullPath(), never raw prefixes. Other matched routes reject Watch with 403 before authentication/limiting, regardless of Token. Unmatched routes retain NoRoute behavior (anonymous 401, authenticated 404). Allowlisting means Watch support, not permission: both routes still authenticate, authorize, validate queries, and enforce applicable concurrency. Anonymous gets 401. Runner uses its own scoped path; users, including Ops/Admin, need Project owner/member.
+
+Per Gateway instance, each Runner may hold at most one Runner-scoped Job Watch. Excess returns 429 with Retry-After. Release slots on normal completion, upstream failure, or client disconnect. Recommended timeoutSeconds is at most 300 for periodic Token/permission revalidation.
+
+Streaming requirements:
+
+- Do not buffer the complete upstream response.
+- Upstream Transport has a 30-second response-header timeout starting after the request body is sent. Delayed headers, including Watch, produce 502 with only `upstream unavailable`, without connection details.
+- Header timeout does not bound later body reads. Established Watch has no total proxy duration limit and follows client cancellation.
+- Internal Do queries/operations have a separate 30-second total timeout including body reads, honoring earlier caller deadlines/cancellation; this is not applied to reverse proxy streams.
+- Close upstream promptly on client disconnect; audit establishment and final close status.
+
+### 5.3 Public OpenAPI document
+
+Gateway publishes OpenAPI 3.0 JSON; see [frontend API documentation](../../zh/design/frontend.md#510-api-文档). Publication changes neither permissions nor exposed APIs. This version is documentation-only, without online execution.
+
+#### Scope and sources
+
+- Use actual Gateway paths/methods/policies for authentication, IAM, EBS resources, supported subresources, and Runner endpoint projection, grouped by business tags. Gin Any does not imply every method is public; inspect Handlers/policies.
+- Reuse public api/ebs/v1 and api/iam/v1 Schema generation. Gateway adds operations, requests/responses, permissions, and examples. Transformed responses use their actual schemas, not internal types.
+- Do not forward complete API Server /openapi/v3: exclude /internal/*, internal global lists, and unexposed methods. Artifact Manager upload/log/repository-content APIs are not Gateway routes and are out of scope.
+- Each operation has a stable unique operationId, path parameters, applicable pagination/filter/projection, body, response types, and errors. Only supported operations advertise watch/includeFields/excludeFields; document streaming format.
+- Distinguish required/read-only/update constraints for input/output, UID/resourceVersion preconditions, conflicts, and unknown write outcomes. Preserve the distinction between Gateway JSON errors and API Server Kubernetes Status.
+
+#### Authentication and permissions
+
+securitySchemes defines HTTP Bearer JWT/PAT and MachineAccount Basic; [PAT rules](#personal-access-credentials) identify management operations requiring login JWT. Operations individually declare empty security for anonymous access, anonymous-or-Bearer alternatives where supported, and Basic for machine exchange. Describe Runner/Service exchange inputs, registration projects/permissions, and the scoped permissions for Project PUT/PATCH, Build POST, and Build POST /abort, without presenting them as OAuth scopes.
+
+Bearer describes credential format, not owner/member, Ops/Admin, or Runner assignment. Operation descriptions specify allowed identities/relationships under 5.1 and the authentication/authorization protocol. Everyone sees the same operation set; visibility does not authorize calls. Never dynamically filter documentation by current User/Project data.
+
+#### Generation and publication
+
+1. Generate one offline openapi.json from shared schemas and Gateway operations. All $ref targets are local components; servers uses same-origin `/`, without internal/deployment addresses or real credentials.
+2. Commit the generated artifact and embed via internal/openapi using go:embed. Build/runtime needs no running API Server; document requests never read business objects or generate schemas upstream.
+3. Explicit GET /openapi.json returns 200 application/json through global audit/panic recovery, without User resolution, business authorization, or proxying. It requires no Token; other methods are not exposed.
+4. Cache-Control: no-cache permits storage but requires revalidation. Publish JSON only, without another Swagger YAML or Gateway-hosted Swagger UI.
+5. Frontend Nginx/Vite proxy this exact path; /api-docs remains SPA. History fallback must not turn JSON into HTML; see frontend design 7.1.
+
+From repository root:
+
+```bash
+# Update shared resource schemas when public types change.
+bash backend/ebs-apiserver/hacks/update-openapi.sh
+bash backend/ebs-gateway/hacks/update-openapi.sh
+
+# Check generated output against current inputs without writing files.
+bash backend/ebs-gateway/hacks/update-openapi.sh --check
+```
+
+Generation lives in backend/ebs-gateway/hacks/openapi/, using API Server module type definitions only during generation. Runtime needs no API Server Schema service. Route/method/permission/special-response changes update definitions, artifacts, and route-contract tests together.
+
+#### Consistency acceptance
+
+Check version, schema references, unique operationIds, parameters/responses, and reproducible generation. Compare operations with actual routes, method restrictions, and authorization checks, including read-only resources, Build update denial, Watch, and dedicated authentication. Verify anonymous JSON retrieval without upstream and absence of internal routes, secrets, or cluster addresses. UI read-only behavior is not server security. Online debugging, automatic session Token injection, and write confirmation require separate design.
+
+## Configuration reference
+
+| Flag | Default | Required | Meaning |
+| --- | --- | --- | --- |
+| `--port` | `8080` | No | Gateway listener |
+| `--apiserver-addr` | `https://ebs-apiserver:8443` | Yes | Upstream API Server |
+| `--jwt-secret-file` | Empty | Yes | File containing one Base64 HMAC key, at least 32 decoded bytes |
+| `--oauth-config-file` | Empty | No | OAuth configuration; specifying disables local password login/registration; 4.3.4.8 |
+| `--max-request-body-bytes` | `1048576` | No | Body/candidate limit for Gateway-prepared resource writes under 4.9.1; authentication has separate fixed limits |
+| `--insecure-skip-verify` | `false` | No | Skip upstream TLS verification, testing only |
+| `--apiserver-ca` | Empty | No | API Server CA file |
+| `--apiserver-client-cert` / `--apiserver-client-key` | Empty | No | Paired client certificate/key for internal certificate authentication |
+| `--rate-limit-per-sec` | `100` | No | Finite positive tokens/second per identity/IP or anonymous/IP key |
+| `--rate-limit-burst` | `200` | No | Per-key capacity |
+| `--v` | `0` | No | klog verbosity |
+| `--vmodule` | Empty | No | klog verbosity by Go filename pattern |
+| `--logtostderr` | `true` | No | klog to stderr |
+
+Mount the key file read-only from a Secret with restricted 0600 permissions, containing one Base64 string. Illustrative value only:
+
+```text
+MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+```
+
+## Usage examples
+
+### 7.1 Health check
+
+Only GET /healthz directly returns 200 with text/plain body `ok\n`, without middleware, Token, or query checks. Even invalid Token or watch=true returns ordinary health without a stream. POST /healthz and /healthz/ use business authentication/limits/NoRoute, not probes.
+
+```bash
+curl http://localhost:8080/healthz
+```
+
+### 7.2 Register a User
+
+Public self-registration in local authentication mode:
+
+```bash
+curl -X POST http://localhost:8080/auth/register \
+  -H "Content-Type: application/json" \
+  -d '{
+    "username": "alice",
+    "password": "example password",
+    "displayName": "Alice",
+    "email": "alice@example.com"
+  }'
+```
+
+Success is 201 Created with `{"username":"alice"}`, without automatic login.
+
+### 7.3 Login
+
+```bash
+curl -X POST http://localhost:8080/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"username":"alice","password":"example password"}'
+```
+
+Successful JWT sub equals User metadata.name and directly identifies the user for Project authorization.
+
+### 7.4 Create a Project
+
+```bash
+TOKEN=<token>
+
+curl -X POST http://localhost:8080/apis/ebs/v1/projects \
+  -H "Authorization: Bearer ${TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "apiVersion": "ebs/v1",
+    "kind": "Project",
+    "metadata": {
+      "name": "openeuler-22-03-lts"
+    },
+    "spec": {
+      "displayName": "openEuler 22.03 LTS",
+      "description": "openEuler 22.03 LTS",
+      "defaultRef": "refs/heads/master",
+      "distro": "openEuler-22.03-LTS",
+      "buildArches": ["aarch64"]
+    }
+  }'
+```
+
+### 7.5 Watch Jobs as a Runner
+
+Exchange long-term MachineAccount credentials for a short-lived type=runner, scopes=[] Token, then discover assigned Jobs through the Runner's own list/watch:
+
+```bash
+TOKEN_RESPONSE=$(curl --fail-with-body 'http://localhost:8080/auth/machine-token' \
+  --user "runner-site-a:${RUNNER_CLIENT_SECRET}" \
+  -H 'Content-Type: application/json' \
+  --data '{"runner":"runner-001"}')
+RUNNER_TOKEN=$(printf '%s' "${TOKEN_RESPONSE}" | jq -r .accessToken)
+```
+
+```bash
+curl -N 'http://localhost:8080/apis/ebs/v1/runners/runner-001/jobs?watch=true&allowWatchBookmarks=true&timeoutSeconds=300' \
+  -H "Authorization: Bearer ${RUNNER_TOKEN}"
+```
+
+## Security risks and safeguards
+
+| Risk | Safeguard |
+| --- | --- |
+| Unauthenticated business access | Only registered reads in 4.1 are anonymous; unsupported Watch returns 403; supported Watch, Runner, IAM, writes, and unknown resources require authentication (401 if absent) |
+| Secrets in public objects | Public responses are complete; schema/write validation must prohibit passwords/Tokens/private keys, using nonpublic resources or controlled storage instead |
+| Anonymous scraping | Independent anonymous/IP limits, bounded collection pagination, no unbounded lists/Watch |
+| Registration abuse/name capture | Global anonymous IP limit, body/field limits, outer cross-account/replica protection |
+| User credential disclosure | No credential fields in User REST output; no password/hash in logs/audit/errors |
+| Password login disclosure | No body logging/input echo; TLS between Gateway/API Server |
+| Password guessing | Generic identity/IP and username-specific limits under 4.6; IAM failure counts/temporary lockout |
+| Machine secret disclosure | Delete account and recreate with a new secret; independent random credentials per Runner/site, restricted files and no logging |
+| Machine privilege escalation | Token type derives from authenticated account; client cannot choose grants/subject/TTL; Service checks live account/projects/permissions |
+| Deleted/disabled User access | UserResolve 403 before business authorization |
+| Unavailable User API | 503; fail closed |
+| Administrator User mutation/deletion | Admin reads allowed; deletion protected; complete candidate comparison permits only quota, rejecting mixed edits |
+| Forged Project owner | Creation always sets owner label to current user sub, including Ops/Admin |
+| Unauthorized member edits | Owner only; added members must exist and be enabled |
+| Unauthorized Project writes | Trusted owner/member lookup, mismatch 403; ordinary public GET remains unrestricted by write ownership |
+| Runner Job-filter bypass | Bind path identity, force upstream status.runner filter, reject client fieldSelector |
+| Token disclosure | Short lifetime, fixed issuer/audience, minimal scopes; single-key rotation invalidates old Tokens; audit jti for possible future revocation |
+| Token-check probing/storms | No Token/signature-detail echo, body limits, identity/IP limiting |
+| Request storms | Caller-based limiting |
+| Upstream TLS risk | Production certificate verification or configured CA |
+| Watch resource pressure | Applicable concurrency limits and reasonable timeout/reconnect settings |
+
+## Testing and acceptance
+
+These are verification scenarios organized by module, not a claim that every item is automated or passed deployment acceptance. Check existing tests, integration records, and outstanding scenarios separately; a checklist is not evidence.
+
+| Module | Scenarios |
+| --- | --- |
+| Auth | Missing Token, signature/algorithm/header/issuer/audience/time/jti/scope errors; valid user/Ops/Runner/Service/Admin; startup rejects missing/invalid/short key |
+| PublicRead | Same full-object/pagination rules for anonymous/authenticated Project-scoped reads/status; read-only derived resources; Token/User checks before public reads; no invalid-Token downgrade; Runner exclusions; Config not public; watch=true/1/duplicates cannot bypass |
+| ConfigRead | Operations-only Config get/list; build-target projection excludes images/raw configuration |
+| Registration | Atomic User/hash, no JWT, fixed enabled, unknown/privileged fields, username/email/password validation, duplicates/body size/limits/IAM outage, credential redaction |
+| MachineAccountRegistration | Atomic object/credential, duplicate 409, name/secret/TTL/type validation, unknown fields, no secret echo, Admin-only; projects/three permissions, duplicates, nonempty Runner grants, empty Service grants |
+| PasswordLogin | Single User/Ops/Admin scope, no requested-scope elevation, invalid/multiple scopes, bad password/missing/disabled/locked User, IAM outage and limiting |
+| MachineTokenExchange | One path, IAM-derived type, Service rejects runner field, account-name subject, privileged fields denied, bad credentials 401, protocol failure 503, TTL/limits/no-store/redaction |
+| TokenCheck | Identity/scopes, live Service account, invalid Token 401, IAM outage 503, nonempty body 400, limits |
+| UserResolve | Missing/name mismatch/disabled/changed scope, per-request lookup/outage; Runner skips User |
+| Header | No client Bearer or injected end-user identity upstream |
+| ProjectAuthz | User/Ops ownership, unfiltered public reads, Runner self-create/get/restricted update and assigned Job list/watch/get/status |
+| ServiceAuthz | Independent scoped projects:update/builds:create/builds:abort, empty/cross-Project denial, no inherited anonymous reads, owner/metadata/gate-label protection, JSON Patch conflict, abort protocol, deletion/same-name recreation with current grants, fail-closed IAM, no same-name User query |
+| Admin | Machine management denied to user/Ops/Runner/Service; raw method/body/type/query and errors, no pre-read; upstream TTL/field/version/credential invariants |
+| AdminUser | Read all; update/delete non-admin; admin quota only; no generic create/promotion/other admin mutation/admin deletion/other-user password reset |
+| Ops | Ordinary owner/member abilities plus Config and existing Runner management/status; no Runner create/scoped Job list/watch/object Watch |
+| ObjectCompare | Merge/JSON Patch complete candidates, unsupported formats, bad pointers/duplicate keys/oversized candidates/cross-subresource edits; Runner version checked upstream, 409 without replay |
+| AccessLabels | Owner injection for every user role; null/parent deletion/move/copy cannot bypass ownership/member protection |
+| RunnerObject | Runner-only create with no forwarding on denied identities, matching identity, empty status/allowed fields; protected management fields and no other-Runner/list/watch/delete |
+| RunnerStatus | Own Runner status forwarded for upstream protection; assigned Job status allowlist protects runner/spec/metadata |
+| RateLimit | Failed auth consumes no generic quota, separate keys, no duplicate public-read deductions, 429/Retry-After, dedicated login/OAuth/Watch limits |
+| RouteIdentityAdmission | All routes have rules, exact method/templates, default deny, role/machine separation, Service audit, ownership/fields after admission |
+| MiddlewareChains | Health skips audit/limits/IAM, other paths protected; recovered business panic yields one final-status audit |
+| Proxy | Applicable /apis/ebs/v1 routes preserve upstream requests/responses |
+| Watch | Authorized Project and Runner streams, forced filtering, selector injection, BOOKMARK, 410 reconstruction, timeoutSeconds, one Runner connection; deny other Watch routes |
+| Audit | Final method/path/status/latency/user |
 
 ## Current limitations and outstanding work
 
