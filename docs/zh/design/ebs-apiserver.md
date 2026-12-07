@@ -140,7 +140,7 @@ spec:
 
 #### 用户工程数量配额
 
-首版仅限制用户拥有的 Project 数量，配额存放在 `User.spec.quota`，不新增公共配额对象。
+当前仅限制用户拥有的 Project 数量，配额存放在 `User.spec.quota`，不新增公共配额对象。
 不限制 Build/Job 数量、CPU、内存、构建时长或制品容量，也不调整 Scheduler。
 
 | 字段 | 类型 | 注册初始值 | 语义 |
@@ -149,9 +149,8 @@ spec:
 
 - 密码和 OAuth 注册显式写入 `projects: 20`，均不接受调用方自定义配额。普通 User 创建、读取、更新不会
   补齐缺失配额；`quota` 或 `projects` 缺失即不限制，不为存量数据提供默认值或自动迁移。
-- apiserver 已支持通过现有 User PUT/PATCH 更新配额；删除配置时解除限制，恢复 20 必须显式写入 20，
-  PATCH 未涉及配额字段则保持原配置。前端用户管理页面通过 Gateway 使用 Admin 登录 JWT 管理配额，管理员 User 仅允许修改配额。
-  Gateway 负责调用方授权；apiserver 负责数值和版本校验。认证、改密、凭证管理及普通资料更新不得意外重置配额。
+- User PUT/PATCH 可更新配额：删除配置解除限制，恢复 20 须显式写入，未涉及字段保持不变。
+  Gateway 仅允许 Admin 登录 JWT 管理配额；apiserver 负责数值和版本校验。认证、改密、凭证管理及普通资料更新不得意外重置配额。
 - 下调至当前拥有量以下可以成功，不删除已有工程；在数量降至新上限以下之前，拒绝新建工程。
   已有工程的更新、构建和删除不受数量超限影响。Admin、Ops 和普通 User 使用相同计数规则，Admin 身份不隐含无限配额。
 
@@ -191,17 +190,11 @@ message 使用稳定前缀 `ProjectQuotaExceeded`，包含 owner、limit 和 use
 JSON 类型或解码错误返回 400，版本冲突返回 `409 Conflict`；
 User 或计数查询暂不可用返回 `503 ServiceUnavailable`，不提交新工程。
 
-**验收范围**
+**关键验证**：覆盖 owner/member 计数差异、删除中工程计入、同名用户重建、并发创建允许超额，以及 User/计数查询失败时拒绝创建；确认查询只取必要字段且不写入 User。通用输入、默认值、版本和 dry-run 检查见 [统一验证要求](#统一验证要求)。
 
-- 注册初始 20、缺失配额不补齐、显式 0、配额上调/下调/删除及非法值；两种注册方式不能自设额度。
-- owner/member 区分、全部工程类型累计、删除中工程计入、owner 存在且不可变。
-- 已有 19 个时允许创建、达到或超过上限时拒绝；同一查询视图下并发创建允许超额。
-- 查询仅取必要字段，查询失败不放行；dry-run 不写入，也不修改 User。
-- Gateway 验收：仅 Admin 登录 JWT 可管理额度，管理员对象仅修改配额的例外不能扩大到 scopes、enabled 或其他字段。
+#### 机器账号
 
-MachineAccount 保存账号用途、Token 有效期及 service 账号的最小授权配置。
-认证响应返回账号名称、类型及有效期；apiserver 校验、存储授权字段，Gateway 每次请求读取账号并执行工程范围和权限检查，统一交换入口及授权规则见
-[Gateway 机器账号认证](ebs-gateway.md#machine-token)。
+MachineAccount 保存账号用途、Token 有效期及 service 账号的授权配置。apiserver 校验并存储字段；Token 交换和请求授权见 [Gateway 机器账号认证](ebs-gateway.md#machine-token)。
 
 ```yaml
 apiVersion: iam.ebs/v1
@@ -241,7 +234,7 @@ spec:
 | `service` | 自动化服务账号，统一用于软件包同步、门禁触发等服务，不按业务分别定义类型 |
 
 - 类型使用固定枚举；创建时省略 type 默认 `runner`，显式空值和未知值拒绝。已存储的无 type 账号按 runner 读取和认证，GET 不触发回写。
-- 类型在创建时确定，不开放类型修改；MachineAccount 的 PUT/PATCH 允许更新两类账号的 `spec.tokenTTLSeconds`，service 账号还允许更新 `spec.projects` 和 `spec.permissions`。
+- 类型在创建时确定且不可修改；可更新字段见 [IAM API](#iam-api)。
 - 内部注册请求接收 `type`、`tokenTTLSeconds`、`projects` 和 `permissions`，写入对应 spec 字段；对象与凭据仍单文档原子创建。
 - `projects` 是去重的工程范围列表，支持精确 Project 名称和特殊值 `*`。`*` 覆盖所有现有及未来工程，但不跳过操作权限校验；普通条目按 Project 名称规则校验，不支持 `demo-*` 等部分匹配。`*` 必须单独使用，不得与具名工程混用；重复条目仍拒绝。
   不要求注册时工程已存在；授权按名称绑定，同名工程重建后仍在范围内，写入仍须校验当轮 UID 和版本。
@@ -252,13 +245,13 @@ spec:
 - 注册和更新仅由 Gateway 的 Admin 入口调用。更新沿用 `/apis/iam.ebs/v1/machineaccounts/{name}`，复用有效期及授权内容校验，保持类型、元数据及凭据不变；存储保留私有凭据字段。PUT 需携带当前 resourceVersion，PATCH 可携带 resourceVersion 或 JSON Patch test；版本冲突返回 409，不自动覆盖。Gateway 按名称实时核验账号，更新授权不需更换 Token，对后续请求生效，不中止已受理操作。同名 service 账号重建后，
   未过期的旧 Token 恢复有效，并按当前授权配置处理请求。
 - 内部认证请求仍只接收 name、clientSecret，成功响应返回账号名称、有效 type 和有效期，不能由调用方声明或覆盖。
-- MachineAccount 的严格 ES mapping 定义 `data.spec.type`、`data.spec.projects`、`data.spec.permissions` 为 keyword；
-  已部署索引通过 mapping 更新流程补齐。apiserver 校验授权内容，Gateway 执行面向外部调用方的权限判断。
-- 验收覆盖两种类型的注册、GET/List、凭据认证、默认类型、三个权限枚举、授权字段校验和认证响应；Gateway 验收工程范围、操作权限及现有字段保护，不因 service 类型自动授予 Build 创建或中止权限。
+- MachineAccount 的严格 ES mapping 将 `data.spec.type`、`data.spec.projects`、`data.spec.permissions` 定义为 keyword；已有索引通过 [Mapping 升级](#mapping-升级) 补齐。缺失授权字段按空列表处理。
 
-公共 IAM 类型、DeepCopy、内部注册 DTO、ES 初始 mapping 和 apiserver OpenAPI 已支持授权字段。内部注册在生成凭据及写入 ES 前复用资源校验，拒绝未知权限与重复条目，不静默过滤非法授权；存储策略对创建和更新同样执行校验。已部署索引先使用 mapping 检查/更新命令补齐 `data.spec.projects`、`data.spec.permissions` 的 keyword 定义。Gateway 注册入口转发授权字段，并在每次请求中执行授权校验；无授权字段的旧 service 账号按空列表处理，不保留全工程默认放行。
+注册与资源更新复用字段校验，不静默过滤未知权限或重复条目。重点验证两类账号的字段隔离、`*` 不得与具名工程混用，以及有效期和授权更新不覆盖私有凭据；Gateway 的授权行为由其设计文档约束。
 
-IAM 模块还注册仅供 gateway 使用的内部接口：
+#### 内部注册与认证接口
+
+IAM 模块还注册仅供 Gateway 使用的内部接口：
 
 ```text
 POST /internal/iam/v1/users/register
@@ -349,9 +342,9 @@ MachineAccount 和初始 client secret 通过单一内部接口创建。请求�
 
 ### 个人访问凭证
 
-apiserver 已实现 User 个人访问凭证（PAT）的内部管理与认证，主要供后续 ebsctl 接入使用。
+apiserver 提供 User 个人访问凭证（PAT）的内部管理与认证，供 ebsctl 等客户端访问 Gateway。
 不新增公共资源类型、MachineAccount 或 ES 索引，也不将凭证加入 `User.spec`。
-Gateway 验证 Bearer PAT 后使用 User 身份授权，不交换 JWT；前端账号设置管理凭证，ebsctl 通过 `--token-stdin` 登录。
+Gateway 使用核验后的 User 身份授权，不将 PAT 交换为 JWT；前端及 ebsctl 的交互由各组件文档定义。
 
 #### 私有存储与生命周期
 
@@ -407,9 +400,7 @@ PAT 失败不读写密码失败计数或锁定状态；密码临时锁定不影�
 
 #### 内部接口
 
-以下新增接口及 `method=credential` 分支仅允许经过内部 mTLS 认证的
-`spiffe://eulermaker/internal/ebs-gateway` 调用；仅显式开启 `--insecure-allow-unauthenticated-clients=true` 的隔离开发模式跳过 Gateway 身份检查；缺少证书或身份本身不会触发放行。
-Gateway 负责核验最终用户本人身份，apiserver 校验目标 User 和凭证内容，不信任客户端身份头。
+以下接口及 `method=credential` 分支采用与 [OAuth 内部接口](#职责与接口) 相同的 Gateway 组件身份检查。Gateway 核验最终用户本人身份，apiserver 校验目标 User 和凭证内容，不信任客户端身份头。
 
 | 方法与路径 | 输入 | 成功响应 |
 | --- | --- | --- |
@@ -446,21 +437,20 @@ Gateway 负责核验最终用户本人身份，apiserver 校验目标 User 和�
 再显式重新创建，服务端不补发 secret。创建未确认成功不能向客户端交付 PAT。撤销可按相同 ID 重试，
 但只有明确确认写入成功或记录不存在才返回 204。读取最新 User 后修改密码及其他凭据，也须保留 PAT 并遵守条件写入。
 
-#### 验收边界
+#### 关键验证
 
-- 第 5 个创建成功、第 6 个拒绝；多副本并发不能突破额度；过期和撤销释放额度，认证恰在到期时拒绝。
-- 默认 365 天、有效期上下界、随机格式、摘要校验、未知 method/字段、无密码 OAuth User。
-- 创建/撤销与改密、User 更新并发不互相覆盖；同名 User 重建及删除竞争不复活原凭证。
-- 创建响应丢失、存储超时、冲突耗尽不交付未确认凭证；撤销重复调用安全。
-- 公共资源响应和日志不泄漏凭证或摘要；不同角色、禁用/启用和当前权限变化符合核验规则。
+- 多副本并发不突破 5 个有效凭证的上限；到期瞬间拒绝认证，过期和撤销释放额度。
+- 创建/撤销与改密、User 更新不互相覆盖；同名重建及删除竞争不复活凭证；无密码 OAuth User 可使用 PAT。
+- 响应丢失、存储超时、冲突耗尽不交付未确认凭证；撤销可安全重试；认证使用当前角色和账号状态。
+- 格式与摘要校验、普通资源不暴露私有字段及日志脱敏纳入 [统一验证要求](#统一验证要求)。
 
 ### OAuth IAM 扩展
 
 #### 职责与接口
 
-Gateway 负责授权跳转、state/浏览器绑定校验、PKCE、授权码交换和外部身份验证，管理短期登录及注册上下文，并签发 EulerMaker JWT。前端注册时只提交用户名等资料，外部身份必须从 Gateway 已验证的上下文取得，不能透传浏览器自报的 issuer/subject。
+OAuth 输入仅接受 Gateway 已验证的外部身份，不接受授权码、第三方 Token 或浏览器自报的 issuer/subject，也不连接认证平台。登录及注册上下文见 [Gateway OAuth 设计](ebs-gateway.md#1041-cookie-上下文与跨副本)。
 
-apiserver 只处理本地账号及外部身份归属，不连接社区认证服务、不接收授权码或第三方 Token，不提供登录事务接口或索引。前端接收回调，Gateway 使用加密 HttpOnly Cookie 保存短期登录和注册上下文，不直连 ES；用途、期限和重放边界见 [OAuth 上下文设计](ebs-gateway.md#1041-cookie-上下文与跨副本)。Gateway 不保证注册凭据一次性消费，并发及重复开户仍须由本节的 IAM 唯一性和重试契约约束。
+Gateway 不保证注册凭据一次性消费，IAM 必须通过本节的身份唯一性及重试协议防止重复开户。
 
 | 方法与路径 | 调整 | 职责 |
 | --- | --- | --- |
@@ -516,7 +506,7 @@ uint64BE(len(UTF8(issuer))) || UTF8(issuer) || uint64BE(len(UTF8(subject))) || U
 }
 ```
 
-Gateway 必须先核验待注册上下文的浏览器绑定、有效期和注册策略，再调用本接口。apiserver 不接收 registrationID 或管理其生命周期。用户名、显示名称和邮箱沿用账号资料规则；不接受 password、scopes、enabled 或客户端指定 UID。新用户固定启用、权限固定为 `ebs:user`，即使用户名为 admin 也不进入密码注册的管理员初始化分支。
+Gateway 核验注册上下文后调用本接口，apiserver 不接收 registrationID。用户名、显示名称和邮箱沿用账号资料规则；不接受 password、scopes、enabled 或客户端指定 UID。新用户固定启用、权限固定为 `ebs:user`，即使用户名为 admin 也不进入密码注册的管理员初始化分支。
 
 注册按以下顺序执行：
 
@@ -592,9 +582,14 @@ User UID 和 operationID 均为服务端生成的 UUID，先固定到占位，�
 
 启用 IAM 时，启动初始化负责创建 User 索引及身份占位索引，并确认所需字段 mapping 可用后再进入 Ready。新建索引直接使用已调整的默认 mapping；已有索引缺少所需属性或类型不匹配时启动失败并明确提示 mapping 问题，不静默忽略或在请求中临时建索引。已有索引的新增字段由运维显式执行 [Mapping 升级子命令](#mapping-升级)，不纳入启动自动修复。ES API Key 必须具备相关索引的初始化、mapping 读取及业务读写权限。运行期区分文档不存在与 index_not_found_exception，后者返回 IAMUnavailable。
 
-#### 验证要求
+<a id="验证要求"></a>
 
-按外部身份校验、身份键编码、注册流程和错误表逐项覆盖测试，并验证新建及已存在索引的初始化行为。非法 method、字段类型、用户名、资料或外部身份均须在占位前拒绝，并断言未执行占位读写及 User 创建。重点包括并发查询不存在后的唯一胜出、两类 UID 冲突的判定优先级、占位固定 UID 不被创建逻辑覆盖、未知结果确认、成功响应丢失、资料不被重试覆盖，以及普通资源和凭据更新保留私有字段。分别验证 Handler 的业务错误格式和前置中间件拒绝时的标准响应。密码临时锁定不影响 OAuth，账号禁用则两者均不可登录；OAuth 注册 admin 不提权，非 Gateway 身份不能调用 OAuth 分支。认证只读和不自动关联的测试引用“OAuth 认证”规则，不另设兼容路径。
+#### OAuth 验证要求
+
+- 非法输入在占位前拒绝，断言没有占位读写或 User 创建；身份键编码精确、无规范化歧义。
+- 并发查询不存在后仅一方取得占位；验证两类 UID 冲突的优先级、固定 UID、未知写入及响应丢失恢复，重试不覆盖资料。
+- 密码锁定不影响 OAuth，账号禁用影响所有认证；注册 admin 不提权，认证只读且不自动关联。
+- 新建及已有索引分别验证初始化；通用字段保护、内部身份及错误格式检查见 [统一验证要求](#统一验证要求)。
 
 ## 内部 mTLS 认证与授权
 
@@ -619,13 +614,14 @@ User UID 和 operationID 均为服务端生成的 UUID，先固定到占位，�
 | Scheduler | Job 的 List、Watch、Get 和 `/status` 更新；Runner 的 List、Watch。不得调用 IAM、创建 Job 或修改 Runner。 |
 | Controller Manager | 按下表访问业务资源；不授予 IAM 或 Config/Script 写权限。 |
 
-Controller Manager 首版权限逐项列出如下。`update/status` 与普通 `update` 是不同权限；`watch` 仅用于 Job 和 Runner。
+Controller Manager 的目标权限逐项列出如下。`update/status` 与普通 `update` 是不同权限；`watch` 仅用于 Job 和 Runner。普通更新还用于移除 Build、BuildInfo、RpmRepo 的清理 finalizer，删除权限用于清理所属派生对象。
 
 | 资源 | 允许的 verb / subresource |
 | --- | --- |
 | Project | get |
 | Build | get、list、update、update/status |
-| Snapshot、BuildInfo、BuildGraph、RpmRepo | get、list、create、update/status |
+| Snapshot、BuildGraph | get、list、create、update/status、delete |
+| BuildInfo、RpmRepo | get、list、create、update、update/status、delete |
 | Job | get、list、watch、create、update/status、create/abort、get/archive、create/archive、update/finalizers、delete |
 | oldjobs（历史 Job 归档） | get、list、delete、update/finalizers |
 | Runner | get、list、watch、update/status |
@@ -646,14 +642,7 @@ Gateway 不注入最终用户或 Runner 身份头。用户、Runner 和 Project 
 
 ### 存储路由
 
-REST storage 按资源静态路由：
-
-| Storage | 资源 | 能力 |
-|---------|------|------|
-| generic etcd store | Job、Runner | CRUD、List、Watch、原生 resourceVersion |
-| ESStore | Project、Snapshot、Build、BuildInfo、BuildGraph、RpmRepo | CRUD、List、分页、label selector、有限的 field selector、搜索 |
-| User store | User | 单文档CRUD、List、密码设置和认证 |
-| MachineAccount store | MachineAccount | 单文档内部原子创建、Get、List、Delete和凭据认证 |
+REST storage 按上述资源矩阵静态路由：etcd 使用 generic store，ES 业务资源使用 ESStore；User 和 MachineAccount 使用专用 IAM store，在同一 ES 文档中保存公开对象和私有认证数据，接口范围见 [IAM API](#iam-api)。
 
 Job、Runner 的 `/status` 子资源必须使用对应的 etcd store；ES-only 资源的 `/status` 和 Build 的 `/abort` 必须使用对应的 ESStore。子资源不能回退到另一种存储。
 
@@ -743,6 +732,7 @@ ebs-oldjobs
 {
   "apiVersion": "iam.ebs/v1",
   "kind": "User",
+  "documentID": "alice",
   "metadata": {
     "name": "alice"
   },
@@ -773,18 +763,24 @@ ebs-oldjobs
 
 User 复用 ES REST Storage；GET/LIST 只返回 data 中的公开对象，PUT/PATCH 保留私有字段。密码设置、失败计数及锁定更新保留 externalIdentity，并使用 ES 的 `seq_no`、`primary_term` 执行乐观并发更新。DELETE 删除 User 文档，但保留外部身份占位，具体约束见“私有存储与一致性”。
 
-`ebs-machineaccounts` 使用MachineAccount名称作为文档ID，每个文档同时保存公开对象和内部credential字段：
+`ebs-machineaccounts` 使用 MachineAccount 名称作为文档 ID，公开对象保存在 `data` 中，`credential` 为同层私有字段：
 
 ```json
 {
   "apiVersion": "iam.ebs/v1",
   "kind": "MachineAccount",
+  "documentID": "runner-site-a",
   "metadata": {
     "name": "runner-site-a"
   },
-  "spec": {
-    "type": "runner",
-    "tokenTTLSeconds": 3600
+  "data": {
+    "apiVersion": "iam.ebs/v1",
+    "kind": "MachineAccount",
+    "metadata": {"name": "runner-site-a", "uid": "<machine-account-uuid>"},
+    "spec": {
+      "type": "runner",
+      "tokenTTLSeconds": 3600
+    }
   },
   "credential": {
     "secretHash": "$argon2id$...",
@@ -795,7 +791,7 @@ User 复用 ES REST Storage；GET/LIST 只返回 data 中的公开对象，PUT/P
 }
 ```
 
-MachineAccount的REST Storage是专用实现。内部创建接口写入完整文档，认证接口读取credential字段；GET/List只构造并返回`apiVersion`、`kind`、`metadata`和`spec`，不得序列化credential。认证失败计数和锁定时间使用ES的`seq_no`、`primary_term`执行乐观并发更新。DELETE删除单个文档，删除成功后账号不能继续认证。
+MachineAccount 的 REST Storage 复用 ESStore，并限制公共创建入口。内部注册写入完整文档，认证读取 `credential`；GET/List 仅返回 `data` 中的公开对象，PUT/PATCH 保留私有凭据。资源更新、认证失败计数和锁定时间更新均使用 ES 的 `seq_no`、`primary_term` 执行乐观并发控制。DELETE 删除单个文档，删除成功后账号不能继续认证。
 
 apiserver 启动时检查并创建全部 ES-only 资源索引。RpmRepo 使用独立 mapping，Build 等其余业务资源使用基础 mapping；内部构建目标互斥索引使用专用协调 mapping。User 和 MachineAccount 使用独立的 IAM mapping，单独定义不建立索引的 `credential` 字段，避免认证数据字段出现在业务资源 mapping 中。
 物理索引使用 `-v1` 版本后缀，例如 `ebs-builds-v1`，并在创建时绑定无版本的稳定 alias `ebs-builds`。alias 设置 `is_write_index: true`，所有读写和 PIT 操作只使用 alias。生产环境不依赖动态 mapping 或首次写入自动建索引。
@@ -884,6 +880,19 @@ BuildGraph 复用通用资源 mapping，别名 `ebs-buildgraphs` 指向初始索
 - Update、Patch、Delete 使用 `if_seq_no` 和 `if_primary_term` 做乐观并发控制，版本不匹配返回 `409 Conflict`。
 - `resourceVersion` 只用于单对象并发控制，不承诺 etcd watch revision 语义；ES-only 资源不接受基于 resourceVersion 的 watch。
 - ES 批量查询应使用 Point in Time 与 `search_after` 保持同一分页过程的一致视图；PIT 标识封装在 continue token 中并设置有限有效期。
+
+#### 字段投影
+
+GET/LIST 的 `includeFields` 先选择、`excludeFields` 再排除，路径相对于单个 API 对象。两者均未指定时返回完整对象；不存在的路径略过，数组内对象支持字段选择。保留类型信息及 List 顶层 metadata（含分页 token）。Watch 和非 JSON 表格响应不支持投影；投影不等同于服务端过滤用的 `fieldSelector`。
+
+安全的投影下推到 ES `_source` filtering，响应端仍执行最终裁剪：
+
+1. 请求进入存储前解析只读投影计划。无投影及写入、删除、校验所用读取保持完整；Job/Runner 的 etcd 读取与 IAM 资源暂不下推。
+2. API 字段映射到 `data.*`，GET 使用 `_source_includes/excludes`，PIT Search 使用 `_source.includes/excludes`。ES 版本、排序值、总数和分页 token 不受投影影响。
+3. 保留解码所需的类型与身份字段，resourceVersion 仍由 ES 版本生成。响应端移除仅为解码而读取的字段，不将排除字段重新输出为零值；不修改 ES 原始文档。
+4. 支持下推顶层 `spec` 排除，以及 `apiVersion`、`kind`、`metadata`、顶层 `spec/status` 和 `status.phase/stage` 的选择。`metadata` 完整读取后再裁剪；数组内对象、含点号的 map key、其他嵌套路径及不安全组合回退为完整读取。
+
+扩展下推范围须验证与完整读取后的响应等价，覆盖空值、数组、组合投影、Config、分页和选择器，并确认写入路径不受影响。`_source` filtering 减少响应传输及解码量，不承诺减少 ES 对完整 `_source` 的加载和解析。
 
 #### Mapping 升级
 
@@ -977,6 +986,8 @@ mapping 更新没有本方案可用的版本 CAS，alias 的前后核验也不�
 
 ## 默认值与校验
 
+Config 创建和更新完整校验 `build-target`、`build-resource` 和 `services` 的内容；引用配置的 Project、Build 准入规则见下文。
+
 Project 创建和普通更新时将缺失的 `ebs.io/project-type` 补为 `personal`，显式值仅允许 `community` / `personal`；状态更新保留原 labels。存量缺失标签的读取及筛选语义见 [标签约定](labels.md#33-工程分类)。
 
 各资源 storage strategy 负责在创建和更新时保护 `spec/status` 边界：
@@ -1019,7 +1030,7 @@ Runner `/status` 支持 `Evicted` 驱逐状态。该状态禁止 Scheduler 分�
 
 - Job 的 `spec.runtimeSpec` 是运行时扩展配置，创建及主资源 PUT/PATCH 必须通过公共 `ValidateJob` 校验：禁止解码后 `privileged=true`，返回 `422 Invalid`，字段为 `spec.runtimeSpec.privileged`、cause 为 `FieldValueForbidden`；不区分调用方权限或 runtime。允许省略配置、`null`、省略 privileged 或显式 `false`/`null`。非法 JSON、非对象配置或 privileged 类型错误返回 `422 Invalid`，字段为 `spec.runtimeSpec`；错误响应不回显配置正文。
   - 特权字段采用与 Runner 相同的 Go JSON struct 解码语义，覆盖大小写变体、转义字段名和重复字段，按解码结果判断，不能只检查 JSON map 中精确拼写的键。其余运行时字段仍由 executor 解释，本规则不是完整的运行时配置白名单。
-  - `/status` 保留原 spec，不允许借状态更新修改运行时配置。该准入校验不会追溯拒绝已存储的 Job 或撤销已运行容器的权限；上线时须核查存量特权任务。本轮不增加 Runner 执行端校验，也不改变网络或 seccomp 配置。
+  - `/status` 保留原 spec，不允许借状态更新修改运行时配置。该准入校验不会追溯拒绝已存储的 Job 或撤销已运行容器的权限；上线时须核查存量特权任务。此处仅约束 API 准入，不代表 Runner 执行端、网络或 seccomp 的额外隔离保证。
   - 回归测试覆盖正常构建配置、显式关闭特权、大小写及重复字段、错误类型，并通过 Job storage 的创建与更新 strategy 验证规则已接入实际资源存储入口。
 
 - Project 名称必须满足 DNS1123 label、不能是系统保留名称 `default`，`spec.distro` 必填、符合发行版标识语法，创建后不可修改或删除（更新值与原值不一致返回 `422 Invalid`，错误字段为 `spec.distro`），`spec.buildArches` 为非空字符串数组，架构值非空且不得重复。
@@ -1032,7 +1043,7 @@ Runner `/status` 支持 `Evicted` 驱逐状态。该状态禁止 Scheduler 分�
 - **单包 Git ref 覆盖**：`metadata.annotations["ebs.io/git-ref"]` 仅允许用于 `buildType=single` 且 `len(spec.packages)==1` 的 Build，按数组长度判断，不按去重后的数量判断；未设置该 annotation 的 single 仍允许多个包仓库。值必须非空、以 `refs/` 开头并符合完整 Git ref 名称规则，不接受 refspec、通配符、revision 表达式或前后空白，不自动规范化。违反类型、包数量或引用格式规则返回 `422 Invalid`，字段定位到该 annotation；包名是否存在复用下面的 Project 校验，不为同一请求重复读取 Project。准入只校验输入，不联网确认引用是否存在。
 - 普通 Build Update 比较旧、新 `ebs.io/git-ref` annotation 的键存在性和值，增加、删除或修改均返回 `422 Invalid`；PATCH 合并后的对象执行同一校验。`/status` 保留旧 metadata，不能绕过保护。其他 annotation 的更新规则不变。
 - 创建 full/incremental Build 时（含 dry-run），`spec.packages` 统一清空，不要求非空；前端请求不携带该字段。创建 `buildType=single` 或 `specified` 的 Build 时（含 dry-run），要求 packages 非空，额外读取一次所属 Project，校验每个包名均存在于 `Project.spec.packageRepos[].name`；允许多个包及重复包名。不存在的包返回 `422 Invalid`，错误字段定位到 `spec.packages[i]`；Project 不存在或读取失败时原样返回对应 API 错误，不创建 Build。`incremental` 创建后允许 Build Controller 在 Pending 阶段通过主资源 Update 幂等更新 `spec.packages`，由 Controller 保证名称来自本轮 Snapshot.spec.packageRepos，允许空数组；确认持久化且进入 Prepared 后禁止再次修改，其他 spec 字段仍不可变；普通用户不能修改该字段。
-- 创建 `full`、`incremental` 或 `specified` Build 时，按 Project + Arch 执行下节的 ES 目标占用协议。single 不参与占用。该协议替代当前单实例创建锁，最新一条非 single Build 查询仅作为历史数据门禁，不作为跨实例互斥依据。
+- 创建 `full`、`incremental` 或 `specified` Build 时，按 Project + Arch 执行下节的 ES 目标占用协议。single 不参与占用。跨实例互斥由 ES 占用文档保证；最新一条非 single Build 查询仅作为历史数据门禁，不作为互斥依据。
 - 创建 `incremental` 或 `specified` Build 时，同一 Project + Arch 必须已有 `status.phase=Success && status.stage=publish` 的 full Build；没有则返回 `412 FullBuildRequired`，错误信息为 `No complete full build exists yet for this project and target`。占用文档只表示当前进行中的构建，不能作为已完成全量构建的依据。
 - Runner 的 `instanceID` 创建时必须是规范小写 UUID v4，创建后不可变；类型必须为 `ct`、`vm` 或 `hw`，`arch` 必填，type/arch labels 必须分别与 spec 字段一致。etcd generic store 负责校验 `resourceVersion` 并返回更新冲突。
 - Runner 创建和普通更新统一校验 `spec.taints`：key 使用 Kubernetes qualified name 格式（可选 DNS 前缀，名称非空且最多 63 字符），value 使用 label value 格式（可为空，最多 63 字符）；effect 只能是 NoSchedule、PreferNoSchedule、NoExecute。key/effect 组合不得重复，即使 value 不同；同一 key 使用不同 effect 允许。非法内容返回 `422 Invalid`，格式错误定位 `spec.taints[i].key/value/effect`，重复定位后出现的 `spec.taints[i]`。空污点数组允许。Gateway 保留 Runner 自身操作范围、首次创建可声明污点和更新时不得修改污点的权限校验；Ops/Admin 更新也须通过 apiserver 数据校验。
@@ -1040,11 +1051,11 @@ Runner `/status` 支持 `Evicted` 驱逐状态。该状态禁止 Scheduler 分�
 - Runner 删除仅允许 `status.phase=Offline` 或 `Evicted`，Online、空值及其他状态返回 `409 Conflict`。校验接入存储删除回调，依据实际删除时的对象状态执行，并保留调用方删除校验及 UID/resourceVersion 前置条件。单对象删除、DeleteCollection 的逐项删除和 dry-run 均适用；批量删除不是原子操作，遇到拒绝时其他对象可能已删除。本规则只检查 Runner 状态，不检查关联 Job，也不停止 Runner 进程或清理其本地文件。
 - MachineAccount 名称必须满足 DNS1123 label；`tokenTTLSeconds` 只能为 300～86400。
 
-从旧模型升级时必须在启用新 Gateway 前迁移已有 User：`spec.admin=true` 转为 `spec.scopes=["ebs:admin"]`，其他 User 转为 `spec.scopes=["ebs:user"]`，迁移完成后删除旧 `spec.admin` 字段。存量对象读取不依赖创建默认值，不能把数据迁移交给 storage strategy 隐式完成。
+User 角色统一由 `spec.scopes` 表达，不使用 `spec.admin`。存量对象的数据修正由运维显式执行，不能依赖创建默认值或 storage strategy 隐式迁移。
 
 ### 多源码状态与任务校验
 
-共享字段见[数据模型](data-models.md#多源码快照与任务计划)，清单格式与限制见 [Script 契约](data-models~script.md#8-多源码清单与脚本消费)。公共类型、Snapshot 校验、Job source_plan 准入校验及 Controller 下发、Runner 地址转换与 rpmbuild 消费均已实现。Runner 仅修改本地 payload 中的访问地址，不回写 Job，服务端计划的逻辑地址及不可变性校验不受影响。
+共享字段见[数据模型](data-models.md#多源码快照与任务计划)，清单格式与限制见 [Script 契约](data-models~script.md#8-多源码清单与脚本消费)。apiserver 校验持久化计划及其不可变性；Runner 的本地访问地址转换不回写 Job。
 
 API Server 校验清单/状态字段、来源集合和输出边界；整包就绪由 SourcesReady() 方法根据主包、非 nil 清单、完整关联来源 commit/cloneURL 及错误状态推导，不保存独立标记。已确认的主包 commit、规范化清单、各来源 commit 不可改写；完成后的源码计划不可变。Controller 负责仓库文件的读取、清单语义和解析结果，不能让 API Server 发起外部 Git 请求。
 
@@ -1056,7 +1067,7 @@ Job 创建/更新时，`spec.payload` 中的 `source_plan` 使用公共 `SourceP
 - `version` 仅为 1；`manifest_present` 必须显式为布尔值。sources 必须包含唯一 main，以及最多 16 个唯一命名的关联源；每项必须有安全 origin_url、`git-server:///git/...` 逻辑 clone_url 和完整 40 位小写 commit_id，不接受执行时 ref。manifest_present=false 时只能包含 main，且不能有 exports。
 - 导出复用清单的目录/归档互斥、来源引用、路径边界、输出冲突和数量限制；压缩格式仅由 archive.path 后缀确定。payload 顶层 origin_url、clone_url、commit_id 必须与 main 一致。
 - 创建后禁止增加、删除或修改 source_plan。JSON 对象键顺序、空白和计划之外的字段修改不影响计划比较；来源和导出数组顺序属于固定计划。`/status` 仍由存储策略保留原 spec，不能改写计划。
-- Project 和 BuildInfo 创建、普通更新时，禁止在 buildPayload 顶层声明 source_plan（包括 null 和大小写变体）。其他 buildPayload 解析失败仍按既有 Controller 失败流程处理，不在本轮扩展为完整 payload 校验。
+- Project 和 BuildInfo 创建、普通更新时，禁止在 buildPayload 顶层声明 source_plan（包括 null 和大小写变体）。其他 buildPayload 解析失败仍按 Controller 失败流程处理，此处不执行完整 payload 校验。
 
 错误返回 Invalid/Forbidden 字段错误，不回显 payload、URL 或凭据。准入只验证输入结构和自洽性，不查询 Git 或读取 Snapshot 来证明提交真实存在；来源解析及固定由 Controller 保证，实际检出由 rpmbuild 脚本核验。Job payload 仍为字符串，不新增可检索 mapping 字段。
 
@@ -1175,7 +1186,9 @@ Content-Type: application/json
 - `/abort` 是 apiserver 自有的原子状态操作，不要求前端先取最新 resourceVersion；UID 前提不可省略。普通 Job 写接口不能替代 `/abort` 绕过 gateway 的授权。
 - Aborted 与 endTime 表示逻辑中止，不是进程已停止的证明。Runner 通过既有 Watch 异步停止执行，见 [Runner 主动中止](runner.md#87-job-主动中止)。Runner 离线时可能继续执行；本接口不承诺物理停止时限，不负责级联中止父 Build、BuildInfo 或其它 Job。
 
-### 验证要求
+<a id="验证要求-1"></a>
+
+### Job 中止验证要求
 
 - Pending/Running 中止、重复中止、已有三种终态不变、404、UID 不匹配、非法请求和原因长度边界。
 - 中止与绑定、Runner 完成、Job Controller 写 Failed 并发；终态第一写入获胜，PUT/PATCH 均不能覆盖终态。
@@ -1199,48 +1212,37 @@ BuildInfo 创建时同样加入 `ebs.io/buildinfo-cleanup`。BuildInfo Controlle
 
 - Controller 读取父对象状态，观察到删除标记后停止创建子资源和启动新的仓库操作；apiserver 不在通用子资源创建路径重复读取父 Build/BuildInfo。
 - BuildGraph 保留原有 BuildInfo owner UID 和删除状态校验，用于确认资源归属。
-- RpmRepo `/status` 的 `CleanupReady=True` Condition 确认不可撤销，仅允许 `True/reason=OperationsDrained`，写入时 repository/release transition 必须均为空；之后不得删除、改为非 True 或登记新 transition，condition type 不允许重复。
+- RpmRepo 的生产排空通过不可撤销的 `CleanupReady=True` Condition 确认，校验规则见 [RpmRepo 删除 finalizer](#rpmrepo-删除-finalizer)。
 - 停止生产、等待已有仓库操作以及重复扫描由 Controller 完成，边界见 [Build Controller 7.7](controller-manager~build-controller.md#77-build-删除与派生-api-资源清理)。
 - Job 新 retain 意图检查父 Build，已有迁移及 delete 归档不受阻断；归档仍使用下文的源 finalizer 和 OldJob 删除标记恢复。
 
-RpmRepo 创建时加入 `ebs.io/rpmrepo-cleanup` finalizer，DELETE 仅设置删除标记；主资源更新仅在旧对象已删除中、CleanupReady=True 且两个 transition 均为空时允许移除此 finalizer，`/status` 保留 finalizer。RpmRepo Controller 负责向 Artifact Manager 确认本构建仓库清理完成后移除；apiserver 不直接连接 Artifact Manager。
-
 Build/BuildInfo/RpmRepo 的初始 mapping 包含 `data.metadata.deletionTimestamp`，支持删除轮询的 `metadata.deletionTimestamp!=null`。BuildGraph 清理不等待 Job；Job/OldJob 清理前须观察到 RpmRepo 的 `CleanupReady=True` Condition 确认，不能仅根据检查点暂时为空推断生产已经停止。
 
-验证覆盖：删除资格的 phase/stage 组合；单个/批量删除及 dry-run 对禁止状态返回 409 且不落库；允许状态保留业务结果和 finalizer、使用 ES 版本 CAS 标记删除；重复 DELETE；创建默认值；删除中 spec 不变；metadata-only 移除 finalizer 不影响 status；最后一个 finalizer 移除时删除及占用释放。并发与恢复需执行 [Build Controller 删除协议验收](controller-manager~build-controller.md#143-删除协议验收)，接受极端故障下迟到创建导致子资源残留，不承诺跨存储的原子删除。内部授权仍沿用组件 mTLS 边界，不将尚未实现的细粒度授权描述为现有保证。
+关键验证覆盖 phase/stage 删除资格、单个/批量删除及 dry-run 的一致性、删除与状态更新的 CAS 竞争，以及最后一个 finalizer 移除后的物理删除与占用释放。端到端故障注入见 [Build Controller 删除协议验收](controller-manager~build-controller.md#143-删除协议验收)。接受极端故障下迟到创建导致子资源残留，不承诺跨存储原子删除。
 
 ## RpmRepo 删除 finalizer
 
-RpmRepo 创建时加入 `ebs.io/rpmrepo-cleanup`；DELETE 只设置删除标记。主资源更新仅在旧对象已删除中、`CleanupReady=True` 且两个 transition 均为空时允许移除此 finalizer，`/status` 保留 finalizer。确认条件不可撤销，不允许重复类型或登记新 transition。初始 mapping 为 `data.metadata.deletionTimestamp` 建立 date 索引，支持删除轮询。Controller 负责排空、确认仓库文件清理并移除 finalizer，详见 [RpmRepo Controller 删除协议](controller-manager~rpmrepo-controller.md#删除收敛与父资源协作)。
+RpmRepo 创建时加入 `ebs.io/rpmrepo-cleanup`；DELETE 只设置删除标记。主资源更新仅在旧对象已删除中、`CleanupReady=True` 且两个 transition 均为空时允许移除此 finalizer，`/status` 保留 finalizer。
 
-## Job 删除与归档 finalizer
+`CleanupReady` 仅允许 `True/reason=OperationsDrained`，写入时 repository/release transition 必须均为空；确认后不得删除、改为非 True 或登记新 transition，condition type 不允许重复。初始 mapping 为 `data.metadata.deletionTimestamp` 建立 date 索引，支持删除轮询。
 
-apiserver 负责 API 生命周期与归档存储，不调用 Artifact Manager；Job Controller 负责清理数据和推进 finalizer。业务层保证删除时机、停止写入和输入使用者排空，存储层不重复判断物化依赖。本轮不新增 Runner 停止确认协议，不将 Job 终态当成停止上传的证明。
+apiserver 不直接连接 Artifact Manager。RpmRepo Controller 负责排空、确认本构建仓库文件清理完成并移除 finalizer，执行流程见 [RpmRepo Controller 删除协议](controller-manager~rpmrepo-controller.md#删除收敛与父资源协作)。
+
+<a id="job-删除与归档-finalizer"></a>
+<a id="历史-job-归档ebs-oldjobs"></a>
+
+## Job 归档与删除（ebs-oldjobs）
+
+apiserver 负责 API 生命周期与归档存储，不调用 Artifact Manager；Job Controller 负责数据清理和 finalizer 推进。上层业务保证停止上传、输入使用者及归档写入排空；没有 Runner 停止确认协议，Job 终态不是停止上传的证明。
+
+所有源 Job 删除先归档为 OldJob，再删除源对象；归档只迁移 API 数据，不复制日志、RPM 或 Manifest。retain 保留 OldJob，delete 继续经 OldJob 清理制品并删除归档。ES 不可用时保留源 Job，不降级为直接清理文件。
 
 | Finalizer | 所属对象 | 移除前提 |
 | --- | --- | --- |
+| `ebs.io/job-archive` | 源 Job | 完整归档已确认；delete 意图已交给 OldJob |
 | `ebs.io/job-cleanup` | OldJob | 源 Job 已消失、迁移完成且对应数据清理成功 |
-| `ebs.io/job-archive` | 源 Job | 完整归档已确认；delete 意图已交给 OldJob，源对象可以结束迁移 |
 
-Job 创建时默认加入 archive finalizer，OldJob 创建时默认加入 cleanup finalizer，各自保留其它合法 finalizer。Job 不承担制品清理，也不存在两种内置 finalizer 的切换；仅有 archive finalizer 不表示已发起归档。普通创建、更新和 Runner status 更新不得绕过这些生命周期约束。
-
-统一链路为：Job 归档到 OldJob，删除源 Job，再由 OldJob 的删除流程清理数据。历史 archive 策略保留 OldJob；普通 Job DELETE 和历史 delete 策略继续删除 OldJob。默认 delete 不再表示跳过 ES；ES 不可用时普通删除也会保留源 Job，不能降级为直接清理文件。
-
-### 删除意图与 finalizer 更新
-
-1. Job DELETE 接收标准 DeleteOptions，校验提供的 UID/resourceVersion，并在同一 etcd CAS 事务中核验 phase 为 Succeeded、Failed 或 Aborted。非终态（包括空值、未知状态）返回 409，保持对象不变；终态才记录 `action=delete` 并设置 deletionTimestamp，保留 archive finalizer、spec/status。DeleteCollection 逐项遵循同一限制，dry-run 也执行校验。重复删除幂等；成功受理不表示源对象或数据已经删除。
-2. 上层调用方对非终态 Job 先调用 `/abort`，确认终态后再 DELETE。Job Controller 仅核验终态及非零 endTime 并推进归档，不在删除流程中调用 `/abort`；异常的非终态删除对象保留并报错。停止写入仍由上层业务保证。
-3. OldJob 已持久化后，delete 意图需要将其标记为删除中。为避免源对象删除后重启导致意图丢失，必须先确认 OldJob DELETE 已受理，再移除源 Job 的 archive finalizer；这只是提前移交删除意图，OldJob 数据清理仍等待源 Job 真正消失。
-4. OldJob DELETE 仅设置其自身 deletionTimestamp 并保留 cleanup finalizer，重复请求幂等。Job Controller 按 [数据清理流程](controller-manager~job-controller.md#64-oldjob-数据清理) 清理成功后移除 cleanup，最后一个 finalizer 移除时通过 ES CAS 物理删除整个文档。
-5. 任一阶段失败或结果未知均保留对应对象和恢复记录，不通过超时强制移除 finalizer。dry-run 仅校验，不写意图、归档或数据面。
-
-内部提供 Project-scoped PUT jobs/{name}/finalizers 与 PUT oldjobs/{name}/finalizers，请求体与 archive 相同，携带 preconditions.uid/resourceVersion，仅在删除中移除自身条目，保留业务字段、删除标记和其它 finalizer。源 Job 移除 archive 前，服务端检查持久化归档的 UID 和摘要与冻结快照一致；若当前 action=delete，还须确认同 UID OldJob 已删除中，不能用旧 retain 决策完成收尾。OldJob finalizer 移除还要求源迁移为 Transferred。普通归档收尾不再发送 Job DELETE，以免升级保留意图。
-
-Gateway 不开放这些内部入口。组件细粒度授权仍待实现，当前 mTLS 身份识别不等于已经限制上述调用。
-
-## 历史 Job 归档（ebs-oldjobs）
-
-历史策略仍为 `--job-history-action=delete|archive`，默认 delete。每日扫描只决定是否发起删除或归档；已进入 finalizer 流程的对象独立推进，不因关闭 GC 或修改策略而丢失既有意图。
+创建时分别加入上述 finalizer，保留其它合法条目；默认 finalizer 不启动迁移，普通更新和 status 更新不得绕过生命周期约束。历史扫描只登记意图，`--job-history-action=delete|archive` 默认 delete；关闭 GC 或更改策略不撤销已有意图，也不自动清理已保留的 OldJob。
 
 ### 接口与边界
 
@@ -1258,7 +1260,17 @@ oldjobs 复用 Job/JobList，不新增 Go 类型或 GVK。discovery 声明 get/l
 
 实现职责：`pkg/registry/ebs/job` 编排源 Job 的冻结与迁移；`pkg/registry/ebs/oldjob` 管理归档快照、内容确认、OldJob 删除意图及 finalizer 规则，并提供受限的 REST 包装；`pkg/storage/esstore` 仅提供通用读取、分页、保留对象身份的 create-only 快照写入及 CAS 生命周期持久化。生命周期写入与普通更新共用 finalizer 完成后的物理删除逻辑，不将通用 Store 的全部写接口暴露给 OldJob。
 
-归档只迁移 API 对象，不复制或删除日志、RPM、Manifest。所有源 Job 删除都先归档；数据清理只能由 OldJob 的 cleanup 分支触发。
+### 删除意图与 finalizer 更新
+
+1. Job DELETE 接收标准 DeleteOptions，校验提供的 UID/resourceVersion，并在同一 etcd CAS 事务中核验 phase 为 Succeeded、Failed 或 Aborted。非终态（包括空值、未知状态）返回 409，保持对象不变；终态才记录 `action=delete` 并设置 deletionTimestamp，保留 archive finalizer、spec/status。DeleteCollection 逐项遵循同一限制，dry-run 也执行校验。重复删除幂等；成功受理不表示源对象或数据已经删除。
+2. 上层调用方对非终态 Job 先调用 `/abort`，确认终态后再 DELETE。Job Controller 核验终态及非零 endTime 后推进归档，不在删除流程中调用 `/abort`；异常的非终态删除对象保留并报错。
+3. delete 意图须先确认已持久化的 OldJob 收到删除标记，再移除源 archive finalizer；真正的数据清理等待源消失，防止重启丢失删除意图。
+4. OldJob DELETE 仅设置 deletionTimestamp 并保留 cleanup finalizer。Job Controller 按 [数据清理流程](controller-manager~job-controller.md#64-oldjob-数据清理) 清理成功后移除 cleanup，最终物理删除遵循下节 CAS 规则。
+5. 任一阶段失败或结果未知均保留对应对象和恢复记录，不通过超时强制移除 finalizer。dry-run 仅校验，不写意图、归档或数据面。
+
+内部提供 Project-scoped PUT jobs/{name}/finalizers 与 PUT oldjobs/{name}/finalizers，请求体与 archive 相同，携带 preconditions.uid/resourceVersion，仅在删除中移除自身条目，保留业务字段、删除标记和其它 finalizer。源 Job 移除 archive 前，服务端检查持久化归档的 UID 和摘要与冻结快照一致；若当前 action=delete，还须确认同 UID OldJob 已删除中，不能用旧 retain 决策完成收尾。OldJob finalizer 移除还要求源迁移为 Transferred。普通归档收尾不再发送 Job DELETE，以免升级保留意图。
+
+Gateway 不开放这些内部入口。组件细粒度授权仍待实现，当前 mTLS 身份识别不等于已经限制上述调用。
 
 ### 归档意图与快照
 
@@ -1341,30 +1353,25 @@ GET 使用实时 ES 文档接口。GET/LIST 支持 includeFields/excludeFields�
 
 List 按 creationTimestamp desc、documentID desc 排序，使用 PIT、limit/continue；token 绑定资源、Project、过滤与投影。拒绝 watch=true、resourceVersion 和 resourceVersionMatch，不将单对象 ES 版本解释为 Watch 游标。物理删除后的文档不再参与查询。
 
-OldJob 不设置 TTL。DELETE 不判断父 Build 或保留期，只执行生命周期与并发控制；内部调用方使用最新 OldJob UID/resourceVersion。dry-run 不修改协调记录、ES 或数据面。改变 history-action 不清理现有 OldJob，也不撤销已登记的归档。
+OldJob 不设置 TTL。DELETE 不判断父 Build 或保留期，只执行生命周期与并发控制；内部调用方使用最新 OldJob UID/resourceVersion。
 
-### 验证要求
+<a id="验证要求-2"></a>
 
-单元测试覆盖生命周期状态迁移、CAS 冲突、冻结快照、物理删除及结果未知恢复和接口装配；下表仍包含需在实际服务上执行的跨进程故障注入要求。
+### 归档与删除验证要求
+
+通用校验见 [统一验证要求](#统一验证要求)。归档与删除专项验证如下：
 
 | 场景 | 断言 |
 | --- | --- |
-| Job 创建、OldJob 归档创建与 dry-run | Job 默认 archive、OldJob 默认 cleanup；默认 finalizer 不启动迁移；dry-run 无落库副作用 |
-| 普通删除与重复 DELETE | 持久化 delete；先归档再经 OldJob 清理，不直接调用 AM；不改业务状态 |
-| finalizers 子资源 | 校验 UID/当前版本；只移除自身条目，保留其它条目、spec/status |
-| 意图登记、快照冻结事务失败 | 不发生部分提交、不写 ES；源 archive finalizer 始终保留 |
-| retain、delete 与源收尾竞争 | 两种入口均归档；retain 只能升级为 delete；已受理删除不会丢失 |
-| ES 成功、失败、响应丢失 | 冻结快照幂等；未知时保留源对象；不凭同名或 phase 确认 |
-| 生命周期版本变化 | OldJob 使用 ES 版本；快照摘要不受生命周期 metadata 变化影响；删除标记不被旧归档请求覆盖 |
-| 其它 finalizer 阻塞源删除 | 不清空其它条目；OldJob 提前删除仍等待迁移完成 |
-| Build 删除及父 Build 缺失 | 允许删除所需的归档，已有 retain 升级 delete；最终扫描 OldJob，不形成等待环 |
-| 非终态 Job 删除、ES 持续故障 | DELETE 返回 409 且不写入删除意图，上层先中止并确认终态；ES 故障保留源对象，不跳过归档 |
-| OldJob DELETE 已受理、源收尾前后重启 | 删除标记作为持久化接力；源消失后 OldJob 继续清理，不遗留未删除归档 |
-| retain 迁移完成与 OldJob 最终删除 | 源删除后 etcd 不保留完整快照；OldJob 以 ES CAS 物理删除整个文档 |
-| 多实例归档、迁移接管与清理 | 归档存在时 create-only 与内容核对保证幂等；清理前上层保证归档写入及重试已排空 |
-| 事务后、ES 写入前后、源 DELETE 前后、移除 finalizer 前后重启 | 从持久化阶段恢复；业务快照和制品保留策略不变 |
-| 分页、投影及删除筛选 | 完整分页；终态 Job/OldJob 删除可发现；无 Watch 或历史全量常驻缓存 |
-| Gateway 路由 | 仍只公开 oldjobs GET/LIST，不公开 archive/finalizers |
+| 意图登记或冻结事务失败 | 不发生部分提交、不写 ES，源 finalizer 保留 |
+| retain/delete、Build 删除与源收尾竞争 | retain 只能升级为 delete；父对象缺失不阻断删除归档；删除意图不丢失、不形成等待环 |
+| ES 成功、失败、响应丢失及多实例接管 | create-only 与 UID/摘要确认幂等；未知时保留源，不凭同名或 phase 确认 |
+| 生命周期版本及 metadata 变化 | OldJob 使用 ES 版本；快照摘要不受生命周期字段影响，旧请求不覆盖删除标记 |
+| 其它 finalizer 阻塞、OldJob 提前删除 | 不清空其它条目，数据清理等待 Transferred |
+| 非终态删除或 ES 持续故障 | 非终态返回 409 且不写意图；ES 故障不跳过归档 |
+| 意图登记、ES 写入、源 finalizer 移除及物理删除前后重启 | 从持久化阶段恢复；源 finalizer 已空仍可收尾；OldJob 接续删除，无保留策略漂移 |
+| 迁移完成与最终清理 | 源消失后 etcd 不留完整副本；上层排空在途归档及重试后，OldJob 通过 CAS 物理删除 |
+| 分页、投影及删除筛选 | 无漏页，删除中 Job/OldJob 可被发现；无 Watch 或历史全量常驻缓存 |
 
 跨实例及未知写入必须以实际 etcd/ES 和可延迟落库的故障注入测试验证，不能以 Fake、进程内锁或取消 context 代替。
 
@@ -1616,18 +1623,27 @@ curl -k --get \
   'https://localhost:8443/apis/ebs/v1/projects/openeuler-22-03-lts/builds'
 ```
 
-此例的每个 Build 只返回 `metadata.name`、`status.phase`，以及保留的类型信息；List 顶层的 `apiVersion`、`kind`、`metadata`（含分页 token）保持完整。两个参数均未指定时返回完整对象；字段路径不存在时直接略过，数组内对象也可按路径选择字段。Watch 和非 JSON 表格响应不支持字段选择；它与用于服务端过滤的 `fieldSelector` 是不同参数。
-
-当前实现对安全的字段选择下推 ES `_source` filtering，同时在响应端继续裁剪 JSON，保持上述返回语义：
-
-1. 在 GET/LIST 进入资源存储前解析一次字段选择，将只读的投影计划随请求传给 ESStore；不带参数和写操作使用完整对象。控制器可以显式请求只读投影，例如 BuildGraph 版本探测使用 `includeFields=metadata`；存储内部用于写入校验的读取仍须完整。Job/Runner 的 etcd 读取及 IAM 资源暂不下推，继续在响应端裁剪。
-2. ES 文档以 `data` 保存完整 API 对象，因此对象字段 `spec`、`status.phase` 分别映射为 `_source` 路径 `data.spec`、`data.status.phase`。具名 GET 使用 `_source_includes` / `_source_excludes`，PIT Search 使用请求体的 `_source.includes` / `_source.excludes`。例如 `excludeFields=spec` 可让 ES 不返回 `data.spec`；`includeFields=metadata.name,status.phase` 只请求对应 `data` 字段及解码必需字段。`_seq_no`、`_primary_term`、排序值、总数和分页 token 不依赖这些 `_source` 字段，必须照常返回。
-3. 部分 `_source` 必须足以构造合法的只读对象：保留类型和对象身份所需字段，resourceVersion 仍由 ES 命中版本设置；不得把客户端排除的字段作为零值重新序列化到响应。响应端继续应用原有的先 include 后 exclude 规则，并移除仅为内部解码而读取的字段。ES 原始文档及写入、删除、冲突校验所用的完整读取路径不变。
-4. 当前下推顶层 `spec` 排除，以及 `apiVersion`、`kind`、`metadata`、顶层 `spec/status` 和 `status.phase/stage` 的选择；`metadata` 为对象解码完整读取，但响应端仍只显示请求的子字段。数组内对象、含点号的 map key、其他嵌套路径及无法安全转换的组合回退为完整 ES 读取，再由响应端裁剪。扩展路径前需增加等价性测试。
-
-验证需比较下推和完整读取后的 GET/LIST JSON（含空值、数组、include/exclude 同时使用）、分页与选择器结果，并覆盖 Config 字段选择和写入并发；另统计 ES 响应字节数。`_source` filtering 主要减少 ES 到 apiserver 的响应传输及解码量，不承诺减少 ES 对完整 `_source` 的加载和解析。
+此例的每个 Build 只返回 `metadata.name`、`status.phase` 和类型信息，List 顶层 metadata 保持完整。投影范围、ES 下推及回退规则见 [字段投影](#字段投影)。
 
 所有 ES-backed 资源默认按创建时间倒序，因此通过 `ebs.io/target-arch` 完整指定构建目标后配合 `limit=1` 可以取得该 target 最新创建的 Build。Project status 不缓存最新 Build 或其状态，调用方应使用该查询读取最新 Build，并以返回对象的 `status` 为准。未完整限定 target 时，`limit=1` 只表示整个过滤结果中的最新一条，不表示每个 target 各返回一条。
+
+<a id="统一验证要求"></a>
+
+## 测试与验收
+
+各章节的字段、错误和状态表是测试依据；通用要求按下表验收，协议章节仅补充独有的并发及恢复场景。
+
+### 分层验收
+
+| 层次 | 验证重点 |
+| --- | --- |
+| 单元测试 | 创建、更新及内部注册的输入边界、未知/混用字段；区分省略、null、零值和空集合，读取不隐式回填默认值；覆盖不可变字段、状态转换、选择器及 mapping 差异计算 |
+| 组件集成：接口与存储 | discovery、OpenAPI、路由方法和子资源范围，CRUD、分页和投影，未开放的写入与 Watch 不可用；在实际 etcd/ES 上验证 UID/resourceVersion、CAS、create-only 及查询可见性；区分不存在、索引缺失、读取失败、确定拒绝与结果未知，并分别检查 Handler 和前置中间件错误 |
+| 组件集成：字段与身份 | spec/status 隔离、私有凭据保留、dry-run 无持久化或数据面副作用；内部组件身份及开发模式例外、账号状态、角色和凭据摘要核验；公开响应及日志不暴露凭据、摘要或存储原始错误。最终用户和 Service Token 授权由 Gateway 测试覆盖 |
+| 故障与并发 | 提交点前后崩溃、响应丢失、多实例竞争、迟到写入及恢复扫描；重复删除幂等，默认 finalizer 不启动清理，只移除本组件条目，不改写业务终态，物理删除遵循资源协议；失败不得自动放行或释放未知记录 |
+| 部署与升级 | TLS 及证书轮换、存储故障与探针表现、进程退出与 Watch 重连、mapping 变更、备份恢复、版本回滚和容量上限 |
+
+以上是验收要求，不代表全部场景已有自动化覆盖或生产验证。Fake 不能证明 ES/etcd 的真实并发和迟到写入行为；性能、恢复时限与版本混跑须记录目标环境及实测结果。
 
 <a id="待完善项"></a>
 
