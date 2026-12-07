@@ -246,46 +246,6 @@ GET /readyz    # HTTP 监听后固定返回 200
 
 ### 架构详细参考
 
-#### 3.1 API 通信矩阵
-
-下表中的路径是 Artifact Manager 或 Gateway 实际接收的路径；前端可经 Nginx 代理访问 Artifact Manager，但代理前缀不属于 Artifact Manager API。`{project}` 和 `{job}` 标识同一 Job。
-
-| 调用方 → 接收方 | 方法与路径 | 用途 | 当前认证与访问约束 |
-|---|---|---|---|
-| Runner → Artifact Manager | `POST /artifacts/v1/projects/{project}/jobs/{job}/artifacts` | 上传产物 | Runner Bearer Token；Artifact Manager 向 Gateway 校验 |
-| Runner → Artifact Manager | `POST /artifacts/v1/projects/{project}/jobs/{job}/signatures` | 同步签名 EFI/KO/IMA 文件 | Runner 身份、当前 Job 归属及社区工程资格 |
-| Artifact Manager → Gateway | `GET /apis/ebs/v1/projects/{project}/jobs/{job}` | 文件签名的实时 Job 归属及状态检查 | Runner Bearer Token，最小字段查询 |
-| Artifact Manager → Gateway | `GET /apis/ebs/v1/projects/{project}` | 文件签名的实时社区工程资格检查 | 匿名最小字段查询 |
-| 监控采集方 → Artifact Manager | `GET /metrics` | 文件签名低基数计数与耗时指标 | 无 Token 校验，仅向监控网络开放 |
-| Runner → Artifact Manager | `POST /artifacts/v1/projects/{project}/jobs/{job}/manifest/complete` | 校验上传集合、按部署配置签名并封账 | Runner Bearer Token；Artifact Manager 向 Gateway 校验 |
-| Runner → Artifact Manager | `POST /artifacts/v1/projects/{project}/jobs/{job}/logs/chunks` | 追加实时日志 | Runner Bearer Token；Artifact Manager 向 Gateway 校验 |
-| Runner → Artifact Manager | `POST /artifacts/v1/projects/{project}/jobs/{job}/logs/complete` | 封账实时日志 | Runner Bearer Token；Artifact Manager 向 Gateway 校验 |
-| Runner → Artifact Manager | `GET /artifacts/v1/projects/{project}/jobs/{job}/logs/status` | 查询日志流状态，恢复上传 | Runner Bearer Token；Artifact Manager 向 Gateway 校验 |
-| Artifact Manager → Gateway | `POST /auth/check` | 验证 Runner Token 并获取 Runner 身份和过期时间 | 转发 Runner Bearer Token；调用方无独立服务凭据 |
-| RpmRepo Controller → Artifact Manager | `POST /internal/v1/projects/{project}/builds/{buildName}/repositories` | 提交过程仓物化 | 暂无 Token 校验；仅限受信任的组件网络 |
-| RpmRepo Controller → Artifact Manager | `GET /internal/v1/projects/{project}/builds/{buildName}/repositories/{repositoryUID}` | 查询过程仓状态 | 暂无 Token 校验；仅限受信任的组件网络 |
-| RpmRepo Controller → Artifact Manager | `DELETE /internal/v1/projects/{project}/builds/{buildName}/repositories` | 删除指定构建的全部过程仓，见 13.2 | 暂无 Token 校验；仅限受信任的组件网络 |
-| 业务清理方 → Artifact Manager | `DELETE /internal/v1/projects/{project}/jobs/{job}` | 同步删除 Job 的产物、日志及上传元数据，见 13.1 | 内部管理接口，部署时仅向受信任的业务清理方开放；组件认证边界同其它内部接口 |
-| RpmRepo Controller → Artifact Manager | `POST /internal/v1/projects/{project}/builds/{buildName}/releases` | 提交正式发布 | 暂无 Token 校验；仅限受信任的组件网络 |
-| BuildInfo Controller → Artifact Manager | `GET /repositories/{project}/{arch}/repodata/repomd.xml` | single 派发前确认稳定发布入口；尚未发布的精确语义见 9.3 | 公开只读，不经 Gateway 鉴权 |
-| RpmRepo Controller → Artifact Manager | `GET /internal/v1/projects/{project}/builds/{buildName}/releases` | 查询正式发布状态 | 暂无 Token 校验；仅限受信任的组件网络 |
-| RpmRepo Controller → Artifact Manager | `DELETE /internal/v1/projects/{project}/builds/{buildName}/releases` | 删除正式发布记录 | 暂无 Token 校验；仅限受信任的组件网络 |
-| Runner、前端及其他读取方 → Artifact Manager | `GET /artifacts/v1/projects/{project}/jobs/{job}/manifest` | 查询 Job 上传清单 | 公开只读，不经 Gateway 鉴权 |
-| Runner、前端及其他读取方 → Artifact Manager | `GET /artifacts/v1/projects/{project}/jobs/{job}/artifacts` | 列出 Job 产物 | 公开只读，不经 Gateway 鉴权 |
-| Runner、前端及其他读取方 → Artifact Manager | `GET /artifacts/v1/projects/{project}/jobs/{job}/artifacts/{artifactID}/content` | 下载产物正文 | 公开只读，不经 Gateway 鉴权 |
-| Runner、前端及其他读取方 → Artifact Manager | `GET /artifacts/v1/projects/{project}/jobs/{job}/logs/content` | 读取日志正文 | 公开只读，不经 Gateway 鉴权 |
-| Runner、前端及其他读取方 → Artifact Manager | `GET /artifacts/v1/projects/{project}/jobs/{job}/logs/stream` | 订阅实时日志 | 公开只读，不经 Gateway 鉴权 |
-| Runner、构建工具及其他读取方 → Artifact Manager | `GET /repositories/{project}/builds/{buildName}/{repositoryUID}/{path...}` | 读取过程仓文件 | 公开只读，不经 Gateway 鉴权 |
-| Runner、构建工具及其他读取方 → Artifact Manager | `HEAD /repositories/{project}/builds/{buildName}/{repositoryUID}/{path...}` | 查询过程仓文件元数据 | 公开只读，不经 Gateway 鉴权 |
-| Runner、构建工具及其他读取方 → Artifact Manager | `GET /repositories/{project}/{arch}/{path...}` | 读取当前正式仓文件 | 公开只读，不经 Gateway 鉴权 |
-| Runner、构建工具及其他读取方 → Artifact Manager | `HEAD /repositories/{project}/{arch}/{path...}` | 查询当前正式仓文件元数据 | 公开只读，不经 Gateway 鉴权 |
-| 健康检查 → Artifact Manager | `GET /healthz` | 存活探测 | 无认证 |
-| 健康检查 → Artifact Manager | `GET /readyz` | 就绪探测 | 无认证 |
-
-各接口的请求、响应及错误语义见第六至十一章。内部管理接口尚未实现组件身份认证，部署时需限制访问来源；公开只读接口的访问边界由部署方控制。
-
-构建阶段文件签名接口见 19.3；同步返回签名文件并要求 Runner 鉴权，不沿用产物公开下载策略。
-
 #### 3.3 并发与锁模型
 
 以下为单可写实例的并发边界。上传存储按 `(project, jobName)` 使用独立 Job 锁；仓库与发布模块仍使用各自 Manager 的锁。
@@ -385,16 +345,18 @@ RPM 路径使用 `packages/{fileName}`，例如 `packages/kernel-6.6.rpm`。日�
 type Timestamp = time.Time // JSON 使用 RFC3339Nano UTC，例如 2026-08-12T02:30:00.123Z
 
 type ArtifactCategory string
+
 const (
-    ArtifactCategoryArtifact ArtifactCategory = "artifact"
-    ArtifactCategoryLog      ArtifactCategory = "log"
+	ArtifactCategoryArtifact ArtifactCategory = "artifact"
+	ArtifactCategoryLog      ArtifactCategory = "log"
 )
 
 type ArtifactState string
+
 const (
-    ArtifactPending   ArtifactState = "Pending"
-    ArtifactCompleted ArtifactState = "Completed"
-    ArtifactFailed    ArtifactState = "Failed"
+	ArtifactPending   ArtifactState = "Pending"
+	ArtifactCompleted ArtifactState = "Completed"
+	ArtifactFailed    ArtifactState = "Failed"
 )
 ```
 
@@ -402,21 +364,21 @@ const (
 
 ```go
 type Artifact struct {
-    SchemaVersion  int              `json:"schemaVersion"`
-    ID             string           `json:"id"`
-    Category       ArtifactCategory `json:"category"`
-    FileName       string           `json:"fileName"`
-    RelativePath   string           `json:"relativePath"`
-    ContentType    string           `json:"contentType,omitempty"`
-    Size           int64            `json:"size"`
-    SHA256         string           `json:"sha256"`
-    StorageKey     string           `json:"storageKey"`
-    IdempotencyKey string           `json:"idempotencyKey,omitempty"`
-    State          ArtifactState    `json:"state"`
-    Failure        *FailureInfo     `json:"failure,omitempty"`
-    CreatedAt      Timestamp        `json:"createdAt"`
-    UpdatedAt      Timestamp        `json:"updatedAt"`
-    CompletedAt    *Timestamp       `json:"completedAt,omitempty"`
+	SchemaVersion  int              `json:"schemaVersion"`
+	ID             string           `json:"id"`
+	Category       ArtifactCategory `json:"category"`
+	FileName       string           `json:"fileName"`
+	RelativePath   string           `json:"relativePath"`
+	ContentType    string           `json:"contentType,omitempty"`
+	Size           int64            `json:"size"`
+	SHA256         string           `json:"sha256"`
+	StorageKey     string           `json:"storageKey"`
+	IdempotencyKey string           `json:"idempotencyKey,omitempty"`
+	State          ArtifactState    `json:"state"`
+	Failure        *FailureInfo     `json:"failure,omitempty"`
+	CreatedAt      Timestamp        `json:"createdAt"`
+	UpdatedAt      Timestamp        `json:"updatedAt"`
+	CompletedAt    *Timestamp       `json:"completedAt,omitempty"`
 }
 ```
 
@@ -450,32 +412,33 @@ Artifact Manager 使用本地持久化的 Job 上传清单记录一次 Job 的�
 
 ```go
 type ManifestState string
+
 const ManifestCompleted ManifestState = "Completed"
 
 type ManifestFile struct {
-    ArtifactID   string           `json:"artifactID"`
-    RelativePath string          `json:"relativePath"`
-    Category    ArtifactCategory `json:"category"`
-    Size        int64            `json:"size"`
-    SHA256      string           `json:"sha256"`
-    Required    bool             `json:"required"`
+	ArtifactID   string           `json:"artifactID"`
+	RelativePath string           `json:"relativePath"`
+	Category     ArtifactCategory `json:"category"`
+	Size         int64            `json:"size"`
+	SHA256       string           `json:"sha256"`
+	Required     bool             `json:"required"`
 }
 
 type JobUploadManifest struct {
-    SchemaVersion      int            `json:"schemaVersion"`
-    Project            string         `json:"project"`
-    JobName            string         `json:"jobName"`
-    RunnerName         string         `json:"runnerName"`
-    Files              []ManifestFile `json:"files"`
-    Digest             string         `json:"digest,omitempty"`
-    UploadDigest       string         `json:"uploadDigest"`
-    SigningFingerprint string         `json:"signingFingerprint,omitempty"`
-    State              ManifestState  `json:"state"`
-    Failure            *FailureInfo   `json:"failure,omitempty"`
-    CreatedAt          Timestamp      `json:"createdAt"`
-    UpdatedAt          Timestamp      `json:"updatedAt"`
-    CompletedAt        *Timestamp     `json:"completedAt,omitempty"`
-    ExpiresAt          *Timestamp     `json:"expiresAt,omitempty"`
+	SchemaVersion      int            `json:"schemaVersion"`
+	Project            string         `json:"project"`
+	JobName            string         `json:"jobName"`
+	RunnerName         string         `json:"runnerName"`
+	Files              []ManifestFile `json:"files"`
+	Digest             string         `json:"digest,omitempty"`
+	UploadDigest       string         `json:"uploadDigest"`
+	SigningFingerprint string         `json:"signingFingerprint,omitempty"`
+	State              ManifestState  `json:"state"`
+	Failure            *FailureInfo   `json:"failure,omitempty"`
+	CreatedAt          Timestamp      `json:"createdAt"`
+	UpdatedAt          Timestamp      `json:"updatedAt"`
+	CompletedAt        *Timestamp     `json:"completedAt,omitempty"`
+	ExpiresAt          *Timestamp     `json:"expiresAt,omitempty"`
 }
 ```
 
@@ -506,36 +469,37 @@ relativePath\0artifactID\0category\0size\0sha256\0required\n
 
 ```go
 type LogStreamState string
+
 const (
-    LogOpen       LogStreamState = "Open"
-    LogFinalizing LogStreamState = "Finalizing"
-    LogCompleted  LogStreamState = "Completed"
-    LogFailed     LogStreamState = "Failed"
+	LogOpen       LogStreamState = "Open"
+	LogFinalizing LogStreamState = "Finalizing"
+	LogCompleted  LogStreamState = "Completed"
+	LogFailed     LogStreamState = "Failed"
 )
 
 type LogChunkRecord struct {
-    Sequence    int64  `json:"sequence"`
-    StartOffset int64  `json:"startOffset"`
-    Size        int64  `json:"size"`
-    SHA256      string `json:"sha256"`
+	Sequence    int64  `json:"sequence"`
+	StartOffset int64  `json:"startOffset"`
+	Size        int64  `json:"size"`
+	SHA256      string `json:"sha256"`
 }
 
 type LogStream struct {
-    SchemaVersion  int            `json:"schemaVersion"`
-    Project        string         `json:"project"`
-    JobName        string         `json:"jobName"`
-    RunnerName     string         `json:"runnerName"`
-    Stream         string         `json:"stream"`
-    State          LogStreamState `json:"state"`
-    NextSequence   int64          `json:"nextSequence"`
-    CommittedBytes int64          `json:"committedBytes"`
-    ArtifactID     string         `json:"artifactID,omitempty"`
-    FinalSize      *int64         `json:"finalSize,omitempty"`
-    FinalSHA256    string         `json:"finalSHA256,omitempty"`
-    Failure        *FailureInfo   `json:"failure,omitempty"`
-    CreatedAt      Timestamp      `json:"createdAt"`
-    UpdatedAt      Timestamp      `json:"updatedAt"`
-    CompletedAt    *Timestamp     `json:"completedAt,omitempty"`
+	SchemaVersion  int            `json:"schemaVersion"`
+	Project        string         `json:"project"`
+	JobName        string         `json:"jobName"`
+	RunnerName     string         `json:"runnerName"`
+	Stream         string         `json:"stream"`
+	State          LogStreamState `json:"state"`
+	NextSequence   int64          `json:"nextSequence"`
+	CommittedBytes int64          `json:"committedBytes"`
+	ArtifactID     string         `json:"artifactID,omitempty"`
+	FinalSize      *int64         `json:"finalSize,omitempty"`
+	FinalSHA256    string         `json:"finalSHA256,omitempty"`
+	Failure        *FailureInfo   `json:"failure,omitempty"`
+	CreatedAt      Timestamp      `json:"createdAt"`
+	UpdatedAt      Timestamp      `json:"updatedAt"`
+	CompletedAt    *Timestamp     `json:"completedAt,omitempty"`
 }
 ```
 
@@ -558,36 +522,6 @@ type LogStream struct {
 
 创建 `Pending` Artifact 时必须持有 `(project,jobName,idempotencyKey)` 进程内锁，并先持久化元数据再读取正文。相同作用域和 key 的并发请求只能有一个进入正文读取阶段。`Failed` Artifact 保留幂等键，允许上传元数据相同的请求复用原 Artifact ID 整文件重传。
 
-#### 5.5 失败记录、错误和列表结构
-
-`upload`、`repository`、`release` 各自定义 `FailureInfo`，不共享业务失败类型。
-上传和发布的失败记录使用以下字段；过程仓的失败记录额外包含可选的
-`JobName string`（`json:"jobName,omitempty"`），用于定位异常输入 Job。
-各数据模型中的 `FailureInfo` 指所属业务包内的类型。
-
-```go
-type FailureInfo struct {
-    Code      string    `json:"code"`
-    Message   string    `json:"message"`
-    Retryable bool      `json:"retryable"`
-    Time      Timestamp `json:"time"`
-}
-
-type APIError struct {
-    Code      string         `json:"code"`
-    Message   string         `json:"message"`
-    Retryable bool           `json:"retryable"`
-    RequestID string         `json:"requestID"`
-    Details   map[string]any `json:"details,omitempty"`
-}
-
-type ArtifactList struct {
-    Items []Artifact `json:"items"`
-}
-```
-
-API 错误响应的 `Content-Type` 为 `application/json`，客户端只能依赖稳定的 `code` 和结构化 `details`，不能解析 `message`。列表按 `(completedAt,id)` 升序返回该 Job 的全部 `Completed` Artifact，支持 `category` 过滤，当前不提供分页游标或文件名过滤。
-
 #### 5.6 通用格式与校验约束
 
 | 字段 | 约束 |
@@ -604,70 +538,6 @@ API 错误响应的 `Content-Type` 为 `application/json`，客户端只能依�
 | `idempotencyKey` | 非空，不超过 128 字节；当前不额外校验字符集或空白，同一作用域内唯一 |
 
 持久化记录的不可变字段不得通过更新接口修改。状态更新必须验证合法状态转换；失败记录不得包含 Token、文件正文、绝对本地路径或敏感签名材料。
-
-#### 5.7 HTTP 请求与响应结构
-
-```go
-type UploadArtifactMetadata struct {
-    Category     ArtifactCategory `json:"category"`
-    FileName     string           `json:"fileName"`
-    RelativePath string           `json:"relativePath"`
-    ContentType  string           `json:"contentType,omitempty"`
-    Size         int64            `json:"size"`
-    SHA256       string           `json:"sha256"`
-}
-
-type UploadArtifactResponse struct {
-    Artifact Artifact `json:"artifact"`
-}
-
-type CompleteManifestRequest struct {
-    Files  []ManifestFile `json:"files"`
-}
-
-type CompleteManifestResponse struct {
-    State         ManifestState `json:"state"`
-    ArtifactCount int           `json:"artifactCount"`
-    Digest        string        `json:"digest"`
-}
-
-type LogStatusResponse struct {
-    Stream         string         `json:"stream"`
-    State          LogStreamState `json:"state"`
-    NextSequence   int64          `json:"nextSequence"`
-    CommittedBytes int64          `json:"committedBytes"`
-    ArtifactID     string         `json:"artifactID,omitempty"`
-    UpdatedAt      Timestamp      `json:"updatedAt"`
-}
-
-type CompleteLogRequest struct {
-    Stream       string `json:"stream"`
-    LastSequence int64  `json:"lastSequence"`
-    Size         int64  `json:"size"`
-    SHA256       string `json:"sha256"`
-}
-
-type CompleteLogResponse struct {
-    State        LogStreamState `json:"state"`
-    ArtifactID   string         `json:"artifactID"`
-    RelativePath string         `json:"relativePath"`
-    Size         int64          `json:"size"`
-    SHA256       string         `json:"sha256"`
-}
-
-type SSELogData struct {
-    Encoding string `json:"encoding"` // 固定为 base64
-    Content  string `json:"content"`
-}
-
-type SSECompleteData struct {
-    ArtifactID string `json:"artifactID"`
-    Size       int64  `json:"size"`
-    SHA256     string `json:"sha256"`
-}
-```
-
-HTTP 路径中的 `{project}`、`{job}` 是归属来源，上传元数据不得重复提供或覆盖。Artifact 的 ID、状态、存储键和时间由服务端填写；Manifest 和 LogStream 的 `RunnerName` 来自认证结果。空文件使用长度为 0 的正文上传；空日志封账时 `lastSequence=-1`、`size=0`、`sha256` 为 SHA-256 空输入。JobUploadManifest 首版不允许空 `files`；没有需要归档文件的 Job 不创建 manifest，Job Status 不增加 artifactCount 或 artifactState 字段。
 
 ### 六、上传 API
 
@@ -727,8 +597,8 @@ Artifact 元数据持久化 `idempotencyKey` 和上传元数据，所在目录�
 - `metadata` 必须是第一个 part，`file` 必须是第二个且为最后一个 part；服务必须在读取文件正文前完成 metadata、鉴权、配额和幂等检查。
 - `metadata` 的 `Content-Type` 必须是 `application/json`，解码时拒绝未知字段和尾随 JSON 数据；正文大小不得超过 `--max-metadata-size`。
 - `file` 的 `Content-Type` 必须是 `application/octet-stream`。multipart 文件名仅用于协议兼容，不能覆盖 metadata 中的 `fileName`。
-- 单个 part 的 header 数量、单行长度和总大小受第十六章的内部常量限制，拒绝重复的 `Content-Disposition` 及 header 中的 NUL、CR、LF。
-- 整个请求使用 `MaxBytesReader`，上限为 `max-file-size + max-metadata-size + 1 MiB`；文件正文最多读取声明大小加 1 字节，再核对实际大小和摘要。校验错误的 HTTP 分类见第十五章。
+- 单个 part 的 header 数量、单行长度和总大小受附录 C的内部常量限制，拒绝重复的 `Content-Disposition` 及 header 中的 NUL、CR、LF。
+- 整个请求使用 `MaxBytesReader`，上限为 `max-file-size + max-metadata-size + 1 MiB`；文件正文最多读取声明大小加 1 字节，再核对实际大小和摘要。校验错误的 HTTP 分类见[附录 B.4](#b4-常见错误与调用方处理)。
 - 请求可以不带总 `Content-Length`，服务以实际流式读取和校验为准。
 - file 正文允许为 0 字节；到达 multipart 结尾时实际大小必须严格等于 metadata.size。
 - 临时文件使用服务端生成的 Artifact ID 并以独占方式创建，禁止覆盖现有临时文件，不使用客户端文件名拼接路径。
@@ -855,7 +725,7 @@ Artifact 查询、列表和下载不要求登录，也不执行 Project 权限�
 GET /artifacts/v1/projects/{project}/jobs/{job}/artifacts
 ```
 
-返回该 Job 的全部 Completed Artifact，支持按 `category` 过滤；排序和列表结构见 5.5。
+返回该 Job 的全部 Completed Artifact，支持按 `category` 过滤；排序和列表结构见[附录 B.1](#b1-失败记录错误和列表结构)。
 
 已封账 Job 的列表按 Manifest 投影：签名 RPM 保持 Artifact ID 和逻辑路径，大小、SHA-256 使用最终值；非签名文件不变。未封账时仍可查询、下载已上传的原始文件，但这些文件尚不具备封账可用性。普通上传接口的重复请求始终返回原始上传回执，与封账后的下载投影区分。
 
@@ -979,62 +849,40 @@ Ready 过程仓目录不可修改。创建新版本时必须使用新的 `reposi
 type RepositoryState string
 
 const (
-    RepositoryCreating RepositoryState = "Creating"
-    RepositoryReady         RepositoryState = "Ready"
-    RepositoryFailed        RepositoryState = "Failed"
-    RepositoryDeleting      RepositoryState = "Deleting"
+	RepositoryCreating RepositoryState = "Creating"
+	RepositoryReady    RepositoryState = "Ready"
+	RepositoryFailed   RepositoryState = "Failed"
+	RepositoryDeleting RepositoryState = "Deleting"
 )
 
 type ManifestReference struct {
-    JobName    string `json:"jobName"`
-}
-
-type CreateRepositoryRequest struct {
-    RepositoryUID    string              `json:"repositoryUID"`
-    RepositoryName   string              `json:"repositoryName"`
-    Project          string              `json:"project"`
-    BuildName        string              `json:"buildName"`
-    TargetArch       string              `json:"targetArch"`
-    BaseRepositoryUID string             `json:"baseRepositoryUID,omitempty"`
-    Manifests        []ManifestReference `json:"manifests"`
+	JobName string `json:"jobName"`
 }
 
 type RepositoryRecord struct {
-    SchemaVersion      int                 `json:"schemaVersion"`
-    RepositoryUID      string              `json:"repositoryUID"`
-    RepositoryName     string              `json:"repositoryName"`
-    Project            string              `json:"project"`
-    BuildName          string              `json:"buildName"`
-    TargetArch         string              `json:"targetArch"`
-    BaseRepositoryUID  string              `json:"baseRepositoryUID,omitempty"`
-    Manifests          []ManifestReference `json:"manifests"`
-    RequestDigest      string              `json:"requestDigest"`
-    SigningFingerprint string              `json:"signingFingerprint,omitempty"`
-    State              RepositoryState     `json:"state"`
-    Attempt            int                 `json:"attempt"`
-    RepositoryDigest   string              `json:"repositoryDigest,omitempty"`
-    ContentURL         string              `json:"contentURL,omitempty"`
-    RPMs               map[string]RepositoryRPMMeta `json:"rpms,omitempty"`
-    Failure            *FailureInfo        `json:"failure,omitempty"`
-    CreatedAt          Timestamp           `json:"createdAt"`
-    UpdatedAt          Timestamp           `json:"updatedAt"`
-    CompletedAt        *Timestamp          `json:"completedAt,omitempty"`
-}
-
-type RepositoryResponse struct {
-    RepositoryUID     string              `json:"repositoryUID"`
-    State             RepositoryState     `json:"state"`
-    Attempt           int                 `json:"attempt"`
-    PollAfterSeconds  int                 `json:"pollAfterSeconds,omitempty"`
-    ContentURL        string              `json:"contentURL,omitempty"`
-    Failure           *FailureInfo        `json:"failure,omitempty"`
-    CreatedAt         Timestamp           `json:"createdAt"`
-    UpdatedAt         Timestamp           `json:"updatedAt"`
-    CompletedAt       *Timestamp          `json:"completedAt,omitempty"`
+	SchemaVersion      int                          `json:"schemaVersion"`
+	RepositoryUID      string                       `json:"repositoryUID"`
+	RepositoryName     string                       `json:"repositoryName"`
+	Project            string                       `json:"project"`
+	BuildName          string                       `json:"buildName"`
+	TargetArch         string                       `json:"targetArch"`
+	BaseRepositoryUID  string                       `json:"baseRepositoryUID,omitempty"`
+	Manifests          []ManifestReference          `json:"manifests"`
+	RequestDigest      string                       `json:"requestDigest"`
+	SigningFingerprint string                       `json:"signingFingerprint,omitempty"`
+	State              RepositoryState              `json:"state"`
+	Attempt            int                          `json:"attempt"`
+	RepositoryDigest   string                       `json:"repositoryDigest,omitempty"`
+	ContentURL         string                       `json:"contentURL,omitempty"`
+	RPMs               map[string]RepositoryRPMMeta `json:"rpms,omitempty"`
+	Failure            *FailureInfo                 `json:"failure,omitempty"`
+	CreatedAt          Timestamp                    `json:"createdAt"`
+	UpdatedAt          Timestamp                    `json:"updatedAt"`
+	CompletedAt        *Timestamp                   `json:"completedAt,omitempty"`
 }
 ```
 
-上述 CreateRepositoryRequest 是内部业务请求，Project、BuildName 由路由注入；HTTP 正文只包含 repositoryUID、repositoryName、targetArch、baseRepositoryUID 和 manifests，不重复传递作用域。请求摘要由规范化后的全部业务请求字段（含路径作用域）计算。`Manifests` 先按 `JobName` 排序；重复引用、空输入、重复 `JobName` 或不合法 Job 名称均返回 `422`。Artifact Manager 还必须重新计算并校验 `repositoryUID` 与规范化请求一致。相同 `repositoryUID` 和相同请求摘要是幂等重试；相同 UID 对应不同摘要返回 `409 RepositoryIdentityConflict`。
+[附录 B](#b3-仓库与发布请求响应)中的 CreateRepositoryRequest 是内部业务请求，Project、BuildName 由路由注入；HTTP 正文只包含 repositoryUID、repositoryName、targetArch、baseRepositoryUID 和 manifests，不重复传递作用域。请求摘要由规范化后的全部业务请求字段（含路径作用域）计算。`Manifests` 先按 `JobName` 排序；重复引用、空输入、重复 `JobName` 或不合法 Job 名称均返回 `422`。Artifact Manager 还必须重新计算并校验 `repositoryUID` 与规范化请求一致。相同 `repositoryUID` 和相同请求摘要是幂等重试；相同 UID 对应不同摘要返回 `409 RepositoryIdentityConflict`。
 
 `RepositoryRPMMeta` 记录文件名、SHA-256、大小、RPM name、epoch/version/release、arch、source RPM、specName、provides 和 requires。键使用仓库内唯一文件名。RPM 明细持久化在不可变的 `.repository.json` 中，`history/{buildName}/.records` 只保存轻量状态，不重复存储该字段。
 
@@ -1110,7 +958,7 @@ GET /repositories/{project}/builds/{buildName}/{repositoryUID}/{path...}
 
 以下错误不可使用相同 UID 自动重试：请求或身份冲突、Manifest 内容非法、RPM 无法解析、包冲突、架构不兼容、输入已经过期以及本地文件系统布局不满足硬链接要求。单个 Job 的清单、RPM 或产物错误在失败记录的 `failure.jobName` 中标明对应输入；无法归属到单个 Job 时留空。命令超时、`createrepo_c` 临时失败、瞬时 I/O 错误和磁盘空间不足标记为 `retryable=true`；调用方仍必须遵守退避，不能无限快速重试。服务端错误信息不得包含本地绝对路径、Token 或命令环境。
 
-停机先调用 HTTP `Shutdown`，在 `--shutdown-timeout` 内等待活动 HTTP 请求结束，随后关闭服务并取消后台 Manager context。当前不等待后台 worker 全部退出，也不保证退出前持久化中断状态；未完成任务依靠下次启动恢复。探针行为见第十七章。
+停机先调用 HTTP `Shutdown`，在 `--shutdown-timeout` 内等待活动 HTTP 请求结束，随后关闭服务并取消后台 Manager context。当前不等待后台 worker 全部退出，也不保证退出前持久化中断状态；未完成任务依靠下次启动恢复。探针行为见[可观测性与健康检查](#可观测性与健康检查)。
 
 进程崩溃可能留下 Creating 记录。启动恢复若发现完整且校验通过的最终目录则补写 Ready；否则保持 Creating 并重新入队，过期工作目录按恢复宽限期清理。启动扫描及恢复初始化在 HTTP 监听前完成，不等待重新入队的任务全部执行完毕。
 
@@ -1179,7 +1027,7 @@ GET /repositories/{project}/builds/{buildName}/{repositoryUID}/{path...}
 
 对于 Creating 记录，若最终目录中的 `.repository.json`、请求摘要及目录摘要均校验通过，则补写 Ready；否则保持 Creating 并重新入队。Deleting 记录继续删除。各 `history/{buildName}/.work/` 中超过恢复宽限期的任务目录按过期时间清理。Ready 仓不在启动时逐个重算目录摘要，发布任务需要 RPM 明细时才读取其 `.repository.json`。
 
-恢复扫描完成前 HTTP 服务尚未监听，探针行为见第十七章。
+恢复扫描完成前 HTTP 服务尚未监听，探针行为见[可观测性与健康检查](#可观测性与健康检查)。
 
 #### 8.10 清理与保留
 
@@ -1192,20 +1040,6 @@ GET /repositories/{project}/builds/{buildName}/{repositoryUID}/{path...}
 3. 删除 trash 中的目录，再移除元数据和内存记录。
 
 删除暂存路径固定为过程仓 `.trash/{repositoryUID}-deleting` 或正式仓 `.trash/{buildName}-deleting`，无需另存随机路径。创建暂存目录、移动正文、递归删除或删除元数据任一步失败，均保留 Deleting 记录及定位索引；只有正文和暂存目录清理成功才移除元数据。每 5 秒队列补偿会重试未排队且未运行的 Deleting 任务，重复 DELETE 也可触发入队；重启恢复沿用同一暂存路径。删除与创建共用有界 worker，同一任务仍在物化或发布时先等待其退出，不并发清理工作结果。
-
-#### 8.11 验收场景
-
-1. 无基础仓时从多个 Completed Manifest 生成可被 DNF 使用的首个物理版本。
-2. 基于 Ready 仓库替换一个 spec，未涉及的 RPM 保持不变，旧 spec RPM 全部消失。
-3. 一次请求包含多个 Job 时生成一个完整版本；下一请求可显式引用该版本作为基础仓。
-4. 相同 UID、相同请求并发提交只产生一个最终仓库。
-5. 相同 UID、不同请求返回 409，原仓库不变。
-6. 输入清单损坏、RPM 损坏、文件名冲突和跨文件系统硬链接均不会发布半成品。
-7. `createrepo_c` 执行期间进程退出，重启后可恢复或清理，不暴露工作目录。
-8. Ready 后 RpmRepo Controller 更新 API 失败并重试时，不重新生成仓库。
-9. 基础仓或输入 Artifact 到期时可以直接删除；并行物化若尚未打开所需文件则以 `MaterializationInputExpired` 失败，且不得发布半成品仓库。
-10. 过程仓内容 API 校验相对路径与末级文件类型，不提供目录列表；父目录符号链接与并发替换保护仍待完善。
-11. 在物化记录落盘后、入队前中断，启动恢复或队列补偿能继续同一 UID，不重复创建版本。
 
 ### 九、正式发布
 
@@ -1237,50 +1071,31 @@ sourceRepositoryUID
 type ReleaseState string
 
 const (
-    ReleaseCreating ReleaseState = "Creating"
-    ReleasePrepared ReleaseState = "Prepared"
-    ReleaseReady    ReleaseState = "Ready"
-    ReleaseFailed   ReleaseState = "Failed"
-    ReleaseDeleting ReleaseState = "Deleting"
+	ReleaseCreating ReleaseState = "Creating"
+	ReleasePrepared ReleaseState = "Prepared"
+	ReleaseReady    ReleaseState = "Ready"
+	ReleaseFailed   ReleaseState = "Failed"
+	ReleaseDeleting ReleaseState = "Deleting"
 )
 
-type CreateReleaseRequest struct {
-    BuildName               string   `json:"buildName"`
-    Project                 string   `json:"project"`
-    TargetArch              string   `json:"targetArch"`
-    SourceRepositoryUID     string   `json:"sourceRepositoryUID"`
-    ExcludeSpecs            []string `json:"excludeSpecs,omitempty"`
-}
-
 type ReleaseRecord struct {
-    SchemaVersion            int              `json:"schemaVersion"`
-    BuildName                string           `json:"buildName"`
-    Project                  string           `json:"project"`
-    TargetArch               string           `json:"targetArch"`
-    SourceRepositoryUID      string           `json:"sourceRepositoryUID"`
-    ExcludeSpecs             []string         `json:"excludeSpecs,omitempty"`
-    RequestDigest            string           `json:"requestDigest"`
-    State                    ReleaseState     `json:"state"`
-    ReleaseDigest            string           `json:"releaseDigest,omitempty"`
-    Failure                  *FailureInfo     `json:"failure,omitempty"`
-    CreatedAt                Timestamp        `json:"createdAt"`
-    UpdatedAt                Timestamp        `json:"updatedAt"`
-    CompletedAt              *Timestamp       `json:"completedAt,omitempty"`
-}
-
-type ReleaseResponse struct {
-    BuildName        string       `json:"buildName"`
-    State            ReleaseState `json:"state"`
-    PollAfterSeconds int          `json:"pollAfterSeconds,omitempty"`
-    ContentURL       string       `json:"contentURL,omitempty"`
-    Failure          *FailureInfo `json:"failure,omitempty"`
-    CreatedAt        Timestamp    `json:"createdAt"`
-    UpdatedAt        Timestamp    `json:"updatedAt"`
-    CompletedAt      *Timestamp   `json:"completedAt,omitempty"`
+	SchemaVersion       int          `json:"schemaVersion"`
+	BuildName           string       `json:"buildName"`
+	Project             string       `json:"project"`
+	TargetArch          string       `json:"targetArch"`
+	SourceRepositoryUID string       `json:"sourceRepositoryUID"`
+	ExcludeSpecs        []string     `json:"excludeSpecs,omitempty"`
+	RequestDigest       string       `json:"requestDigest"`
+	State               ReleaseState `json:"state"`
+	ReleaseDigest       string       `json:"releaseDigest,omitempty"`
+	Failure             *FailureInfo `json:"failure,omitempty"`
+	CreatedAt           Timestamp    `json:"createdAt"`
+	UpdatedAt           Timestamp    `json:"updatedAt"`
+	CompletedAt         *Timestamp   `json:"completedAt,omitempty"`
 }
 ```
 
-`excludeSpecs` 可以为空，非空时必须去重并按字典序规范化。Artifact Manager 必须校验源 RepositoryRecord 的 Project、架构和 `buildName` 均与请求一致，禁止使用其他 Build 的过程仓作为本次发布内容。Artifact Manager 从源仓 RPM 头中的 `specName` 判断是否删除，禁止由文件名推导；命中 `excludeSpecs` 的 RPM 全部排除，其余 RPM 全部保留。排除集合中的 spec 在源仓不存在视为幂等删除，不作为错误。调用方必须在提交前完整推导删除集合，Artifact Manager 不再查询 Project 或 BuildInfo 补充策略。
+请求与响应结构见[附录 B](#b3-仓库与发布请求响应)。`excludeSpecs` 可以为空，非空时必须去重并按字典序规范化。Artifact Manager 必须校验源 RepositoryRecord 的 Project、架构和 `buildName` 均与请求一致，禁止使用其他 Build 的过程仓作为本次发布内容。Artifact Manager 从源仓 RPM 头中的 `specName` 判断是否删除，禁止由文件名推导；命中 `excludeSpecs` 的 RPM 全部排除，其余 RPM 全部保留。排除集合中的 spec 在源仓不存在视为幂等删除，不作为错误。调用方必须在提交前完整推导删除集合，Artifact Manager 不再查询 Project 或 BuildInfo 补充策略。
 
 发布请求不携带公钥路径、公钥正文或公钥摘要。Artifact Manager 配置了只读公钥路径时，将该文件复制为 release 中的 `RPM-GPG-KEY-openEuler`，并把实际 SHA-256 记录到 `.release.json` 供审计；未配置时不生成该文件。公钥完全属于服务端发布配置，不参与请求身份和幂等判断。
 
@@ -1309,7 +1124,7 @@ POST /internal/v1/projects/{project}/builds/{buildName}/releases
 Content-Type: application/json
 ```
 
-创建、查询响应统一使用 `ReleaseResponse`，不返回内部 `ReleaseRecord` 或请求/内容摘要。公开状态为 Creating、Ready、Failed、Deleting；内部 Prepared 对外返回 Creating。`contentURL` 不持久化，仅在 Ready 响应中根据 Project、Arch 计算为 `/repositories/{project}/{arch}/`；Creating 返回 `pollAfterSeconds=5`。正式发布不记录执行次数，正文创建的可重试失败可沿用同一请求重放；激活重试由 Artifact Manager 自行完成，不消耗过程仓 attempt 预算。业务错误使用 5.5 的 `APIError`，通用 HTTP 错误边界沿用 8.6。
+创建、查询响应统一使用 `ReleaseResponse`，不返回内部 `ReleaseRecord` 或请求/内容摘要。公开状态为 Creating、Ready、Failed、Deleting；内部 Prepared 对外返回 Creating。`contentURL` 不持久化，仅在 Ready 响应中根据 Project、Arch 计算为 `/repositories/{project}/{arch}/`；Creating 返回 `pollAfterSeconds=5`。正式发布不记录执行次数，正文创建的可重试失败可沿用同一请求重放；激活重试由 Artifact Manager 自行完成，不消耗过程仓 attempt 预算。业务错误使用[附录 B.1](#b1-失败记录错误和列表结构)的 `APIError`，通用 HTTP 错误边界沿用 8.6。
 
 POST 首次接受、Creating、Prepared 和可重试失败重放返回 `202`；Ready 或不可重试 Failed 的相同请求返回 `200` 和已有状态，不重新执行。相同 Build name 对应不同摘要返回 `409 ReleaseIdentityConflict`，Deleting 返回 `409 ReleaseDeleting`，非法集合或源仓不满足条件返回 `422`，队列满返回 `429` 和 `Retry-After: 5`。提交仍会校验源仓可用性，源仓缺失不能保证重放成功，确认已知结果优先使用 GET。接受成功时返回：
 
@@ -1418,22 +1233,7 @@ single 传给 Job 的地址为 `artifact://{instance}/repositories/{project}/{ar
 
 Ready、Failed 记录在查询、重复提交或删除时按需从磁盘读取，不加入常驻缓存。状态成功持久化后同步更新缓存：进入活动状态时加入，进入 Ready、Failed 时移除。存储读取错误与记录不存在分开处理，前者返回可重试错误，不作为新请求创建记录。
 
-历史保留扫描由后台任务在初始化完成后执行首轮，之后每小时执行一次；首次扫描不阻塞 HTTP 监听和就绪。扫描磁盘上的 Ready 记录并临时分组，处理后释放扫描结果。按 `UpdatedAt` 倒序保留指定数量，并额外保护当前版本；非当前且超出数量的记录，只有 `UpdatedAt` 距今超过 TTL 才可删除。服务停止时取消扫描并等待扫描任务退出；磁盘错误记录脱敏日志，后续周期重新尝试。当前没有独立激活历史，也不以被替换时刻计时；恢复可能刷新 `UpdatedAt`。配置统一见第十六章。清理只处理 `releases`，不连带删除源过程仓或 Artifact。
-
-#### 9.7 可观测性与验收
-
-可观测性现状及后续能力见第十七、十八章。
-
-正式发布验收至少包括：
-
-1. 从 Ready 过程仓生成可被 DNF 使用的稳定仓库，禁止发布的 spec 和已删除 spec 均不存在。
-2. 发布生成期间稳定 URL 读取旧版本；切换后新请求读取新版本，单次请求不跨版本；跨请求边界见 9.3。
-3. 在正文 rename、指针 rename 和状态持久化前后分别注入崩溃，按 9.6 校验恢复后的指针和记录，不自动选择其他历史版本。
-4. 相同请求并发提交只生成一个 release；同一 Build name 对应不同请求时返回冲突。
-5. 新发布失败时旧稳定仓库及其 repodata 保持可用。
-6. 当前版本不会被删除，历史版本满足数量和时间条件后才进入 trash。
-7. 配置公钥时 release 包含该公钥且 `.release.json` 记录实际摘要；未配置公钥时仓库仍可正常使用。
-8. 激活失败、current 已切换但 Ready 落盘失败均能后台重试；重启后从 Prepared 或已提交目录恢复，无需再次 POST；重复提交和 Ready 恢复不会覆盖较新的 current。
+历史保留扫描由后台任务在初始化完成后执行首轮，之后每小时执行一次；首次扫描不阻塞 HTTP 监听和就绪。扫描磁盘上的 Ready 记录并临时分组，处理后释放扫描结果。按 `UpdatedAt` 倒序保留指定数量，并额外保护当前版本；非当前且超出数量的记录，只有 `UpdatedAt` 距今超过 TTL 才可删除。服务停止时取消扫描并等待扫描任务退出；磁盘错误记录脱敏日志，后续周期重新尝试。当前没有独立激活历史，也不以被替换时刻计时；恢复可能刷新 `UpdatedAt`。配置统一见附录 C。清理只处理 `releases`，不连带删除源过程仓或 Artifact。
 
 ### 十、日志处理
 
@@ -1802,121 +1602,6 @@ DELETE /internal/v1/projects/{project}/builds/{buildName}/repositories
 
 停止测试另覆盖从未提交任务、跨架构迟到提交、可重试 Failed 的重新提交、后台完成后禁止激活、重启和清理后停止标记仍有效，以及标记存储失败不返回成功。
 
-### 十五、错误处理
-
-| 场景 | 处理 |
-|------|------|
-| 相同幂等键和元数据摘要重复上传 | 已完成时返回原 Artifact；失败时允许整文件重传 |
-| 相同幂等键对应不同元数据 | 返回 409 `IdempotencyConflict` |
-| 同一幂等键仍在上传 | 返回 409 `UploadInProgress` |
-| 文件大小或 SHA-256 校验失败 | 返回 422，删除临时正文，Runner 整文件重传 |
-| 上传正文读取返回错误 | 清理临时正文并返回 422 `ArtifactChecksumMismatch`；阻塞读取不保证被 context 超时中断 |
-| 首个 metadata 或第二个 file part 的顺序、类型、header 不合法 | 返回 400 `InvalidMultipartRequest` |
-| metadata 解码、大小或字段校验失败 | 返回 422 `InvalidArtifactMetadata` |
-| file 后还有额外 part，或流式正文校验失败 | 返回 422 `ArtifactChecksumMismatch` |
-| Job 上传总大小超限 | 返回 413 `JobQuotaExceeded` |
-| 过程仓或发布队列满 | 返回 429，`Retry-After: 5`；不是通用请求限流 |
-| 创建临时文件或提交上传失败 | 返回 503 `StorageError` |
-| 上传写盘空间不足 | 按失败阶段返回正文校验或存储错误，当前不统一映射为 507 |
-| 上传请求结果未知 | Runner 使用相同幂等键重试；服务返回原 Artifact 或重新接收整文件 |
-| Job 的 Manifest 已 Completed 后创建或完成新 Artifact | 返回 409 `ManifestAlreadyCompleted`；仅已完成 Artifact 的同摘要幂等重放可返回原结果 |
-| 已冻结封账输入但尚未 Completed 时新增或完成上传 | 返回 409 `ManifestSealing`；已完成文件的相同上传请求仍返回原始回执 |
-| 清单包含未完成或不匹配的 Artifact | 返回 422，不创建或修改清单，Runner 修正后重试 |
-| 已冻结或已完成 Job 收到不同清单 | 返回 409 `ManifestConflict`，不修改冻结输入或已有清单 |
-| 清单完成请求结果未知 | Runner 查询该 Job 唯一清单，以 Completed 和 uploadDigest 确认；签名及重试规则见 6.2 |
-| 日志 sequence 存在缺口 | 返回 409 和期望的 `nextSequence`，Runner 从该位置重传 |
-| 日志 sequence 重复且摘要一致 | 幂等返回原确认，不重复追加 |
-| 日志 sequence 重复但摘要不同 | 返回 409，不修改已提交日志 |
-| 日志封账大小或摘要不匹配 | 返回 422，保留活动日志供查询和重试 |
-| SSE 客户端落后于重放窗口 | 返回 409，客户端通过活动日志 Range 接口补齐 |
-| SSE 普通网络中断 | 浏览器携带 `Last-Event-ID` 自动重连，服务端从下一 sequence 继续 |
-| Web UI 无法确认 SSE 恢复点 | 关闭 SSE，从已记录的 byte offset 通过 Range 补齐后重新连接 |
-
-### 十六、配置
-
-本章集中定义服务参数；各业务章节只定义其行为。没有列出的内部常量不作为命令行参数开放。
-
-#### 16.1 服务、鉴权和上传
-
-以下协议参数使用内部常量：单个 multipart part 最多 16 个 header，单行上限 8 KiB，
-header 总大小上限 32 KiB；日志去重和 SSE 重放窗口均为 1024，SSE 心跳间隔为 15 秒。
-
-| 配置 | 建议默认值 | 说明 |
-|------|------------|------|
-| `--listen` | `:8081` | HTTP 监听地址 |
-| `--gateway-url` | `https://ebs-gateway:8443` | Gateway 公开 Token 校验接口所在地址 |
-| `--gateway-ca` | 空 | 可选的 Gateway CA 文件；未配置时使用系统信任根 |
-| `--insecure-skip-verify` | `false` | 跳过 Gateway TLS 证书校验，仅用于受控开发环境 |
-| `--auth-cache-ttl` | `1h` | Token 认证结果最大缓存时间 |
-| `--data-dir` | `/var/lib/ebs-artifacts` | 本地持久化目录 |
-| `--upload-timeout` | `2h` | 上传及单次 Manifest 封账请求的 context 超时，包含签名排队和执行；阻塞正文读取的超时控制仍待完善 |
-| `--temporary-upload-ttl` | `24h` | 启动后的后台清理判断临时正文过期的时间阈值 |
-| `--max-metadata-size` | `64KiB` | multipart metadata part 的最大正文大小 |
-| `--max-file-size` | `25GiB` | 单文件上限 |
-| `--max-job-size` | `100GiB` | 单 Job 总大小上限 |
-| `--log-chunk-size` | `256KiB` | 单个解压后日志 chunk 的建议及最大尺寸 |
-| `--max-log-size` | `1GiB` | 单 Job 实时日志总大小上限 |
-| `--shutdown-timeout` | `30s` | HTTP Shutdown 等待活动请求的最长时间，不是后台 worker 的退出等待期限 |
-
-最低上传速率、日志速率和活动日志过期清理尚未实现为可配置能力。
-日志刷新周期由 Runner 配置；每批物化的 Job 数量由 RpmRepo Controller 配置，不属于 Artifact Manager 参数。
-
-#### 16.2 过程仓与签名
-
-`--signatrust-config` 为 RPM 与第十九章文件签名共用的连接配置参数。
-原 `--rpm-signing-signatrust-config` 已移除，部署时须更新；RPM 签名的并发与超时参数保持独立。
-
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| `--createrepo-command` | `/usr/bin/createrepo_c` | 固定可执行文件路径 |
-| `--rpm-query-command` | `/usr/bin/rpm` | 读取 RPM 头信息的固定可执行文件路径 |
-| `--createrepo-workers` | `min(8, CPU)` | 单次生成 worker 数 |
-| `--repository-workers` | `2` | 并发物化仓库数 |
-| `--repository-queue-capacity` | `100` | 待执行队列上限；新请求遇到队列满返回 429 |
-| `--repository-timeout` | `30m` | 单次物化最大时间 |
-| `--repository-work-ttl` | `24h` | 无活动任务工作目录的清理期限 |
-| `--rpm-signing-mode` | `disabled` | `disabled`、`local-gpg` 或 `signatrust`；启用时 `--release-public-key` 必填，并用于验签 |
-| `--rpm-signing-gpg-home` | 空 | `local-gpg` 模式的受限 GPG 密钥目录 |
-| `--signatrust-config` | 空 | RPM 与文件签名共用的 Signatrust 客户端配置文件，包含远端地址与 TLS 凭据路径 |
-| `--rpm-signing-signatrust-key-name` | `openeuler-default-key` | 固定密钥名，不接受请求覆盖 |
-| `--rpm-signing-timeout` | `2m` | 单个 RPM 签名及验签超时，同时受本次封账请求总期限约束 |
-| `--rpm-signing-workers` | `8` | 全服务 RPM 封账签名、验签并发上限，所有 Job 共用，不与文件签名共享并发槽 |
-
-#### 16.3 正式发布
-
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| `--release-workers` | `1` | 并发准备发布版本数量 |
-| `--release-queue-capacity` | `20` | 待发布队列上限 |
-| `--release-timeout` | `30m` | 单次发布正文生成上限 |
-| `--release-work-ttl` | `24h` | 孤立工作目录保留时间 |
-| `--release-history-count` | `2` | 每个目标保留的最新 Ready 版本数，另保护当前版本 |
-| `--release-history-ttl` | `168h` | 非当前版本按 UpdatedAt 计算的最短保留时间 |
-| `--release-public-key` | 空 | 只读公钥路径；未启用签名且为空时不发布公钥 |
-
-### 十七、容量、运维与验收
-
-容量、健康检查与备份恢复见前部[安全与运行边界](#安全与运行边界)。
-
-#### 17.4 验收矩阵
-
-以下是应验证的行为，不表示所有场景已有自动化测试。测试引用对应协议，不再另定义一套状态或错误规则。
-
-| 场景 | 验证依据与结果 |
-|---|---|
-| 上传成功、重试、并发重复 | 6.1：同一幂等作用域至多一个正文结果，相同输入返回原结果，不同输入冲突 |
-| 上传中断与提交崩溃 | 6.1.2：在临时文件同步、正文 rename、元数据写入前后注入故障，恢复后不重复或丢弃已提交正文 |
-| Manifest 封账与在途上传竞争 | 6.2：输入冻结、原始/最终摘要分离、同输入重试、不同输入冲突、签名失败不封账及只含日志的清单 |
-| 签名与封账恢复 | 6.2.1：签名副本落盘前后崩溃、响应丢失、重启恢复、指纹变化、全局并发上限、队列满载、下载使用最终正文及清理竞争 |
-| 日志追加与丢失响应 | 10.2：同 sequence 相同内容可重放，完整索引已落盘而汇总未更新时能恢复确认 |
-| Job 锁隔离与生命周期 | 3.3：同 Job 的追加、查询、封账和删除串行；另一 Project 的同名 Job 不受阻塞；等待者计入引用，空闲锁条目释放；并发测试通过 race 检查 |
-| 日志并发读取与 SSE | 10.2：重放只返回捕获的已提交索引范围；已打开正文在追加、封账和删除后仍按快照边界读取；并发重试只发布一次 chunk 事件，订阅退出后移除 |
-| 日志异常与封账崩溃 | 10.2.5、10.2.6：覆盖残缺索引、正文短缺、空日志及正文移动后的中断，按既定规则恢复或标记损坏 |
-| 鉴权与缓存过期 | 第十一章：有效 Runner Token 可上传，过期缓存不能延长 Token 有效期；Gateway 暂不可达不能伪造认证成功 |
-| 队列满、重启与删除竞争 | 8.6、8.9、8.10：结果落盘失败保留 Creating 且不能提前确认排空；Deleting 失败运行期重试、队列去重、等待同标识运行任务退出，以及固定 trash 路径恢复 |
-| 物化与发布 | 8.11、9.7：验证复用封账产物而不重复签名、指纹一致性、固定输入、失败不暴露半成品和发布切换边界 |
-| 容量与备份演练 | 17.1、17.3：记录峰值与恢复时间，验证整目录恢复后的内容及元数据一致性 |
-
 <a id="十八待完善事项"></a>
 
 ### 十八、当前限制与后续工作
@@ -1976,13 +1661,9 @@ EFI 使用 Authenticode；内核模块和 IMA 使用对应的 CMS 签名封装�
 文件签名使用命令行参数，不增加独立策略配置文件，不向 Project、Job 或 RepositoryRecord 增加签名策略字段。
 参数由部署方维护，修改后重启生效：
 
-| 参数 | 默认值 | 说明 |
-|---|---|---|
-| `--file-signing-enabled` | `false` | 独立启用文件签名，不改变 RPM 签名开关 |
-| `--file-signing-timeout` | `2m` | 单次文件签名及输出检查超时，同时受本次请求总期限约束 |
-| `--file-signing-workers` | `8` | 文件签名活动请求的服务级并发上限，所有 Job 共用；占用范围见 19.5 |
+参数集中见[构建文件签名配置](#c4-构建文件签名)。
 
-文件签名仅复用 16.2 定义的 `--signatrust-config`，不维护另一套 Signatrust 连接配置。
+文件签名仅复用 附录 C.2 定义的 `--signatrust-config`，不维护另一套 Signatrust 连接配置。
 RPM 与文件签名使用各自的并发及超时参数，修改其中一组不影响另一组；文件签名参数须为正值。
 `--rpm-signing-mode` 仍只控制 RPM；即使其值为 `disabled` 或 `local-gpg`，文件签名也可独立使用 Signatrust。
 初始化文件签名后端不能因 RPM 模式关闭而跳过 Signatrust 配置与工具检查，也不能要求文件签名提供 RPM 的 GPG 公钥。
@@ -2266,7 +1947,68 @@ Runner 已实现 [Runner 第十三章](runner.md#十三构建阶段文件签名�
 
 实例选择复用 Job 的 `ebs.io/artifacts`、service endpoints 及 internal/external 模式，整个执行尝试及其重试固定同一实例；Artifact Manager 不增加实例标识校验。构建侧 `brp-ebs-sign` 的临时适配见 [Script 契约](data-models~script.md#构建阶段文件签名)，类型与密钥名仍使用 19.2 的约定。
 
-本地接口、凭据刷新、并发和取消由 Runner 文档定义；本章负责服务端协议和以下验收范围，不重复定义构建侧重试或文件替换流程。
+本地接口、凭据刷新、并发和取消由 Runner 文档定义；本章负责服务端协议及[文件签名验收](#文件签名验收)中的服务端范围，不重复定义构建侧重试或文件替换流程。
+
+验收场景集中见[文件签名验收](#文件签名验收)。
+
+文件签名的审计、指标及健康边界见[可观测性与健康检查](#可观测性与健康检查)。
+
+
+<a id="十七容量运维与验收"></a>
+
+### 验收矩阵
+
+容量、健康检查与备份恢复见前部[安全与运行边界](#安全与运行边界)。
+
+#### 17.4 验收矩阵
+
+以下是应验证的行为，不表示所有场景已有自动化测试。测试引用对应协议，不再另定义一套状态或错误规则。
+
+| 场景 | 验证依据与结果 |
+|---|---|
+| 上传成功、重试、并发重复 | 6.1：同一幂等作用域至多一个正文结果，相同输入返回原结果，不同输入冲突 |
+| 上传中断与提交崩溃 | 6.1.2：在临时文件同步、正文 rename、元数据写入前后注入故障，恢复后不重复或丢弃已提交正文 |
+| Manifest 封账与在途上传竞争 | 6.2：输入冻结、原始/最终摘要分离、同输入重试、不同输入冲突、签名失败不封账及只含日志的清单 |
+| 签名与封账恢复 | 6.2.1：签名副本落盘前后崩溃、响应丢失、重启恢复、指纹变化、全局并发上限、队列满载、下载使用最终正文及清理竞争 |
+| 日志追加与丢失响应 | 10.2：同 sequence 相同内容可重放，完整索引已落盘而汇总未更新时能恢复确认 |
+| Job 锁隔离与生命周期 | 3.3：同 Job 的追加、查询、封账和删除串行；另一 Project 的同名 Job 不受阻塞；等待者计入引用，空闲锁条目释放；并发测试通过 race 检查 |
+| 日志并发读取与 SSE | 10.2：重放只返回捕获的已提交索引范围；已打开正文在追加、封账和删除后仍按快照边界读取；并发重试只发布一次 chunk 事件，订阅退出后移除 |
+| 日志异常与封账崩溃 | 10.2.5、10.2.6：覆盖残缺索引、正文短缺、空日志及正文移动后的中断，按既定规则恢复或标记损坏 |
+| 鉴权与缓存过期 | 第十一章：有效 Runner Token 可上传，过期缓存不能延长 Token 有效期；Gateway 暂不可达不能伪造认证成功 |
+| 队列满、重启与删除竞争 | 8.6、8.9、8.10：结果落盘失败保留 Creating 且不能提前确认排空；Deleting 失败运行期重试、队列去重、等待同标识运行任务退出，以及固定 trash 路径恢复 |
+| 物化与发布 | 8.11、9.7：验证复用封账产物而不重复签名、指纹一致性、固定输入、失败不暴露半成品和发布切换边界 |
+| 容量与备份演练 | 17.1、17.3：记录峰值与恢复时间，验证整目录恢复后的内容及元数据一致性 |
+
+#### 8.11 验收场景
+
+1. 无基础仓时从多个 Completed Manifest 生成可被 DNF 使用的首个物理版本。
+2. 基于 Ready 仓库替换一个 spec，未涉及的 RPM 保持不变，旧 spec RPM 全部消失。
+3. 一次请求包含多个 Job 时生成一个完整版本；下一请求可显式引用该版本作为基础仓。
+4. 相同 UID、相同请求并发提交只产生一个最终仓库。
+5. 相同 UID、不同请求返回 409，原仓库不变。
+6. 输入清单损坏、RPM 损坏、文件名冲突和跨文件系统硬链接均不会发布半成品。
+7. `createrepo_c` 执行期间进程退出，重启后可恢复或清理，不暴露工作目录。
+8. Ready 后 RpmRepo Controller 更新 API 失败并重试时，不重新生成仓库。
+9. 基础仓或输入 Artifact 到期时可以直接删除；并行物化若尚未打开所需文件则以 `MaterializationInputExpired` 失败，且不得发布半成品仓库。
+10. 过程仓内容 API 校验相对路径与末级文件类型，不提供目录列表；父目录符号链接与并发替换保护仍待完善。
+11. 在物化记录落盘后、入队前中断，启动恢复或队列补偿能继续同一 UID，不重复创建版本。
+
+#### 9.7 可观测性与验收
+
+可观测性现状见[可观测性与健康检查](#可观测性与健康检查)，后续能力见第十八章。
+
+正式发布验收至少包括：
+
+1. 从 Ready 过程仓生成可被 DNF 使用的稳定仓库，禁止发布的 spec 和已删除 spec 均不存在。
+2. 发布生成期间稳定 URL 读取旧版本；切换后新请求读取新版本，单次请求不跨版本；跨请求边界见 9.3。
+3. 在正文 rename、指针 rename 和状态持久化前后分别注入崩溃，按 9.6 校验恢复后的指针和记录，不自动选择其他历史版本。
+4. 相同请求并发提交只生成一个 release；同一 Build name 对应不同请求时返回冲突。
+5. 新发布失败时旧稳定仓库及其 repodata 保持可用。
+6. 当前版本不会被删除，历史版本满足数量和时间条件后才进入 trash。
+7. 配置公钥时 release 包含该公钥且 `.release.json` 记录实际摘要；未配置公钥时仓库仍可正常使用。
+8. 激活失败、current 已切换但 Ready 落盘失败均能后台重试；重启后从 Prepared 或已提交目录恢复，无需再次 POST；重复提交和 Ready 恢复不会覆盖较新的 current。
+
+#### 文件签名验收
 
 | 验收范围 | 必须覆盖 |
 |---|---|
@@ -2281,13 +2023,301 @@ Runner 已实现 [Runner 第十三章](runner.md#十三构建阶段文件签名�
 | 清理与退出 | 成功/失败/断连后清理、上传/签名/返回文件中删除、子进程退出确认、清理失败暂停准入并重试、异常退出后仅清理专属临时目录、不误删活动目录或现有 Job 数据；其它 Job 不被全局锁阻塞 |
 | 业务联调 | 内核和模块签名后正确打包，部署验收在目标环境确认 EFI/KO/IMA 可用，RPM 封账再签名仍可验证，Runner 中止后本地代理退出，不向构建容器泄漏 Token |
 
-审计记录 requestID、工程、Job UID、Runner、类型、keyName、输入/输出摘要、耗时和稳定错误码；
-`--v=2` 在文件签名 Handler 入口立即记录 `File signing request started`（工程、Job），不等待鉴权、正文接收或签名完成；
-通过鉴权、元数据校验及并发准入后，沿用请求结束时的详细审计。默认级别不记录高频成功请求。
-所有失败请求由统一请求日志记录一次 `File signing request failed`，包含 HTTP 状态、稳定错误码、工程、Job、总耗时及脱敏原因，
-覆盖准入前拒绝、签名失败、超时、取消和响应传输失败；客户端断连时 HTTP 状态可能仍为 200，须结合错误码判断。
-不打印请求正文、Token、Signatrust 配置或未经脱敏的命令输出。
-`GET /metrics` 暴露 `ebs_file_signing_active`、`ebs_file_signing_busy_total`、`ebs_file_signing_failures_total`、
-`ebs_file_signing_cleanup_failures_total` 和按 type 汇总的 `ebs_file_signing_duration_seconds`，
-不将 Job、文件名等高基数字段作为指标标签。文件签名关闭时不影响现有 readyz；启用后的配置错误阻止启动，
-远端短暂故障通过任务错误和指标体现，不让 RPM、日志和下载接口一并停止服务。
+<a id="31-api-通信矩阵"></a>
+
+### 附录 A：API 通信矩阵
+
+下表中的路径是 Artifact Manager 或 Gateway 实际接收的路径；前端可经 Nginx 代理访问 Artifact Manager，但代理前缀不属于 Artifact Manager API。`{project}` 和 `{job}` 标识同一 Job。
+
+| 调用方 → 接收方 | 方法与路径 | 用途 | 当前认证与访问约束 |
+|---|---|---|---|
+| Runner → Artifact Manager | `POST /artifacts/v1/projects/{project}/jobs/{job}/artifacts` | 上传产物 | Runner Bearer Token；Artifact Manager 向 Gateway 校验 |
+| Runner → Artifact Manager | `POST /artifacts/v1/projects/{project}/jobs/{job}/signatures` | 同步签名 EFI/KO/IMA 文件 | Runner 身份、当前 Job 归属及社区工程资格 |
+| Artifact Manager → Gateway | `GET /apis/ebs/v1/projects/{project}/jobs/{job}` | 文件签名的实时 Job 归属及状态检查 | Runner Bearer Token，最小字段查询 |
+| Artifact Manager → Gateway | `GET /apis/ebs/v1/projects/{project}` | 文件签名的实时社区工程资格检查 | 匿名最小字段查询 |
+| 监控采集方 → Artifact Manager | `GET /metrics` | 文件签名低基数计数与耗时指标 | 无 Token 校验，仅向监控网络开放 |
+| Runner → Artifact Manager | `POST /artifacts/v1/projects/{project}/jobs/{job}/manifest/complete` | 校验上传集合、按部署配置签名并封账 | Runner Bearer Token；Artifact Manager 向 Gateway 校验 |
+| Runner → Artifact Manager | `POST /artifacts/v1/projects/{project}/jobs/{job}/logs/chunks` | 追加实时日志 | Runner Bearer Token；Artifact Manager 向 Gateway 校验 |
+| Runner → Artifact Manager | `POST /artifacts/v1/projects/{project}/jobs/{job}/logs/complete` | 封账实时日志 | Runner Bearer Token；Artifact Manager 向 Gateway 校验 |
+| Runner → Artifact Manager | `GET /artifacts/v1/projects/{project}/jobs/{job}/logs/status` | 查询日志流状态，恢复上传 | Runner Bearer Token；Artifact Manager 向 Gateway 校验 |
+| Artifact Manager → Gateway | `POST /auth/check` | 验证 Runner Token 并获取 Runner 身份和过期时间 | 转发 Runner Bearer Token；调用方无独立服务凭据 |
+| RpmRepo Controller → Artifact Manager | `POST /internal/v1/projects/{project}/builds/{buildName}/repositories` | 提交过程仓物化 | 暂无 Token 校验；仅限受信任的组件网络 |
+| RpmRepo Controller → Artifact Manager | `GET /internal/v1/projects/{project}/builds/{buildName}/repositories/{repositoryUID}` | 查询过程仓状态 | 暂无 Token 校验；仅限受信任的组件网络 |
+| RpmRepo Controller → Artifact Manager | `DELETE /internal/v1/projects/{project}/builds/{buildName}/repositories` | 删除指定构建的全部过程仓，见 13.2 | 暂无 Token 校验；仅限受信任的组件网络 |
+| 业务清理方 → Artifact Manager | `DELETE /internal/v1/projects/{project}/jobs/{job}` | 同步删除 Job 的产物、日志及上传元数据，见 13.1 | 内部管理接口，部署时仅向受信任的业务清理方开放；组件认证边界同其它内部接口 |
+| RpmRepo Controller → Artifact Manager | `POST /internal/v1/projects/{project}/builds/{buildName}/releases` | 提交正式发布 | 暂无 Token 校验；仅限受信任的组件网络 |
+| BuildInfo Controller → Artifact Manager | `GET /repositories/{project}/{arch}/repodata/repomd.xml` | single 派发前确认稳定发布入口；尚未发布的精确语义见 9.3 | 公开只读，不经 Gateway 鉴权 |
+| RpmRepo Controller → Artifact Manager | `GET /internal/v1/projects/{project}/builds/{buildName}/releases` | 查询正式发布状态 | 暂无 Token 校验；仅限受信任的组件网络 |
+| RpmRepo Controller → Artifact Manager | `DELETE /internal/v1/projects/{project}/builds/{buildName}/releases` | 删除正式发布记录 | 暂无 Token 校验；仅限受信任的组件网络 |
+| Runner、前端及其他读取方 → Artifact Manager | `GET /artifacts/v1/projects/{project}/jobs/{job}/manifest` | 查询 Job 上传清单 | 公开只读，不经 Gateway 鉴权 |
+| Runner、前端及其他读取方 → Artifact Manager | `GET /artifacts/v1/projects/{project}/jobs/{job}/artifacts` | 列出 Job 产物 | 公开只读，不经 Gateway 鉴权 |
+| Runner、前端及其他读取方 → Artifact Manager | `GET /artifacts/v1/projects/{project}/jobs/{job}/artifacts/{artifactID}/content` | 下载产物正文 | 公开只读，不经 Gateway 鉴权 |
+| Runner、前端及其他读取方 → Artifact Manager | `GET /artifacts/v1/projects/{project}/jobs/{job}/logs/content` | 读取日志正文 | 公开只读，不经 Gateway 鉴权 |
+| Runner、前端及其他读取方 → Artifact Manager | `GET /artifacts/v1/projects/{project}/jobs/{job}/logs/stream` | 订阅实时日志 | 公开只读，不经 Gateway 鉴权 |
+| Runner、构建工具及其他读取方 → Artifact Manager | `GET /repositories/{project}/builds/{buildName}/{repositoryUID}/{path...}` | 读取过程仓文件 | 公开只读，不经 Gateway 鉴权 |
+| Runner、构建工具及其他读取方 → Artifact Manager | `HEAD /repositories/{project}/builds/{buildName}/{repositoryUID}/{path...}` | 查询过程仓文件元数据 | 公开只读，不经 Gateway 鉴权 |
+| Runner、构建工具及其他读取方 → Artifact Manager | `GET /repositories/{project}/{arch}/{path...}` | 读取当前正式仓文件 | 公开只读，不经 Gateway 鉴权 |
+| Runner、构建工具及其他读取方 → Artifact Manager | `HEAD /repositories/{project}/{arch}/{path...}` | 查询当前正式仓文件元数据 | 公开只读，不经 Gateway 鉴权 |
+| 健康检查 → Artifact Manager | `GET /healthz` | 存活探测 | 无认证 |
+| 健康检查 → Artifact Manager | `GET /readyz` | 就绪探测 | 无认证 |
+
+各接口的请求、响应及错误语义见第六至十一章。内部管理接口尚未实现组件身份认证，部署时需限制访问来源；公开只读接口的访问边界由部署方控制。
+
+构建阶段文件签名接口见 19.3；同步返回签名文件并要求 Runner 鉴权，不沿用产物公开下载策略。
+
+### 附录 B：公共请求、响应与错误参考
+
+<a id="55-失败记录错误和列表结构"></a>
+
+#### B.1 失败记录、错误和列表结构
+
+`upload`、`repository`、`release` 各自定义 `FailureInfo`，不共享业务失败类型。
+上传和发布的失败记录使用以下字段；过程仓的失败记录额外包含可选的
+`JobName string`（`json:"jobName,omitempty"`），用于定位异常输入 Job。
+各数据模型中的 `FailureInfo` 指所属业务包内的类型。
+
+```go
+type FailureInfo struct {
+	Code      string    `json:"code"`
+	Message   string    `json:"message"`
+	Retryable bool      `json:"retryable"`
+	Time      Timestamp `json:"time"`
+}
+
+type APIError struct {
+	Code      string         `json:"code"`
+	Message   string         `json:"message"`
+	Retryable bool           `json:"retryable"`
+	RequestID string         `json:"requestID"`
+	Details   map[string]any `json:"details,omitempty"`
+}
+
+type ArtifactList struct {
+	Items []Artifact `json:"items"`
+}
+```
+
+API 错误响应的 `Content-Type` 为 `application/json`，客户端只能依赖稳定的 `code` 和结构化 `details`，不能解析 `message`。列表按 `(completedAt,id)` 升序返回该 Job 的全部 `Completed` Artifact，支持 `category` 过滤，当前不提供分页游标或文件名过滤。
+
+<a id="57-http-请求与响应结构"></a>
+
+#### B.2 HTTP 请求与响应结构
+
+```go
+type UploadArtifactMetadata struct {
+	Category     ArtifactCategory `json:"category"`
+	FileName     string           `json:"fileName"`
+	RelativePath string           `json:"relativePath"`
+	ContentType  string           `json:"contentType,omitempty"`
+	Size         int64            `json:"size"`
+	SHA256       string           `json:"sha256"`
+}
+
+type UploadArtifactResponse struct {
+	Artifact Artifact `json:"artifact"`
+}
+
+type CompleteManifestRequest struct {
+	Files []ManifestFile `json:"files"`
+}
+
+type CompleteManifestResponse struct {
+	State         ManifestState `json:"state"`
+	ArtifactCount int           `json:"artifactCount"`
+	Digest        string        `json:"digest"`
+}
+
+type LogStatusResponse struct {
+	Stream         string         `json:"stream"`
+	State          LogStreamState `json:"state"`
+	NextSequence   int64          `json:"nextSequence"`
+	CommittedBytes int64          `json:"committedBytes"`
+	ArtifactID     string         `json:"artifactID,omitempty"`
+	UpdatedAt      Timestamp      `json:"updatedAt"`
+}
+
+type CompleteLogRequest struct {
+	Stream       string `json:"stream"`
+	LastSequence int64  `json:"lastSequence"`
+	Size         int64  `json:"size"`
+	SHA256       string `json:"sha256"`
+}
+
+type CompleteLogResponse struct {
+	State        LogStreamState `json:"state"`
+	ArtifactID   string         `json:"artifactID"`
+	RelativePath string         `json:"relativePath"`
+	Size         int64          `json:"size"`
+	SHA256       string         `json:"sha256"`
+}
+
+type SSELogData struct {
+	Encoding string `json:"encoding"` // 固定为 base64
+	Content  string `json:"content"`
+}
+
+type SSECompleteData struct {
+	ArtifactID string `json:"artifactID"`
+	Size       int64  `json:"size"`
+	SHA256     string `json:"sha256"`
+}
+```
+
+HTTP 路径中的 `{project}`、`{job}` 是归属来源，上传元数据不得重复提供或覆盖。Artifact 的 ID、状态、存储键和时间由服务端填写；Manifest 和 LogStream 的 `RunnerName` 来自认证结果。空文件使用长度为 0 的正文上传；空日志封账时 `lastSequence=-1`、`size=0`、`sha256` 为 SHA-256 空输入。JobUploadManifest 首版不允许空 `files`；没有需要归档文件的 Job 不创建 manifest，Job Status 不增加 artifactCount 或 artifactState 字段。
+
+#### B.3 仓库与发布请求响应
+
+以下为业务层结构；Project、BuildName 从路由注入，不允许 HTTP 正文重复提供。字段约束和状态语义仍分别见 8.5、8.6 和 9.2、9.3。
+
+```go
+type CreateRepositoryRequest struct {
+	RepositoryUID     string              `json:"repositoryUID"`
+	RepositoryName    string              `json:"repositoryName"`
+	Project           string              `json:"project"`
+	BuildName         string              `json:"buildName"`
+	TargetArch        string              `json:"targetArch"`
+	BaseRepositoryUID string              `json:"baseRepositoryUID,omitempty"`
+	Manifests         []ManifestReference `json:"manifests"`
+}
+
+type RepositoryResponse struct {
+	RepositoryUID    string          `json:"repositoryUID"`
+	State            RepositoryState `json:"state"`
+	Attempt          int             `json:"attempt"`
+	PollAfterSeconds int             `json:"pollAfterSeconds,omitempty"`
+	ContentURL       string          `json:"contentURL,omitempty"`
+	Failure          *FailureInfo    `json:"failure,omitempty"`
+	CreatedAt        Timestamp       `json:"createdAt"`
+	UpdatedAt        Timestamp       `json:"updatedAt"`
+	CompletedAt      *Timestamp      `json:"completedAt,omitempty"`
+}
+
+type CreateReleaseRequest struct {
+	BuildName           string   `json:"buildName"`
+	Project             string   `json:"project"`
+	TargetArch          string   `json:"targetArch"`
+	SourceRepositoryUID string   `json:"sourceRepositoryUID"`
+	ExcludeSpecs        []string `json:"excludeSpecs,omitempty"`
+}
+
+type ReleaseResponse struct {
+	BuildName        string       `json:"buildName"`
+	State            ReleaseState `json:"state"`
+	PollAfterSeconds int          `json:"pollAfterSeconds,omitempty"`
+	ContentURL       string       `json:"contentURL,omitempty"`
+	Failure          *FailureInfo `json:"failure,omitempty"`
+	CreatedAt        Timestamp    `json:"createdAt"`
+	UpdatedAt        Timestamp    `json:"updatedAt"`
+	CompletedAt      *Timestamp   `json:"completedAt,omitempty"`
+}
+```
+
+<a id="十五错误处理"></a>
+
+#### B.4 常见错误与调用方处理
+
+| 场景 | 处理 |
+|------|------|
+| 相同幂等键和元数据摘要重复上传 | 已完成时返回原 Artifact；失败时允许整文件重传 |
+| 相同幂等键对应不同元数据 | 返回 409 `IdempotencyConflict` |
+| 同一幂等键仍在上传 | 返回 409 `UploadInProgress` |
+| 文件大小或 SHA-256 校验失败 | 返回 422，删除临时正文，Runner 整文件重传 |
+| 上传正文读取返回错误 | 清理临时正文并返回 422 `ArtifactChecksumMismatch`；阻塞读取不保证被 context 超时中断 |
+| 首个 metadata 或第二个 file part 的顺序、类型、header 不合法 | 返回 400 `InvalidMultipartRequest` |
+| metadata 解码、大小或字段校验失败 | 返回 422 `InvalidArtifactMetadata` |
+| file 后还有额外 part，或流式正文校验失败 | 返回 422 `ArtifactChecksumMismatch` |
+| Job 上传总大小超限 | 返回 413 `JobQuotaExceeded` |
+| 过程仓或发布队列满 | 返回 429，`Retry-After: 5`；不是通用请求限流 |
+| 创建临时文件或提交上传失败 | 返回 503 `StorageError` |
+| 上传写盘空间不足 | 按失败阶段返回正文校验或存储错误，当前不统一映射为 507 |
+| 上传请求结果未知 | Runner 使用相同幂等键重试；服务返回原 Artifact 或重新接收整文件 |
+| Job 的 Manifest 已 Completed 后创建或完成新 Artifact | 返回 409 `ManifestAlreadyCompleted`；仅已完成 Artifact 的同摘要幂等重放可返回原结果 |
+| 已冻结封账输入但尚未 Completed 时新增或完成上传 | 返回 409 `ManifestSealing`；已完成文件的相同上传请求仍返回原始回执 |
+| 清单包含未完成或不匹配的 Artifact | 返回 422，不创建或修改清单，Runner 修正后重试 |
+| 已冻结或已完成 Job 收到不同清单 | 返回 409 `ManifestConflict`，不修改冻结输入或已有清单 |
+| 清单完成请求结果未知 | Runner 查询该 Job 唯一清单，以 Completed 和 uploadDigest 确认；签名及重试规则见 6.2 |
+| 日志 sequence 存在缺口 | 返回 409 和期望的 `nextSequence`，Runner 从该位置重传 |
+| 日志 sequence 重复且摘要一致 | 幂等返回原确认，不重复追加 |
+| 日志 sequence 重复但摘要不同 | 返回 409，不修改已提交日志 |
+| 日志封账大小或摘要不匹配 | 返回 422，保留活动日志供查询和重试 |
+| SSE 客户端落后于重放窗口 | 返回 409，客户端通过活动日志 Range 接口补齐 |
+| SSE 普通网络中断 | 浏览器携带 `Last-Event-ID` 自动重连，服务端从下一 sequence 继续 |
+| Web UI 无法确认 SSE 恢复点 | 关闭 SSE，从已记录的 byte offset 通过 Range 补齐后重新连接 |
+
+<a id="十六配置"></a>
+
+### 附录 C：配置参数
+
+本章集中定义服务参数；各业务章节只定义其行为。没有列出的内部常量不作为命令行参数开放。
+
+<a id="161-服务鉴权和上传"></a>
+
+#### C.1 服务、鉴权和上传
+
+以下协议参数使用内部常量：单个 multipart part 最多 16 个 header，单行上限 8 KiB，
+header 总大小上限 32 KiB；日志去重和 SSE 重放窗口均为 1024，SSE 心跳间隔为 15 秒。
+
+| 配置 | 建议默认值 | 说明 |
+|------|------------|------|
+| `--listen` | `:8081` | HTTP 监听地址 |
+| `--gateway-url` | `https://ebs-gateway:8443` | Gateway 公开 Token 校验接口所在地址 |
+| `--gateway-ca` | 空 | 可选的 Gateway CA 文件；未配置时使用系统信任根 |
+| `--insecure-skip-verify` | `false` | 跳过 Gateway TLS 证书校验，仅用于受控开发环境 |
+| `--auth-cache-ttl` | `1h` | Token 认证结果最大缓存时间 |
+| `--data-dir` | `/var/lib/ebs-artifacts` | 本地持久化目录 |
+| `--upload-timeout` | `2h` | 上传及单次 Manifest 封账请求的 context 超时，包含签名排队和执行；阻塞正文读取的超时控制仍待完善 |
+| `--temporary-upload-ttl` | `24h` | 启动后的后台清理判断临时正文过期的时间阈值 |
+| `--max-metadata-size` | `64KiB` | multipart metadata part 的最大正文大小 |
+| `--max-file-size` | `25GiB` | 单文件上限 |
+| `--max-job-size` | `100GiB` | 单 Job 总大小上限 |
+| `--log-chunk-size` | `256KiB` | 单个解压后日志 chunk 的建议及最大尺寸 |
+| `--max-log-size` | `1GiB` | 单 Job 实时日志总大小上限 |
+| `--shutdown-timeout` | `30s` | HTTP Shutdown 等待活动请求的最长时间，不是后台 worker 的退出等待期限 |
+
+最低上传速率、日志速率和活动日志过期清理尚未实现为可配置能力。
+日志刷新周期由 Runner 配置；每批物化的 Job 数量由 RpmRepo Controller 配置，不属于 Artifact Manager 参数。
+
+<a id="162-过程仓与签名"></a>
+
+#### C.2 过程仓与签名
+
+`--signatrust-config` 为 RPM 与第十九章文件签名共用的连接配置参数。
+原 `--rpm-signing-signatrust-config` 已移除，部署时须更新；RPM 签名的并发与超时参数保持独立。
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `--createrepo-command` | `/usr/bin/createrepo_c` | 固定可执行文件路径 |
+| `--rpm-query-command` | `/usr/bin/rpm` | 读取 RPM 头信息的固定可执行文件路径 |
+| `--createrepo-workers` | `min(8, CPU)` | 单次生成 worker 数 |
+| `--repository-workers` | `2` | 并发物化仓库数 |
+| `--repository-queue-capacity` | `100` | 待执行队列上限；新请求遇到队列满返回 429 |
+| `--repository-timeout` | `30m` | 单次物化最大时间 |
+| `--repository-work-ttl` | `24h` | 无活动任务工作目录的清理期限 |
+| `--rpm-signing-mode` | `disabled` | `disabled`、`local-gpg` 或 `signatrust`；启用时 `--release-public-key` 必填，并用于验签 |
+| `--rpm-signing-gpg-home` | 空 | `local-gpg` 模式的受限 GPG 密钥目录 |
+| `--signatrust-config` | 空 | RPM 与文件签名共用的 Signatrust 客户端配置文件，包含远端地址与 TLS 凭据路径 |
+| `--rpm-signing-signatrust-key-name` | `openeuler-default-key` | 固定密钥名，不接受请求覆盖 |
+| `--rpm-signing-timeout` | `2m` | 单个 RPM 签名及验签超时，同时受本次封账请求总期限约束 |
+| `--rpm-signing-workers` | `8` | 全服务 RPM 封账签名、验签并发上限，所有 Job 共用，不与文件签名共享并发槽 |
+
+<a id="163-正式发布"></a>
+
+#### C.3 正式发布
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `--release-workers` | `1` | 并发准备发布版本数量 |
+| `--release-queue-capacity` | `20` | 待发布队列上限 |
+| `--release-timeout` | `30m` | 单次发布正文生成上限 |
+| `--release-work-ttl` | `24h` | 孤立工作目录保留时间 |
+| `--release-history-count` | `2` | 每个目标保留的最新 Ready 版本数，另保护当前版本 |
+| `--release-history-ttl` | `168h` | 非当前版本按 UpdatedAt 计算的最短保留时间 |
+| `--release-public-key` | 空 | 只读公钥路径；未启用签名且为空时不发布公钥 |
+
+#### C.4 构建文件签名
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--file-signing-enabled` | `false` | 独立启用文件签名，不改变 RPM 签名开关 |
+| `--file-signing-timeout` | `2m` | 单次文件签名及输出检查超时，同时受本次请求总期限约束 |
+| `--file-signing-workers` | `8` | 文件签名活动请求的服务级并发上限，所有 Job 共用；占用范围见 19.5 |
