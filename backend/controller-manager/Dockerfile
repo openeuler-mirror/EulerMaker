@@ -10,7 +10,11 @@ COPY backend/controller-manager .
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /controller-manager ./cmd/controller-manager
 
 FROM openeuler/openeuler:24.03-lts
-RUN dnf install -y ca-certificates shadow-utils rpm-build systemd && dnf clean all && groupadd controller-manager && useradd -g controller-manager -s /sbin/nologin controller-manager
+# Spec expansion can execute Python through RPM macros or /usr/bin/python.
+RUN dnf install -y ca-certificates shadow-utils rpm-build systemd python3 python3-unversioned-command && \
+    dnf clean all && \
+    groupadd controller-manager && \
+    useradd -g controller-manager -s /sbin/nologin controller-manager
 COPY --from=builder /controller-manager /usr/local/bin/ebs-controller-manager
 USER controller-manager
 EXPOSE 8080

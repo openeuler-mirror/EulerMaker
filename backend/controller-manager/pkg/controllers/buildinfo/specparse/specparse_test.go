@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -404,6 +405,62 @@ func TestRpmspecOutputUsed(t *testing.T) {
 	if !strings.Contains(joined, "--target=aarch64") || !strings.Contains(joined, "-P") ||
 		!strings.Contains(joined, "--load=") {
 		t.Fatalf("rpmspec argv = %q", joined)
+	}
+}
+
+func TestRpmspecPythonABI(t *testing.T) {
+	if _, err := exec.LookPath("rpmspec"); err != nil {
+		t.Skip("requires rpmspec; run in the Controller Manager runtime image")
+	}
+	const versionCode = `import sys; print('%d.%d' % sys.version_info[:2])`
+	version, err := exec.Command("/usr/bin/python3", "-c", versionCode).Output()
+	if os.IsNotExist(err) {
+		t.Skip("requires Python 3; run in the Controller Manager runtime image")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.TrimSpace(string(version))
+	for _, test := range []struct {
+		name        string
+		interpreter string
+		expression  string
+	}{
+		{
+			name:        "unversioned command",
+			interpreter: "/usr/bin/python",
+			expression:  `%(/usr/bin/python -c "import sys; print('.'.join(map(str, sys.version_info[:2])))")`,
+		},
+		{
+			name:        "python macro",
+			interpreter: "/usr/bin/python",
+			expression:  `%(%{__python} -c "import sys; print('.'.join(map(str, sys.version_info[:2])))")`,
+		},
+		{
+			name:        "python3 macro",
+			interpreter: "/usr/bin/python3",
+			expression:  `%(%{__python3} -c "import sys; print('.'.join(map(str, sys.version_info[:2])))")`,
+		},
+		{
+			name:        "python3 version macro",
+			interpreter: "/usr/bin/python3",
+			expression:  `%{python3_version}`,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := os.Stat(test.interpreter); os.IsNotExist(err) {
+				t.Skip("requires " + test.interpreter + "; run in the Controller Manager runtime image")
+			}
+			spec := "Name: python-abi-test\nVersion: 1\nRelease: 1\nSummary: Python ABI expansion\nLicense: MIT\n" +
+				"Requires: python(abi) = " + test.expression + "\n%description\nPython ABI expansion.\n"
+			depend, err := Parse(spec, "python-abi-test.spec", "python-abi-test", "x86_64", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := depend.Requires["python(abi)"].EQ; got != want {
+				t.Fatalf("python(abi) = %q, want %q", got, want)
+			}
+		})
 	}
 }
 

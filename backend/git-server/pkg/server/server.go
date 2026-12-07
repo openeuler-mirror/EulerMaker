@@ -9,6 +9,9 @@ import (
 	"mime"
 	"net/http"
 	"strings"
+	"time"
+
+	"k8s.io/klog/v2"
 
 	"git-server/pkg/command"
 	"git-server/pkg/repository"
@@ -193,9 +196,15 @@ func (s *Server) command(w http.ResponseWriter, r *http.Request) {
 	}
 	var response command.Response
 	var kind command.ResultKind
+	started := time.Now()
 	err := s.manager.WithRepository(r.Context(), request.Repo, func(path string) error {
 		var runErr error
 		response, kind, runErr = s.commands.Run(r.Context(), path, request)
+		if r.Context().Err() == nil && (runErr != nil || kind == command.StartFailure || kind == command.TimedOut) {
+			parsed, _ := repository.ParseURL(request.Repo)
+			klog.ErrorS(nil, "Git command failed", "component", "git-server", "operation", "command", "key", parsed.Key,
+				"command", request.Command[0], "code", kind, "duration", time.Since(started))
+		}
 		return runErr
 	})
 	if err != nil {

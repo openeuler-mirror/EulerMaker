@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/textproto"
 	"os"
@@ -17,6 +16,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"k8s.io/klog/v2"
 
 	"git-server/pkg/repository"
 )
@@ -115,7 +116,7 @@ func (h *SmartHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case ctx.Err() != nil:
 			writeError(w, 504, "CloneTimeout", "Git request was canceled or timed out")
 		default:
-			log.Printf("component=git-server operation=clone key=%q error=%q", key, err)
+			klog.ErrorS(nil, "Git backend failed", "component", "git-server", "operation", "clone", "key", key, "code", "CloneFailed")
 			writeError(w, 502, "CloneFailed", "Git backend failed")
 		}
 	}

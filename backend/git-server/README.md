@@ -56,6 +56,10 @@ Controller Manager 客户端将路径转换为 `git-server:///git/...`，存入 
 
 通过 `--auth-config=/path/auth.toml` 加载 HTTPS 或 SSH 凭证。配置文件应由 Secret 只读挂载；服务不会把凭证写入仓库 origin。格式示例见设计文档。
 
+## 日志
+
+异常日志使用 klog，默认输出到标准错误，可通过 `--v`、`--logtostderr` 等标准参数配置。后台同步失败、重试耗尽，以及 `/command` 启动失败和超时会记录安全字段；不打印原始 URL、命令参数、凭据或命令输出。正常成功请求不逐次记录。
+
 ## 测试
 
 ```bash

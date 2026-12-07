@@ -4,6 +4,8 @@ import (
 	"flag"
 	"fmt"
 	"time"
+
+	"k8s.io/klog/v2"
 )
 
 type Options struct {
@@ -26,6 +28,7 @@ type Options struct {
 func Parse(args []string) (Options, error) {
 	var result Options
 	fs := flag.NewFlagSet("git-server", flag.ContinueOnError)
+	klog.InitFlags(fs)
 	fs.StringVar(&result.ListenAddress, "listen-address", ":8080", "HTTP API listen address")
 	fs.StringVar(&result.DataDir, "data-dir", "/var/lib/ebs-git", "bare repository root")
 	fs.IntVar(&result.Workers, "workers", 20, "repository worker count")

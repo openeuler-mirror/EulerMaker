@@ -3,12 +3,13 @@ package main
 import (
 	"context"
 	"errors"
-	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
+
+	"k8s.io/klog/v2"
 
 	"git-server/pkg/auth"
 	"git-server/pkg/command"
@@ -23,18 +24,19 @@ func main() {
 	if handled, code := auth.RunHelper(os.Args[1:]); handled {
 		os.Exit(code)
 	}
+	defer klog.Flush()
 	config, err := options.Parse(os.Args[1:])
 	if err != nil {
-		log.Fatal(err)
+		klog.Exitf("parse git-server options: %v", err)
 	}
 	store, err := storage.Open(config.DataDir)
 	if err != nil {
-		log.Fatal(err)
+		klog.Exitf("open repository storage: %v", err)
 	}
 	defer store.Close()
 	authManager, err := auth.Load(config.AuthConfig, store, config.AllowInsecureHTTPAuth)
 	if err != nil {
-		log.Fatal(err)
+		klog.Exitf("load authentication configuration: %T", err)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -44,12 +46,12 @@ func main() {
 		RetryMax: config.RetryMaxDelay, CleanupPeriod: config.TempCleanupInterval,
 	})
 	if err != nil {
-		log.Fatal(err)
+		klog.Exitf("initialize repository manager: %v", err)
 	}
 	commandExecutor := command.New(config.OperationTimeout, config.MaxCommandOutputBytes)
 	clone, err := server.NewSmartHTTP(manager, config.OperationTimeout, config.CloneWorkers)
 	if err != nil {
-		log.Fatal(err)
+		klog.Exitf("initialize Smart HTTP: %v", err)
 	}
 	handler := server.New(manager, commandExecutor, config.MaxRequestBodyBytes, clone)
 	httpServer := &http.Server{
@@ -72,9 +74,9 @@ func main() {
 			_ = httpServer.Close()
 		}
 	}()
-	log.Printf("git-server listening on %s", config.ListenAddress)
+	klog.InfoS("Git Server listening", "address", config.ListenAddress)
 	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatal(err)
+		klog.Exitf("serve HTTP: %v", err)
 	}
 	stop()
 	<-managerDone
