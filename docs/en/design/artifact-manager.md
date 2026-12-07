@@ -218,13 +218,6 @@ Acceptance must cover existing-data reads, incomplete upload/seal/log/repository
 
 ## Detailed reference and acceptance
 
-The English reference covers upload/log protocols, build-file signing, repository materialization/publication, lifecycle/deletion, request/response types, configuration and capability status. The remaining numbered references use the published Chinese sections below; protocol semantics are unchanged.
-
-| Reference in this edition | Published detailed contract |
-|---|---|
-| 11: authentication and quotas | [Chinese 11](../../zh/design/artifact-manager.md#十一上传-token-校验), [12](../../zh/design/artifact-manager.md#十二配额与安全) |
-| 12.4: acceptance | [Chinese acceptance matrix](../../zh/design/artifact-manager.md#验收矩阵) |
-
 The following sections retain protocol numbers. Complete structures, request examples, error cases and configuration are collected here; the overview does not replace these contracts.
 
 ### 4. Data models and storage layout
@@ -1648,6 +1641,130 @@ Scan architecture directories under Project for this Build, skipping Project .st
 - Validate parents, reject symlink parents, use os.Root, unlink child symlinks and sync parent. Unopenable data root is storage failure, not absence.
 
 Order is release DELETE 204 → upstream Job/OldJob cleanup → process DELETE. Direct RpmRepo deletion also removes releases first. Only 204 advances deletion; other/unknown results retain progress for retry. Checkpoints, CleanupReady and finalizers follow [RpmRepo deletion coordination](../../zh/design/controller-manager~rpmrepo-controller.md#删除收敛与父资源协作); parent/child order follows [Build Controller 7.7](../../zh/design/controller-manager~build-controller.md#77-build-删除与派生-api-资源清理). See 12.4 for acceptance.
+
+### 11. Authentication, quotas and security
+
+#### 11.1 Runner authentication and access
+
+Runner sends its short-lived type=runner Token directly. Artifact Manager issues no Tokens and trusts no injected identity headers; it forwards Token to Gateway's public check:
+
+```http
+POST /auth/check
+Authorization: Bearer <runner-token>
+```
+
+Gateway validates Runner JWT signature, issuer, audience, expiry and scopes structure without querying Job/Runner in API Server. Other identity types follow Gateway's own rules.
+
+```json
+{
+  "authenticated": true,
+  "identity": {
+    "type": "runner",
+    "name": "runner-ct-aarch64-01",
+    "scopes": []
+  },
+  "expiresAt": "2026-08-11T12:00:00Z"
+}
+```
+
+Require identity.type=runner and empty identity.scopes; use identity.name as Runner name. Never trust body/query/external identity headers. Reject other valid Token types.
+
+Ordinary uploads/logs/Manifest sealing authenticate Runner identity without current-assignment lookup. Live signing authorization must not be presumed to cover all write endpoints. File signing adds Section 7 Job/Project checks. URL Project/Job locate metadata and validate stored Manifest/log scope: local integrity, not extra Artifact ownership fields.
+
+| Operation | Checks |
+|---|---|
+| Upload | Validate before content receipt and confirm unexpired Token before commit |
+| Manifest completion | Validate; freeze under lock, sign outside, commit under lock; caller cannot choose policy |
+| Log append/status | Validate; short-lived cache allowed |
+| Log completion | Revalidate Token, hash/seal target under Job lock |
+
+SSE/active-content reads are public, without Runner Token. Deployment controls network exposure, connections, rates and bandwidth. If logs become private, both must gain user/service authentication; unguessable URLs are insufficient.
+
+Cache by Token digest with lifetime at most min(authCacheTTL, remaining Token validity), default authCacheTTL one hour. Reject expired entries immediately; background sweep every min(authCacheTTL, one minute), independent of subsequent access. Stop/free cache on exit or later initialization failure. Never use expired cache for any completion, and do not cache authentication failures.
+
+/auth/check requires no independent service credential, mTLS client certificate or request body; the forwarded Bearer is its only credential. Expose through TLS and rate-limit by identity/client address. Never log raw/full cached Tokens. Callers cannot request a scope check; Runner rules are above. Upload/download content bypasses Gateway.
+
+#### 11.2 Quotas and security
+
+| Implemented limit | Boundary |
+|---|---|
+| Per-file size | Bound exceptional content storage |
+| Per-Job aggregate size | Bound one build's output |
+| Request size/upload context timeout | Bounded reading, with blocked-read deadline gap in 5.1.1 |
+| Multipart metadata/headers | Bound parser memory |
+| Log chunk size | Cap compressed/decompressed bytes, not a separate expansion ratio |
+| Per-Job log size | Bound active logs, not log rate |
+| SSE queue | 64 entries/subscriber, disconnect slow consumers; no total-connection cap |
+
+Project quotas, files/Job, ordinary Runner upload concurrency, rate and total SSE connection limits are unimplemented.
+
+Validate identifiers/relative paths under 4.6 and filesystem boundaries under Section 4. Generate storage keys from validated scope/path. Content-Type is display-only, not proof of file type. Verify SHA-256 before completion. Structured logs/errors contain no Token or file content; content endpoints return bytes under their contracts. Content scanning is unimplemented; never automatically unpack uploaded archives.
+
+<a id="十二容量运维与验收"></a>
+
+### 12. Acceptance matrix
+
+#### 12.4 Acceptance matrix
+
+These are required checks, not evidence that every scenario has automated coverage. Tests refer to existing protocols rather than defining another state/error system.
+
+| Scenario | Required invariant |
+|---|---|
+| Upload/retry/duplicates | 5.1: one body per scope; identical replay returns original, changed input conflicts |
+| Upload crash | 5.1.2: inject failures around temporary sync, rename and metadata; no duplication/discard of committed content |
+| Sealing versus active uploads | 5.2: freeze, original/final digest separation, identical retry/conflict, no seal on signing failure, log-only manifests |
+| Signing recovery | 5.2.1: crash around signed-copy persistence, lost response, restart/fingerprint change, global limits/full queue, final downloads and cleanup races |
+| Log acknowledgement loss | 6.2: same-sequence replay and recovery from durable index before summary update |
+| Job lock lifetime | 10.1: same-Job serialization, cross-Project same-name independence, waiter references, idle-lock removal and race checks |
+| Concurrent log reads/SSE | Snapshot-limited replay/open handles through append/seal/delete; single chunk event under retries; remove empty subscriptions |
+| Log corruption/finalization crash | 6.2.5–6.2.6: incomplete index, short body, empty log and post-move interruption recover or mark corrupt |
+| Auth/expiry | Valid Runner uploads; cache cannot extend Token expiry; Gateway outage cannot fabricate success |
+| Queue/restart/delete races | 8.6/8.9/8.10: result-write failure retains Creating, no early drain; retry Deleting, deduplicate queues, wait same-ID task, fixed trash recovery |
+| Stable-entry confirmation | 9.3: dedicated unpublished code; corruption, permissions/recovery errors are not unpublished; no writes/full scan |
+| Job deletion | Exact scope, retries, complete directories, preserved hard links, symlink checks, restart remnants/SSE release; archive does not delete data; remove finalizer only after OldJob cleanup |
+| Build deletion | Architectures/versions, Prepared and inherited bases, current protection, exact temporary-name matching, partial/restart recovery; slow deletion outside global lock, same-Build exclusion, others progress, release reservation on failure |
+| Durable stop | Persist without tasks; reject late cross-architecture submit, retryable Failed replay/activation; survive cleanup/restart; failed marker persistence cannot confirm stop |
+| Capacity/backup | Measure peaks/recovery duration; restore complete directory with content/metadata consistency |
+
+<a id="197-runner-接入与验收"></a>
+
+##### 12.4.1 File signing
+
+| Area | Required coverage |
+|---|---|
+| Authorization/scope | Non-Runner, wrong Job/Runner, deletion/non-Running, changing UID, personal/missing/unknown type, expired Token, Gateway outage; before signing and return |
+| Community eligibility | Community allowed, minimal anonymous Project lookup and authenticated Job lookup; absent/invalid response rejects; community→personal prevents result return |
+| Inputs/limits | Unsupported type, missing/invalid/custom key, no server defaults/mapping, remote key denial, false extensions, empty/path traversal/symlink input, size/digest mismatch, malformed multipart, slow transfer, disk/slot exhaustion |
+| Results | EFI/KO/IMA parameters, nonzero exit, missing/empty/symlink/oversized reported output, distinct digests, private results; no independent-signature-verification claim |
+| Client adapter | KO/IMA .ko/cms, unchanged IMA bytes, only own payload overwritten, isolated working_dir/config permissions/cleanup, stable relative TLS resolution, fixed-release summary format |
+| Failure classes | Exit zero with failures, missing/duplicate summary, capture overflow and unknown nonzero exit cannot return success; no inferred codes from remote text; explicit retryable=false wins over 5xx; no raw-output leak |
+| Retry/temporaries | Lost/truncated response, proxy timeout, restart resubmit original; independent duplicate directories, no result reuse, one client invocation, no failed-payload reuse/durable result index |
+| Configuration/concurrency | Independent enablement with RPM disabled/local-gpg; separate limits/timeouts, no slot borrowing, invalid nonpositive config rejected; wait/resume/overflow, timeout/disconnect release, deletion/shutdown cancel waiters |
+| Cleanup/exit | Every receipt/execution/transmission outcome; confirm child exit; failed cleanup pauses/retries; crash cleans only exclusive root, preserves active/Job data; other Jobs not globally blocked |
+| Integration | Signed kernel/modules packaged correctly; target EFI/KO/IMA usability, RPM re-sign verification, proxy exit on Runner abort, no container Token exposure |
+
+<a id="811-验收场景"></a>
+
+##### 12.4.2 Process repository materialization
+
+| Scenario | Required coverage |
+|---|---|
+| Initial/iterative build | No-base and multi-Job DNF-usable output; replace all RPMs of input specs, retain others; explicitly inherit confirmed versions |
+| Identity/input | Same UID/input executes once; changed input conflicts; Manifest/RPM/name/NEVRA/arch/fingerprint/filesystem errors never publish partial content |
+| Commit/recovery | Interrupt after Creating before enqueue, during commands, after directory commit and during result persistence; recover same UID; status-write failure does not regenerate |
+| Input lifecycle | Source deletion preserves existing links; unopened deleted input fails MaterializationInputExpired without partial publication |
+| Content access | No reads before Ready; validate paths/final file types, no listing; validate parent-race limitation as documented |
+
+##### 12.4.3 Formal releases
+
+| Scenario | Required coverage |
+|---|---|
+| Content/exclusions | DNF-usable Ready source, excluded specs absent, optional key/index digest matches, no-key release remains usable |
+| Idempotency/activation | Same request once, changed input conflicts, failure preserves old version, per-request consistency and cross-request retry |
+| Crash/activation retry | Fail around content/current rename, directory sync and Ready; auto-retry Prepared, recognize current on restart, no historical auto-selection or old-Ready rollback |
+| Retention/cleanup | Current protection, count+age conditions, fixed trash, runtime retry; preserve source repository/Artifacts |
+
+Also validate [Job Controller deletion/archival acceptance](../../zh/design/controller-manager~job-controller.md#113-删除与归档协议验收). Artifact Manager 204 confirms data cleanup, not simultaneous API-object/finalizer commit.
 
 <a id="十八待完善事项"></a>
 
