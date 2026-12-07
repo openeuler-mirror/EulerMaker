@@ -1,426 +1,126 @@
 # EulerMaker 架构设计
 
-## 一、设计目标
+中文 | [English](../../en/design/architecture.md)
 
-EulerMaker 采用 Kubernetes-like 架构组织核心组件：以 `ebs-apiserver` 作为统一资源 API 和数据访问入口，以 etcd 和 Elasticsearch 作为组合主存储，通过资源 API 的 list/watch 或周期性 list 驱动控制器、调度器和执行机协作。
+EulerMaker 将软件包构建组织为资源对象和异步控制循环。API 保存构建意图与状态，Controller 编排流程，Scheduler 分配执行资源，Runner 执行任务，源码与产物服务提供构建所需的数据。
 
-当前架构目标：
+本文说明系统级边界和完整构建链路。资源定义见[数据模型](data-models.md)，组件细节见文末阅读入口。
 
-BuildGraph 独立保存依赖图检查点，由 BuildInfo Controller 持久化，避免普通构建状态更新重复传输图数据；不增加独立控制器。
+## 一、目标与原则
 
-- 统一资源 API：Project、Snapshot、Build、BuildInfo、BuildGraph、RpmRepo、Config、Script、Job、Runner 统一通过 `ebs/v1` API 暴露。
-- 统一数据访问：业务组件不直接访问 etcd 和 Elasticsearch，统一通过 `ebs-apiserver` 读写资源。
-- 声明式对象模型：资源由 `metadata/spec/status` 组成；提供 status 的资源将普通更新和 `/status` 更新分离。
-- 事件与查询驱动协作：etcd 中的 Job、Runner 支持 watch；Elasticsearch 中的资源使用 list/get，不模拟 watch。
-- Project 业务作用域：Snapshot、Build、BuildInfo、BuildGraph、RpmRepo、Job 归属于 Project；Config 和 Script 为集群级资源。只有 Job 的全局 API 支持 watch。
-- 构建结果数据面：`artifact-manager` 独立承载构建产物与实时日志正文，避免大文件流量经过资源 API 和 Gateway 数据转发链路。
-- 可选 RPM 签名：Artifact Manager 在 Manifest 封账时使用内置的本地 GPG 或 Signatrust 后端，过程仓和正式发布复用最终产物；未启用时不执行签名。详见 [Artifact Manager 设计](artifact-manager.md)。
-- 可容器化部署：测试环境通过 `hacks/docker-compose.yml` 启动 etcd、Elasticsearch、`ebs-apiserver` 等组件。
-
-可选外部扩展：[release-management 软件包同步插件](release-management.md) 从发行版清单周期同步 Project 软件包列表，
-经 Gateway 调用资源 API，不将外部清单格式耦合到核心构建流程。
-
----
+- **统一资源入口**：资源读写通过 API Server，业务组件不直接访问 etcd 或 Elasticsearch。
+- **明确状态归属**：使用 metadata/spec/status 区分对象身份、输入与观测结果；各组件维护自身负责的状态，通过 API 协作。
+- **异步推进与恢复**：list/watch 或周期性 list 驱动调谐，依靠条件写入、持久化检查点和幂等操作处理重复事件与重启。
+- **控制面与数据面分离**：API 处理资源和调度信息，Git Server 提供源码服务，Artifact Manager 承载日志、RPM 和仓库正文，避免大文件经过资源代理链路。
+- **固定构建输入**：快照记录源码提交，构建配置按阶段固化；不将固定源码等同于全部构建环境可复现。
 
 ## 二、整体架构
 
-```text
-用户 / 外部系统
-      |
-      v
-┌──────────────────────────────────────────────┐       ┌────────────────────────┐
-│                 ebs-gateway                  │<──────│         runner         │
-│        认证、鉴权、审计、资源请求入口          │       │ Job 执行、心跳、产物上传 │
-└──────────────────────┬───────────────────────┘       └───────────┬────────────┘
-                       |                                           |
-                       v                                           | 整文件上传/
-┌───────────────────────────────────────────────┐                   | 实时日志追加
-│                ebs-apiserver                  │                   v
-│ ebs/v1 REST API / status / scoped list-watch  │       ┌────────────────────────┐
-└───────────────┬──────────────────┬────────────┘       │    artifact-manager    │
-                |                  |                    │ 上传、Manifest、日志 SSE │
-                |                  |                    └───────────┬────────────┘
-                v                  v                                |
-┌──────────────────────────┐  ┌──────────────────────────┐          v
-│           etcd           │  │      Elasticsearch        │  ┌────────────────────┐
-│ Job/Runner：对象与 watch  │  │ 其他资源、IAM 与查询索引  │  │   本地持久化存储    │
-└──────────────────────────┘  └──────────────────────────┘  └────────────────────┘
-
-controllers / scheduler ── REST / list（Job 可 watch）──> ebs-apiserver
-controllers ──读取 Completed Manifest / Artifact──> artifact-manager
-Web UI ──Artifact 查询下载 / 日志 Range + SSE──> artifact-manager
-artifact-manager ──Runner Token 校验──> ebs-gateway
-```
-
-核心原则：
-- 所有资源读写最终都经过 `ebs-apiserver`；
-- runner 的资源 API 统一访问 `ebs-gateway`，便于外部执行机和内部执行机使用同一套访问逻辑；构建正文直接访问 `artifact-manager`。
-- etcd 和 Elasticsearch 都是主存储。
-- etcd 保存 Job 和 Runner，提供原生 resourceVersion 与 list/watch；Elasticsearch 保存其余 `ebs/v1` 资源和 IAM 对象，提供 CRUD、分页与查询，但不支持 watch。
-- `artifact-manager` 是构建产物、Job 上传清单和实时日志的数据服务；正文与私有元数据保存在其持久化目录，不写入 etcd 或 Elasticsearch。
-- Runner 直接向 `artifact-manager` 传输文件和日志，`artifact-manager` 通过 `ebs-gateway` 的公开 Token 校验接口校验 Runner Token 的签名、有效期和 scope。首版不校验 Job 与 Runner 的绑定关系。
-
-### 2.1 内部访问与信任边界
-
-普通用户和外部系统应只通过 `ebs-gateway` 访问资源 API。目标设计是由内部 CA 为 Gateway、Scheduler 和 Controller 分别签发 mTLS 客户端证书，仅允许这些受信任组件直连 `ebs-apiserver`：
-
-```text
-用户 / 外部系统
-       |
-       | 匿名只读 GET 或 JWT
-       v
-ebs-gateway ─── mTLS ───┐
-                        |
-scheduler ───── mTLS ───┼──> ebs-apiserver
-                        |
-controllers ─── mTLS ───┘
-
-artifact-manager ── Runner JWT ──> ebs-gateway /auth/check（公开）
-runner ── Runner JWT + 文件正文 ──> artifact-manager
-```
-
-目标实现中，`ebs-apiserver` 根据客户端证书的 URI SAN 识别内部调用方，并按 API group、资源、verb 和 subresource 授权。Gateway、Scheduler 和 Controller 不得共用证书；各 Controller 可进一步拆分身份。建议的证书身份为：
-
-```text
-spiffe://eulermaker/internal/ebs-gateway
-spiffe://eulermaker/internal/scheduler
-spiffe://eulermaker/internal/controller-manager
-```
-
-目标内部授权默认拒绝，并遵循以下边界：
-
-- Gateway 只访问代理请求、解析 User/MachineAccount 和调用 IAM 内部凭据接口所需的 API。
-- Scheduler 只访问调度所需的全局 Job、Runner 和相关 status API，不访问 User、密码或 Project 权限管理接口。
-- Controller 只访问控制循环负责的资源和 status API；不同 Controller 可按职责继续拆分权限。
-- `/internal/iam/*` 只允许 Gateway 的 mTLS 身份调用；未识别的证书以及组件越权访问均由 apiserver 拒绝。
-- Artifact Manager 不直连 apiserver，只通过 Gateway 的公开 Token 校验接口验证 Runner Token。
-
-**当前实现状态：客户端证书认证已实现，按组件划分 API 操作权限尚未实现。** apiserver 默认要求客户端 CA；开发 Compose 显式关闭客户端证书校验。启用认证后 apiserver 仅识别上述三个组件身份，但暂时不区分其资源和操作权限。部署时必须限制 apiserver 及内部 IAM 接口的网络访问；开发用 Compose 将 8443 端口映射到宿主机，不提供生产所需的隔离。
-
-这三条链路的证书、授权、轮换和上线契约见 [ebs-apiserver 内部 mTLS 认证与授权](./ebs-apiserver.md#内部-mtls-认证与授权)。
-
-Gateway 允许匿名和已认证调用方通过 Project API get/list Project、Snapshot、Build、BuildInfo、BuildGraph、RpmRepo 和 Job 的完整对象，并允许读取这些公开对象的单对象 `/status`；公开读取不按 Project owner/member 过滤。匿名请求不能 watch、写入或访问 Runner/IAM；携带 Token 的公开读取仍先完成 Token 和 User 状态校验。认证用户的写权限由 JWT、User 状态和 Project 用户权限确定。Gateway 不向 apiserver 注入用户或 Runner 身份头；Runner 范围 Job 请求的身份校验由 Gateway 完成。mTLS 只向 apiserver 提供组件身份，尚不提供按资源划分的权限；直连访问仍须受控。
-
-用户、Runner和内部组件的认证链路分别为：
-
-```text
-用户注册：注册资料 -> gateway 校验与注册限流 -> apiserver IAM 创建 User 与凭据
-用户登录：账号密码 -> gateway 登录限流 -> apiserver IAM 认证 -> gateway 签发 JWT
-用户写入或非公开请求：JWT -> UserResolve -> gateway Project 用户权限校验 -> apiserver
-匿名读取：无 Token GET（公开对象、collection 或单对象 `/status`）-> gateway 公开资源白名单与限流 -> apiserver -> 完整对象响应
-认证公开读取：JWT -> UserResolve -> gateway 公开资源白名单与认证限流 -> apiserver -> 完整对象响应
-机机账号创建：管理员 -> gateway -> apiserver IAM 原子创建 MachineAccount 与凭据
-Runner换取token：MachineAccount client凭据和Runner名称 -> gateway交换限流 -> apiserver IAM认证 -> gateway签发短期Runner JWT
-Runner实例识别：首次启动生成并持久化UUID -> 创建时写入Runner.spec.instanceID -> 同名恢复时必须匹配
-Runner请求：短期Runner JWT -> gateway Runner身份与字段授权 -> apiserver
-系统请求（当前）：scheduler/controller -> apiserver（未按客户端身份授权）
-系统请求（目标）：scheduler/controller mTLS -> apiserver 按组件身份授权资源和 verb
-```
-
-自助注册不自动签发 JWT。Gateway 只接受注册所需的普通用户字段，并通过单一内部注册接口提交；apiserver 负责用户名唯一性以及 User 与密码凭据的一致性。Runner 使用 MachineAccount client secret 换取最长 24 小时的 `type=runner`、`scopes=[]` JWT。目标设计要求 `/internal/iam/*` 只接受 Gateway 的 mTLS 身份，不接受外部 JWT、Scheduler 或 Controller 调用；该限制当前尚未实现，必须依靠部署网络限制直连。
-
-生产部署必须让 `ebs-apiserver` 仅在受控内部网络可达，并限制为 gateway、scheduler 和 controller 等内部组件连接；开发用 Compose 的宿主机端口映射不提供此隔离。`ebs-gateway` 的 `/auth/check` 是公开接口：调用方无需服务身份且不提交请求正文，Gateway 校验请求携带的 Bearer Token 并返回身份类型与用户 scopes，同时执行限流。`artifact-manager` 根据响应确认 `type=runner`。Runner 仍统一通过 `ebs-gateway` 访问资源 API，不属于允许直连 `ebs-apiserver` 的组件；文件正文和实时日志则直接上传到 `artifact-manager`。
-
----
-
-## 三、核心组件
-
-| 组件 | 职责 |
-|------|------|
-| `ebs-gateway` | 系统入口，负责匿名公开读取、认证、鉴权、审计和请求转发 |
-| `ebs-apiserver` | 统一资源 API，负责对象校验、默认值、存储访问、list，以及 Job/Runner watch 和各资源子资源 |
-| `etcd` | Job、Runner 的主存储，提供原生 resourceVersion 和 list/watch |
-| `Elasticsearch` | Project、Snapshot、Build、BuildInfo、BuildGraph、RpmRepo、Config、Script 和 IAM 对象的主存储，提供 CRUD、分页和查询 |
-| `controller-manager` | 运行 Snapshot、BuildInfo、Job、Runner、RpmRepo 等控制器 |
-| `scheduler` | 监听全局 Job，选择 Runner 并更新 Job 状态 |
-| `runner` | 持久化安装实例 UUID，通过 ebs-gateway 注册或恢复同一 `instanceID` 的 Runner、上报心跳，并通过自身范围 Job list-watch 接收已分配任务 |
-| `artifact-manager` | 接收 Runner 的构建产物和实时日志，负责流式落盘、完整性校验、幂等、Job 上传清单、RPM 仓库物化、可选 RPM 签名、查询下载及日志 SSE |
-| `ebsctl` | 面向用户和运维的命令行客户端，首版通过 Gateway 操作资源 |
+![EulerMaker 整体架构](../../assets/architecture.png)
 
-`ebsctl` 的命令、context、资源操作和输出协议见 [ebsctl.md](./ebsctl.md)。
+图中箭头表示主要调用方向，不表示串行执行。Runner 连线汇总指向接入与制品服务：资源请求经 Gateway，日志、产物和文件签名请求直接访问 Artifact Manager。内网与外部节点均由 Runner 发起请求；图中的 arm64 / amd64 为节点示例，实际架构取决于构建镜像与运行环境。源码获取、上游仓库和文件持久化等辅助链路在下文说明。
 
----
+三条主要链路分别是：
 
-## 四、资源模型
+| 链路 | 路径与边界 |
+| --- | --- |
+| 资源控制 | 外部调用方和 Runner 经 Gateway 访问 API Server；Scheduler、Controller 在受控内部网络直连 API Server |
+| 源码准备 | Controller 借助 Git Server 解析源码信息；业务容器按固定提交准备源码。按原站获取、LFS 和外部 Source/Patch 下载的规则由构建脚本定义 |
+| 产物处理 | Runner 直接上传 Artifact Manager；RpmRepo Controller 提交物化与发布请求并查询结果；Artifact Manager 校验 Manifest 和 RPM 后执行数据操作 |
 
-当前 API group：
+etcd 与 Elasticsearch 是分工不同的主存储，不是主库与搜索副本关系。Job、Runner 使用 etcd 的原生 resourceVersion 和 list/watch；其余资源使用 Elasticsearch 的 CRUD、分页查询和周期性 list，不模拟 watch。产物正文及其私有元数据由 Artifact Manager 持久化，不写入资源存储。
 
-```text
-apiVersion: ebs/v1
-```
-
-当前顶层资源：
-
-| 资源 | 作用域 | 说明 |
-|------|--------|------|
-| Project | 集群级 | 项目，是所有 Project 级资源的业务归属 |
-| Snapshot | Project 级 | 项目快照 |
-| Build | Project 级 | 构建任务 |
-| BuildInfo | Project 级 | 软件包构建依赖与结果信息 |
-| BuildGraph | Project 级 | 与 BuildInfo 同名的依赖图检查点 |
-| RpmRepo | Project 级 | RPM 仓库解析和发布信息 |
-| Config | 集群级 | 构建目标与资源策略等配置，以 `spec.content` 存储内容 |
-| Script | 集群级 | 构建脚本 |
-| Job | Project 级 | 可调度执行任务 |
-| Runner | 集群级 | 执行机 |
+## 三、组件与状态归属
 
-所有资源遵循 Kubernetes 风格对象结构：
+| 组件 | 负责的决策或事实 |
+| --- | --- |
+| Gateway | 外部身份认证、授权、公开读取边界、限流与资源代理 |
+| API Server | 资源校验、默认值、条件写入、子资源及持久化；IAM 账号与凭据一致性 |
+| Build Controller | 构建阶段推进，创建 Snapshot、BuildInfo、非 single 的 RpmRepo，汇总 Build 结果 |
+| Snapshot Controller | 固化源码引用的解析结果 |
+| BuildInfo Controller | 依赖解析、构建集、Job 派发和结果回填；持久化 BuildGraph 检查点 |
+| RpmRepo Controller | 过程仓输入批次、发布检查点、仓库状态及清理协调 |
+| Job / Runner Controller | Job 生命周期与历史处理、Runner 可用性判定 |
+| Scheduler | 选择 Runner，写入 Job 分配状态 |
+| Runner | 注册心跳、执行已分配任务、日志产物上传、执行结果回写和恢复 |
+| Git Server | Git 仓库缓存、引用解析和源码查询服务 |
+| Artifact Manager | 日志与文件接收、Manifest 封账、可选签名、仓库物化和发布激活 |
 
-```yaml
-apiVersion: ebs/v1
-kind: Project
-metadata:
-  name: openeuler-22-03-lts
-spec:
-  displayName: openEuler 22.03 LTS
-status:
-  phase: Active
-```
+Project 是发行版构建环境和业务归属边界。Build、Snapshot、BuildInfo、BuildGraph、RpmRepo、Job 归属于 Project；Runner、Config、Script 为集群级资源。IAM 使用独立 API group。字段与作用域的完整定义见[数据模型](data-models.md)。
 
-Project 名用于内部 scoped storage，需要满足 DNS1123 label 约束，只能使用小写字母、数字和 `-`，不能包含 `.`。`default` 是系统保留作用域，不允许创建同名 Project。页面展示名称使用 `spec.displayName`。
+BuildGraph 由 BuildInfo Controller 维护，不增加独立控制器。日志和产物集合的事实来源是 Artifact Manager 的 Manifest，执行进度的事实来源是 Job；两者不能相互替代。Artifact Manager 不写业务 API 对象，Controller 不扫描其内部目录。
 
-IAM 资源使用独立的 `iam.ebs/v1` API group，包括 User 和 MachineAccount。
+前端和 ebsctl 是 Gateway 与产物 API 的客户端。可选的 [Release Management](release-management.md) 经 Gateway 同步工程软件包列表，不把外部发行版清单格式引入核心构建流程。
 
-详细字段定义见 [data-models.md](./data-models.md)。
+## 四、一次构建的完整链路
 
----
+![一次构建的完整链路](../../assets/build-lifecycle.png)
 
-## 五、API 设计
+1. **接收构建意图**：用户通过 Gateway 创建 Build。API Server 校验输入，Build Controller 按阶段准备派生资源，构建目标以 Project 和架构区分。
+2. **固定源码与环境输入**：Snapshot Controller 解析源码引用并记录提交；Build Controller 读取 `Config/build-target` 选择镜像并固化到 BuildInfo。其他输入的固化时机见 [Build Controller](controller-manager~build-controller.md)。
+3. **解析与派发**：BuildInfo Controller 保存依赖图，选择可执行的软件包，读取 `Config/build-resource` 和选定 Script，创建 Job。源码获取与默认 RPM 行为见 [Script](data-models~script.md)。
+4. **调度与执行**：Scheduler 分配 Runner；Runner 通过自身范围的 list-watch 接收任务，准备 payload 和脚本后启动业务容器，持续采集日志。
+5. **封账与结果回写**：执行结束后 Runner 进入 PostRun，完成日志、产物和 Manifest 封账，再回写最终 Job 状态。构建结果、安装检查结果与上传结果分别处理，上传重试不重新构建。
+6. **推进过程仓**：非 single 构建中，RpmRepo Controller 查询成功 Job，冻结批次并请求 Artifact Manager 物化。Artifact Manager 校验输入，生成不可变版本；Controller 确认结果后提升过程仓指针，供后续依赖构建使用。
+7. **发布与收口**：构建和输入消费收敛后，非 single 按策略发布或跳过发布，Build Controller 汇总结果。single 不创建 RpmRepo，也不通过本轮过程仓和发布流程收口。
 
-### 5.1 Project API
+“构建结束”“任务成功”“仓库发布成功”是不同结论。非 single 的部分软件包失败不必然阻止正式发布；`publish=false` 可以保留过程仓而跳过正式发布。精确状态与门禁见 [BuildInfo Controller](controller-manager~buildinfo-controller.md)、[Build Controller](controller-manager~build-controller.md)和 [RpmRepo Controller](controller-manager~rpmrepo-controller.md)。
 
-```text
-GET    /apis/ebs/v1/projects
-POST   /apis/ebs/v1/projects
-GET    /apis/ebs/v1/projects/{name}
-PUT    /apis/ebs/v1/projects/{name}
-PATCH  /apis/ebs/v1/projects/{name}
-DELETE /apis/ebs/v1/projects/{name}
-PUT    /apis/ebs/v1/projects/{name}/status
-```
+## 五、一致性与信任边界
 
-### 5.2 Project 子资源 API
+### 异步一致性
 
-用户侧通过 Project API 访问 Project 级资源：
+- **对象替换与并发更新**：UID 区分同名重建对象，resourceVersion 保护并发写入。结果未知时确认完整意图，不能只换版本号重放旧决策。
+- **持久化先于外部副作用**：过程仓与发布检查点确认写入后才能提交外部请求；恢复时复用冻结输入，避免重新选批造成分叉。
+- **执行与上传分离**：已确认执行结束的 Job 从本地完成记录和上传回执继续后处理，不能因上传中断重复执行构建。
+- **删除是协作协议**：先停止生产、排空在途操作，再清理输入和仓库，最后移除所属组件的 finalizer。业务终态不代表删除已完成，也不能绕过删除确认。
 
-```text
-/apis/ebs/v1/projects/{project}/snapshots
-/apis/ebs/v1/projects/{project}/builds
-/apis/ebs/v1/projects/{project}/buildinfos
-/apis/ebs/v1/projects/{project}/buildgraphs
-/apis/ebs/v1/projects/{project}/rpmrepos
-/apis/ebs/v1/projects/{project}/jobs
-```
+通用队列与写入确认模型见 [Controller Manager](controller-manager.md)，业务检查点及停止顺序由各组件设计定义。用户中止是逻辑状态变化，不承诺进程即时停止或回滚已激活的仓库。
 
-`{project}` 是上述对象的唯一项目归属来源，`spec` 中不重复保存 `projectName`。Config 使用集群级 `/apis/ebs/v1/configs`；原始配置只允许 Ops/Admin 读写；不提供 watch 或 `/status`。
+### 身份与访问
 
-### 5.3 内部全局系统 API
+外部用户、自动化客户端和 Runner 通过 Gateway 访问资源。Gateway 负责用户及机器身份授权；API Server 负责完整业务校验。公开资源读取、管理权限和 Runner 自身范围访问的具体规则见 [Gateway](ebs-gateway.md)。
 
-调度器和控制器直连 apiserver，通过内部全局 API 跨 Project list。目标设计以各自的 mTLS 身份授权这些路径，不经 Gateway，也不对外部客户端开放；当前尚未实现客户端身份授权，部署时必须限制外部访问：
+Scheduler、Controller 和 Gateway 使用内部组件身份连接 API Server。**当前已实现客户端证书认证，但尚未按组件划分资源和操作权限**，不能把 mTLS 认证等同于最小权限授权。API Server 和内部 IAM 接口必须限制网络可达范围；开发环境关闭客户端证书校验的配置不适用于生产。详细限制见 [API Server 内部认证与授权](ebs-apiserver.md#内部-mtls-认证与授权)。
 
-```text
-/apis/ebs/v1/snapshots
-/apis/ebs/v1/builds
-/apis/ebs/v1/buildinfos
-/apis/ebs/v1/buildgraphs
-/apis/ebs/v1/rpmrepos
-/apis/ebs/v1/jobs
-```
+Artifact Manager 经 Gateway 校验调用身份，各接口还执行自身的授权规则。普通上传与构建阶段签名不能使用同一概括：构建文件签名还检查 Job 身份、Runner 绑定、运行状态及 Project 条件，见 [Artifact Manager](artifact-manager.md)。Runner 不向业务容器暴露机器账号凭据，构建阶段签名通过受控代理调用。
 
-只有 Job 和 Runner 使用 etcd 并支持 watch。典型的全局 Job watch：
+构建容器可执行包仓库提供的代码，应与控制面隔离部署。运行时 socket、持久化目录和网络访问需要部署侧保护，运行时 namespace 不等于安全隔离。
 
-```bash
-curl -k -N 'https://localhost:8443/apis/ebs/v1/jobs?watch=true'
-```
+## 设计取舍
 
-一个 Project 对应一套发行版构建环境：Project.spec.distro 统一指定发行版且创建后不可修改，buildArches 为架构字符串数组。Build 只保存目标架构；构建互斥、增量基准和稳定仓库以 Project + Arch 划分。Build Controller 按 Project.spec.distro 与目标 arch 选择镜像并固化到 BuildInfo.spec.image，后续 Job 直接复用。
+| 选择 | 解决的问题 | 代价与约束 |
+| --- | --- | --- |
+| 状态调谐与持久化检查点 | 组件重启或调用超时后可根据事实继续推进 | 必须区分请求失败与结果未知；状态收敛有延迟，不能承诺外部副作用恰好一次 |
+| API Server 统一资源写入 | 集中校验、条件更新和字段语义，隔离业务与存储实现 | API 可用性影响控制面推进；跨对象、跨存储仍依赖业务协议，不构成全局事务 |
+| etcd 与 Elasticsearch 分工 | 活动 Job/Runner 使用 Watch，其他资源使用查询和分页 | Controller 同时维护事件与轮询恢复路径；不能假设所有资源都支持同样的查询、Watch 或版本排序 |
+| Artifact Manager 使用本地文件系统 | 通过硬链接、原子替换组织产物与仓库 | 依赖文件系统及单写者边界，扩容、备份和副本共享须单独设计，不能直接替换为对象存储 |
+| 构建文件签名同步返回 | 构建脚本直接消费结果，不增加持久化签名任务 | 请求中断由构建侧重传；不缓存结果，也不保证重复签名得到相同字节 |
 
-Build Controller 创建 BuildInfo 时读取 `/apis/ebs/v1/configs/build-target`；BuildInfo Controller 创建 Job 时读取 `/apis/ebs/v1/configs/build-resource`，按对象名称解析 `spec.content`。
+以上是当前实现选择，不是通用技术优劣排序。新增能力先在所属组件明确输入、状态所有权、失败确认和恢复边界，再扩展 API。
 
-### 5.4 Runner API
+## 运行与交付边界
 
-```text
-GET    /apis/ebs/v1/runners
-POST   /apis/ebs/v1/runners
-GET    /apis/ebs/v1/runners/{name}
-PUT    /apis/ebs/v1/runners/{name}
-PATCH  /apis/ebs/v1/runners/{name}
-DELETE /apis/ebs/v1/runners/{name}
-PUT    /apis/ebs/v1/runners/{name}/status
-GET    /apis/ebs/v1/runners/{name}/jobs
-GET    /apis/ebs/v1/runners/{name}/jobs?watch=true
-```
+- **就绪不等于业务可用**：分别核对进程启动、缓存同步和外部依赖；例如 Artifact Manager 的探针不代表运行期存储及签名服务始终可用，Release Management 就绪不表示每个绑定已同步成功。
+- **恢复不等于无损升级或任意降级**：发布时检查字段、Mapping、磁盘记录、Script 和组件间协议是否配套；回滚需确认旧版本能读当前数据，不能仅回退镜像。
+- **备份有多个事实来源**：etcd、Elasticsearch、Git 镜像及制品目录的恢复边界不同。跨存储一致性与恢复时间须通过部署演练验证，不从单组件重试机制推导整体 SLA。
 
-上述是资源支持的完整 API 集合，不代表 Runner token 拥有全部 verb。Runner 使用受限自注册模型：只能创建、读取和受限更新名称与 JWT `sub` 一致的自身对象，并更新自身 `/status`；`metadata.name` 本身不可修改。Runner 不能 list/watch Runner 集合、访问其他 Runner 或执行 DELETE。Runner 普通对象更新仅允许自身声明的 type、arch 和能力 labels，`unschedulable`、taints、zone 及其他管理字段由 Ops/Admin 维护。详细字段规则见 [ebs-gateway.md](./ebs-gateway.md) 和 [runner.md](./runner.md)。
+具体操作以[部署指南](../../../deploy/kubernetes/README.md)为准；组件文档保留自身就绪、停止、持久化和验收约束，不复制整套安装步骤。
 
-`/runners/{name}/jobs` 提供自身已分配 Job 的 list-watch，gateway强制路径名称与 Runner token身份一致，apiserver再按 `Job.status.runner={name}` 进行可信过滤。Runner先 list并记录 resourceVersion，再从该版本建立带超时和 BOOKMARK 的 watch；resourceVersion失效时重新 list。
+## 六、当前限制与阅读入口
 
----
+- **内部最小权限尚未完成**：组件证书认证已存在，操作授权仍依赖后续实现和当前部署网络限制。
+- **不能从重试能力推断多副本安全**：各组件的活动实例、共享存储和恢复边界分别定义；例如 RpmRepo Controller 当前仅保证单活动实例。
+- **固定源码不保证可复现构建**：Script、镜像、依赖仓库和外部下载内容仍可能变化。
+- **控制面状态不是外部副作用的即时证明**：进程停止、文件封账、发布激活和删除各有独立确认点。
 
-## 六、ebs-apiserver
-
-`ebs-apiserver` 基于 `k8s.io/apiserver` 的 `GenericAPIServer` 实现，复用 Kubernetes apiserver 的资源注册、REST storage、对象元数据机制，以及 etcd 资源的 watch、resourceVersion 和 `/status` 能力；Elasticsearch 资源由 ESStore 提供 CRUD、list 和对应子资源。
-
-常规 Project 子资源 API 由 `project_alias.go` 提供轻量适配：
-
-```text
-/apis/ebs/v1/projects/{project}/builds
-```
-
-会在服务端重写到内部 scoped storage 路径：
-
-```text
-/apis/ebs/v1/namespaces/{project}/builds
-```
-
-该内部路径只作为实现细节，外部文档和业务调用统一使用 Project API 和全局系统 API。Config 使用集群级路由。apiserver 在进入 Ready 前以 create-only 方式确保 `build-target`、`build-resource` 和 `services` 存在；已有对象不会被启动配置覆盖。服务配置结构与消费规则见 [Config 设计](data-models~config.md#4-服务配置内容)。
-
-详细实现见 [ebs-apiserver.md](./ebs-apiserver.md)。
-
----
-
-## 七、存储设计
-
-etcd 只保存需要原生 watch 的 Job 和 Runner：
-
-```text
-/registry/ebs/jobs/{project}/{name}
-/registry/ebs/runners/{name}
-```
-
-Job 的 `{project}/{name}` 布局同时支持全局和 Project 范围 list/watch；Runner 是集群级资源。
-
-Elasticsearch 索引：
-
-```text
-ebs-projects
-ebs-snapshots
-ebs-builds
-ebs-buildinfos
-ebs-buildgraphs
-ebs-rpmrepos
-ebs-configs
-ebs-users
-ebs-machineaccounts
-```
-
-Project scoped 的 ES 对象统一使用 `{project}/{name}` 作为文档 ID。User、MachineAccount 使用各自名称定位。
-
----
-
-## 八、组件协作流程
-
-### 8.1 用户请求
-
-```text
-注册：用户 -> ebs-gateway -> ebs-apiserver IAM -> User + 密码凭据
-登录：用户 -> ebs-gateway -> ebs-apiserver IAM -> JWT
-用户 -> ebs-gateway -> ebs-apiserver -> etcd / Elasticsearch
-```
-
-`ebs-gateway` 负责注册和登录入口、认证鉴权及请求代理，`ebs-apiserver` 负责 User/凭据一致性、资源语义和数据访问。注册成功不自动登录，用户需再通过登录接口获取 JWT。
-
-### 8.2 Controller 流程
-
-```text
-controller -> list/get Project、Snapshot、Build、BuildInfo、BuildGraph、RpmRepo
-controller -> watch Job（需要事件流时）
-buildinfo controller -> get 集群级 Config/build-target、Config/build-resource
-controller -> create/update Snapshot、Build、BuildInfo、BuildGraph、RpmRepo、Job
-controller -> update status
-```
-
-controller 只通过 API 操作资源，不直接访问 etcd 或 Elasticsearch。ES-only 资源不支持 watch，控制器需使用分页 list、显式触发或周期性协调。
-
-### 8.3 Scheduler 流程
-
-```text
-scheduler -> watch /apis/ebs/v1/jobs
-scheduler -> 过滤 Pending Job
-scheduler -> 选择 Runner
-scheduler -> update Job.status.runner / phase
-```
-
-Scheduler 使用全局 Job API，不需要逐个 Project 建立 watch。
-
-### 8.4 Runner 流程
-
-```text
-runner -> ebs-gateway: exchange MachineAccount credential for short-lived Runner JWT
-runner -> ebs-gateway -> ebs-apiserver: register Runner
-runner -> ebs-gateway -> ebs-apiserver: update Runner.status heartbeat
-runner -> ebs-gateway -> ebs-apiserver: list/watch /runners/{runner}/jobs
-runner -> execute Job
-runner -> artifact-manager: single-request streaming upload artifacts
-runner -> artifact-manager: append and finalize real-time container logs
-runner -> artifact-manager: complete immutable Job upload manifest
-runner -> ebs-gateway -> ebs-apiserver: update Job.status
-```
-
-Runner 作为集群级资源存在，调度标签使用 `metadata.labels`，资源容量和运行状态写入 `status`。系统保留标签及其写入权限统一见 [EulerMaker 标签约定](./labels.md)。runner 不直接访问 `ebs-apiserver`，资源操作统一访问 `ebs-gateway`，外部执行机和内部执行机使用同一套客户端逻辑。构建产物和日志正文直接上传到 `artifact-manager`，避免大文件经过 Gateway；Artifact Manager 将 Runner Token 发送给 Gateway 校验签名、有效期和 `type=runner`。
-
-### 8.5 Artifact 与 repo 流程
-
-```text
-runner -> artifact-manager: upload Completed Artifact
-runner -> artifact-manager: finalize combined log
-runner -> artifact-manager: complete immutable JobUploadManifest
-runner -> ebs-gateway -> ebs-apiserver: update Job.status
-repo controller -> poll RpmRepo and enqueue reconciliation
-repo controller -> ebs-apiserver: list Jobs and select a batch
-repo controller -> artifact-manager: asynchronously request repository materialization
-artifact-manager -> validate manifests, materialize and expose immutable RPM repository
-repo controller -> artifact-manager: poll materialization result
-repo controller -> ebs-apiserver: update RpmRepo.status
-build controller -> ebs-apiserver: update Build.status from reconciliation results
-```
-
-`artifact-manager` 的 JobUploadManifest 是一次 Job 完整文件集合及封账状态的事实来源；Job status 只保存执行结果。RpmRepo Controller 通过 RpmRepo 轮询及删除中的 BuildInfo/RpmRepo 事件入队，不注册 Job Watch；调谐时查询该 Build 的 Job，稳定选批，不预查 Manifest。Artifact Manager 在物化时校验输入，生成不可变过程仓版本，Controller 再更新同名 RpmRepo 的指向。同一 Build 的批次串行，不同 Build 可以并行，队列 key 为 Project + Build name。Controller 不扫描 Artifact Manager 的内部目录；Artifact Manager 不写业务 API 对象，也不自行选择“最新仓库”。
-
-Web UI 通过 Artifact API 查询和下载 Completed Artifact；日志使用 Range 读取最近内容并定时刷新。Artifact Manager 另提供 SSE 接口，但当前前端不使用。日志封账及上传协议见 [artifact-manager.md](./artifact-manager.md)，前端展示规则见 [frontend.md](./frontend.md)。
-
----
-
-## 九、部署
-
-Kubernetes 部署的工作负载、存储、网络和 Runner 边界见 [Kubernetes 部署方案](./kubernetes-deployment.md)。
-
-测试环境使用 `hacks/docker-compose.yml` 启动：
-
-```text
-etcd
-Elasticsearch
-ebs-apiserver
-ebs-gateway
-artifact-manager
-```
-
-Runner 使用独立的 `hacks/docker-compose.runner.yml`，可在同机或专用构建节点启动；它不随控制面 Compose 自动启动。
-
-启动命令：
-
-```bash
-docker compose -f hacks/docker-compose.yml up -d
-docker compose -p eulermaker-runner -f hacks/docker-compose.runner.yml up -d
-```
-
-关键服务地址：
-
-| 服务 | 地址 |
-|------|------|
-| etcd | `http://localhost:2379` |
-| Elasticsearch | `http://localhost:9200` |
-| ebs-apiserver | `https://localhost:8443` |
-| ebs-gateway | `http://localhost:8080` |
-| artifact-manager | `http://localhost:8081` |
-
----
-
-## 十、后续完善
-
-当前架构后续主要完善方向：
-
-- 持续校验 OpenAPI schema 与实际资源模型的一致性。
-- 在已有内部客户端证书认证基础上，按 Gateway、Scheduler 和 Controller Manager 的职责实现最小权限授权。
-- 补齐 controller，并完善 scheduler、runner 的生产级故障恢复与可观测性。
-- 接入正式的镜像构建和发布流程。
+| 需要了解 | 文档 |
+| --- | --- |
+| 对象字段、标签与配置 | [数据模型](data-models.md)、[标签](labels.md)、[Config](data-models~config.md) |
+| API、认证与授权 | [API Server](ebs-apiserver.md)、[Gateway](ebs-gateway.md) |
+| 源码与依赖编排 | [Git Server](git-server.md)、[Snapshot Controller](controller-manager~snapshot-controller.md)、[BuildInfo Controller](controller-manager~buildinfo-controller.md) |
+| 调度和执行恢复 | [Scheduler](scheduler.md)、[Runner](runner.md)、[Script](data-models~script.md) |
+| 产物与发布 | [Artifact Manager](artifact-manager.md)、[RpmRepo Controller](controller-manager~rpmrepo-controller.md) |
+| 部署约束和操作步骤 | [Kubernetes 部署设计](kubernetes-deployment.md)、[部署指南](../../../deploy/kubernetes/README.md)、[Compose 开发环境](../../../hacks/README.md) |
+
+部署命令、端口、证书配置和存储卷参数以部署指南及随仓配置为准，不在架构文档中维护第二份清单。

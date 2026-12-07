@@ -658,3 +658,74 @@ func TestMacroExpansionBounded(t *testing.T) {
 		}
 	}
 }
+
+func TestMissingSourceName(t *testing.T) {
+	const dir = "/tmp/specparse-test/SOURCES"
+	for _, tc := range []struct{ message, want string }{
+		{`error: lua script failed: [string "<lua>"]:766: Unable to open ` + dir + `/google-noto-sans-sinhala-ex.conf`, "google-noto-sans-sinhala-ex.conf"},
+		{`Unable to open '` + dir + `/fonts.conf'`, "fonts.conf"},
+		{`cannot open file '` + dir + `/fonts.conf' (No such file or directory)`, "fonts.conf"},
+		{`Unable to open /etc/fonts.conf`, ""},
+		{`Unable to open ` + dir + `/../fonts.conf`, ""},
+		{`Unable to open ` + dir + `/nested/fonts.conf`, ""},
+		{`Unable to open ` + dir + `-other/fonts.conf`, ""},
+		{`syntax error in ` + dir + `/fonts.conf`, ""},
+	} {
+		t.Run(tc.message, func(t *testing.T) {
+			if got := missingSourceName(tc.message, dir); got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseUnableToOpenSource(t *testing.T) {
+	for _, mode := range []string{"success", "missing", "still-fails", "limit"} {
+		t.Run(mode, func(t *testing.T) {
+			old := rpmspecCommand
+			script := filepath.Join(t.TempDir(), "rpmspec-stub")
+			stub := `#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in "_sourcedir "*) source_dir=${arg#_sourcedir };; esac
+done
+for name in google-noto-sans-sinhala-ex.conf second.conf third.conf fourth.conf; do
+  if [ ! -f "$source_dir/$name" ] || [ "$TEST_SOURCE_MODE" = still-fails ]; then
+    echo "error: lua script failed: [string \"<lua>\"]:766: Unable to open $source_dir/$name" >&2
+    exit 1
+  fi
+  [ "$TEST_SOURCE_MODE" = limit ] || break
+done
+printf 'Name: expanded\nVersion: 1\n'
+`
+			if err := os.WriteFile(script, []byte(stub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			rpmspecCommand = script
+			t.Cleanup(func() { rpmspecCommand = old })
+			t.Setenv("TEST_SOURCE_MODE", mode)
+			calls := 0
+			result, err := ParseWithSources("Name: raw\nVersion: 1\n", "fonts.spec", "fonts", "x86_64", nil,
+				func(name string) (string, error) {
+					calls++
+					if mode == "missing" {
+						return "", os.ErrNotExist
+					}
+					return "font configuration", nil
+				})
+			if mode == "success" {
+				if err != nil || result == nil || result.SpecName != "expanded" {
+					t.Fatalf("result=%+v err=%v", result, err)
+				}
+			} else if err == nil || result != nil || !strings.Contains(err.Error(), "Unable to open") {
+				t.Fatalf("must fail without raw spec fallback: result=%+v err=%v", result, err)
+			}
+			wantCalls := 1
+			if mode == "limit" {
+				wantCalls = maxSourceFiles
+			}
+			if calls != wantCalls {
+				t.Fatalf("fetch calls=%d, want %d", calls, wantCalls)
+			}
+		})
+	}
+}

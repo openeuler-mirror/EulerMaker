@@ -11,13 +11,21 @@ EulerMaker 是面向 openEuler 及其衍生发行版的软件包构建系统，�
 - 工程与源码管理：维护发行版、构建架构、软件包仓库和 Bootstrap 仓库；Git Server 同步源码，Snapshot 固定主包及关联源码 commit，[多源码清单](docs/zh/design/data-models~script.md#8-多源码清单与脚本消费)支持固定提交检出后的 LFS 下载、目录和源码归档导出。
 - 构建管理：支持全量、增量、指定增量和 single 构建；single 可选择多个包，仅选择一个包时可通过 `ebs.io/git-ref` 指定 PR 等完整引用；非 single 构建可控制是否发布。
 - 调度与执行：支持构建优先级、资源匹配、标签选择及污点容忍，通过门禁资源池隔离任务；Runner 支持 Docker 和 containerd 原生客户端。
-- 产物与仓库服务：提供日志查看与下载、产物上传、可选 RPM 签名、过程仓物化及正式仓发布。
-- 访问控制：支持本地或 OAuth 登录、工程 owner/member 授权及 Runner/Service 机器账号；Service 账号按工程范围和操作权限接入自动化流程。
-- 集中运维：Web 控制台支持构建状态、依赖图谱、Runner 详情及标签/污点管理，统一维护构建配置、资源规则、服务地址、脚本和账号；同时提供 ebsctl。
+- 产物与仓库服务：提供日志查看与下载、产物上传、可选 RPM 签名、构建阶段文件签名、过程仓物化及正式仓发布。
+- 访问控制：支持本地或 OAuth 登录、个人访问凭证、工程 owner/member 授权及 Runner/Service 机器账号；ebsctl 使用个人访问凭证登录，Service 账号按工程范围和操作权限接入自动化流程。
+- 集中运维：Web 控制台支持构建状态、依赖图谱、Runner 详情及标签/污点管理，统一维护构建配置、资源规则、服务地址、脚本和账号；用户可管理个人访问凭证，Admin 可调整按工程 owner 统计的工程数量软配额。
 - 软件包清单同步：可选 Release Management 插件周期读取社区清单，更新工程软件包列表，提供差异预览和手动同步。
 
 控制器以持久化资源状态持续调谐，通过检查点、幂等操作及重试恢复未完成流程；Runner 支持上传恢复，
 资源删除通过 finalizer 逐层收敛。部署约束与安全注意事项见各组件及部署文档。
+
+## 架构预览
+
+![EulerMaker 整体架构](docs/assets/architecture.png)
+
+Gateway 提供外部资源入口，API Server 统一管理资源与状态；Controller 持续调谐，Scheduler 分配资源，Runner 执行任务。Git Server 和 Artifact Manager 分别提供源码与产物服务。
+
+组件边界与信任关系见[整体架构](docs/zh/design/architecture.md)，从创建构建到结果汇总的流程见[一次构建的完整链路](docs/zh/design/architecture.md#四一次构建的完整链路)。
 
 ## 组件与目录
 
@@ -39,12 +47,19 @@ EulerMaker 是面向 openEuler 及其衍生发行版的软件包构建系统，�
 
 Job 和 Runner 存储在 etcd 中，支持 List/Watch；其他业务资源和 IAM 对象存储在 Elasticsearch 中，通过 List/Get 访问。构建文件和 Git 仓库保存在各自服务的持久化目录中。
 
-## 部署与版本文档
+## 文档
 
-- [版本变更记录](CHANGELOG.md)：各版本能力、接口变化和升级注意事项。
-- [Kubernetes 部署](deploy/kubernetes/README.md)：按组件部署，包含存储、证书和 Mapping 升级说明。
-- [Compose 开发部署与 TLS 联调](hacks/README.md)：配置、凭据及目录权限准备；[TLS 覆盖文件](hacks/docker-compose.tls.yml)须与基础 Compose 一起使用。
-- [Release Management 使用说明](backend/release-management/README.md)：清单来源、机器凭据和同步操作。启用前先执行 `plan`，确认整个包列表替换的影响。
+| 阅读目的 | 入口 |
+| --- | --- |
+| 了解系统与构建流程 | [整体架构](docs/zh/design/architecture.md)、[完整构建链路](docs/zh/design/architecture.md#四一次构建的完整链路) |
+| 理解资源模型与组件实现 | [数据模型](docs/zh/design/data-models.md)、[Controller Manager](docs/zh/design/controller-manager.md)；其他组件见上方目录 |
+| 部署与升级 | [Kubernetes 部署](deploy/kubernetes/README.md)，包含存储、证书及 Mapping 升级 |
+| 本地开发与 TLS 联调 | [Compose 开发部署](hacks/README.md)；[TLS 覆盖文件](hacks/docker-compose.tls.yml)须与基础 Compose 一起使用 |
+| 使用命令行 | [ebsctl](tools/ebsctl/README.md)，包含个人访问凭证登录与资源操作 |
+| 同步软件包清单 | [Release Management](backend/release-management/README.md)，包含机器凭据、差异预览与同步操作 |
+| 查看版本变化 | [版本变更记录](CHANGELOG.md) |
+
+启用 Release Management 前先执行 `plan`，确认整个软件包列表替换的影响。
 
 ## 快速开始：本地开发环境
 
@@ -130,16 +145,6 @@ npm run dev
 ```
 
 修改 Gateway 路由或对外契约时，同步更新其 OpenAPI；执行 `bash hacks/update-openapi.sh --check` 检查生成结果。代码生成说明见 [API README](api/README.md)，各组件的构建命令和参数见对应 README。
-
-## 设计文档
-
-- [整体架构](docs/zh/design/architecture.md)
-- [数据模型](docs/zh/design/data-models.md)
-- [API Server](docs/zh/design/ebs-apiserver.md) 与 [Gateway](docs/zh/design/ebs-gateway.md)
-- [Controller Manager](docs/zh/design/controller-manager.md) 与 [Scheduler](docs/zh/design/scheduler.md)
-- [构建配置](docs/zh/design/data-models~config.md)、[构建脚本](docs/zh/design/data-models~script.md)与[标签约定](docs/zh/design/labels.md)
-- [Git Server](docs/zh/design/git-server.md) 与 [Artifact Manager](docs/zh/design/artifact-manager.md)
-- [Runner](docs/zh/design/runner.md) 与 [Release Management](docs/zh/design/release-management.md)
 
 ## 参与贡献
 

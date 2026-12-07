@@ -11,13 +11,21 @@ The project uses a multi-module Go backend and a Vue 3 / TypeScript frontend. Ku
 - Project and source management: distributions, build architectures, package repositories, and bootstrap repositories; Git Server synchronizes sources and Snapshot pins main and additional source commits. [Multi-source manifests](docs/zh/design/data-models~script.md#8-多源码清单与脚本消费) support LFS downloads after pinned-commit checkout, directory exports, and source archive exports.
 - Build management: full, incremental, specified incremental, and single builds. A single build may select multiple packages; when selecting exactly one package, `ebs.io/git-ref` can specify a complete ref such as a PR reference. Publishing is configurable for non-single builds.
 - Scheduling and execution: build priorities, resource matching, label selectors, taints, and tolerations, with dedicated gating pools for task isolation. Runner uses native Docker or containerd clients.
-- Artifact and repository services: log viewing and downloads, artifact uploads, optional RPM signing, intermediate repository materialization, and release publication.
-- Access control: local or OAuth login, project owner/member authorization, and Runner/Service machine accounts. Service accounts access automation APIs within their project scopes and operation permissions.
-- Centralized operations: build status, dependency graphs, Runner details and label/taint editing, plus management of build configuration, resource rules, service addresses, scripts, and accounts through the Web console; ebsctl provides a command-line interface.
+- Artifact and repository services: log viewing and downloads, artifact uploads, optional RPM signing, build-time file signing, intermediate repository materialization, and release publication.
+- Access control: local or OAuth login, personal access credentials, project owner/member authorization, and Runner/Service machine accounts. ebsctl uses personal access credentials to log in; Service accounts access automation APIs within their project scopes and operation permissions.
+- Centralized operations: build status, dependency graphs, Runner details and label/taint editing, plus management of build configuration, resource rules, service addresses, scripts, and accounts through the Web console. Users manage personal access credentials, and Admins manage soft project-count quotas based on project ownership.
 - Package manifest synchronization: the optional Release Management plugin periodically updates project package lists from community manifests, with change previews and manual synchronization.
 
 Controllers continuously reconcile persisted resource state, using checkpoints, idempotent operations, and retries to recover unfinished work.
 Runner supports upload recovery, and finalizers coordinate resource cleanup. Component and deployment guides describe operating constraints and security considerations.
+
+## Architecture overview
+
+![EulerMaker architecture](docs/assets/architecture.png)
+
+Gateway provides external resource access, while API Server manages resources and state. Controllers reconcile state, Scheduler allocates resources, and Runners execute tasks. Git Server and Artifact Manager provide source and artifact services respectively.
+
+See the [architecture design](docs/en/design/architecture.md) for component and trust boundaries, and the [complete build lifecycle](docs/en/design/architecture.md#4-complete-build-lifecycle) for the flow from build creation to result aggregation.
 
 ## Components and layout
 
@@ -39,14 +47,21 @@ Runner supports upload recovery, and finalizers coordinate resource cleanup. Com
 
 Jobs and Runners are stored in etcd and support List/Watch. Other business resources and IAM objects are stored in Elasticsearch and accessed through List/Get. Build files and Git repositories reside in their respective services' persistent directories.
 
-## Deployment and release documentation
+## Documentation
 
-- [Changelog](CHANGELOG.md): version capabilities, API changes, and upgrade considerations.
-- [Kubernetes deployment](deploy/kubernetes/README.md): component-by-component deployment, storage, certificates, and mapping upgrades.
-- [Compose development and TLS integration](hacks/README.md): configuration, credentials, and directory permissions. The [TLS override](hacks/docker-compose.tls.yml) must be used with the base Compose file.
-- [Release Management guide](backend/release-management/README.md): manifest sources, machine credentials, and synchronization commands. Run `plan` before enabling synchronization to review the effects of replacing the entire package list.
+The architecture design is available in English; most other detailed guides are currently in Chinese.
 
-These detailed guides are currently in Chinese.
+| Reading goal | Entry points |
+| --- | --- |
+| Understand the system and build workflow | [Architecture](docs/en/design/architecture.md) and [complete build lifecycle](docs/en/design/architecture.md#4-complete-build-lifecycle) |
+| Explore resource models and component internals | [Data models](docs/zh/design/data-models.md) and [Controller Manager](docs/zh/design/controller-manager.md); see the directory table above for other components |
+| Deploy and upgrade | [Kubernetes deployment](deploy/kubernetes/README.md), including storage, certificates, and mapping upgrades |
+| Develop locally and test TLS | [Compose guide](hacks/README.md); use the [TLS override](hacks/docker-compose.tls.yml) together with the base Compose file |
+| Use the command line | [ebsctl](tools/ebsctl/README.md), including personal access credential login and resource operations |
+| Synchronize package manifests | [Release Management](backend/release-management/README.md), including machine credentials, change previews, and synchronization commands |
+| Review release changes | [Changelog](CHANGELOG.md) |
+
+Run `plan` before enabling Release Management to review the effects of replacing the entire package list.
 
 ## Quick start: local development environment
 
@@ -132,18 +147,6 @@ After changing shared API types, regenerate code in this order:
 ```
 
 When changing Gateway routes or public contracts, update its OpenAPI document as well; run `bash hacks/update-openapi.sh --check` from the Gateway module to verify the generated output. See the [API README](api/README.md) for code generation and component READMEs for build commands and runtime options.
-
-## Design documentation
-
-The detailed design documents are currently in Chinese:
-
-- [Architecture](docs/zh/design/architecture.md)
-- [Data models](docs/zh/design/data-models.md)
-- [API Server](docs/zh/design/ebs-apiserver.md) and [Gateway](docs/zh/design/ebs-gateway.md)
-- [Controller Manager](docs/zh/design/controller-manager.md) and [Scheduler](docs/zh/design/scheduler.md)
-- [Build configuration](docs/zh/design/data-models~config.md), [build scripts](docs/zh/design/data-models~script.md), and [label conventions](docs/zh/design/labels.md)
-- [Git Server](docs/zh/design/git-server.md) and [Artifact Manager](docs/zh/design/artifact-manager.md)
-- [Runner](docs/zh/design/runner.md) and [Release Management](docs/zh/design/release-management.md)
 
 ## Contributing
 
