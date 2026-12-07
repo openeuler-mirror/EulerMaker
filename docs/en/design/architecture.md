@@ -75,7 +75,7 @@ The frontend and ebsctl are clients of Gateway and the artifact APIs. The option
 - **Separate execution from upload**: a Job whose execution has been confirmed complete resumes post-processing from local completion records and upload receipts. Interrupted uploads must not trigger duplicate build execution.
 - **Deletion is a coordination protocol**: stop producing new work, drain in-flight operations, clean up inputs and repositories, then remove the finalizer owned by the responsible component. A terminal business state does not prove cleanup is complete or bypass deletion confirmation.
 
-See [Controller Manager](../../zh/design/controller-manager.md) for the shared queue and write-confirmation model. Component designs define their own checkpoints and stop ordering. A user abort is a logical state change; it does not promise immediate process termination or rollback of an activated repository.
+See [Controller Manager](controller-manager.md) for the shared queue and write-confirmation model. Component designs define their own checkpoints and stop ordering. A user abort is a logical state change; it does not promise immediate process termination or rollback of an activated repository.
 
 ### Identity and access
 
