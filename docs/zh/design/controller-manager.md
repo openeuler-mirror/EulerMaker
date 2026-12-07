@@ -1,10 +1,18 @@
 # Controller Manager 框架设计
 
-## 1. 目标与范围
+中文 | [English](../../en/design/controller-manager.md)
+
+<a id="1-目标与范围"></a>
+
+<a id="1-定位目标与非目标"></a>
+
+## 职责、目标与非目标
 
 Controller Manager 使用 Go 实现，参考 Kubernetes controller 的组织方式，负责创建共享依赖、初始化 Controller、启动事件源与 Worker，并统一处理健康检查和优雅退出。
 
 本文只定义 Controller Manager 和 Controller 公共框架，不定义 Build、Snapshot 等业务对象的状态机。具体 Controller 负责决定关注哪些资源、哪些变化需要入队、如何调谐以及拥有哪些状态字段。
+
+### 框架原则
 
 框架遵循以下原则：
 
@@ -14,6 +22,18 @@ Controller Manager 使用 Go 实现，参考 Kubernetes controller 的组织方�
 - 所有业务副作用集中在 `Sync` 中，事件处理函数不得写状态、创建或删除资源；
 - `Sync` 必须幂等，并允许因事件重复、进程重启和超时确认而重复执行；
 - 优先使用 Kubernetes 的 `client-go` 工作队列、缓存与并发约定，不重复实现 dirty/processing、退避和关闭语义。
+
+### 目标
+
+- 为启用的 Controller 统一装配共享依赖，等待事件源完成首次同步后启动 Worker，并统一管理退出期限。
+- 用可重复调谐、受控退避和明确的写入结果分类支持故障恢复，不把一次事件或一次 HTTP 返回当成业务完成保证。
+- 将队列、事件源和生命周期留在公共框架，将业务状态机、字段所有权和外部操作确认留在资源所属 Controller。
+
+### 非目标
+
+- 不执行 Scheduler 的任务分配或 Runner 的构建执行，也不替代 API Server 的完整业务校验和原子存储更新。
+- 不在 Manager 中统一推断业务终态、清理跨级资源或解释外部服务的操作意图。
+- 不保证事件只投递一次、跨资源事务或外部副作用恰好一次，也不提供多个活动实例之间的互斥。
 
 ### 1.1 API 能力边界
 
@@ -33,7 +53,9 @@ Controller Manager 使用 Go 实现，参考 Kubernetes controller 的组织方�
 
 Controller 的一致性不能依赖事件只发生一次。Watch 断线重连、周期 relist、Polling 重复扫描都可以造成同一 key 被多次入队。
 
-## 2. 总体架构
+<a id="2-总体架构"></a>
+
+## 核心流程与设计取舍
 
 ```mermaid
 flowchart LR
@@ -72,30 +94,140 @@ Manager 创建共享客户端及事件源工厂，通过显式 initializer 构�
 
 Git Server 和 Artifact Manager 地址由公共 `pkg/serviceconfig` 从 `Config/services` 按轮提供；需要远端服务的控制器共享提供者，不在启动时强制读取配置，也不在并发调谐之间修改客户端地址。读取时机、更新和错误边界见 [服务配置消费规则](data-models~config.md#45-controller-manager-消费与更新边界)。
 
+### 调谐链路与职责划分
+
+1. Source 发现变化或周期扫描完成，仅通知对象 key；重复事件由队列合并。
+2. Worker 读取当前对象，业务 Controller 根据状态决定等待、写入或外部操作。
+3. 写入确认后衔接服务端返回对象；结果未知先读取确认原意图，不重放旧决策。
+4. 正常等待使用 RequeueAfter 或后续扫描；临时失败交给框架退避；重启从持久化资源恢复。
+
+业务状态机、字段所有权与对象级停止/删除协议不由 Manager 解释，各自见下表。
+
+| Controller | 业务职责 | 设计 |
+| --- | --- | --- |
+| Build | 编排直属资源和构建终态 | [Build](controller-manager~build-controller.md) |
+| Snapshot | 固定主仓与关联源码输入 | [Snapshot](controller-manager~snapshot-controller.md) |
+| BuildInfo | 依赖图、Job 派发及结果回填 | [BuildInfo](controller-manager~buildinfo-controller.md) |
+| RpmRepo | 过程仓、发布及仓库清理 | [RpmRepo](controller-manager~rpmrepo-controller.md) |
+| Job | 失联收敛、归档及数据清理 | [Job](controller-manager~job-controller.md) |
+| Runner | 心跳超时确认与 Offline 迁移 | [Runner](controller-manager~runner-controller.md) |
+
+BuildInfo 的 spec 解析目前仍在 Controller Manager 容器内执行。计划按发行版和架构复用只读解析环境，每次调用使用独立轻量沙箱；环境准备与沙箱执行属于解析 Worker，不改变上述业务 Controller 的资源职责。方案、隔离边界及待实现事项见 [BuildInfo 解析环境设计](controller-manager~buildinfo-controller.md)，当前部署尚不具备该隔离能力。
+
+### 关键选择及代价
+
+| 选择 | 原因 | 代价与边界 |
+| --- | --- | --- |
+| 按资源能力分别使用 Watch 与 Polling | 仅 Job、Runner 支持 Watch，其他资源仍需发现变化 | 轮询有扫描成本和发现延迟，不能宣称统一实时事件流 |
+| 共享 Source，独立队列和 Worker | 减少重复读取，同时隔离各 Controller 的调谐进度 | 共享缓存必须只读；慢 Controller 仍可能占用公共客户端和远端容量 |
+| key 入队，调谐时重新读取 | 不把旧事件对象作为更新依据，允许重复通知和事件合并 | 读取失败必须重试，版本冲突仍须重读重算；缓存读取不等于强一致读取 |
+| 使用 client-go 队列与两阶段退避 | 复用同 key 串行和关闭语义，持续恢复临时故障 | 退避及延迟任务仅在进程内，重启不保留原等待时间或失败计数 |
+| 单活动实例 | 当前没有领导者选举和跨实例在途协调 | 部署、升级都须避免重叠，不能靠增加副本提高调谐可用性 |
+
+## 状态与数据归属
+
+| 状态或数据 | 归属与用途 | 重启与恢复边界 |
+| --- | --- | --- |
+| 工作队列、dirty/processing、延迟入队与慢速退避记录 | 各 Controller 的进程内状态 | 不持久化；重启后由事件源重新发现对象，不恢复原队列顺序和重试计数 |
+| Watch cache、索引与 resourceVersion | Source 的只读本地视图 | 重新 List/Watch 建立，不能作为业务检查点或数据库备份 |
+| Polling 快照、最后成功时间、同步状态 | Source 检测变化和计算 readiness | 重新完整扫描；失败或不完整分页不能覆盖成功快照、推断删除 |
+| 业务资源 spec/status、UID、resourceVersion | API Server 持久化，具体 Controller 按字段所有权读写 | 是对象身份、并发保护和业务恢复依据；同名不同 UID 不能沿用旧意图 |
+| 检查点、ownerReferences 与 finalizer | 保存在业务资源中，由资源所属 Controller 解释 | 进程停止不撤销已发出的任务，也不自动移除清理责任 |
+| 外部任务、源码与产物 | Git Server、Artifact Manager、Runner 等对应组件 | Manager 无法单独回滚或备份；恢复时按业务协议查询确认 |
+| 启动参数、证书与服务地址 | 部署配置及 Config/services；按配置消费协议读取 | 恢复需保留适配当前版本的配置和凭据，不能从队列或缓存重建 |
+
+共享框架不直接持久化业务资源。业务 Controller 的临时缓存或执行目录按各自设计管理，不因存在本地文件就把它们视为可恢复的业务真相。具体状态机及删除协议仍以各业务 Controller 文档为准。
+
+## 一致性与故障恢复
+
+### 重复事件与并发更新
+
+事件表示需要重新评估对象，不是待执行的写命令。同一队列的同一 key 串行处理，不能据此推断不同 Controller 或不同进程之间互斥。Worker 根据当前读取结果决策，缓存对象不原地修改；API Server 使用 UID、resourceVersion 和资源校验决定写入是否成立。遇到 Conflict 放弃旧决策，读取后重新计算。
+
+### 写入结果与外部副作用
+
+共享 Client 只区分 NotSent、Rejected 和 Unknown；具体重试、业务成功及操作意图由 Controller 判断。结果未知时先确认，不能因超时就重建子对象或重复发起外部操作。正常等待、临时故障与永久错误使用不同队列终结规则；永久错误只结束当前周期，不永久屏蔽对象。完整规则见 [Worker](#5-workqueue-与-worker) 与 [Client 写入契约](#34-api-client-与写入结果)。
+
+### 重启、停止与删除
+
+首次同步重建 Source 视图后才启动 Worker，后续依据持久化资源和外部操作状态继续调谐，而不是重放进程退出前的队列。删除受理不代表资源和文件已清理；finalizer 的推进由资源所属 Controller 负责。对象不存在、依赖不存在和外部操作未创建不能统一解释为同一种恢复结果。
+
+停止时取消生命周期 context，停止新增工作并等待当前 Worker 退出；取消本地请求不能证明远端未执行。退出超时后是否完成外部操作仍需下一次调谐确认，不能提前解除业务检查点或 finalizer。详细顺序见 [生命周期](#6-生命周期)。
+
+## 安全与运行边界
+
+### 组件身份与输入信任
+
+Controller Manager 使用自身的客户端证书访问 API Server，不借用终端用户或 Gateway 的身份。生产环境校验服务端 TLS，客户端证书与私钥成对配置并限制读取权限；关闭 TLS 校验仅用于开发环境。组件 mTLS 已支持，但 API Server 按控制器职责细分授权仍待实现，部署仍须限制内部接口的网络访问。
+
+Source 事件和缓存只是通知与读取视图，不能替代对象身份、版本和响应类型核验。API Server 负责完整业务校验；Controller 保留读取失败、响应类型错误、反序列化失败及业务成功条件检查。服务端返回的地址和业务输入按各自协议消费，不从对象内容推导额外访问权限。
+
+健康及指标端点用于内部探针和观测，应由部署限制访问范围。日志不得包含完整对象、payload、认证信息或密钥。BuildInfo 当前在 Manager 容器内解析 spec，不能将计划中的独立沙箱当成已存在的安全隔离。
+
+### 就绪、停止与观测
+
+`/healthz` 表示进程和已注册 HealthChecker 的状态；`/readyz` 聚合初始化与事件源同步条件，不证明所有业务对象已收敛或外部服务可用。WatchSource 首次同步后不按时间判断陈旧，PollingSource 则有成功扫描时间阈值；两者不能解释为相同的新鲜度保证。
+
+单个对象错误不等于 Controller 整体失效。禁用 Controller 后，即使进程 ready，对应状态推进与删除仍会停止。启动、关闭、探针与指标的详细规则分别见 [生命周期](#6-生命周期)和[健康与可观测性](#8-健康检查与可观测性)。退出期限须与容器终止宽限期匹配，并验证停止后的未知操作恢复；默认超时不是恢复 SLA。
+
+<a id="9-多副本与一致性"></a>
+
+<a id="9-运行边界升级与回滚"></a>
+
+### 升级与回滚
+
+当前未实现 leader election，仅支持一个活动 Controller Manager。部署固定 `replicas: 1`，升级时也必须避免旧、新实例同时推进业务；单副本数量本身不能消除滚动更新的重叠窗口。单 key 串行、resourceVersion 和远端幂等用于重复调谐及重启恢复，不构成多实例生产者互斥。
+
+升级前核对公共 API、检查点、finalizer 及 Job payload/Script 契约；回滚前确认旧版本能够识别已落库状态并继续未完成操作。不可读取的状态或新 finalizer 没有处理者时，不能仅回退镜像。停止进程不等于撤销远端任务，重启须按持久化状态确认结果。
+
+后续若支持多活动部署，需要先设计领导者选举、切换和在途请求的协调协议，再补充跨实例测试；不能只增加副本数。
+
+### 故障与容量边界
+
+| 场景 | 当前行为与排查入口 |
+| --- | --- |
+| 首次同步失败 | 不启动 Worker；查看 Source 错误及 cache-sync timeout |
+| 运行期 API 不可用 | Source/Worker 按各自协议重试；Polling 超过陈旧阈值影响 readyz |
+| 外部操作长时间未结束 | 保留业务检查点和 finalizer；在对应 Controller 及外部服务排查，不强制释放 |
+| 队列积压 | 核对 API 限流、worker 数、单轮预算及远端容量；增加 worker 不改变同 key 串行 |
+| 禁用 Controller | 该职责的状态与删除不再收敛，不能以进程 ready 代表业务就绪 |
+
+吞吐、内存和恢复时延需结合对象规模与外部依赖压测；本文不承诺固定 SLA。
+
+### 备份与恢复责任
+
+Manager 的队列、缓存和退避记录不作为备份对象。资源与业务检查点随 API Server 的持久化数据备份，源码、产物和外部操作记录由所属服务负责；部署参数、证书及访问凭据需要受控保存与恢复。恢复 Manager 前先确认这些依赖可用、数据和协议版本匹配，并确认没有其他活动实例。
+
+恢复后重新同步对象，通过 UID、检查点及外部状态确认未完成操作。仅恢复 Manager 镜像或进程不能保证资源与外部文件一致；跨服务恢复点、缺失外部数据和无法识别的 finalizer 须按业务 Controller 协议处置，不能通过清空队列或删除 finalizer 宣称恢复完成。
+
 ## 3. 包结构与公共接口
 
-建议使用以下包结构：
+当前实现按以下职责组织，完整文件列表以源码为准：
 
 ```text
 backend/controller-manager/
   cmd/controller-manager/
-  pkg/app/
+  pkg/options/           # 参数解析与静态校验
+  pkg/manager/           # 初始化、Source/Worker 生命周期
   pkg/controller/
     controller.go
-    registry.go
   pkg/source/
     watch.go
     polling.go
-  pkg/queue/
+  pkg/clients/           # apiserver、git-server 客户端
+  pkg/serviceconfig/     # 按轮服务地址配置
+  pkg/metrics/
   pkg/health/
   pkg/controllers/
     build/
     buildinfo/
     snapshot/
     rpmrepo/
+    job/
+    runner/
 ```
 
-公共 API 类型继续来自独立的 `api` module。框架包不得依赖任何具体 Controller 包；`pkg/app` 负责显式组装具体 Controller。
+公共 API 类型继续来自独立的 `api` module。框架包不得依赖任何具体 Controller 包；`cmd/controller-manager/main.go` 负责显式装配具体 Controller，`pkg/manager` 运行公共生命周期。
 
 ### 3.1 Controller
 
@@ -786,15 +918,9 @@ PollingSource 的有效 stale threshold 为 `max(--source-stale-threshold, 3 × 
 - cache sync 状态；
 - 永久错误数、进入慢速退避的 key 数、慢速重入次数和当前慢速 key 数。
 
-## 9. 多副本与一致性
-
-首版 Controller Manager 按单活设计。部署多个副本时必须启用 leader election，只有 leader 启动 Controller Worker；非 leader 可以保持健康，但 readiness 必须明确表示 standby 状态。
-
-Leader election 不能替代幂等性：领导者切换可能发生在 API 或外部操作已经成功但本进程尚未观察到响应时，新的领导者仍会重新调谐同一对象。
-
-如果首版暂不实现 leader election，部署清单必须固定 `replicas: 1`，并在启动参数或文档中明确不支持多副本并发工作。
-
 ## 10. 测试要求
+
+以下清单是验收要求，不代表已经自动化覆盖或通过部署验证；应分别记录版本、环境、测试结果和待验证场景。
 
 ### 10.1 框架单元测试
 
@@ -838,36 +964,35 @@ Leader election 不能替代幂等性：领导者切换可能发生在 API 或�
 - Update、UpdateStatus 异常 2xx 响应和 Delete 结果未知时不会被当作成功或直接重放；
 - 进程重启后的状态恢复。
 
-所有模块必须通过：
+涉及实现修改时，在 `backend/controller-manager` module 执行以下检查；仅修改文档时检查内容、链接及格式。命令从仓库根目录开始：
 
 ```bash
+cd backend/controller-manager
 go test ./...
 go test -race ./...
 go vet ./...
 ```
 
-## 11. 实现裁定
+<a id="11-实现裁定"></a>
 
-以下决策作为首版实现的固定契约：
+## 当前限制、待实现与待验证
 
-1. Manager 与 Controller 使用 `context.Context` 管理生命周期；
-2. Controller 显式注册，不使用导入副作用；
-3. 每个 Controller 使用独立的 client-go rate-limiting workqueue，并在当前 v0.28.4 版本通过 BaseController 强制 string key 边界；
-4. `SyncFunc` 只返回 `ReconcileResult` 和 error，由 BaseController 唯一执行 Done、Forget、立即重入、延迟重入和限速重试；
-5. 队列只保存 key，所有业务写入集中在 `Sync`；
-6. 仅 `Job`、`Runner` 使用 List/Watch，并通过 `CachedSource` 读取本地缓存；
-7. 其他资源使用周期 List 的 PollingSource，Worker 默认通过 GET 获取最新对象；
-8. 首次事件源同步完成前不得启动 Worker，readiness 保持 false；
-9. 可重试失败先进入有上限的快速退避，耗尽后由 BaseController 统一进入带抖动和上限的慢速指数退避；成功和永久失败清除两阶段状态；
-10. 初始化失败、同步超时或 Controller 意外退出使进程失败；
-11. 首版若不实现 leader election，只允许部署一个工作副本；
-12. 所有事件 Handler 必须在 Source `Run` 前注册，运行后注册和重复运行均返回 `ErrSourceStarted`；
-13. Source 通过阻塞的 `Run(ctx) error` 报告不可恢复错误，Manager 使用共享 errgroup 将该错误传播到进程出口；
-14. Source Factory 按完整 GVR 共享事件源；Watch Factory 必须拒绝 Job、Runner 之外的资源；
-15. Manager 启动 Worker 前统一等待全部已创建 Source 完成首次同步，不维护 Controller 到 Source 的依赖图；
-16. 普通 List/Watch 错误由 Reflector 退避恢复，WatchSource 首次同步后保持 Ready；Polling 错误持续重试，超过 stale 阈值影响 readiness，普通请求错误不直接终止进程；
-17. PollingSource 使用通用分页 `ListFunc`，任何一页失败都不得替换旧快照；
-18. 永久错误只终结本次调谐，后续资源事件仍可重新激活 key；
-19. 运行 context 和 shutdown timeout 均由 Manager 统一管理；
-20. Controller 健康检查采用可选 HealthCheckable；默认 ping checker 恒成功，框架不从 Reconcile 错误自动推导健康状态；
-21. 所有写操作通过 `WriteError.Outcome` 表达是否可能已被服务端接受，Unknown 结果必须先读后确认，不能直接重放。
+### 当前限制
+
+| 边界 | 影响 |
+| --- | --- |
+| 单活动实例 | 队列串行不提供跨进程互斥，升级不能允许新旧实例重叠调谐 |
+| 事件源能力不统一 | Job/Runner 使用 Watch，其他资源周期扫描；发现时延和读取成本不同 |
+| 队列、缓存与退避仅在内存 | 重启重新同步，不恢复延迟任务及原失败预算的进程内记录 |
+| readiness 不是业务完成证明 | Watch 同步后无时间陈旧检测，禁用职责和远端故障须独立观测 |
+| 跨资源与远端操作没有统一事务 | 依赖 UID、版本、业务检查点及幂等确认逐步收敛 |
+
+### 待实现的能力
+
+当前没有 leader election 与多活动实例协调，API Server 按控制器职责细分授权也尚未完成。BuildInfo 按发行版和架构复用只读解析环境并使用独立沙箱的能力仍在设计中，见前述业务文档。上述能力需要各自实现及验收，不能用现有副本数、组件证书或进程内 Worker 隔离替代。
+
+### 待验证的场景
+
+按测试章节核对自动化证据，并在目标部署补齐：首次同步失败与恢复、Watch 断连和版本过期、Polling 分页中断与陈旧恢复、API 限流和远端结果未知、同名对象重建、进程强制终止后的恢复、无重叠升级、旧版本读取已写入状态、跨服务备份恢复，以及对象规模增长时的队列、内存和 API 压力。
+
+每项记录部署版本、数据规模、故障注入方式、关键不变量和结果；没有记录时不宣称已经满足容量、恢复时间或生产 SLA。框架测试通过也不替代各业务 Controller 的状态机和外部副作用验收。
