@@ -1,20 +1,36 @@
 # ebs-apiserver 设计
 
-## 概述
+中文 | [English](../../en/design/ebs-apiserver.md)
+
+<a id="概述"></a>
+
+## 概述、目标与非目标
 
 `ebs-apiserver` 是 EulerMaker 的资源 API 服务，代码位于 `backend/ebs-apiserver`。服务基于 `k8s.io/apiserver` 的 `GenericAPIServer`，提供 Kubernetes 风格的 REST API、`/status` 子资源，以及按资源类型选择的 etcd 或 Elasticsearch 持久化能力。
 
-apiserver 可以通过 `--enable-iam` 启用内置 IAM 模块，提供 User、MachineAccount 资源及相关认证接口。
+Job、Runner 使用 etcd 支撑调度、心跳和执行状态的 List/Watch，其余资源使用 Elasticsearch。`--enable-iam` 可启用 User、MachineAccount 及认证接口；资源清单和存储契约见 API 与资源契约、存储与一致性章节。
 
-IAM 已支持用户认证、注册接口的 OAuth 分支，管理本地账号、外部身份和跨副本唯一性，不管理登录事务或提供已有账号关联。Gateway 后端已实现 OAuth 协议、Cookie 上下文及 JWT 签发，前端已接入，社区基本注册和登录已验证，安全及异常场景仍需验收。接口与存储边界见下文“OAuth IAM 扩展”。
+### 目标
 
-资源存储分配如下：
+- 为业务组件提供统一资源入口，集中默认值、完整业务校验、子资源语义与持久化，避免各组件直接读写数据库。
+- 使用 UID、resourceVersion 和存储条件写入保护对象身份及并发更新；对结果未知的写入保留确认与恢复路径。
+- 为调度、构建与清理提供可观察的资源状态，不把单次 HTTP 成功等同于整个业务流程完成。
+- 在同一 API 服务内管理 IAM 账号、凭据及外部身份唯一性，保证公开资源与私有认证数据的边界。
 
-- Job、Runner 使用 etcd。Runner 表示执行节点；两类资源需要可靠的 resourceVersion 和 list/watch，用于调度、心跳和执行状态协作。
-- Project、Snapshot、Build、BuildInfo、BuildGraph、RpmRepo 使用 Elasticsearch，提供分页、selector 和搜索能力，不支持 watch。
-- User、MachineAccount 使用 Elasticsearch和专用IAM Storage，公开对象与认证字段保存在同一文档中，不支持watch。
+### 非目标
 
-## 架构
+- 不执行构建、不选择 Runner、不解析 Git 源码，不承担 Controller 的持续业务调谐。
+- 不保存日志、RPM 和仓库正文，不直接清理 Artifact Manager 数据；删除由所属 Controller 和数据面服务协作完成。
+- 不管理登录事务、处理浏览器 OAuth 跳转、签发 Gateway JWT 或判断最终用户的工程操作权限；这些属于 Gateway。当前不提供已有账号的外部身份关联接口。
+- 不为所有资源模拟 Watch，不提供跨 etcd/ES 或跨对象的通用分布式事务。
+- 不自动迁移历史业务数据，也不承诺任意版本可以混跑或直接降级。
+
+本文先说明请求、数据与恢复边界，再提供具体协议；公共字段参考见[数据模型](data-models.md)，实现目录、参数及示例见文末附录。
+资源路径属于 apiserver 内部契约，不表示 Gateway 对外开放相同的方法。
+
+<a id="架构"></a>
+
+## 总体架构与核心请求流程
 
 ```
 ebs-gateway / controller-manager / scheduler
@@ -38,22 +54,43 @@ backend/ebs-apiserver
             └── 其余资源：对象、索引、过滤与搜索
 ```
 
-## 项目结构
+### 请求入口与读取
 
-公共 API 路径相对于仓库根目录，其余路径相对于 `backend/ebs-apiserver`。
+Gateway、Scheduler、Controller Manager 通过受控内部连接调用 apiserver。GenericAPIServer 提供基础 HTTP 处理、组件认证、授权及资源分派；Project 别名路由将路径中的工程名写入请求作用域，再进入对应 REST storage。生产环境的直接调用方必须满足[内部认证边界](#内部-mtls-认证与授权)，不能从客户端传入的用户身份头推导权限。
 
-| 位置 | 职责 |
-| --- | --- |
-| `api/ebs/v1`、`api/iam/v1` | 公共类型、DeepCopy 和版本注册 |
-| `cmd/app`、`cmd/mapping` | 服务启动装配与 mapping 维护命令，入口和信号处理位于 `cmd/main.go` |
-| `pkg/apis` | 内部版本注册与业务校验；校验只依赖传入对象，不读取外部资源 |
-| `pkg/registry` | REST storage、资源策略与 Hook；Hook 读取 Config/Project 并处理接口错误，再交给校验模块。公共装配位于 `ebs/scopedresource`，工程配额位于 `ebs/project/quota.go` |
-| `pkg/iam` | 内部认证、注册与凭据管理，公开 IAM 资源存储位于 `pkg/registry/iam` |
-| `pkg/server` | API 安装、作用域路由和 OpenAPI 装配；`defaults/` 保存内置 Config/Script |
-| `pkg/storage/es`、`pkg/storage/esstore` | ES 客户端、mapping 能力及通用 REST storage |
-| `hacks/` | 代码生成脚本 |
+普通 GET/List 在校验作用域与查询参数后读取所属存储，按请求处理 selector、分页及字段投影，返回公开 API 对象而不是 ES 私有文档。Watch 仅对 Job/Runner 开放；Runner 范围的 Job 查询由服务端固定添加分配条件，不能交给客户端自行过滤。
 
-## API 版本与资源
+### 正常创建与更新
+
+1. 按路由解码请求，确定资源类型和 Project 作用域；使用资源策略准备默认值、系统字段及允许修改的字段。
+2. 更新时读取当前对象，基于旧、新对象校验不可变字段及状态转换；引用 Project、Config 或 IAM 数据的 Hook 负责读取并处理接口错误，业务校验模块不自行联网。
+3. 校验通过后执行相应存储写入。etcd 使用原生版本控制；ES 更新携带 seq_no/primary_term 条件。需要额外协调的非 single Build 创建、OAuth 注册及归档按专属协议执行，不简化为一条普通写请求。
+4. 成功后返回对象或操作结果；写入冲突要求重新读取后决策。超时或断连可能发生在存储已经提交之后，调用方必须按具体接口确认，不能直接当作未执行并重放。
+
+主资源更新与 `/status` 使用不同的策略和字段范围。PATCH 应用到当前对象后仍须通过对应校验，不是绕过不可变字段、终态或并发保护的入口。dry-run 进行适用的校验，但不能创建占用、归档或其它持久化副作用。
+
+### 中止、删除与认证的分支
+
+- **中止**：专用 `/abort` 原子更新逻辑状态，不证明 Runner 进程已停止；后续由执行与调谐链路响应。
+- **删除**：先检查删除资格和前置条件；带 finalizer 的资源进入删除中，所属 Controller 完成外部清理后移除其条目。Job 的归档迁移另有跨存储确认点，不允许跳过归档直接删除源对象。
+- **IAM**：凭据认证和注册走内部接口，不等同于资源 CRUD；成功返回已核验的账号结果，OAuth 唯一性与个人凭证更新遵守各自并发协议。
+
+这些流程的提交点、结果未知和重启恢复规则以生命周期与 IAM 协议章节为准，正常流程概述不替代协议细则。
+
+## 关键设计取舍
+
+| 选择 | 目的 | 代价与风险边界 |
+| --- | --- | --- |
+| 复用 GenericAPIServer | 复用版本注册、REST storage、子资源及 API 基础设施 | Kubernetes 风格不等于实现 Kubernetes 全部能力；ES 查询、身份及资源校验仍需自行定义 |
+| Job/Runner 用 etcd，其余资源主要用 ES | 活动任务使用原生 Watch，其他资源使用查询与分页 | 两种存储的可见性和版本语义不同；Job 归档必须处理跨存储部分成功 |
+| ES CAS 与 create-only 占位 | 保护并发更新及需要严格唯一性的操作 | 不能把实时 GET、搜索结果或进程内锁当作跨文档事务；结果未知可能需要保留记录并人工处置 |
+| finalizer 与分层清理 | 避免 API 对象先消失而丢失清理入口 | 删除可能因依赖故障持续等待；不能用超时强制移除 finalizer 代替业务确认 |
+| 工程数量使用查询计数软配额 | 避免为额度增加占位及回收协议 | 接受并发创建短暂超额，不能推断为严格的全局资源额度保证 |
+| IAM 公开对象与私有认证数据分离表达 | 普通资源访问不暴露凭据，认证写入保留一致性 | 资源更新必须保护私有字段；OAuth 身份唯一性仍依赖独立占位及恢复规则 |
+
+<a id="api-版本与资源"></a>
+
+## API 与资源契约
 
 API group 定义为：
 
@@ -63,9 +100,7 @@ Version: v1
 apiVersion: ebs/v1
 ```
 
-资源契约如下：
-
-集群级 `Config` 使用 Elasticsearch 存储，在 Ready 前以 create-only 方式初始化 `build-target`、`build-resource` 和 `services`。Config 创建、更新时完整校验三个内置对象的内容；服务地址契约见 [服务配置](data-models~config.md#4-服务配置内容)。Project 创建或修改 buildArches、创建 Build 时读取 `build-target`，检查 distro 与目标 arch 的映射。接口、初始化和错误规则见 [Config 设计](data-models~config.md#11-config-公共资源与访问权限)。
+资源契约如下；Config 内容及服务地址定义见 [Config 设计](data-models~config.md)。
 
 | 资源 | 主存储 | Project API | 全局 API | Watch | 子资源 |
 |------|--------|-------------|----------|-------|--------|
@@ -97,6 +132,10 @@ GET /apis/ebs/v1/runners/{runner}/jobs?watch=true
 该路由在服务端固定添加 `status.runner={runner}` 过滤条件，不接受客户端提供的 `fieldSelector`。它支持 `resourceVersion`、`timeoutSeconds` 和 `allowWatchBookmarks`，list响应提供后续 watch使用的 resourceVersion。Gateway 在转发前校验 Runner token 身份与路径名称一致；apiserver 不再依赖用户身份头判断 Runner 身份，服务端过滤仍不能由客户端自行完成。
 
 Project API 内部会重写为 scoped storage 请求，因此 Project 名需要满足 DNS1123 label 约束，只能使用小写字母、数字和 `-`，不能包含 `.`。`default` 保留给全局默认资源，apiserver 拒绝创建同名 Project。页面展示名称使用 `Project.spec.displayName`。
+
+## IAM 与内部安全边界
+
+本章定义公开资源、内部认证和组件访问契约；职责分工见概述。
 
 ### IAM API
 
@@ -591,11 +630,11 @@ User UID 和 operationID 均为服务端生成的 UUID，先固定到占位，�
 - 密码锁定不影响 OAuth，账号禁用影响所有认证；注册 admin 不提权，认证只读且不自动关联。
 - 新建及已有索引分别验证初始化；通用字段保护、内部身份及错误格式检查见 [统一验证要求](#统一验证要求)。
 
-## 内部 mTLS 认证与授权
+### 内部 mTLS 认证与授权
 
 本节只覆盖 `ebs-gateway`、`scheduler`、`controller-manager` 到 `ebs-apiserver` 的连接。用户和 Runner 仍经 Gateway 访问资源 API；Git Server、Artifact Manager 及存储链路不在本节范围内。mTLS 证明直接调用组件的身份，不代替 Gateway 对最终用户的认证和 Project 权限判断。
 
-### 证书与连接
+#### 证书与连接
 
 - 部署环境使用专用的内部客户端 CA，为三个组件分别签发证书，不共用私钥。apiserver 的服务端证书可以由另一 CA 签发；客户端信任其 CA，并校验所连接域名与服务端 DNS SAN 一致。证书、私钥和 CA bundle 通过只读密钥卷提供，不写入 Config、镜像或命令行参数值。
 - 客户端证书必须具备 `clientAuth` EKU，且恰好包含一个用于组件身份的 URI SAN：`spiffe://eulermaker/internal/ebs-gateway`、`spiffe://eulermaker/internal/scheduler` 或 `spiffe://eulermaker/internal/controller-manager`。apiserver 验证证书链、有效期、用途、信任域和完整 URI；不使用 CN、User-Agent、来源 IP 或请求头推导组件身份。受信任 CA 签发的其他身份也不得自动获得权限。
@@ -604,7 +643,7 @@ User UID 和 operationID 均为服务端生成的 UUID，先固定到占位，�
 
 三个客户端统一增加 `--apiserver-client-cert`、`--apiserver-client-key`，沿用 `--apiserver-ca` 验证服务端。证书和私钥必须成对提供，启动时检查可读取、可解析且匹配；缺少或错误时启动失败。`--insecure-skip-verify` 只适用于隔离开发环境，不能代替客户端证书，也不得出现在生产配置中。apiserver 默认要求 `--internal-client-ca-file`；只有隔离开发环境可显式设置 `--insecure-allow-unauthenticated-clients=true`，两者不可同时使用。证书身份采用 URI SAN，因此不能直接把 Kubernetes 默认的 CN 用户名映射当作组件身份实现；认证结果应以已验证的 URI SAN 写入请求上下文，供所有路由共用。
 
-### 授权规则
+#### 授权规则
 
 配置 `--internal-client-ca-file` 后，generic apiserver 的认证器验证证书并识别组件身份；临时授权器只放行三个已识别组件和 apiserver loopback 身份，不区分业务资源和操作，拒绝客户端请求身份冒用。以下细粒度组件授权仍待实现，不能把当前证书认证视为已完成最小权限控制。后续应按已认证的组件身份，以及 API group、resource、verb、subresource 授权；非资源接口按规范化后的路径和方法授权。未列出的操作默认拒绝，集合 List/Watch、Project-scoped 路径、别名路由和手工注册的 `/internal/iam/*` 均经过同一套检查，不能只保护 generic REST storage。初始权限如下；实现时将每项落实为显式规则，并以实际客户端请求核对，不使用整个 `/apis/ebs/v1/*` 通配放行。
 
@@ -631,18 +670,20 @@ Controller Manager 的目标权限逐项列出如下。`update/status` 与普通
 
 Gateway 不注入最终用户或 Runner 身份头。用户、Runner 和 Project 权限由 Gateway 在转发前检查；apiserver 只根据 mTLS 组件身份进行内部授权，不从 HTTP 头推导组件或最终用户身份。Gateway 的无用户身份操作（如密码认证）仍必须持有 Gateway 证书。Gateway 被攻陷时仍可能越过其用户级授权，这是本设计明确的信任边界。
 
-### 轮换、上线与验证
+#### 轮换、上线与验证
 
 - 服务端和客户端证书均需支持到期前轮换；首版允许通过滚动重启加载新证书，不要求热加载。更换 CA 时先发布同时信任新旧 CA 的 bundle，再换发叶子证书，最后移除旧 CA。长连接（含 Watch）在切换后重连；任一阶段不得退回跳过服务端校验或匿名 API。
 - 使用 `hacks/generate-internal-certs.sh` 可为开发验证签发有效期均为 3650 天（约 10 年）的内部组件、etcd 和 Elasticsearch 证书。`hacks/docker-compose.tls.yml` 覆盖基础 Compose，启用内部组件到 apiserver、apiserver 到 etcd 的 mTLS，以及 apiserver 到 ES 的 HTTPS/API Key；部署顺序见 [Compose TLS 部署说明](../../../hacks/README.md)。生成的 CA 私钥不得挂载到容器，运行时私钥按服务单独挂载。生产环境应使用受控 CA 签发，不使用该脚本生成的长期共享测试 CA。
 - 先签发证书并让三个客户端使用 `--apiserver-ca` 验证服务端，再部署客户端证书，最后通过 `--internal-client-ca-file` 启用 apiserver 的强制认证。过渡期间保持 apiserver 网络隔离；细粒度授权上线前，不得将“持证可调用所有业务 API”视为最小权限。最终移除生产部署中的 `--insecure-skip-verify=true` 和对外端口映射。
 - 集成测试覆盖三类组件的实际 API 请求、证书轮换及 Watch 重连；无证书、错误 CA、错误 URI SAN、过期证书和组件越权均必须失败。apiserver 不得把请求头当作组件或最终用户身份。审计日志记录组件身份、资源、verb 和授权结果，不记录私钥、JWT、密码或 client secret。
 
-## 存储设计
+<a id="存储设计"></a>
+
+## 存储与一致性
 
 ### 存储路由
 
-REST storage 按上述资源矩阵静态路由：etcd 使用 generic store，ES 业务资源使用 ESStore；User 和 MachineAccount 使用专用 IAM store，在同一 ES 文档中保存公开对象和私有认证数据，接口范围见 [IAM API](#iam-api)。
+REST storage 按 API 与资源契约中的资源矩阵静态路由：etcd 使用 generic store，ES 业务资源使用 ESStore；User 和 MachineAccount 使用专用 IAM store，在同一 ES 文档中保存公开对象和私有认证数据，接口范围见 [IAM API](#iam-api)。
 
 Job、Runner 的 `/status` 子资源必须使用对应的 etcd store；ES-only 资源的 `/status` 和 Build 的 `/abort` 必须使用对应的 ESStore。子资源不能回退到另一种存储。
 
@@ -894,97 +935,11 @@ GET/LIST 的 `includeFields` 先选择、`excludeFields` 再排除，路径相�
 
 扩展下推范围须验证与完整读取后的响应等价，覆盖空值、数组、组合投影、Config、分页和选择器，并确认写入路径不受影响。`_source` filtering 减少响应传输及解码量，不承诺减少 ES 对完整 `_source` 的加载和解析。
 
-#### Mapping 升级
+## 默认值、校验及生命周期协议
 
-apiserver 提供 `mapping` 子命令对比和补充已部署索引的字段。普通服务启动仍只在 alias 不存在时初始化 `v1` 物理索引，不自动修改已有 mapping；命令与启动共用当前二进制内置的索引定义，不维护第二份升级模板。
+本章定义资源服务端的准入、状态保护和提交点。Controller 负责后续调谐；返回成功、进入终态、收到删除标记和完成外部清理分别确认，不能互相替代。
 
-##### 范围与命令
-
-第一版仅对比并新增 mapping 字段，不负责文档内容迁移、删除或重命名字段、修改已有字段参数、索引重建、alias 切换及自动回滚。命令独立运行，只连接 ES，不启动 API 服务、不连接 etcd、不执行默认资源初始化或索引创建。
-
-```bash
-# 仅查看差异，不写入 ES
-ebs-apiserver mapping \
-  --es-servers=https://elasticsearch:9200 \
-  --es-api-key-file=/etc/ebs/es-api-key \
-  --resources=user,oldjob
-
-# 重新计算差异并应用新增字段
-ebs-apiserver mapping \
-  --es-servers=https://elasticsearch:9200 \
-  --es-api-key-file=/etc/ebs/es-api-key \
-  --resources=user,oldjob \
-  --apply
-```
-
-| 参数 | 默认值 | 契约 |
-| --- | --- | --- |
-| `--es-servers` | `http://elasticsearch:9200` | 复用服务的 ES 连接配置 |
-| `--es-api-key-file` | 空 | 复用服务的 API Key 文件读取和认证规则；HTTPS 使用受信任 CA 验证服务端 |
-| `--resources` | 未指定 | 逗号分隔的内部资源键，例如 `user,oldjob,oauthidentityclaim`；显式空值或未知键报错，重复键去重 |
-| `--apply` | `false` | 默认只对比；设为 true 才允许提交新增字段补丁 |
-
-资源键取自现有 ES 资源映射表，包括业务资源、IAM 资源和辅助索引，不接受任意索引名或通配符。省略 `--resources` 时检查全部已知资源：alias 不存在的资源报告 `Missing` 并跳过，支持未启用 IAM 的部署；显式指定的资源缺失时按错误处理。两种模式均不创建缺失索引或修复 alias，鉴权失败或连接错误不能解释成资源未部署。
-
-通过稳定 alias 解析实际物理索引，要求只指向一个索引且 `is_write_index=true`；多个目标、只读 alias 或 alias 异常都拒绝执行。物理索引版本可以不是 v1，命令不拼接固定版本名，也不修改 alias 的过滤或路由配置。
-
-##### 差异分类
-
-从内置索引定义中只取 `mappings`，不比较或更新 `settings` 和 `aliases`。按字段路径递归比较 `properties`，同时检查根级和字段级定义参数；JSON 键顺序不影响结果。有 `properties` 且省略 type 的对象按 object 处理；`enabled`、`dynamic`、`index`、`doc_values` 等已支持参数按明确的 ES 默认值及父级继承规则规范化。不得将缺省值一律视为相等，也不得忽略不认识的参数差异。
-
-| 差异 | 分类 | `--apply` 行为 |
-| --- | --- | --- |
-| 目标字段不存在，父级结构兼容 | `Add` | 添加完整字段定义；包含新 object 下的子字段 |
-| 已有 object 或 nested 下缺少子字段 | `Add` | 仅补充缺少字段，保留父级原有类型和参数 |
-| 字段定义规范化后相同 | `Unchanged` | 不写入 |
-| type 不同、object/nested 冲突，或已有字段参数不同 | `Conflict` | 拒绝执行；首版不自动更新 ES 允许修改的参数 |
-| 根级 mapping 参数不一致，或无法确认参数等价 | `Conflict` | 拒绝执行，不改变索引的整体解析规则 |
-| ES 中存在但内置定义不再声明的字段 | `Legacy` | 报告并保留，不发送字段删除请求 |
-| 已有字段需要新增 multi-field，或其他非 properties 结构调整 | `Conflict` | 首版不处理，单独制定迁移方案 |
-
-`Legacy` 本身不阻止新增字段，但保留字段仍可能约束以后写入的同名数据，不能据此断言任意旧版本与新版本兼容。例如已部署的 OldJob `archive` 字段报告为 Legacy，新代码可以停止写入；本命令不会移除它，也不会删除现有文档中的 archive 正文。
-
-输出按资源键和字段路径稳定排序，包含资源键、alias、实际物理索引、差异分类，以及变更前后的字段定义。参数校验失败输出明确错误；不输出 API Key、认证请求头或文档内容。执行结束输出各资源的结果及总计，全部匹配时明确显示无须更新。
-
-##### 更新与失败处理
-
-1. 先校验全部参数，建立不带索引初始化副作用的 ES 客户端。
-2. 读取所有选定资源的 alias 和 mapping，生成完整差异计划。仅预览时至此结束，整个流程不能发送写请求。
-3. `--apply` 在所有资源预检完成后才允许写入。任一资源存在 Conflict、显式选择的资源缺失或读取失败，本轮不更新任何索引。Legacy 和默认扫描时跳过的 Missing 单独列出。
-4. 按稳定顺序逐个处理需新增字段的索引。提交前重新读取 alias 与 mapping；alias 目标变化时停止，mapping 变化时重新比较，已由其他执行者添加的相同字段不重复写入，出现新冲突时停止。
-5. 使用 `PUT /{实际物理索引}/_mapping` 提交最小新增补丁，保留需要的父级 properties 层级，不携带 settings、aliases 或 Legacy 字段。没有新增字段的资源不发送 PUT。
-6. 写入后重新读取 alias 与 mapping，确认目标未变且计划新增字段已生效，才报告 `Updated`。超时、连接中断或未获确认时仍尝试读回；能够确认则视为成功，不能确认则报告 `Unconfirmed` 并以非零状态退出，不盲目重放 PUT。
-
-mapping 更新没有本方案可用的版本 CAS，alias 的前后核验也不是原子保护。运维须保证本命令执行期间不并行进行索引重建、alias 切换或不兼容的 mapping 修改；复查只是检测变化，不提供跨进程互斥保证。HTTP 请求须绑定命令取消上下文并设置有限超时。
-
-跨索引更新不具备整体事务性。预检通过后仍可能在后续写入遇到 ES 错误或并发变化；此时停止后续更新，保留已完成的结果，列出 `Updated`、`Unconfirmed`、`Failed` 和 `NotAttempted`，不宣称全部失败或自动回滚。重新执行从 ES 当前状态计算剩余差异，不依赖本地执行记录；相同目标重复执行应无写入。
-
-| 退出码 | 含义 |
-| --- | --- |
-| `0` | 预览无 Add/Conflict，或 apply 后全部新增字段已确认；允许存在已报告的 Legacy、默认扫描跳过的 Missing |
-| `2` | 预览发现可新增字段，且没有错误或 Conflict；未写入 |
-| `1` | 输入错误、Conflict、显式资源缺失、连接或权限错误、部分更新失败或结果无法确认 |
-
-仅预览需要 alias/mapping 读取权限，apply 还需要目标索引的 mapping 更新权限；权限不足明确失败，不自动放宽业务 API Key。命令不依赖运行中 apiserver 已经 Ready，可用于修复启动时报告缺失字段的部署。
-
-##### 历史数据与回滚边界
-
-新增 mapping 不会自动为历史文档补建索引项。之前仅保存在 `_source`、未建立索引的字段，即使新增 mapping，历史数据也不能立即按该字段完整查询；是否执行受控文档重写或 reindex，需要另行评估，本命令不执行 `_update_by_query` 或 reindex。
-
-已有字段类型改变、字段删除或其他不兼容调整，需要单独创建新版本物理索引、迁移并验证数据，再通过一次 `_aliases` 请求切换读写目标，新目标保持 `is_write_index=true`。旧索引保留并不等于能直接安全回滚：切换后产生的写入必须另行处理，切换和回滚方案须定义停写或增量同步边界。
-
-新增字段也不承诺可反向删除。旧版本服务能否继续使用新增字段后的索引，需结合其文档读写格式及校验逻辑验证；本命令不是 apiserver 程序或业务数据的回滚工具。ES 能力边界参见 [Update mapping API](https://www.elastic.co/docs/manage-data/data-store/mapping/update-mappings-examples) 与 [Explicit mapping](https://www.elastic.co/docs/manage-data/data-store/mapping/explicit-mapping)。
-
-##### 实现划分与验证
-
-- 命令层使用 Cobra 注册 `mapping` 子命令，无子命令时保留现有服务启动行为；只为 mapping 注册所需 ES 和比较参数，不要求 etcd、服务监听或内部 mTLS 参数。
-- `pkg/storage/es` 复用现有资源映射表和 `mappingForResource`，提供 alias/mapping 读取、纯差异计算及补丁应用；启动初始化与维护命令共用定义，不维护字段迁移清单。
-- 分离 ES 客户端连接创建与索引初始化。普通服务启动继续执行原有初始化及 IAM mapping 校验，mapping 命令只建立连接，不调用 `ensureIndices` 或 `EnsureIAMIndices`，避免预览时创建索引或先被缺失字段校验阻断。
-- 单元测试覆盖新增根字段/嵌套字段、object/nested 区分、缺省参数规范化、Legacy、Conflict、资源选择、只读预览和退出码；确认预检冲突发生时全部索引零写入。
-- 故障测试覆盖 alias 目标变化、并发新增相同字段、PUT 成功但响应丢失、结果无法确认、部分成功后失败以及重复执行；确认补丁不包含索引设置或文档内容。
-- 使用实际部署版本 ES 验证 IAM `externalIdentity` 新增、父级 dynamic=false 下新增查询字段及历史文档行为；确认命令可在 apiserver 因 mapping 不满足而尚未 Ready 时独立运行。
-
-## 默认值与校验
+### 默认值与校验
 
 Config 创建和更新完整校验 `build-target`、`build-resource` 和 `services` 的内容；引用配置的 Project、Build 准入规则见下文。
 
@@ -1053,7 +1008,7 @@ Runner `/status` 支持 `Evicted` 驱逐状态。该状态禁止 Scheduler 分�
 
 User 角色统一由 `spec.scopes` 表达，不使用 `spec.admin`。存量对象的数据修正由运维显式执行，不能依赖创建默认值或 storage strategy 隐式迁移。
 
-### 多源码状态与任务校验
+#### 多源码状态与任务校验
 
 共享字段见[数据模型](data-models.md#多源码快照与任务计划)，清单格式与限制见 [Script 契约](data-models~script.md#8-多源码清单与脚本消费)。apiserver 校验持久化计划及其不可变性；Runner 的本地访问地址转换不回写 Job。
 
@@ -1073,19 +1028,19 @@ Job 创建/更新时，`spec.payload` 中的 `source_plan` 使用公共 `SourceP
 
 测试覆盖创建、更新、commitID/ref 输入组合及格式、指定提交与状态结果一致性、不可变字段、来源集合和路径冲突、就绪推导与错误/完整提交的约束；同步生成 DeepCopy/OpenAPI，核对 mapping 及最小字段查询包含新增字段。
 
-### 门禁用途准入
+#### 门禁用途准入
 
 - Project 创建、更新时校验 `metadata.labels["ebs.io/build-purpose"]`：可缺省，存在时只能为 `gating`。身份权限由 Gateway 校验。
 - Build 创建（含 dry-run）复用目标及包范围校验中的 Project 查询，将 Project 用途写入 Build 标签；普通工程移除调用方提供的用途标签，不增加额外查询。
 - Build 普通更新禁止增删或修改用途标签；`/status` 保留旧 metadata。Project 后续调整仅影响新 Build，所有构建类型执行同一规则。
 
-## 非 single Build 的 ES 目标占用
+### 非 single Build 的 ES 目标占用
 
 apiserver 使用 ES 内部目标占用文档实现跨实例互斥，不依赖进程内锁或 etcd。Build Controller 更新 Build 状态，并在 incremental 的 Pending 阶段固化 `spec.packages`；不读写占用索引。占用编排和恢复位于 `pkg/registry/ebs/build/claims.go`，底层复用 `pkg/storage/es` 的 create-only、实时 GET、CAS 与 PIT 扫描能力。
 
 创建准入中的最新非 single Build 查询保留创建时间排序、`Limit=1`，只返回 `data.metadata.name` 和 `data.status.phase`。成功 full Build 的存在性检查使用内部 `ESStore.Exists`，复用 List 的 Project、labelSelector 和 fieldSelector 转换；发送单次普通 `_search`，设置 `size=1`、`_source=false`、`track_total_hits=false`，不创建 PIT、不排序、不解码 Build 对象。根据 hits 是否为空判断存在性；查询超时、分片失败或响应不完整按错误返回，不当作不存在。这些优化不改变准入条件、Mapping 或对外 API。
 
-### 范围与存储
+#### 范围与存储
 
 - 目标键为 Project 名、`spec.arch` 二元组；不同目标可并行，同一目标最多有一个通过本协议创建的非终态 full/incremental/specified Build。single 创建和完成均不影响占用。
 - 内部 alias 为 `ebs-build-target-claims`，初始物理索引为 `ebs-build-target-claims-v1`，只允许一个写索引，不暴露为公共 EBS 资源。所有实例必须访问同一索引及一致的 routing；禁止在在线创建期间无协调地切换占用索引，否则同 ID 可能在两个物理索引同时存在。
@@ -1105,7 +1060,7 @@ apiserver 使用 ES 内部目标占用文档实现跨实例互斥，不依赖进
 
 不设 TTL，不因心跳、请求超时或占用年龄直接释放。占用文档更新和删除全部携带当前 `_seq_no`、`_primary_term`；每次先核对 claimID 与 Build 身份。版本冲突后重新 GET，不把旧决定套到新版本上。
 
-### 创建协议
+#### 创建协议
 
 1. 执行认证授权、默认值、字段和 Project 包名校验及 admission；确定 Build name。相同 Build 名称已存在时维持标准 `409 AlreadyExists`，不得当作本次请求成功或转换为更新。后续持久化不得重新生成 UID 或改变目标。
 2. 按确定 ID 使用 `_create` 抢占 Reserved 文档。存在其他占用时返回 `409 Conflict`，附带占用 Build 名称；读取失败返回临时错误，禁止绕过。
@@ -1118,7 +1073,7 @@ Reserved 与 Creating 是写入分界：请求尚在 Reserved 时不可能发送
 
 dry-run 只检查现有占用和历史门禁，不创建占用、不写 Build，也不预留后续执行资格；返回成功不保证真实提交仍可通过。由无 dry-run 的真实 POST 执行原子抢占。
 
-### 写入结果与返回
+#### 写入结果与返回
 
 | 操作与结果 | 处理 |
 | --- | --- |
@@ -1131,7 +1086,7 @@ dry-run 只检查现有占用和历史门禁，不创建占用、不写 Build，
 
 进程可能在标记 Creating 后、真正发送前崩溃，这与“请求已发送但尚未可见”无法通过一次 GET 区分。因此 Creating + Build NotFound 不自动解除：持续确认并告警。人工释放前必须隔离原发送实例并排除 ES 仍在处理的迟到创建；仅关闭进程或等待固定时间不构成该证明。无法证明时保持阻塞。此方案优先保证互斥，不承诺所有崩溃窗口自动恢复可用。
 
-### 终态与删除释放
+#### 终态与删除释放
 
 占用释放由 apiserver 完成，覆盖 `/status`、`/abort`、DELETE 与 DeleteCollection 的逐项删除路径：
 
@@ -1146,7 +1101,7 @@ dry-run 只检查现有占用和历史门禁，不创建占用、不写 Build，
 
 此互斥限定 Build 对象生命周期：Aborted 或删除不代表对应 Job/Runner 已停止执行；停止旧任务、避免旧任务继续发布由各业务控制器负责，不由占用释放协议保证。
 
-### 多实例恢复与上线
+#### 多实例恢复与上线
 
 - apiserver 启动 ES 索引就绪后运行恢复扫描，默认每 30s 一轮、分页 100 条，使用服务生命周期 context 和现有 ES 请求超时；停止时取消扫描，不派生脱离生命周期的后台任务。
 - 各实例均可扫描，无需 leader。搜索结果只作为候选，处理前按 ID 实时 GET 取得最新状态与版本；CAS 冲突结束本条，下一轮重试。搜索 refresh 延迟只延后清理，不用于授权创建。
@@ -1155,16 +1110,16 @@ dry-run 只检查现有占用和历史门禁，不创建占用、不写 Build，
 - 上线需暂停创建，停用所有旧版实例，按目标检查并处理已有非终态 Build，为需继续运行的非 single 构建建立 Bound 占用，然后启用新版本。历史门禁本身不能处理多个存量非终态对象；禁止新旧协议混跑，也禁止绕过 apiserver 直接写 Build。
 - 备份恢复必须同时考虑 Build 和占用；恢复后在重新开放创建前执行一致性检查，不能只清空占用索引来解除阻塞。
 
-### 实现边界与验证
+#### 实现边界与验证
 
 - `pkg/storage/es` 提供内部索引 mapping、alias 校验及 create-only、实时 GET、CAS 更新/删除、分页扫描；`claims.go` 封装占用记录与原始 ES 版本，与公共 EBS 资源隔离。
 - Build 创建编排统一封装在 build storage，拆开本地校验与最终持久化，避免校验/admission 被重复执行；本地目标锁可移除，或仅作为减少竞争的优化，不参与正确性证明。
 - 终态与删除释放使用持久化成功后的回调，不能复用“删除前必须成功”的清理 hook；扫描器由 server 生命周期管理。Build Controller 不新增 ES 权限或释放调用。
 - 测试至少覆盖：两个 apiserver 同目标同时创建仅一方成功、不同目标并行、single 绕过、缺失 buildType 拒绝、dry-run 无写入、历史门禁拒绝、各步骤崩溃与 Unknown、迟到写入不误释放、Reserved 清理与 Creating CAS 竞争、终态不可回退、删除前置条件失败不释放、释放 CAS 防误删、多实例重复扫描和重启恢复。
 
-## Job 主动中止
+### Job 主动中止
 
-### 接口与状态转换
+#### 接口与状态转换
 
 ```http
 POST /apis/ebs/v1/projects/{project}/jobs/{name}/abort
@@ -1179,7 +1134,7 @@ Content-Type: application/json
 - 使用 Job 所在 etcd 存储的原子更新/CAS，不使用无前提的 GET 后覆盖。每次冲突重读后重新核验 UID、phase，再决定返回终态或写 Aborted；有界重试仍冲突时返回 409。成功完成与中止并发时，先持久化的终态获胜；绑定先成功则中止保留绑定的 runner，反之绑定不得覆盖 Aborted。
 - 请求超时属于结果未知：调用方 GET 同名 Job 并核验 UID，终态则展示实际结果；仍非终态可使用相同 UID 重试此幂等接口，不以超时宣告中止失败或成功。
 
-### 终态保护与写入方契约
+#### 终态保护与写入方契约
 
 - 本能力实施时补齐服务端 Job 终态保护：旧 phase 为 Succeeded/Failed/Aborted 时，禁止任何 status 变化，语义等价的重复写入允许；拒绝返回 422。该限制覆盖 `/status` 的 PUT/PATCH，不允许通过普通 PUT/PATCH 绕过（普通更新保留旧 status）。不扩展为完整的非终态迁移矩阵。
 - Scheduler、Runner、Job Controller 写 status 必须携带读取对象的 resourceVersion；缺少前提不得执行无条件更新。Conflict 后 GET 最新对象并重新判断，不只换 resourceVersion 重放旧 status；若最新对象已终态，停止状态推进。
@@ -1188,13 +1143,13 @@ Content-Type: application/json
 
 <a id="验证要求-1"></a>
 
-### Job 中止验证要求
+#### Job 中止验证要求
 
 - Pending/Running 中止、重复中止、已有三种终态不变、404、UID 不匹配、非法请求和原因长度边界。
 - 中止与绑定、Runner 完成、Job Controller 写 Failed 并发；终态第一写入获胜，PUT/PATCH 均不能覆盖终态。
 - 中止响应丢失后的 GET 确认和同 UID 重试；返回对象保留 runner，使已分配 Job 的 Watch 能感知 Aborted。
 
-## Build 删除 finalizer
+### Build 删除 finalizer
 
 删除入口由 apiserver 校验当前存储的 Build 状态：仅允许终态，拒绝 `Pending`、`Prepared`、`Processing`；同时拒绝 `phase=Success && stage=publish` 的发布成功构建，不区分是否仍为 current。单包或未开启发布构建的 `Success/build`、`Failed`、`Aborted` 可删除。非终态须先调用 `/abort` 并确认 Build 已终态，再发起删除；Build 终态不代表 Job 已停止，子任务仍由清理流程收敛。
 
@@ -1220,7 +1175,7 @@ Build/BuildInfo/RpmRepo 的初始 mapping 包含 `data.metadata.deletionTimestam
 
 关键验证覆盖 phase/stage 删除资格、单个/批量删除及 dry-run 的一致性、删除与状态更新的 CAS 竞争，以及最后一个 finalizer 移除后的物理删除与占用释放。端到端故障注入见 [Build Controller 删除协议验收](controller-manager~build-controller.md#143-删除协议验收)。接受极端故障下迟到创建导致子资源残留，不承诺跨存储原子删除。
 
-## RpmRepo 删除 finalizer
+### RpmRepo 删除 finalizer
 
 RpmRepo 创建时加入 `ebs.io/rpmrepo-cleanup`；DELETE 只设置删除标记。主资源更新仅在旧对象已删除中、`CleanupReady=True` 且两个 transition 均为空时允许移除此 finalizer，`/status` 保留 finalizer。
 
@@ -1231,7 +1186,7 @@ apiserver 不直接连接 Artifact Manager。RpmRepo Controller 负责排空、�
 <a id="job-删除与归档-finalizer"></a>
 <a id="历史-job-归档ebs-oldjobs"></a>
 
-## Job 归档与删除（ebs-oldjobs）
+### Job 归档与删除（ebs-oldjobs）
 
 apiserver 负责 API 生命周期与归档存储，不调用 Artifact Manager；Job Controller 负责数据清理和 finalizer 推进。上层业务保证停止上传、输入使用者及归档写入排空；没有 Runner 停止确认协议，Job 终态不是停止上传的证明。
 
@@ -1244,7 +1199,7 @@ apiserver 负责 API 生命周期与归档存储，不调用 Artifact Manager；
 
 创建时分别加入上述 finalizer，保留其它合法条目；默认 finalizer 不启动迁移，普通更新和 status 更新不得绕过生命周期约束。历史扫描只登记意图，`--job-history-action=delete|archive` 默认 delete；关闭 GC 或更改策略不撤销已有意图，也不自动清理已保留的 OldJob。
 
-### 接口与边界
+#### 接口与边界
 
 | 方法与路径 | 用途 | 返回 |
 | --- | --- | --- |
@@ -1260,7 +1215,7 @@ oldjobs 复用 Job/JobList，不新增 Go 类型或 GVK。discovery 声明 get/l
 
 实现职责：`pkg/registry/ebs/job` 编排源 Job 的冻结与迁移；`pkg/registry/ebs/oldjob` 管理归档快照、内容确认、OldJob 删除意图及 finalizer 规则，并提供受限的 REST 包装；`pkg/storage/esstore` 仅提供通用读取、分页、保留对象身份的 create-only 快照写入及 CAS 生命周期持久化。生命周期写入与普通更新共用 finalizer 完成后的物理删除逻辑，不将通用 Store 的全部写接口暴露给 OldJob。
 
-### 删除意图与 finalizer 更新
+#### 删除意图与 finalizer 更新
 
 1. Job DELETE 接收标准 DeleteOptions，校验提供的 UID/resourceVersion，并在同一 etcd CAS 事务中核验 phase 为 Succeeded、Failed 或 Aborted。非终态（包括空值、未知状态）返回 409，保持对象不变；终态才记录 `action=delete` 并设置 deletionTimestamp，保留 archive finalizer、spec/status。DeleteCollection 逐项遵循同一限制，dry-run 也执行校验。重复删除幂等；成功受理不表示源对象或数据已经删除。
 2. 上层调用方对非终态 Job 先调用 `/abort`，确认终态后再 DELETE。Job Controller 核验终态及非零 endTime 后推进归档，不在删除流程中调用 `/abort`；异常的非终态删除对象保留并报错。
@@ -1272,7 +1227,7 @@ oldjobs 复用 Job/JobList，不新增 Go 类型或 GVK。discovery 声明 get/l
 
 Gateway 不开放这些内部入口。组件细粒度授权仍待实现，当前 mTLS 身份识别不等于已经限制上述调用。
 
-### 归档意图与快照
+#### 归档意图与快照
 
 归档请求只接受两个必填前置条件，不接收客户端 Job 正文：
 
@@ -1302,7 +1257,7 @@ DELETE 可将 retain 单向升级为 delete，不能反向降级。升级与源 
 
 冻结快照保留身份、creationTimestamp、generation、labels、业务 annotations、ownerReferences、spec/status。OldJob 清除源 resourceVersion、删除时间、managedFields、迁移 annotation 和所有源 finalizer，重新初始化 cleanup finalizer；其它 finalizer 的拥有者仍在源对象上完成收尾。快照摘要不包含可变的生命周期 metadata，因此意图升级或移除其它 finalizer 不改变冻结内容。
 
-### 归档提交与删除并发
+#### 归档提交与删除并发
 
 ES 归档仅使用 create-only 写入。冲突后实时 GET，只有 UID 和快照摘要一致才确认原归档；不以 CAS 覆盖已有归档，不重置删除标记或 finalizer。
 
@@ -1334,7 +1289,7 @@ OldJob 最后一个 finalizer 移除时，ES 按当前 seq_no/primary_term 通�
 
 写入遵循 UID/resourceVersion CAS。Unknown 后重新读取原对象和迁移状态，不用新 resourceVersion 重放旧决定。POST archive 的 200 表示不可变快照已持久化且内容核对通过，不表示源对象已经删除。
 
-### 文档、mapping 与查询
+#### 文档、mapping 与查询
 
 稳定 alias 为 ebs-oldjobs，初始索引为 ebs-oldjobs-v1，1 shard、1 replica，使用独立 oldJobIndexMapping。文档 ID 为 `{project}/{jobName}`，同一 Project 下 Job 名不复用；UID 仍须核验。
 
@@ -1357,7 +1312,7 @@ OldJob 不设置 TTL。DELETE 不判断父 Build 或保留期，只执行生命�
 
 <a id="验证要求-2"></a>
 
-### 归档与删除验证要求
+#### 归档与删除验证要求
 
 通用校验见 [统一验证要求](#统一验证要求)。归档与删除专项验证如下：
 
@@ -1441,7 +1396,147 @@ etcd 和 ES 是不同资源的主存储，不能把其中之一当作另一个�
 
 恢复前明确停写或一致性边界，恢复后核对 Build 与占用、Job 与 OldJob、User 与身份占位，以及资源 UID 和 finalizer 的关系。单库快照不提供跨存储原子恢复；不能删除“看起来遗留”的占用或源 Job 来消除不一致。RPO、RTO 及恢复后继续写入的安全性需通过目标环境演练验证，当前没有通用自动回滚工具。
 
-## 启动参数
+### Mapping 升级
+
+`mapping` 子命令对比和补充已部署索引的字段，与服务启动共用当前二进制内置的索引定义，不维护第二份升级模板。
+
+#### 范围与命令
+
+第一版仅对比并新增 mapping 字段，不负责文档内容迁移、删除或重命名字段、修改已有字段参数、索引重建、alias 切换及自动回滚。命令独立运行，只连接 ES，不启动 API 服务、不连接 etcd、不执行默认资源初始化或索引创建。
+
+```bash
+# 仅查看差异，不写入 ES
+ebs-apiserver mapping \
+  --es-servers=https://elasticsearch:9200 \
+  --es-api-key-file=/etc/ebs/es-api-key \
+  --resources=user,oldjob
+
+# 重新计算差异并应用新增字段
+ebs-apiserver mapping \
+  --es-servers=https://elasticsearch:9200 \
+  --es-api-key-file=/etc/ebs/es-api-key \
+  --resources=user,oldjob \
+  --apply
+```
+
+| 参数 | 默认值 | 契约 |
+| --- | --- | --- |
+| `--es-servers` | `http://elasticsearch:9200` | 复用服务的 ES 连接配置 |
+| `--es-api-key-file` | 空 | 复用服务的 API Key 文件读取和认证规则；HTTPS 使用受信任 CA 验证服务端 |
+| `--resources` | 未指定 | 逗号分隔的内部资源键，例如 `user,oldjob,oauthidentityclaim`；显式空值或未知键报错，重复键去重 |
+| `--apply` | `false` | 默认只对比；设为 true 才允许提交新增字段补丁 |
+
+资源键取自现有 ES 资源映射表，包括业务资源、IAM 资源和辅助索引，不接受任意索引名或通配符。省略 `--resources` 时检查全部已知资源：alias 不存在的资源报告 `Missing` 并跳过，支持未启用 IAM 的部署；显式指定的资源缺失时按错误处理。两种模式均不创建缺失索引或修复 alias，鉴权失败或连接错误不能解释成资源未部署。
+
+通过稳定 alias 解析实际物理索引，要求只指向一个索引且 `is_write_index=true`；多个目标、只读 alias 或 alias 异常都拒绝执行。物理索引版本可以不是 v1，命令不拼接固定版本名，也不修改 alias 的过滤或路由配置。
+
+#### 差异分类
+
+从内置索引定义中只取 `mappings`，不比较或更新 `settings` 和 `aliases`。按字段路径递归比较 `properties`，同时检查根级和字段级定义参数；JSON 键顺序不影响结果。有 `properties` 且省略 type 的对象按 object 处理；`enabled`、`dynamic`、`index`、`doc_values` 等已支持参数按明确的 ES 默认值及父级继承规则规范化。不得将缺省值一律视为相等，也不得忽略不认识的参数差异。
+
+| 差异 | 分类 | `--apply` 行为 |
+| --- | --- | --- |
+| 目标字段不存在，父级结构兼容 | `Add` | 添加完整字段定义；包含新 object 下的子字段 |
+| 已有 object 或 nested 下缺少子字段 | `Add` | 仅补充缺少字段，保留父级原有类型和参数 |
+| 字段定义规范化后相同 | `Unchanged` | 不写入 |
+| type 不同、object/nested 冲突，或已有字段参数不同 | `Conflict` | 拒绝执行；首版不自动更新 ES 允许修改的参数 |
+| 根级 mapping 参数不一致，或无法确认参数等价 | `Conflict` | 拒绝执行，不改变索引的整体解析规则 |
+| ES 中存在但内置定义不再声明的字段 | `Legacy` | 报告并保留，不发送字段删除请求 |
+| 已有字段需要新增 multi-field，或其他非 properties 结构调整 | `Conflict` | 首版不处理，单独制定迁移方案 |
+
+`Legacy` 本身不阻止新增字段，但保留字段仍可能约束以后写入的同名数据，不能据此断言任意旧版本与新版本兼容。例如已部署的 OldJob `archive` 字段报告为 Legacy，新代码可以停止写入；本命令不会移除它，也不会删除现有文档中的 archive 正文。
+
+输出按资源键和字段路径稳定排序，包含资源键、alias、实际物理索引、差异分类，以及变更前后的字段定义。参数校验失败输出明确错误；不输出 API Key、认证请求头或文档内容。执行结束输出各资源的结果及总计，全部匹配时明确显示无须更新。
+
+#### 更新与失败处理
+
+1. 先校验全部参数，建立不带索引初始化副作用的 ES 客户端。
+2. 读取所有选定资源的 alias 和 mapping，生成完整差异计划。仅预览时至此结束，整个流程不能发送写请求。
+3. `--apply` 在所有资源预检完成后才允许写入。任一资源存在 Conflict、显式选择的资源缺失或读取失败，本轮不更新任何索引。Legacy 和默认扫描时跳过的 Missing 单独列出。
+4. 按稳定顺序逐个处理需新增字段的索引。提交前重新读取 alias 与 mapping；alias 目标变化时停止，mapping 变化时重新比较，已由其他执行者添加的相同字段不重复写入，出现新冲突时停止。
+5. 使用 `PUT /{实际物理索引}/_mapping` 提交最小新增补丁，保留需要的父级 properties 层级，不携带 settings、aliases 或 Legacy 字段。没有新增字段的资源不发送 PUT。
+6. 写入后重新读取 alias 与 mapping，确认目标未变且计划新增字段已生效，才报告 `Updated`。超时、连接中断或未获确认时仍尝试读回；能够确认则视为成功，不能确认则报告 `Unconfirmed` 并以非零状态退出，不盲目重放 PUT。
+
+mapping 更新没有本方案可用的版本 CAS，alias 的前后核验也不是原子保护。运维须保证本命令执行期间不并行进行索引重建、alias 切换或不兼容的 mapping 修改；复查只是检测变化，不提供跨进程互斥保证。HTTP 请求须绑定命令取消上下文并设置有限超时。
+
+跨索引更新不具备整体事务性。预检通过后仍可能在后续写入遇到 ES 错误或并发变化；此时停止后续更新，保留已完成的结果，列出 `Updated`、`Unconfirmed`、`Failed` 和 `NotAttempted`，不宣称全部失败或自动回滚。重新执行从 ES 当前状态计算剩余差异，不依赖本地执行记录；相同目标重复执行应无写入。
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 预览无 Add/Conflict，或 apply 后全部新增字段已确认；允许存在已报告的 Legacy、默认扫描跳过的 Missing |
+| `2` | 预览发现可新增字段，且没有错误或 Conflict；未写入 |
+| `1` | 输入错误、Conflict、显式资源缺失、连接或权限错误、部分更新失败或结果无法确认 |
+
+仅预览需要 alias/mapping 读取权限，apply 还需要目标索引的 mapping 更新权限；权限不足明确失败，不自动放宽业务 API Key。命令不依赖运行中 apiserver 已经 Ready，可用于修复启动时报告缺失字段的部署。
+
+#### 历史数据与回滚边界
+
+新增 mapping 不会自动为历史文档补建索引项。之前仅保存在 `_source`、未建立索引的字段，即使新增 mapping，历史数据也不能立即按该字段完整查询；是否执行受控文档重写或 reindex，需要另行评估，本命令不执行 `_update_by_query` 或 reindex。
+
+已有字段类型改变、字段删除或其他不兼容调整，需要单独创建新版本物理索引、迁移并验证数据，再通过一次 `_aliases` 请求切换读写目标，新目标保持 `is_write_index=true`。旧索引保留并不等于能直接安全回滚：切换后产生的写入必须另行处理，切换和回滚方案须定义停写或增量同步边界。
+
+新增字段也不承诺可反向删除。旧版本服务能否继续使用新增字段后的索引，需结合其文档读写格式及校验逻辑验证；本命令不是 apiserver 程序或业务数据的回滚工具。ES 能力边界参见 [Update mapping API](https://www.elastic.co/docs/manage-data/data-store/mapping/update-mappings-examples) 与 [Explicit mapping](https://www.elastic.co/docs/manage-data/data-store/mapping/explicit-mapping)。
+
+#### 实现划分与验证
+
+命令由 `cmd/mapping` 注册，只接收 ES 连接和比较参数；`pkg/storage/es` 提供 alias/mapping 读取、差异计算及补丁应用。ES 客户端连接与索引初始化分离，命令不调用 `ensureIndices` 或 `EnsureIAMIndices`，以保证预览只读且不受服务启动的 mapping 校验阻断。
+
+- 单元测试覆盖新增根字段/嵌套字段、object/nested 区分、缺省参数规范化、Legacy、Conflict、资源选择、只读预览和退出码；确认预检冲突发生时全部索引零写入。
+- 故障测试覆盖 alias 目标变化、并发新增相同字段、PUT 成功但响应丢失、结果无法确认、部分成功后失败以及重复执行；确认补丁不包含索引设置或文档内容。
+- 使用实际部署版本 ES 验证 IAM `externalIdentity` 新增、父级 dynamic=false 下新增查询字段及历史文档行为；确认命令可在 apiserver 因 mapping 不满足而尚未 Ready 时独立运行。
+
+<a id="统一验证要求"></a>
+
+## 测试与验收
+
+各章节的字段、错误和状态表是测试依据；通用要求按下表验收，协议章节仅补充独有的并发及恢复场景。
+
+### 分层验收
+
+| 层次 | 验证重点 |
+| --- | --- |
+| 单元测试 | 创建、更新及内部注册的输入边界、未知/混用字段；区分省略、null、零值和空集合，读取不隐式回填默认值；覆盖不可变字段、状态转换、选择器及 mapping 差异计算 |
+| 组件集成：接口与存储 | discovery、OpenAPI、路由方法和子资源范围，CRUD、分页和投影，未开放的写入与 Watch 不可用；在实际 etcd/ES 上验证 UID/resourceVersion、CAS、create-only 及查询可见性；区分不存在、索引缺失、读取失败、确定拒绝与结果未知，并分别检查 Handler 和前置中间件错误 |
+| 组件集成：字段与身份 | spec/status 隔离、私有凭据保留、dry-run 无持久化或数据面副作用；内部组件身份及开发模式例外、账号状态、角色和凭据摘要核验；公开响应及日志不暴露凭据、摘要或存储原始错误。最终用户和 Service Token 授权由 Gateway 测试覆盖 |
+| 故障与并发 | 提交点前后崩溃、响应丢失、多实例竞争、迟到写入及恢复扫描；重复删除幂等，默认 finalizer 不启动清理，只移除本组件条目，不改写业务终态，物理删除遵循资源协议；失败不得自动放行或释放未知记录 |
+| 部署与升级 | TLS 及证书轮换、存储故障与探针表现、进程退出与 Watch 重连、mapping 变更、备份恢复、版本回滚和容量上限 |
+
+以上是验收要求，不代表全部场景已有自动化覆盖或生产验证。Fake 不能证明 ES/etcd 的真实并发和迟到写入行为；性能、恢复时限与版本混跑须记录目标环境及实测结果。
+
+<a id="待完善项"></a>
+
+## 当前限制与待完善事项
+
+| 限制或缺口 | 影响与详细约束 |
+| --- | --- |
+| ES 资源无 Watch、工程数量为软配额 | 依赖分页查询，接受并发创建短暂超额；见 [存储路由](#存储路由)和 [用户工程数量配额](#user-project-quota) |
+| 跨对象及跨存储操作非原子 | 等待、残留与迟到写入边界见 [Build 占用](#非-single-build-的-es-目标占用)、[Build 删除](#build-删除-finalizer)及 [Job 归档与删除](#历史-job-归档ebs-oldjobs) |
+| 组件资源级最小权限尚未完成 | 组件证书不能替代细粒度授权，apiserver 不得暴露给不可信调用方；见 [内部 mTLS 认证与授权](#内部-mtls-认证与授权) |
+| ES 持续就绪检查尚未实现 | 就绪不保证 ES 运行期可用；见 [探针与依赖故障](#探针与依赖故障) |
+| 自动索引重建及业务数据迁移尚未实现 | 超出增量 mapping 更新范围的升级需另行制定方案；见 [历史数据与回滚边界](#历史数据与回滚边界) |
+
+故障恢复、升级和容量的待验证项统一见测试与验收章节。
+
+## 附录：实现与操作参考
+
+以下目录和命令帮助定位实现及验证接口，不另行定义业务协议。部署步骤见 [Kubernetes 部署指南](../../../deploy/kubernetes/README.md)和 [Compose 说明](../../../hacks/README.md)。
+
+### 项目结构
+
+公共 API 路径相对于仓库根目录，其余路径相对于 `backend/ebs-apiserver`。
+
+| 位置 | 职责 |
+| --- | --- |
+| `api/ebs/v1`、`api/iam/v1` | 公共类型、DeepCopy 和版本注册 |
+| `cmd/app`、`cmd/mapping` | 服务启动装配与 mapping 维护命令，入口和信号处理位于 `cmd/main.go` |
+| `pkg/apis` | 内部版本注册与业务校验；校验只依赖传入对象，不读取外部资源 |
+| `pkg/registry` | REST storage、资源策略与 Hook；Hook 读取 Config/Project 并处理接口错误，再交给校验模块。公共装配位于 `ebs/scopedresource`，工程配额位于 `ebs/project/quota.go` |
+| `pkg/iam` | 内部认证、注册与凭据管理，公开 IAM 资源存储位于 `pkg/registry/iam` |
+| `pkg/server` | API 安装、作用域路由和 OpenAPI 装配；`defaults/` 保存内置 Config/Script |
+| `pkg/storage/es`、`pkg/storage/esstore` | ES 客户端、mapping 能力及通用 REST storage |
+| `hacks/` | 代码生成脚本 |
+
+### 启动参数
 
 入口为：
 
@@ -1477,7 +1572,7 @@ go run ./cmd \
 
 生产环境使用 `--internal-client-ca-file` 并配置服务端 TLS 证书，不启用上述开发选项；etcd 和 ES 的认证配置见 [Kubernetes 部署说明](../../../deploy/kubernetes/README.md) 与 [Compose TLS 部署说明](../../../hacks/README.md)。
 
-## 镜像构建
+### 镜像构建
 
 Dockerfile 使用 Go 镜像编译、openEuler 镜像运行。构建上下文必须是仓库根目录，以包含公共 `api` 模块：
 
@@ -1486,7 +1581,7 @@ Dockerfile 使用 Go 镜像编译、openEuler 镜像运行。构建上下文必�
 docker build -f backend/ebs-apiserver/Dockerfile -t ebs-apiserver:dev .
 ```
 
-## API 示例
+### API 示例
 
 以下为直连 apiserver 的内部接口示例，不代表 Gateway 对外开放相同的写入或 Watch 能力。示例中的 `curl -k` 仅配合上述隔离本地开发模式；启用 mTLS 时应改用 `--cacert <服务端 CA> --cert <组件证书> --key <组件私钥>`，并使用证书覆盖的服务域名。
 
@@ -1626,35 +1721,3 @@ curl -k --get \
 此例的每个 Build 只返回 `metadata.name`、`status.phase` 和类型信息，List 顶层 metadata 保持完整。投影范围、ES 下推及回退规则见 [字段投影](#字段投影)。
 
 所有 ES-backed 资源默认按创建时间倒序，因此通过 `ebs.io/target-arch` 完整指定构建目标后配合 `limit=1` 可以取得该 target 最新创建的 Build。Project status 不缓存最新 Build 或其状态，调用方应使用该查询读取最新 Build，并以返回对象的 `status` 为准。未完整限定 target 时，`limit=1` 只表示整个过滤结果中的最新一条，不表示每个 target 各返回一条。
-
-<a id="统一验证要求"></a>
-
-## 测试与验收
-
-各章节的字段、错误和状态表是测试依据；通用要求按下表验收，协议章节仅补充独有的并发及恢复场景。
-
-### 分层验收
-
-| 层次 | 验证重点 |
-| --- | --- |
-| 单元测试 | 创建、更新及内部注册的输入边界、未知/混用字段；区分省略、null、零值和空集合，读取不隐式回填默认值；覆盖不可变字段、状态转换、选择器及 mapping 差异计算 |
-| 组件集成：接口与存储 | discovery、OpenAPI、路由方法和子资源范围，CRUD、分页和投影，未开放的写入与 Watch 不可用；在实际 etcd/ES 上验证 UID/resourceVersion、CAS、create-only 及查询可见性；区分不存在、索引缺失、读取失败、确定拒绝与结果未知，并分别检查 Handler 和前置中间件错误 |
-| 组件集成：字段与身份 | spec/status 隔离、私有凭据保留、dry-run 无持久化或数据面副作用；内部组件身份及开发模式例外、账号状态、角色和凭据摘要核验；公开响应及日志不暴露凭据、摘要或存储原始错误。最终用户和 Service Token 授权由 Gateway 测试覆盖 |
-| 故障与并发 | 提交点前后崩溃、响应丢失、多实例竞争、迟到写入及恢复扫描；重复删除幂等，默认 finalizer 不启动清理，只移除本组件条目，不改写业务终态，物理删除遵循资源协议；失败不得自动放行或释放未知记录 |
-| 部署与升级 | TLS 及证书轮换、存储故障与探针表现、进程退出与 Watch 重连、mapping 变更、备份恢复、版本回滚和容量上限 |
-
-以上是验收要求，不代表全部场景已有自动化覆盖或生产验证。Fake 不能证明 ES/etcd 的真实并发和迟到写入行为；性能、恢复时限与版本混跑须记录目标环境及实测结果。
-
-<a id="待完善项"></a>
-
-## 当前限制与待完善事项
-
-| 限制或缺口 | 影响与详细约束 |
-| --- | --- |
-| ES 资源无 Watch、工程数量为软配额 | 依赖分页查询，接受并发创建短暂超额；见 [存储路由](#存储路由)和 [用户工程数量配额](#user-project-quota) |
-| 跨对象及跨存储操作非原子 | 等待、残留与迟到写入边界见 [Build 占用](#非-single-build-的-es-目标占用)、[Build 删除](#build-删除-finalizer)及 [Job 归档与删除](#历史-job-归档ebs-oldjobs) |
-| 组件资源级最小权限尚未完成 | 组件证书不能替代细粒度授权，apiserver 不得暴露给不可信调用方；见 [内部 mTLS 认证与授权](#内部-mtls-认证与授权) |
-| ES 持续就绪检查尚未实现 | 就绪不保证 ES 运行期可用；见 [探针与依赖故障](#探针与依赖故障) |
-| 自动索引重建及业务数据迁移尚未实现 | 超出增量 mapping 更新范围的升级需另行制定方案；见 [历史数据与回滚边界](#历史数据与回滚边界) |
-
-故障恢复按各协议的验证要求验收，升级与容量边界须在目标部署环境验证。
