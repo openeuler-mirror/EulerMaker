@@ -1,4 +1,4 @@
-# ebs-apiserver 实现
+# ebs-apiserver 设计
 
 ## 概述
 
@@ -17,7 +17,7 @@ IAM 已支持用户认证、注册接口的 OAuth 分支，管理本地账号、
 ## 架构
 
 ```
-client / ebs-gateway
+ebs-gateway / controller-manager / scheduler
         │
         ▼
 backend/ebs-apiserver
@@ -29,7 +29,7 @@ backend/ebs-apiserver
         │   └── list/get/create/update/delete
         ├── IAM module（--enable-iam）
         │   ├── User、MachineAccount REST storage
-        │   └── User password、machine client secret authenticator
+        │   └── 密码、OAuth、个人访问凭证与机器凭据认证
         │
         ├── etcd
         │   └── Job、Runner：对象、resourceVersion 与 watch
@@ -40,42 +40,18 @@ backend/ebs-apiserver
 
 ## 项目结构
 
-公共资源类型、DeepCopy 和版本注册位于 `api/ebs/v1`、`api/iam/v1`；服务端仅在 `pkg/apis` 注册内部版本。IAM 的存储、校验、认证和凭证管理保留在 apiserver，Gateway 复用公共类型并维护自身身份与权限逻辑。
+公共 API 路径相对于仓库根目录，其余路径相对于 `backend/ebs-apiserver`。
 
-EBS 业务校验集中在 `pkg/apis/ebs/validation`，仅依赖传入对象；涉及 Config 或 Project 引用时，由 registry Hook 负责读取、反序列化和接口错误处理，再传入校验模块。Project 的 Hook 与存储装配统一放在 `registry/ebs/project/storage.go`。
-
-```
-backend/ebs-apiserver/
-├── cmd/
-│   ├── main.go                       # 进程入口、信号与退出码
-│   ├── app/server.go                 # 根命令、服务启动与子命令注册
-│   └── mapping/command.go            # mapping 参数解析与结果输出
-├── pkg/
-│   ├── apis/
-│   │   ├── ebs/
-│   │   │   ├── register.go            # EBS 内部版本注册
-│   │   │   └── validation/            # 按资源组织的校验
-│   │   └── iam/register.go            # IAM 内部版本注册
-│   ├── iam/                           # 可选 IAM 模块
-│   │   ├── credential/                # 密码、机器凭据及个人访问凭证
-│   │   └── install.go                 # IAM 路由安装
-│   ├── registry/
-│   │   ├── iam/                       # User、MachineAccount REST storage 与校验
-│   │   ├── scoped_store.go            # 命名空间作用域 store 包装
-│   │   └── ebs/
-│   │       ├── */storage.go            # 各资源 REST storage
-│   │       └── scopedresource/         # 集群级及 Project 级资源的公共策略与存储装配
-│   ├── server/
-│   │   ├── project_alias.go           # Project API 路由适配
-│   │   └── server.go                  # apiserver 配置与资源安装
-│   └── storage/
-│       ├── es/                        # Elasticsearch client
-│       └── esstore/                   # Elasticsearch REST storage
-├── Dockerfile                         # openEuler 镜像构建
-├── hack/                              # 代码生成脚本
-├── go.mod
-└── go.sum
-```
+| 位置 | 职责 |
+| --- | --- |
+| `api/ebs/v1`、`api/iam/v1` | 公共类型、DeepCopy 和版本注册 |
+| `cmd/app`、`cmd/mapping` | 服务启动装配与 mapping 维护命令，入口和信号处理位于 `cmd/main.go` |
+| `pkg/apis` | 内部版本注册与业务校验；校验只依赖传入对象，不读取外部资源 |
+| `pkg/registry` | REST storage、资源策略与 Hook；Hook 读取 Config/Project 并处理接口错误，再交给校验模块。公共装配位于 `ebs/scopedresource`，工程配额位于 `ebs/project/quota.go` |
+| `pkg/iam` | 内部认证、注册与凭据管理，公开 IAM 资源存储位于 `pkg/registry/iam` |
+| `pkg/server` | API 安装、作用域路由和 OpenAPI 装配；`defaults/` 保存内置 Config/Script |
+| `pkg/storage/es`、`pkg/storage/esstore` | ES 客户端、mapping 能力及通用 REST storage |
+| `hacks/` | 代码生成脚本 |
 
 ## API 版本与资源
 
@@ -136,8 +112,12 @@ DELETE /apis/iam.ebs/v1/users/{name}
 
 GET    /apis/iam.ebs/v1/machineaccounts
 GET    /apis/iam.ebs/v1/machineaccounts/{name}
+PUT    /apis/iam.ebs/v1/machineaccounts/{name}
+PATCH  /apis/iam.ebs/v1/machineaccounts/{name}
 DELETE /apis/iam.ebs/v1/machineaccounts/{name}
 ```
+
+MachineAccount 不开放公共 POST；对象与初始凭据通过内部注册接口原子创建。PUT/PATCH 可更新 `spec.tokenTTLSeconds`，service 类型还可更新 `spec.projects` 和 `spec.permissions`，类型不可修改。
 
 User 对象保存账号资料、状态及工程数量配额：
 
@@ -737,16 +717,19 @@ Project scoped 对象写入 ES 时使用 `{project}/{name}` 作为文档 ID，HT
 ES-only 资源使用以下索引：
 
 ```text
+# 全局资源
 ebs-projects
-ebs-snapshots
-ebs-builds
-ebs-buildinfos
-ebs-buildgraphs
-ebs-rpmrepos
 ebs-configs
 ebs-scripts
 ebs-users
 ebs-machineaccounts
+
+# 工程级资源
+ebs-builds
+ebs-snapshots
+ebs-buildinfos
+ebs-buildgraphs
+ebs-rpmrepos
 ebs-oldjobs
 ```
 
@@ -1190,7 +1173,7 @@ Content-Type: application/json
 - 本能力实施时补齐服务端 Job 终态保护：旧 phase 为 Succeeded/Failed/Aborted 时，禁止任何 status 变化，语义等价的重复写入允许；拒绝返回 422。该限制覆盖 `/status` 的 PUT/PATCH，不允许通过普通 PUT/PATCH 绕过（普通更新保留旧 status）。不扩展为完整的非终态迁移矩阵。
 - Scheduler、Runner、Job Controller 写 status 必须携带读取对象的 resourceVersion；缺少前提不得执行无条件更新。Conflict 后 GET 最新对象并重新判断，不只换 resourceVersion 重放旧 status；若最新对象已终态，停止状态推进。
 - `/abort` 是 apiserver 自有的原子状态操作，不要求前端先取最新 resourceVersion；UID 前提不可省略。普通 Job 写接口不能替代 `/abort` 绕过 gateway 的授权。
-- Aborted 与 endTime 表示逻辑中止，不是进程已停止的证明。Runner 通过既有 Watch 异步停止执行，见 [Runner 主动中止](runner.md#86-job-主动中止)。Runner 离线时可能继续执行；本接口不承诺物理停止时限，不负责级联中止父 Build、BuildInfo 或其它 Job。
+- Aborted 与 endTime 表示逻辑中止，不是进程已停止的证明。Runner 通过既有 Watch 异步停止执行，见 [Runner 主动中止](runner.md#87-job-主动中止)。Runner 离线时可能继续执行；本接口不承诺物理停止时限，不负责级联中止父 Build、BuildInfo 或其它 Job。
 
 ### 验证要求
 
@@ -1385,6 +1368,72 @@ OldJob 不设置 TTL。DELETE 不判断父 Build 或保留期，只执行生命�
 
 跨实例及未知写入必须以实际 etcd/ES 和可延迟落库的故障注入测试验证，不能以 Fake、进程内锁或取消 context 代替。
 
+## 启动、运行与可观测性
+
+### 启动与初始化
+
+服务启动依次完成连接配置和内部认证校验、GenericAPIServer 配置、ES 连接及业务索引初始化、EBS 资源安装、默认 Config/Script 初始化；启用 IAM 时还须完成 IAM 索引及 mapping 校验、资源和内部路由安装，然后进入 `PrepareRun/Run`。
+
+Ready 前以 create-only 方式初始化 `Config/build-target`、`Config/build-resource`、`Config/services` 和 `Script/rpmbuild`；已有对象只读取确认，不由模板覆盖，升级镜像也不更新其内容。普通启动只在 alias 不存在时初始化 `v1` 物理索引，不修改已有 mapping，维护入口见 [Mapping 升级](#mapping-升级)。ES 连接、索引或默认资源初始化失败会阻止启动，不以空对象或匿名访问降级。
+
+`build-target-claim-recovery` 启动钩子只启动后台恢复扫描后返回，不等待首次扫描完成或所有占用已确认。扫描使用服务生命周期 context，立即执行并每 30 秒继续；就绪不能证明不存在未确认占用。
+
+### 探针与依赖故障
+
+当前复用 GenericAPIServer 的健康检查，etcd 选项注册 `etcd` 检查和 `etcd-readiness` 就绪检查，没有为 ES 增加持续健康检查。
+
+| 信号 | 当前含义 | 不能据此推断 |
+| --- | --- | --- |
+| GET `/healthz`、`/livez` | 框架健康检查；当前也包含 etcd 检查 | 不只是进程存活，也不覆盖 ES 和所有业务依赖 |
+| GET `/readyz` | 已注册的就绪检查和启动钩子通过，停机时由框架切换 | ES 运行期可用、占用已全部恢复、业务调谐已完成 |
+| ES 资源请求及 IAM 请求 | 反映对应索引、连接和操作的实际结果 | 单次成功不保证后续可用，也不代表 etcd 正常 |
+| Build 占用恢复日志及指标 | 反映扫描错误和未确认的 Creating 记录 | 扫描启动或完成不意味着可安全删除未知记录 |
+
+正常内部认证模式下，仅这三个精确健康路径的 GET 可无需组件证书访问；其它路径、探针子路径及 `/metrics` 不因此开放匿名访问。探针接入仍须校验服务端 TLS 并限制网络可达范围。
+
+etcd 故障会影响 Job/Runner 访问、Watch 和归档迁移；ES 故障会影响 ES 资源、IAM、引用查询、构建占用及归档。单个操作可能同时依赖两种存储，不能仅按资源主存储判断其可用性。运行期 ES 故障不保证使 readyz 失败，需结合 API 错误和存储监控判断；无论哪种故障，都不能绕过占用、唯一性校验或归档继续写入。
+
+### 停机与在途操作
+
+进程信号通过 `SetupSignalContext` 传入 GenericAPIServer，使用框架的停止接收、就绪切换及在途普通请求排空机制。后台占用扫描在启动钩子的 StopCh 关闭后取消；当前没有单独等待业务占用全部修复的停机屏障。
+
+当前没有设置专门的 Watch 排空宽限期，客户端须处理 Watch 关闭与重新 List/Watch。进程终止、context 取消或客户端未收到响应均不能证明存储没有写入；恢复遵循各协议的实时读取与条件写入确认。部署终止宽限期应为请求收尾留出空间，不能承诺强制终止或网络中断时无未知结果。
+
+### 日志、指标与容量
+
+服务使用 Kubernetes 日志设施；GenericAPIServer 提供 `/metrics`，Build 占用额外注册：
+
+- `ebs_build_claim_conflicts_total`：目标占用冲突。
+- `ebs_build_claim_recovery_errors_total`：恢复及清理错误。
+- `ebs_build_claim_unconfirmed`：最近一次完整扫描观察到的未确认 Creating 数量。
+- `ebs_build_claim_oldest_unconfirmed_seconds`：该扫描中最老未确认记录的持续时间。
+
+指标采集使用受控内部身份，不能借采集开放业务写入。审计策略和后端按部署配置启用，不因使用 GenericAPIServer 就宣称已有完整审计。排障结合启动错误、API 状态码、存储连接、索引及占用身份；日志和指标不得收集凭据、完整对象正文或高基数业务明细。
+
+常规资源请求正文上限当前为 5 MiB，专用 IAM、归档等接口另有自身限制；这不是每个后端都能存入 5 MiB 对象的承诺，仍受 etcd 请求大小和 ES 文档处理开销约束。ES HTTP 客户端超时为 10 秒，多步协议可能涉及多次请求，不能将其解释成整个 API 操作的固定总时限。
+
+容量评估至少覆盖大型 Project/BuildGraph/BuildInfo、并发条件写入、分页/PIT、Watch 数量与重连、IAM 密码核验和占用恢复扫描。记录请求延迟与错误率、RSS、存储空间及恢复耗时；字段投影可减少读取量，但不能代替对象容量限制。当前不承诺未经目标环境压测的 QPS、启动时限或 SLA。
+
+## 升级、回滚与数据恢复
+
+### 服务级升级边界
+
+| 变更 | 上线前核对 | 回滚边界 |
+| --- | --- | --- |
+| 资源字段、默认值和校验 | 同步公共 API、生成 Schema、调用方及历史对象适用性 | 创建默认值不修复存量对象；新数据须能被旧版本读取和校验，不能只退回镜像 |
+| ES mapping | 先 check，再按需 apply | 兼容性及历史数据限制见 [Mapping 升级](#mapping-升级) |
+| Build 占用或归档/finalizer 协议 | 检查持久化中间状态和新旧实例是否使用同一协议；不兼容时停写并协调切换 | 旧版本必须理解中间状态，不能清空占用或强制移除 finalizer 来完成降级 |
+| IAM 及内部证书 | 保持凭据文档、身份唯一性和客户端信任配置配套 | 不能降级为匿名或跳过 TLS 校验；证书轮换遵循内部认证章节 |
+| 默认 Config 与 Script | 按 [启动与初始化](#启动与初始化) 核对已部署对象，必要时显式更新 | 恢复对象内容与镜像回滚是不同操作 |
+
+不声明跨版本无条件兼容。存在非兼容协议变更时，先按对应章节确认旧实例停止、新写入受控以及在途请求已处理，再启用新版本；支持条件写入或多实例恢复不意味着任何版本都可以混跑。上线和回滚的具体命令以部署指南为准。
+
+### 数据恢复边界
+
+etcd 和 ES 是不同资源的主存储，不能把其中之一当作另一个的可重建缓存。备份应覆盖资源、IAM 私有凭据和 OAuth 身份占位、Build 占用、mapping/alias 及部署密钥；Artifact Manager 文件数据由其自身备份协议负责。
+
+恢复前明确停写或一致性边界，恢复后核对 Build 与占用、Job 与 OldJob、User 与身份占位，以及资源 UID 和 finalizer 的关系。单库快照不提供跨存储原子恢复；不能删除“看起来遗留”的占用或源 Job 来消除不一致。RPO、RTO 及恢复后继续写入的安全性需通过目标环境演练验证，当前没有通用自动回滚工具。
+
 ## 启动参数
 
 入口为：
@@ -1392,8 +1441,6 @@ OldJob 不设置 TTL。DELETE 不判断父 Build 或保留期，只执行生命�
 ```text
 backend/ebs-apiserver/cmd/main.go
 ```
-
-关键默认参数：
 
 本节为服务启动参数；独立维护命令的参数及退出码见 [Mapping 升级](#mapping-升级)。
 
@@ -1403,10 +1450,12 @@ backend/ebs-apiserver/cmd/main.go
 | `--secure-port` | `8443` | HTTPS 监听端口 |
 | `--es-servers` | `http://elasticsearch:9200` | Elasticsearch 地址 |
 | `--enable-iam` | `false` | 启用内置 User、MachineAccount API和凭据认证模块 |
+| `--internal-client-ca-file` | 空 | 验证内部组件客户端证书的 CA bundle；非开发模式必填 |
+| `--insecure-allow-unauthenticated-clients` | `false` | 仅隔离开发环境可启用；与内部客户端 CA 配置互斥 |
 
 IAM 模块只增加 `--enable-iam` 这一项启动配置。User、MachineAccount索引名称、Argon2id参数、失败计数及锁定策略使用模块固定值；Elasticsearch连接复用`--es-servers`。
 
-示例：
+隔离本地开发示例（etcd、Elasticsearch 已启动，仅监听本机）：
 
 ```bash
 cd backend/ebs-apiserver
@@ -1414,21 +1463,27 @@ go run ./cmd \
   --etcd-servers=http://localhost:2379 \
   --es-servers=http://localhost:9200 \
   --enable-iam \
+  --bind-address=127.0.0.1 \
+  --insecure-allow-unauthenticated-clients=true \
   --secure-port=8443
 ```
 
+生产环境使用 `--internal-client-ca-file` 并配置服务端 TLS 证书，不启用上述开发选项；etcd 和 ES 的认证配置见 [Kubernetes 部署说明](../../../deploy/kubernetes/README.md) 与 [Compose TLS 部署说明](../../../hacks/README.md)。
+
 ## 镜像构建
 
-组件使用顶层 `Dockerfile` 构建镜像，它基于 openEuler 构建并运行：
+Dockerfile 使用 Go 镜像编译、openEuler 镜像运行。构建上下文必须是仓库根目录，以包含公共 `api` 模块：
 
 ```bash
-cd backend/ebs-apiserver
-docker build -t ebs-apiserver:latest .
+# 在 EulerMaker 仓库根目录执行
+docker build -f backend/ebs-apiserver/Dockerfile -t ebs-apiserver:dev .
 ```
 
 ## API 示例
 
-创建 Project：
+以下为直连 apiserver 的内部接口示例，不代表 Gateway 对外开放相同的写入或 Watch 能力。示例中的 `curl -k` 仅配合上述隔离本地开发模式；启用 mTLS 时应改用 `--cacert <服务端 CA> --cert <组件证书> --key <组件私钥>`，并使用证书覆盖的服务域名。
+
+创建 Project 前，需已有启用 IAM 的服务、有效的 owner User `alice` 及可用配额，且 `Config/build-target` 包含示例 distro 和 arch。下列仓库 URL 是占位值，应替换为实际地址：
 
 ```bash
 curl -k -X POST https://localhost:8443/apis/ebs/v1/projects \
@@ -1436,7 +1491,10 @@ curl -k -X POST https://localhost:8443/apis/ebs/v1/projects \
   -d '{
     "apiVersion": "ebs/v1",
     "kind": "Project",
-    "metadata": {"name": "openeuler-22-03-lts"},
+    "metadata": {
+      "name": "openeuler-22-03-lts",
+      "labels": {"ebs.io/owner-user": "alice"}
+    },
     "spec": {
       "displayName": "openEuler 22.03 LTS",
       "description": "openEuler 22.03 LTS",
@@ -1451,33 +1509,13 @@ curl -k -X POST https://localhost:8443/apis/ebs/v1/projects \
       }],
       "bootstrapRepos": [{
         "name": "base",
-        "url": "https://repo.example.com/openEuler/24.03-LTS/OS/aarch64/"
+        "url": "https://repo.example.com/openEuler/22.03-LTS/OS/aarch64/"
       }]
     }
   }'
 ```
 
-创建 Snapshot：
-
-```bash
-curl -k -X POST https://localhost:8443/apis/ebs/v1/projects/openeuler-22-03-lts/snapshots \
-  -H "Content-Type: application/json" \
-  -d '{
-    "apiVersion": "ebs/v1",
-    "kind": "Snapshot",
-    "metadata": {"name": "snapshot-001"},
-    "spec": {
-      "defaultRef": "refs/heads/master",
-      "packageRepos": [{
-        "name": "gcc",
-        "url": "https://example.com/src-openeuler/gcc.git",
-        "ref": "refs/heads/master"
-      }]
-    }
-  }'
-```
-
-创建 Build：
+创建 Build。Snapshot 等派生对象由对应 Controller 按归属协议创建，无需手工创建：
 
 ```bash
 curl -k -X POST https://localhost:8443/apis/ebs/v1/projects/openeuler-22-03-lts/builds \
@@ -1498,42 +1536,26 @@ curl -k -X POST https://localhost:8443/apis/ebs/v1/projects/openeuler-22-03-lts/
 
 ```bash
 curl -k 'https://localhost:8443/apis/ebs/v1/projects/openeuler-22-03-lts/buildinfos'
+curl -k 'https://localhost:8443/apis/ebs/v1/projects/openeuler-22-03-lts/buildgraphs'
 curl -k 'https://localhost:8443/apis/ebs/v1/projects/openeuler-22-03-lts/rpmrepos'
 ```
 
 更新 Job 状态：
 
-`PUT` 更新需要携带当前对象的 `metadata.resourceVersion`。只更新 `status` 时，建议使用 merge patch：
+写入方先 GET 当前 Job，核对 UID、Runner 归属、当前状态及中止意图，再携带 `metadata.resourceVersion` 更新。以下 merge patch 仅示意已分配给 `runner-001` 的非终态 Job 进入 Running；不得借此修改分配或覆盖中止结果：
 
 ```bash
 curl -k -X PATCH https://localhost:8443/apis/ebs/v1/projects/openeuler-22-03-lts/jobs/job-001/status \
   -H "Content-Type: application/merge-patch+json" \
   -d '{
+    "metadata": {"resourceVersion": "<resourceVersion from GET>"},
     "status": {
-      "phase": "Running",
-      "runner": "runner-001"
+      "phase": "Running"
     }
   }'
 ```
 
-如果使用 `PUT`，需要先查询对象并把返回的 `metadata.resourceVersion` 填入请求体：
-
-```bash
-curl -k -X PUT https://localhost:8443/apis/ebs/v1/projects/openeuler-22-03-lts/jobs/job-001/status \
-  -H "Content-Type: application/json" \
-  -d '{
-    "apiVersion": "ebs/v1",
-    "kind": "Job",
-    "metadata": {
-      "name": "job-001",
-      "resourceVersion": "<resourceVersion from GET>"
-    },
-    "status": {
-      "phase": "Running",
-      "runner": "runner-001"
-    }
-  }'
-```
+使用 `PUT` 时应基于 GET 返回的完整对象修改 status，保留 UID、resourceVersion 及其它状态字段。冲突后重新读取并核对状态，不盲目重放旧请求；完整规则见 [Job 主动中止](#job-主动中止)。
 
 Watch Job：
 
@@ -1607,13 +1629,16 @@ curl -k --get \
 
 所有 ES-backed 资源默认按创建时间倒序，因此通过 `ebs.io/target-arch` 完整指定构建目标后配合 `limit=1` 可以取得该 target 最新创建的 Build。Project status 不缓存最新 Build 或其状态，调用方应使用该查询读取最新 Build，并以返回对象的 `status` 为准。未完整限定 target 时，`limit=1` 只表示整个过滤结果中的最新一条，不表示每个 target 各返回一条。
 
-## 待完善项
+<a id="待完善项"></a>
 
-存储实现需要完成：
+## 当前限制与待完善事项
 
-- 新增 ESStore，并实现 CRUD、List、selector、分页和乐观并发控制。
-- 将 Project、Snapshot、Build、BuildInfo、BuildGraph、RpmRepo 及其子资源切换为 ESStore。
-- Job、Runner 使用 generic etcd store。
-- 更新 API discovery，确保只有 Job、Runner 暴露 watch verb。
-- OpenAPI schema 当前是空对象占位，需要生成真实 schema。
-- 外部业务请求的认证与 Project 用户鉴权由 gateway 执行；IAM 内部接口校验 gateway 的内部身份，apiserver 仅部署在受信任网络中。
+| 限制或缺口 | 影响与详细约束 |
+| --- | --- |
+| ES 资源无 Watch、工程数量为软配额 | 依赖分页查询，接受并发创建短暂超额；见 [存储路由](#存储路由)和 [用户工程数量配额](#user-project-quota) |
+| 跨对象及跨存储操作非原子 | 等待、残留与迟到写入边界见 [Build 占用](#非-single-build-的-es-目标占用)、[Build 删除](#build-删除-finalizer)及 [Job 归档与删除](#历史-job-归档ebs-oldjobs) |
+| 组件资源级最小权限尚未完成 | 组件证书不能替代细粒度授权，apiserver 不得暴露给不可信调用方；见 [内部 mTLS 认证与授权](#内部-mtls-认证与授权) |
+| ES 持续就绪检查尚未实现 | 就绪不保证 ES 运行期可用；见 [探针与依赖故障](#探针与依赖故障) |
+| 自动索引重建及业务数据迁移尚未实现 | 超出增量 mapping 更新范围的升级需另行制定方案；见 [历史数据与回滚边界](#历史数据与回滚边界) |
+
+故障恢复按各协议的验证要求验收，升级与容量边界须在目标部署环境验证。
