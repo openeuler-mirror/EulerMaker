@@ -1,5 +1,7 @@
 # Build Controller 设计
 
+中文 | [English](../../en/design/controller-manager~build-controller.md)
+
 ## 一、定位与范围
 
 Build Controller 根据 Snapshot、BuildInfo 和 RpmRepo 的状态推进 Build 生命周期。
@@ -88,70 +90,17 @@ GET /apis/ebs/v1/builds?fieldSelector=status.phase!=Success,status.phase!=Failed
 GET /apis/ebs/v1/builds?fieldSelector=metadata.deletionTimestamp!=null&includeFields=metadata&limit=100
 ```
 
-两条查询分别完整分页，直到 `metadata.continue` 为空；worker 再 GET 最新完整对象。正常终态对象不扫描，删除中的终态对象仍入队。删除源也供 RpmRepo Controller 收敛遗留检查点。
+两条查询分别完整分页，直到 `metadata.continue` 为空；worker 再 GET 最新完整对象。正常终态对象不扫描，删除中的终态对象仍入队。RpmRepo Controller 使用自己的 BuildInfo/RpmRepo 删除源继续收敛检查点，不订阅这条 Build 删除源。
 
-## 三、类型化客户端与 Fake（在 build controller 内实现）
+### 字段归属
 
-框架不新增完整类型化 CRUD；由 build controller 包自行实现。
-
-### 3.1 接口定义
-
-```go
-package build
-
-type Client interface {
-    // Project 级资源读取
-    // GetProject 读取 Project；用于构造 Snapshot 输入与 BuildInfo 的镜像解析、bootstrapRepos、buildPayload。
-    GetProject(ctx context.Context, project string) (*v1.Project, error)
-    // GetBuildTargetContent 读取创建 BuildInfo 所需的镜像映射。
-    GetBuildTargetContent(ctx context.Context) (*v1.BuildTargetContent, error)
-    GetBuild(ctx context.Context, project, name string) (*v1.Build, error)
-    // GetLastPublishedBuild 返回最后一个发布成功的 Build。
-    // 项目作用域与过滤契约见 3.2。
-    GetLastPublishedBuild(ctx context.Context, project, arch string) (*v1.Build, error)
-    // incremental 在 Snapshot Active 后读取 baseBuildRef 指向的子资源，计算种子仓库。
-    UpdateBuild(ctx context.Context, obj *v1.Build) (*v1.Build, error)
-    GetSnapshot(ctx context.Context, project, name string) (*v1.Snapshot, error)
-    GetRpmRepo(ctx context.Context, project, name string) (*v1.RpmRepo, error)
-    GetBuildInfo(ctx context.Context, project, name string) (*v1.BuildInfo, error)
-
-    // 子资源创建（create-only）
-    CreateSnapshot(ctx context.Context, project string, obj *v1.Snapshot) (*v1.Snapshot, error)
-    CreateRpmRepo(ctx context.Context, project string, obj *v1.RpmRepo) (*v1.RpmRepo, error)
-    CreateBuildInfo(ctx context.Context, project string, obj *v1.BuildInfo) (*v1.BuildInfo, error)
-
-    // UpdateBuild 同时承担 metadata.finalizers 的乐观锁更新，保留 spec/status；不使用 DeleteCollection。
-    // Build 写操作
-    // UpdateBuildStatus 走 /status：写 Build.status，apiserver 保留旧 Build.spec
-    UpdateBuildStatus(ctx context.Context, obj *v1.Build) (*v1.Build, error)
-}
-```
-
-### 3.2 路径约定
-
-删除分支复用已有的 `GetBuildInfo`、`GetSnapshot`、`GetRpmRepo`，仅增加条件删除直接子资源的方法；DELETE 携带所观察的 UID/resourceVersion。Build Controller 不提供 Job、OldJob、BuildGraph 的清理接口。
-
-- Project：`GET /apis/ebs/v1/projects/{project}`（Project 为集群级资源，namespace 段为空；共享 client 的 `Get` 对 `projects` 要求空 namespace）；
-- 最后一个发布成功的 Build：`GET /apis/ebs/v1/projects/{project}/builds?labelSelector=ebs.io/target-arch={arch}&fieldSelector=status.phase=Success,status.stage=publish&limit=1`（apiserver 默认降序，路径即项目作用域）；
-  - `arch` 取 `Build.spec.arch`，`{project}` 取 `Build.metadata.namespace`；
-  - 通过共享 client 的项目级 List 发起，由路径把查询限定在该 Project 内；否则 `limit=1` 会取到其他 Project 的最新 Build，导致 base 误判。
-- 子资源单对象：`GET /apis/ebs/v1/projects/{project}/{resource}/{name}`；
-- 子资源创建：`POST /apis/ebs/v1/projects/{project}/{resource}`；
-- Build status：`PUT /apis/ebs/v1/projects/{project}/builds/{name}/status`。
-- 增量种子：`PUT /apis/ebs/v1/projects/{project}/builds/{name}` 仅更新 Pending Build 的 `spec.packages`；以 resourceVersion 乐观锁保护，进入 Prepared 后冻结。
-
-HTTP 实现复用共享 client 的 `Get` / `ListProjectPage` / `Create` / `Update` / `UpdateStatus` 等能力；写请求使用对象 `metadata.resourceVersion` 触发乐观锁。
-
-### 3.3 Fake
-
-`fake_test.go` 中的包内 fake 实现同一 `Client` 接口，不作为生产代码或独立子 package；内部用内存 map 保存对象，并模拟：
-
-- NotFound；
-- AlreadyExists（同名重复 Create 返回 409）；
-- 版本过期 Conflict（旧 resourceVersion 写返回 409）；
-- resourceVersion 自增；
-- `/status` 保留旧 spec。
-- `GetProject` 返回成功对象或 NotFound。
+| 字段或操作 | Build Controller 的职责 |
+| --- | --- |
+| Build.status | 按子资源结果推进 phase/stage、条件及业务时间 |
+| Build.spec.packages | 仅 incremental 的 Pending 阶段固化种子仓库集合 |
+| Build.metadata.finalizers | 删除完成后仅移除自身 build-cleanup |
+| Snapshot、BuildInfo、RpmRepo | 确定性名称创建、读取和条件删除；不改已有子资源 spec/status |
+| Job、OldJob、BuildGraph | 不直接清理，由 BuildInfo 与 Job Controller 负责 |
 
 ## 四、对象样例与字段来源
 
@@ -540,14 +489,14 @@ single 与非 single 的 `publish=false` 分支均不写 `PublishSucceed`，不�
 **直接子资源归属**
 
 - Snapshot、BuildInfo、RpmRepo 使用同 Project、同 Build 名的确定性名称；Build 名全局不复用是前提。类型化 Client 的 GET 统一校验响应类型、名称、命名空间、UID 和 resourceVersion，清理分支不重复校验；DELETE 使用读取到的 UID/resourceVersion 前置条件。
-- Job/OldJob 和 BuildGraph 的归属、分页扫描及清理预算由 BuildInfo Controller 第三章定义，Build Controller 不重复检查。
+- Job/OldJob 和 BuildGraph 的归属、分页扫描及清理预算由 [BuildInfo 删除协议](controller-manager~buildinfo-controller.md#buildinfo-删除与-build-删除协作)定义，Build Controller 不重复检查。
 
 **执行顺序**
 
 1. 同一 Build 的业务与删除调谐使用同一个队列 key。GET 最新 Build，确认 UID、deletionTimestamp 和 cleanup finalizer。NotFound 或 UID 改变结束旧周期；没有自身 finalizer 时不接管其他 finalizer。
 2. 停止派生资源生产，按最新对象状态清理直接子资源；读取错误保留 finalizer，NotFound 视为该子资源已不存在，删除分支不补发 CREATE。RpmRepo Controller 同时收敛已登记的 Artifact Manager 操作；其检查点只阻塞 Job/OldJob 清理，不阻塞 BuildInfo 删除标记和 BuildGraph 清理。
-3. GET 同名 BuildInfo，尚未删除时确认 `ebs.io/buildinfo-cleanup` 后条件 DELETE，不跨级编排其子资源删除。随后读取并条件 DELETE Snapshot，无需等待 BuildInfo 消失；BuildInfo 已删除中时仍继续处理 Snapshot。BuildInfo finalizer 独立推进 BuildGraph 与 Job/OldJob 两条清理分支，清理不依赖 Snapshot，详见 BuildInfo Controller 第三章。DELETE 受理不等于清理完成。
-4. BuildInfo GET 或 DELETE 返回 NotFound 后，才读取并条件 DELETE RpmRepo，确保其仓库不再被下级任务使用；RpmRepo 的 `ebs.io/rpmrepo-cleanup` finalizer 由其 Controller 排空在途操作、确认 CleanupReady 并完成本构建的仓库清理后移除。三个子资源共用删除处理：GET/DELETE 返回 NotFound 表示已消失，删除中或 DELETE 受理后等待后续读取确认。Build Controller 不移除子资源 finalizer。
+3. GET 同名 BuildInfo，尚未删除时确认 `ebs.io/buildinfo-cleanup` 后条件 DELETE，不跨级编排其子资源删除。随后读取并条件 DELETE Snapshot，无需等待 BuildInfo 消失；BuildInfo 已删除中时仍继续处理 Snapshot。BuildInfo finalizer 独立推进 BuildGraph 与 Job/OldJob 两条清理分支，清理不依赖 Snapshot，详见 [BuildInfo 删除协议](controller-manager~buildinfo-controller.md#buildinfo-删除与-build-删除协作)。DELETE 受理不等于清理完成。
+4. BuildInfo GET 或 DELETE 返回 NotFound 后，才读取并条件 DELETE RpmRepo，确保其仓库不再被下级任务使用；RpmRepo 的 `ebs.io/rpmrepo-cleanup` finalizer 由其 Controller 排空在途操作、确认 CleanupReady 并完成本构建的仓库清理后移除。三个独立清理方法遵循相同的确认语义：GET/DELETE 返回 NotFound 表示已消失，删除中或 DELETE 受理后等待后续读取确认。Build Controller 不移除子资源 finalizer。
 5. 每轮 GET 最新的直接子资源，确认 BuildInfo、Snapshot、RpmRepo 均不存在后，再 GET Build，以最新 resourceVersion 移除自身 finalizer，保留其他 finalizers 和所有 spec/status 字段。最后一个 finalizer 移除后由 apiserver 物理删除 Build。
 
 **停止派发与并发边界**
@@ -699,19 +648,17 @@ projects:       get
 snapshots:      get, create, delete
 rpmrepos:       get, create, delete
 buildinfos:     get, create, delete
-buildgraphs:    get, delete
-jobs:           get, list, delete
-jobs/abort:     create
-oldjobs:        get, list, delete
+configs:        get
 ```
 
-控制器只读 Project；正常流程允许更新 Build.status，并仅在 incremental 的 Pending 阶段更新 Build.spec.packages。删除流程允许移除自身 Build finalizer、按 7.7 中止 Job 和删除派生资源；不直接写子资源 status，不访问 Runner，不发送 Build DELETE。
+控制器只读 Project；正常流程允许更新 Build.status，并仅在 incremental 的 Pending 阶段更新 Build.spec.packages。删除流程允许移除自身 Build finalizer、按 7.7 删除并确认 Snapshot、BuildInfo、RpmRepo；不直接写子资源 status，不访问 Runner，不发送 Build DELETE。
 
 身份侧：复用 Controller Manager 的 mTLS 客户端身份，组件级接口授权尚未实现，认证及部署边界见 [apiserver 设计](ebs-apiserver.md#内部-mtls-认证与授权)；Build Controller 不调用发布后端、不持有发布凭据，发布后端的调用身份由 RpmRepo Controller 负责。
 
+
 ## 十二、重启与可用性
 
-业务进度由 `Build.status`、增量构建的 `Build.spec.packages`、deletionTimestamp/finalizers 与子资源对象恢复。工作队列单键串行与公平批处理游标仅作进程内调度，不作为清理完成证据，因此：
+业务进度由 `Build.status`、增量构建的 `Build.spec.packages`、deletionTimestamp/finalizers 与子资源对象恢复。工作队列单键串行仅作进程内调度，不作为清理完成证据，因此：
 
 - 启动时 manager 先运行 PollingSource 并通过 `waitForSync` 后才启动 worker，未完成首次同步前不产生 reconcile；
 - 重启首轮扫描将非终态及删除中的 Build 入队，由 worker 数控制并发；删除顺序见 7.7。后续入队遵循 2.3；收敛时间取决于队列积压、API 可用性及子资源进度，不保证在一个 poll 周期内完成。
@@ -730,6 +677,8 @@ oldjobs:        get, list, delete
 可用性：本轮仅运行单个 active controller-manager 实例，未实现 leader election。普通状态写入使用 resourceVersion 防止覆盖，但删除协调不支持多个活跃控制器；启用删除清理后不得把多副本视为受支持部署，需完成 7.7 的跨实例协调后再扩展。
 
 本控制器不实现自定义 `HealthChecker`：对象是否就绪属于业务状态，不应令进程 `/healthz` 失败；Source 同步与陈旧状态由 manager 的 `/readyz` 负责。
+
+升级与回滚遵循 [公共运行边界](controller-manager.md#9-运行边界升级与回滚)。需要同时核对 Build phase/stage、子资源输入及 finalizer 处理者；删除中对象不能通过移除 finalizer 绕过确认。
 
 ## 十三、前置条件
 
@@ -817,7 +766,7 @@ oldjobs:        get, list, delete
 | 发布扫描从 A 的 key 选择 B，B 同时进入删除 | 将 B 入队，在 B 自身 key 中重新读取删除状态，不以 A 的状态代替 | 并发故障注入 |
 | 重复 DELETE、最后一个 finalizer 移除 | 仅实际删除触发占用释放；dry-run 不落库、不释放占用 | apiserver 集成测试 |
 
-单元测试覆盖本地协调、检查点排空和批次公平性。真实 etcd/ES、网络延迟及进程崩溃场景仍需上述集成验收，不以 Fake 测试通过代替；未知写入的保证边界见 7.7。
+单元测试覆盖直属子资源的删除顺序、等待与确认；Job 批次和仓库检查点由对应 Controller 的测试覆盖。真实 etcd/ES、网络延迟及进程崩溃场景仍需上述集成验收，不以 Fake 测试通过代替；未知写入的保证边界见 7.7。
 
 ## 十五、运行装配
 
@@ -830,3 +779,67 @@ oldjobs:        get, list, delete
 - `ebs.io/target-arch`、`ebs.io/build-type` 由创建方或 apiserver 补齐，且必须与 spec 一致；`GetLastPublishedBuild` 依赖 `ebs.io/target-arch` 标签 与 `status.phase` / `status.stage` 字段，`PollingSource` 只依赖 `status.phase` 字段，不依赖任何 label。
 - 本轮不设未就绪超时。
 - 启动入队、单副本和重启恢复的取舍见第十二章；部署身份与授权的范围见第十一章。
+
+<a id="三类型化客户端与-fake在-build-controller-内实现"></a>
+
+## 附录 A：类型化客户端与 Fake（在 build controller 内实现）
+
+框架不新增完整类型化 CRUD；由 build controller 包自行实现。
+
+<a id="31-接口定义"></a>
+
+### A.1 接口定义
+
+```go
+package build
+
+type Client interface {
+    // Project 级资源读取
+    // GetProject 读取 Project；用于构造 Snapshot 输入与 BuildInfo 的镜像解析、bootstrapRepos、buildPayload。
+    GetProject(ctx context.Context, project string) (*v1.Project, error)
+    // GetBuildTargetContent 读取创建 BuildInfo 所需的镜像映射。
+    GetBuildTargetContent(ctx context.Context) (*v1.BuildTargetContent, error)
+    GetBuild(ctx context.Context, project, name string) (*v1.Build, error)
+    // GetLastPublishedBuild 返回最后一个发布成功的 Build。
+    // 项目作用域与过滤契约见 A.2。
+    GetLastPublishedBuild(ctx context.Context, project, arch string) (*v1.Build, error)
+    // incremental 在 Snapshot Active 后读取 baseBuildRef 指向的子资源，计算种子仓库。
+    UpdateBuild(ctx context.Context, obj *v1.Build) (*v1.Build, error)
+    GetSnapshot(ctx context.Context, project, name string) (*v1.Snapshot, error)
+    GetRpmRepo(ctx context.Context, project, name string) (*v1.RpmRepo, error)
+    GetBuildInfo(ctx context.Context, project, name string) (*v1.BuildInfo, error)
+
+    // 子资源创建（create-only）
+    CreateSnapshot(ctx context.Context, project string, obj *v1.Snapshot) (*v1.Snapshot, error)
+    CreateRpmRepo(ctx context.Context, project string, obj *v1.RpmRepo) (*v1.RpmRepo, error)
+    CreateBuildInfo(ctx context.Context, project string, obj *v1.BuildInfo) (*v1.BuildInfo, error)
+
+    // UpdateBuild 同时承担 metadata.finalizers 的乐观锁更新，保留 spec/status；不使用 DeleteCollection。
+    // Build 写操作
+    // UpdateBuildStatus 走 /status：写 Build.status，apiserver 保留旧 Build.spec
+    UpdateBuildStatus(ctx context.Context, obj *v1.Build) (*v1.Build, error)
+}
+```
+
+<a id="32-路径约定"></a>
+
+### A.2 路径约定
+
+删除分支复用已有的 `GetBuildInfo`、`GetSnapshot`、`GetRpmRepo`，仅增加条件删除直接子资源的方法；DELETE 携带所观察的 UID/resourceVersion。Build Controller 不提供 Job、OldJob、BuildGraph 的清理接口。
+
+- Project：`GET /apis/ebs/v1/projects/{project}`（Project 为集群级资源，namespace 段为空；共享 client 的 `Get` 对 `projects` 要求空 namespace）；
+- 最后一个发布成功的 Build：`GET /apis/ebs/v1/projects/{project}/builds?labelSelector=ebs.io/target-arch={arch}&fieldSelector=status.phase=Success,status.stage=publish&limit=1`（apiserver 默认降序，路径即项目作用域）；
+  - `arch` 取 `Build.spec.arch`，`{project}` 取 `Build.metadata.namespace`；
+  - 通过共享 client 的项目级 List 发起，由路径把查询限定在该 Project 内；否则 `limit=1` 会取到其他 Project 的最新 Build，导致 base 误判。
+- 子资源单对象：`GET /apis/ebs/v1/projects/{project}/{resource}/{name}`；
+- 子资源创建：`POST /apis/ebs/v1/projects/{project}/{resource}`；
+- Build status：`PUT /apis/ebs/v1/projects/{project}/builds/{name}/status`。
+- 增量种子：`PUT /apis/ebs/v1/projects/{project}/builds/{name}` 仅更新 Pending Build 的 `spec.packages`；以 resourceVersion 乐观锁保护，进入 Prepared 后冻结。
+
+HTTP 实现复用共享 client 的 `Get` / `ListProjectPage` / `Create` / `Update` / `UpdateStatus` 等能力；写请求使用对象 `metadata.resourceVersion` 触发乐观锁。
+
+<a id="33-fake"></a>
+
+### A.3 Fake
+
+包内 Fake 实现上述客户端边界，支持身份/版本冲突、异常成功响应、写入已持久化但响应丢失、确认读取失败与完整分页。仅测试使用，不形成生产接口层。资源特有的断言及故障注入场景统一见测试计划。
