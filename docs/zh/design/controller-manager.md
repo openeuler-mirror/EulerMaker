@@ -57,38 +57,7 @@ Controller 的一致性不能依赖事件只发生一次。Watch 断线重连、
 
 ## 核心流程与设计取舍
 
-```mermaid
-flowchart LR
-    API[ebs-apiserver]
-
-    subgraph Manager[Controller Manager]
-        CLIENT[共享 API Client]
-        WF[Job/Runner WatchSource]
-        PF[非 Watch 资源 PollingSource]
-        REG[Controller Initializers]
-        HEALTH[healthz / readyz]
-    end
-
-    subgraph Controller[业务 Controller]
-        EH[事件映射器]
-        Q[RateLimiting WorkQueue]
-        W[Workers]
-        SYNC[Sync context/key]
-    end
-
-    API --> CLIENT
-    CLIENT --> WF
-    CLIENT --> PF
-    WF --> EH
-    PF --> EH
-    EH --> Q
-    Q --> W
-    W --> SYNC
-    SYNC --> CLIENT
-    REG --> Controller
-    WF --> HEALTH
-    PF --> HEALTH
-```
+![Controller Manager 总体架构](../../assets/controller-manager.png)
 
 Manager 创建共享客户端及事件源工厂，通过显式 initializer 构造 Controller。每个 Controller 拥有独立的限速队列和 Worker。事件源把资源变化交给 Controller 注册的映射器，映射器只计算并加入调谐 key。
 

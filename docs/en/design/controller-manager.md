@@ -42,7 +42,7 @@ Consistency cannot depend on receiving an event once. Watch reconnection, relist
 
 ## Core flows and design tradeoffs
 
-See the [shared architecture diagram](../../zh/design/controller-manager.md#2-总体架构).
+![Controller Manager architecture](../../assets/controller-manager.png)
 
 Manager creates shared clients and source factories, then constructs Controllers through explicit initializers. Each Controller has its own rate-limited queue and Workers. Sources pass changes to registered mappers, which only compute and enqueue reconciliation keys.
 
