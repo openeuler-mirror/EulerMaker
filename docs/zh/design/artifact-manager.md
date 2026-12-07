@@ -1,5 +1,7 @@
 # Artifact Manager 设计
 
+中文 | [English](../../en/design/artifact-manager.md)
+
 <a id="一定位"></a>
 
 ## 一、定位、目标与非目标

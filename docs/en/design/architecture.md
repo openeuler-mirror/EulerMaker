@@ -83,7 +83,7 @@ External users, automation clients, and Runners access resource APIs through Gat
 
 Scheduler, controllers, and Gateway use internal component identities to connect to API Server. **Client-certificate authentication is implemented, but resource and operation permissions are not yet separated by component.** mTLS authentication is not equivalent to least-privilege authorization. Network access to API Server and internal IAM endpoints must be restricted. Development configurations that disable client-certificate verification are not suitable for production. See [API Server internal authentication and authorization](ebs-apiserver.md#internal-mtls-authentication-and-authorization) for the constraints.
 
-Artifact Manager verifies caller identities through Gateway and enforces its own endpoint-specific authorization. Ordinary uploads and build-time signing have different rules: file signing also checks the Job identity, Runner assignment, running state, and Project conditions. See [Artifact Manager](../../zh/design/artifact-manager.md). Runner does not expose machine-account credentials to build containers; build-time signing uses a controlled proxy.
+Artifact Manager verifies caller identities through Gateway and enforces its own endpoint-specific authorization. Ordinary uploads and build-time signing have different rules: file signing also checks the Job identity, Runner assignment, running state, and Project conditions. See [Artifact Manager](artifact-manager.md). Runner does not expose machine-account credentials to build containers; build-time signing uses a controlled proxy.
 
 Build containers execute code supplied by package repositories and should be deployed separately from the control plane. Runtime sockets, persistent directories, and network access require deployment-level protection. A runtime namespace is not a security isolation boundary.
 
@@ -122,7 +122,7 @@ References without an English edition link to the Chinese documents:
 | APIs, authentication, and authorization | [API Server](ebs-apiserver.md), [Gateway](ebs-gateway.md) |
 | Sources and dependency orchestration | [Git Server](../../zh/design/git-server.md), [Snapshot Controller](../../zh/design/controller-manager~snapshot-controller.md), [BuildInfo Controller](../../zh/design/controller-manager~buildinfo-controller.md) |
 | Scheduling and execution recovery | [Scheduler](../../zh/design/scheduler.md), [Runner](../../zh/design/runner.md), [Script](../../zh/design/data-models~script.md) |
-| Artifacts and publication | [Artifact Manager](../../zh/design/artifact-manager.md), [RpmRepo Controller](../../zh/design/controller-manager~rpmrepo-controller.md) |
+| Artifacts and publication | [Artifact Manager](artifact-manager.md), [RpmRepo Controller](../../zh/design/controller-manager~rpmrepo-controller.md) |
 | Deployment constraints and procedures | [Kubernetes deployment design](../../zh/design/kubernetes-deployment.md), [deployment guide](../../../deploy/kubernetes/README.md), [Compose development environment](../../../hacks/README.md) |
 
 Deployment guides and repository manifests are authoritative for commands, ports, certificates, and storage volumes. This architecture document does not maintain a duplicate configuration list.
