@@ -4,11 +4,11 @@
 
 <a id="概述"></a>
 
-## 概述、目标与非目标
+## 一、概述、目标与非目标
 
 `ebs-apiserver` 是 EulerMaker 的资源 API 服务，代码位于 `backend/ebs-apiserver`。服务基于 `k8s.io/apiserver` 的 `GenericAPIServer`，提供 Kubernetes 风格的 REST API、`/status` 子资源，以及按资源类型选择的 etcd 或 Elasticsearch 持久化能力。
 
-Job、Runner 使用 etcd 支撑调度、心跳和执行状态的 List/Watch，其余资源使用 Elasticsearch。`--enable-iam` 可启用 User、MachineAccount 及认证接口；资源清单和存储契约见 API 与资源契约、存储与一致性章节。
+Job、Runner 使用 etcd 支撑调度、心跳和执行状态的 List/Watch，其余资源使用 Elasticsearch。`--enable-iam` 可启用 User、MachineAccount 及认证接口；资源清单和存储契约见第四、五章。
 
 ### 目标
 
@@ -30,7 +30,7 @@ Job、Runner 使用 etcd 支撑调度、心跳和执行状态的 List/Watch，�
 
 <a id="架构"></a>
 
-## 总体架构与核心请求流程
+## 二、总体架构与核心请求流程
 
 ```
 ebs-gateway / controller-manager / scheduler
@@ -75,9 +75,9 @@ Gateway、Scheduler、Controller Manager 通过受控内部连接调用 apiserve
 - **删除**：先检查删除资格和前置条件；带 finalizer 的资源进入删除中，所属 Controller 完成外部清理后移除其条目。Job 的归档迁移另有跨存储确认点，不允许跳过归档直接删除源对象。
 - **IAM**：凭据认证和注册走内部接口，不等同于资源 CRUD；成功返回已核验的账号结果，OAuth 唯一性与个人凭证更新遵守各自并发协议。
 
-这些流程的提交点、结果未知和重启恢复规则以生命周期与 IAM 协议章节为准，正常流程概述不替代协议细则。
+这些流程的提交点、结果未知和重启恢复规则以第六、七章为准，正常流程概述不替代协议细则。
 
-## 关键设计取舍
+## 三、关键设计取舍
 
 | 选择 | 目的 | 代价与风险边界 |
 | --- | --- | --- |
@@ -90,7 +90,7 @@ Gateway、Scheduler、Controller Manager 通过受控内部连接调用 apiserve
 
 <a id="api-版本与资源"></a>
 
-## API 与资源契约
+## 四、API 与资源契约
 
 API group 定义为：
 
@@ -135,11 +135,11 @@ Project API 内部会重写为 scoped storage 请求，因此 Project 名需要�
 
 <a id="存储设计"></a>
 
-## 存储与一致性
+## 五、存储与一致性
 
 ### 存储路由
 
-REST storage 按 API 与资源契约中的资源矩阵静态路由：etcd 使用 generic store，ES 业务资源使用 ESStore；User 和 MachineAccount 使用专用 IAM store，在同一 ES 文档中保存公开对象和私有认证数据，接口范围见 [IAM API](#iam-api)。
+REST storage 按第四章资源矩阵静态路由：etcd 使用 generic store，ES 业务资源使用 ESStore；User 和 MachineAccount 使用专用 IAM store，在同一 ES 文档中保存公开对象和私有认证数据，接口范围见 [IAM API](#iam-api)。
 
 Job、Runner 的 `/status` 子资源必须使用对应的 etcd store；ES-only 资源的 `/status` 和 Build 的 `/abort` 必须使用对应的 ESStore。子资源不能回退到另一种存储。
 
@@ -391,7 +391,7 @@ GET/LIST 的 `includeFields` 先选择、`excludeFields` 再排除，路径相�
 
 扩展下推范围须验证与完整读取后的响应等价，覆盖空值、数组、组合投影、Config、分页和选择器，并确认写入路径不受影响。`_source` filtering 减少响应传输及解码量，不承诺减少 ES 对完整 `_source` 的加载和解析。
 
-## 默认值、校验及生命周期协议
+## 六、默认值、校验及生命周期协议
 
 本章定义资源服务端的准入、状态保护和提交点。Controller 负责后续调谐；返回成功、进入终态、收到删除标记和完成外部清理分别确认，不能互相替代。
 
@@ -639,9 +639,156 @@ RpmRepo 创建时加入 `ebs.io/rpmrepo-cleanup`；DELETE 只设置删除标记�
 
 apiserver 不直接连接 Artifact Manager。RpmRepo Controller 负责排空、确认本构建仓库文件清理完成并移除 finalizer，执行流程见 [RpmRepo Controller 删除协议](controller-manager~rpmrepo-controller.md#删除收敛与父资源协作)。
 
-## IAM 与内部安全边界
+<a id="job-删除与归档-finalizer"></a>
+<a id="历史-job-归档ebs-oldjobs"></a>
 
-本章定义公开资源、内部认证和组件访问契约；职责分工见概述。
+### Job 归档与删除（ebs-oldjobs）
+
+apiserver 负责 API 生命周期与归档存储，不调用 Artifact Manager；Job Controller 负责数据清理和 finalizer 推进。上层业务保证停止上传、输入使用者及归档写入排空；没有 Runner 停止确认协议，Job 终态不是停止上传的证明。
+
+所有源 Job 删除先归档为 OldJob，再删除源对象；归档只迁移 API 数据，不复制日志、RPM 或 Manifest。retain 保留 OldJob，delete 继续经 OldJob 清理制品并删除归档。ES 不可用时保留源 Job，不降级为直接清理文件。
+
+| Finalizer | 所属对象 | 移除前提 |
+| --- | --- | --- |
+| `ebs.io/job-archive` | 源 Job | 完整归档已确认；delete 意图已交给 OldJob |
+| `ebs.io/job-cleanup` | OldJob | 源 Job 已消失、迁移完成且对应数据清理成功 |
+
+创建时分别加入上述 finalizer，保留其它合法条目；默认 finalizer 不启动迁移，普通更新和 status 更新不得绕过生命周期约束。历史扫描只登记意图，`--job-history-action=delete|archive` 默认 delete；关闭 GC 或更改策略不撤销已有意图，也不自动清理已保留的 OldJob。
+
+#### 接口与边界
+
+| 方法与路径 | 用途 | 返回 |
+| --- | --- | --- |
+| `POST /apis/ebs/v1/projects/{project}/jobs/{name}/archive` | 登记保留意图或恢复已有删除/归档，设置源删除标记并幂等保存冻结快照 | `200 Job` 表示冻结快照已确认；源对象仍受 finalizer 保护 |
+| `GET /apis/ebs/v1/projects/{project}/jobs/{name}/archive` | 内部查询持久化迁移结果，不依赖源 Job 仍存在 | `200` 返回迁移身份与阶段；没有记录返回 404 |
+| `GET /apis/ebs/v1/projects/{project}/oldjobs/{name}` | 实时读取归档 | `200 Job` 或 `404 Status` |
+| `GET /apis/ebs/v1/projects/{project}/oldjobs` | 工程内分页查询 | `200 JobList` |
+| `GET /apis/ebs/v1/oldjobs` | 内部跨工程分页查询 | `200 JobList` |
+| `DELETE /apis/ebs/v1/projects/{project}/oldjobs/{name}` | 发起普通删除 | `200 Job` 含删除标记；不存在返回 404，前置条件冲突返回 409 |
+| `PUT /apis/ebs/v1/projects/{project}/oldjobs/{name}/finalizers` | 内部完成清理 | 返回最新 Job；最后一个 finalizer 移除时通过 ES CAS 物理删除文档 |
+
+oldjobs 复用 Job/JobList，不新增 Go 类型或 GVK。discovery 声明 get/list/delete 及独立 finalizers 子资源，不开放普通创建更新、Watch、DeleteCollection、status 或 abort。Gateway 仍只开放 Project-scoped GET/LIST，不新增任何写入口；归档、finalizers 和全局 List 供内部组件使用。jobs 查询不自动合并 oldjobs。
+
+实现职责：`pkg/registry/ebs/job` 编排源 Job 的冻结与迁移；`pkg/registry/ebs/oldjob` 管理归档快照、内容确认、OldJob 删除意图及 finalizer 规则，并提供受限的 REST 包装；`pkg/storage/esstore` 仅提供通用读取、分页、保留对象身份的 create-only 快照写入及 CAS 生命周期持久化。生命周期写入与普通更新共用 finalizer 完成后的物理删除逻辑，不将通用 Store 的全部写接口暴露给 OldJob。
+
+#### 删除意图与 finalizer 更新
+
+1. Job DELETE 接收标准 DeleteOptions，校验提供的 UID/resourceVersion，并在同一 etcd CAS 事务中核验 phase 为 Succeeded、Failed 或 Aborted。非终态（包括空值、未知状态）返回 409，保持对象不变；终态才记录 `action=delete` 并设置 deletionTimestamp，保留 archive finalizer、spec/status。DeleteCollection 逐项遵循同一限制，dry-run 也执行校验。重复删除幂等；成功受理不表示源对象或数据已经删除。
+2. 上层调用方对非终态 Job 先调用 `/abort`，确认终态后再 DELETE。Job Controller 核验终态及非零 endTime 后推进归档，不在删除流程中调用 `/abort`；异常的非终态删除对象保留并报错。
+3. delete 意图须先确认已持久化的 OldJob 收到删除标记，再移除源 archive finalizer；真正的数据清理等待源消失，防止重启丢失删除意图。
+4. OldJob DELETE 仅设置 deletionTimestamp 并保留 cleanup finalizer。Job Controller 按 [数据清理流程](controller-manager~job-controller.md#64-oldjob-数据清理) 清理成功后移除 cleanup，最终物理删除遵循下节 CAS 规则。
+5. 任一阶段失败或结果未知均保留对应对象和恢复记录，不通过超时强制移除 finalizer。dry-run 仅校验，不写意图、归档或数据面。
+
+内部提供 Project-scoped PUT jobs/{name}/finalizers 与 PUT oldjobs/{name}/finalizers，请求体与 archive 相同，携带 preconditions.uid/resourceVersion，仅在删除中移除自身条目，保留业务字段、删除标记和其它 finalizer。源 Job 移除 archive 前，服务端检查持久化归档的 UID 和摘要与冻结快照一致；若当前 action=delete，还须确认同 UID OldJob 已删除中，不能用旧 retain 决策完成收尾。OldJob finalizer 移除还要求源迁移为 Transferred。普通归档收尾不再发送 Job DELETE，以免升级保留意图。
+
+Gateway 不开放这些内部入口。组件细粒度授权仍待实现，当前 mTLS 身份识别不等于已经限制上述调用。
+
+#### 归档意图与快照
+
+归档请求只接受两个必填前置条件，不接收客户端 Job 正文：
+
+```json
+{
+  "preconditions": {
+    "uid": "3ba54647-c46c-4361-93c3-d5874a4c4faa",
+    "resourceVersion": "123456789"
+  }
+}
+```
+
+迁移状态分布在两个已有对象中，不另建协调资源：
+
+- 源 Job 的服务端专有 annotation `ebs.io/job-archive-action` 保存 retain/delete。普通创建会清除该输入，普通更新不允许修改；/status 保留原 metadata。
+- 意图与 deletionTimestamp 在同一次 etcd CAS 中更新；Job 处于删除中且达到终态时，业务内容冻结。源 Job 自身就是不可变业务快照，仅允许受控生命周期更新和其它 finalizer 的移除。删除入口要求终态，归档前在 CAS 内核验终态及非零 endTime。
+- OldJob 使用公共 `Document`，完整 Job 存在 `data`，不额外保存归档记录。UID 从 Job metadata 读取，digest 按规范化后的业务内容动态计算；源消失后，action 由 OldJob 的 deletionTimestamp 推导（存在为 delete，否则为 retain）。OldJob 对外 resourceVersion 使用 ES 并发版本；源 resourceVersion 只用于 CAS，不作为快照标识。
+
+| action | 登记入口 | OldJob 处理 |
+| --- | --- | --- |
+| retain | 历史 archive 策略首次调用 POST archive | 迁移后保留，直到显式 DELETE OldJob |
+| delete | 普通 Job DELETE、历史 delete 或 Build 删除 | 迁移后继续删除 OldJob |
+
+首次 retain 要求源 Job 终态、endTime 非零、未删除，并检查 build-name 对应的父 Build 存在且未删除。已有 delete 意图的归档不检查父 Build 是否仍存在。已有意图恢复不受父对象删除阻断。
+
+DELETE 可将 retain 单向升级为 delete，不能反向降级。升级与源 finalizer 收尾竞争同一源版本：DELETE 先成功，旧 retain 收尾发生冲突；源对象先消失，DELETE 返回 404，调用方可显式删除 OldJob。
+
+冻结快照保留身份、creationTimestamp、generation、labels、业务 annotations、ownerReferences、spec/status。OldJob 清除源 resourceVersion、删除时间、managedFields、迁移 annotation 和所有源 finalizer，重新初始化 cleanup finalizer；其它 finalizer 的拥有者仍在源对象上完成收尾。快照摘要不包含可变的生命周期 metadata，因此意图升级或移除其它 finalizer 不改变冻结内容。
+
+#### 归档提交与删除并发
+
+ES 归档仅使用 create-only 写入。冲突后实时 GET，只有 UID 和快照摘要一致才确认原归档；不以 CAS 覆盖已有归档，不重置删除标记或 finalizer。
+
+delete 意图先条件 DELETE OldJob 并确认删除标记，再通过源 finalizers 接口收尾。服务端在源 CAS 内检查当前 action 和归档确认；删除源时再次核对 UID/resourceVersion，避免标记升级与最后删除竞争。其它 finalizer 未完成时源对象继续保留。
+
+源 finalizer 移除与物理删除是两次写入。若前者成功、后者失败，源 Job 会以空 finalizers 保留；Job Controller 重新读取最新 UID/resourceVersion 后调用同一 finalizers 接口，服务端仍校验归档及删除意图，再完成物理删除。此时归档阶段仍为 Stored，不能提前清理 OldJob 数据。
+
+OldJob 最后一个 finalizer 移除时，ES 按当前 seq_no/primary_term 通过 CAS 物理删除整个文档，不保留删除凭据。上层业务须保证清理前所有归档写入及重试（包括已发出但尚未完成的请求）已结束，删除后不再发起归档；源 Job 不存在本身不能证明在途请求已排空。apiserver 不额外实现跨实例写入排空或阻止迟到重建的协议。源 Job 消失后，etcd 不保留完整归档副本。
+
+内部 GET archive 返回 `{uid, action, digest, phase}`，不返回正文：
+
+| phase | 含义 |
+| --- | --- |
+| Pending | 源意图已登记，尚未确认 ES 归档；不返回 digest |
+| Stored | 同 UID、同快照摘要的 ES 归档已确认；源 Job 尚存在 |
+| Transferred | 归档已确认，实时读取源 Job 返回 NotFound |
+
+源存在时 action 以源对象为准，并重新计算源 Job 与 OldJob 的规范化摘要进行核对；源消失后 action 从 OldJob 的 deletionTimestamp 推导。GET 不触发归档写入，读取失败不报告迁移完成，身份或摘要不一致返回冲突。OldJob 与源 Job 都删除后，GET archive 返回 404，不再提供迁移确认。
+
+| 场景 | 处理 |
+| --- | --- |
+| ES 写失败、结果未知或服务重启 | 保留冻结源；下轮读取迁移阶段，必要时对同一快照重试 create-only |
+| ES 已保存、源删除失败 | 确认已有归档后重试 finalizer，不写入另一个快照 |
+| OldJob 提前收到 DELETE | 可以标记删除，但清理与 finalizer 收尾都等待 Transferred |
+| retain 被升级为 delete | 先将删除意图交给 OldJob，再释放源 finalizer |
+| OldJob 已删除中 | 同一归档只确认，不覆盖删除状态 |
+| OldJob 已最终删除 | GET OldJob 与 GET archive 返回 404；上层保证不会再有归档写入 |
+| 权限、参数或接口契约错误 | 报错并保留恢复入口，修复后继续 |
+
+写入遵循 UID/resourceVersion CAS。Unknown 后重新读取原对象和迁移状态，不用新 resourceVersion 重放旧决定。POST archive 的 200 表示不可变快照已持久化且内容核对通过，不表示源对象已经删除。
+
+#### 文档、mapping 与查询
+
+稳定 alias 为 ebs-oldjobs，初始索引为 ebs-oldjobs-v1，1 shard、1 replica，使用独立 oldJobIndexMapping。文档 ID 为 `{project}/{jobName}`，同一 Project 下 Job 名不复用；UID 仍须核验。
+
+| ES 字段 | mapping / 语义 |
+| --- | --- |
+| apiVersion、kind、documentID、metadata.name、metadata.namespace | keyword |
+| metadata.creationTimestamp、data.metadata.deletionTimestamp | date |
+| metadata.labels | nested，key/value 为 keyword |
+| data | object, dynamic: false；保存完整归档 Job |
+| data.status.phase、data.status.stage、data.status.runner | keyword |
+| data.status.startTime、data.status.endTime | date |
+
+根 mapping 使用 dynamic: strict，业务正文保存在 data，不动态索引 payload、message 等字段。所有生命周期写入同步 metadata 投影和 data，使用 ES seq_no/primary_term CAS 及 refresh=wait_for。OldJob 的公开 resourceVersion 采用通用 ES 编码，不再保留源 etcd 版本作为公开版本。
+
+GET 使用实时 ES 文档接口。GET/LIST 支持 includeFields/excludeFields，labelSelector 沿用公共规则；fieldSelector 保留 metadata.name、metadata.namespace、status.phase、status.stage、status.runner，并增加 `metadata.deletionTimestamp!=null` 筛选删除中的对象，其语义为字段存在且非空。Job 的 etcd List 同样提供该删除筛选；两种 Job 意图登记时均设置删除标记，生命周期轮询只需查询删除中的 Job/OldJob，不需要按默认 finalizer 扫描全部历史 Job。
+
+List 按 creationTimestamp desc、documentID desc 排序，使用 PIT、limit/continue；token 绑定资源、Project、过滤与投影。拒绝 watch=true、resourceVersion 和 resourceVersionMatch，不将单对象 ES 版本解释为 Watch 游标。物理删除后的文档不再参与查询。
+
+OldJob 不设置 TTL。DELETE 不判断父 Build 或保留期，只执行生命周期与并发控制；内部调用方使用最新 OldJob UID/resourceVersion。
+
+<a id="验证要求-2"></a>
+
+#### 归档与删除验证要求
+
+通用校验见 [统一验证要求](#统一验证要求)。归档与删除专项验证如下：
+
+| 场景 | 断言 |
+| --- | --- |
+| 意图登记或冻结事务失败 | 不发生部分提交、不写 ES，源 finalizer 保留 |
+| retain/delete、Build 删除与源收尾竞争 | retain 只能升级为 delete；父对象缺失不阻断删除归档；删除意图不丢失、不形成等待环 |
+| ES 成功、失败、响应丢失及多实例接管 | create-only 与 UID/摘要确认幂等；未知时保留源，不凭同名或 phase 确认 |
+| 生命周期版本及 metadata 变化 | OldJob 使用 ES 版本；快照摘要不受生命周期字段影响，旧请求不覆盖删除标记 |
+| 其它 finalizer 阻塞、OldJob 提前删除 | 不清空其它条目，数据清理等待 Transferred |
+| 非终态删除或 ES 持续故障 | 非终态返回 409 且不写意图；ES 故障不跳过归档 |
+| 意图登记、ES 写入、源 finalizer 移除及物理删除前后重启 | 从持久化阶段恢复；源 finalizer 已空仍可收尾；OldJob 接续删除，无保留策略漂移 |
+| 迁移完成与最终清理 | 源消失后 etcd 不留完整副本；上层排空在途归档及重试后，OldJob 通过 CAS 物理删除 |
+| 分页、投影及删除筛选 | 无漏页，删除中 Job/OldJob 可被发现；无 Watch 或历史全量常驻缓存 |
+
+跨实例及未知写入必须以实际 etcd/ES 和可延迟落库的故障注入测试验证，不能以 Fake、进程内锁或取消 context 代替。
+
+## 七、IAM 与内部安全边界
+
+本章定义公开资源、内部认证和组件访问契约；职责分工见第一章。
 
 ### IAM API
 
@@ -1183,154 +1330,7 @@ Gateway 不注入最终用户或 Runner 身份头。用户、Runner 和 Project 
 - 先签发证书并让三个客户端使用 `--apiserver-ca` 验证服务端，再部署客户端证书，最后通过 `--internal-client-ca-file` 启用 apiserver 的强制认证。过渡期间保持 apiserver 网络隔离；细粒度授权上线前，不得将“持证可调用所有业务 API”视为最小权限。最终移除生产部署中的 `--insecure-skip-verify=true` 和对外端口映射。
 - 集成测试覆盖三类组件的实际 API 请求、证书轮换及 Watch 重连；无证书、错误 CA、错误 URI SAN、过期证书和组件越权均必须失败。apiserver 不得把请求头当作组件或最终用户身份。审计日志记录组件身份、资源、verb 和授权结果，不记录私钥、JWT、密码或 client secret。
 
-<a id="job-删除与归档-finalizer"></a>
-<a id="历史-job-归档ebs-oldjobs"></a>
-
-## Job 归档与删除（ebs-oldjobs）
-
-apiserver 负责 API 生命周期与归档存储，不调用 Artifact Manager；Job Controller 负责数据清理和 finalizer 推进。上层业务保证停止上传、输入使用者及归档写入排空；没有 Runner 停止确认协议，Job 终态不是停止上传的证明。
-
-所有源 Job 删除先归档为 OldJob，再删除源对象；归档只迁移 API 数据，不复制日志、RPM 或 Manifest。retain 保留 OldJob，delete 继续经 OldJob 清理制品并删除归档。ES 不可用时保留源 Job，不降级为直接清理文件。
-
-| Finalizer | 所属对象 | 移除前提 |
-| --- | --- | --- |
-| `ebs.io/job-archive` | 源 Job | 完整归档已确认；delete 意图已交给 OldJob |
-| `ebs.io/job-cleanup` | OldJob | 源 Job 已消失、迁移完成且对应数据清理成功 |
-
-创建时分别加入上述 finalizer，保留其它合法条目；默认 finalizer 不启动迁移，普通更新和 status 更新不得绕过生命周期约束。历史扫描只登记意图，`--job-history-action=delete|archive` 默认 delete；关闭 GC 或更改策略不撤销已有意图，也不自动清理已保留的 OldJob。
-
-### 接口与边界
-
-| 方法与路径 | 用途 | 返回 |
-| --- | --- | --- |
-| `POST /apis/ebs/v1/projects/{project}/jobs/{name}/archive` | 登记保留意图或恢复已有删除/归档，设置源删除标记并幂等保存冻结快照 | `200 Job` 表示冻结快照已确认；源对象仍受 finalizer 保护 |
-| `GET /apis/ebs/v1/projects/{project}/jobs/{name}/archive` | 内部查询持久化迁移结果，不依赖源 Job 仍存在 | `200` 返回迁移身份与阶段；没有记录返回 404 |
-| `GET /apis/ebs/v1/projects/{project}/oldjobs/{name}` | 实时读取归档 | `200 Job` 或 `404 Status` |
-| `GET /apis/ebs/v1/projects/{project}/oldjobs` | 工程内分页查询 | `200 JobList` |
-| `GET /apis/ebs/v1/oldjobs` | 内部跨工程分页查询 | `200 JobList` |
-| `DELETE /apis/ebs/v1/projects/{project}/oldjobs/{name}` | 发起普通删除 | `200 Job` 含删除标记；不存在返回 404，前置条件冲突返回 409 |
-| `PUT /apis/ebs/v1/projects/{project}/oldjobs/{name}/finalizers` | 内部完成清理 | 返回最新 Job；最后一个 finalizer 移除时通过 ES CAS 物理删除文档 |
-
-oldjobs 复用 Job/JobList，不新增 Go 类型或 GVK。discovery 声明 get/list/delete 及独立 finalizers 子资源，不开放普通创建更新、Watch、DeleteCollection、status 或 abort。Gateway 仍只开放 Project-scoped GET/LIST，不新增任何写入口；归档、finalizers 和全局 List 供内部组件使用。jobs 查询不自动合并 oldjobs。
-
-实现职责：`pkg/registry/ebs/job` 编排源 Job 的冻结与迁移；`pkg/registry/ebs/oldjob` 管理归档快照、内容确认、OldJob 删除意图及 finalizer 规则，并提供受限的 REST 包装；`pkg/storage/esstore` 仅提供通用读取、分页、保留对象身份的 create-only 快照写入及 CAS 生命周期持久化。生命周期写入与普通更新共用 finalizer 完成后的物理删除逻辑，不将通用 Store 的全部写接口暴露给 OldJob。
-
-### 删除意图与 finalizer 更新
-
-1. Job DELETE 接收标准 DeleteOptions，校验提供的 UID/resourceVersion，并在同一 etcd CAS 事务中核验 phase 为 Succeeded、Failed 或 Aborted。非终态（包括空值、未知状态）返回 409，保持对象不变；终态才记录 `action=delete` 并设置 deletionTimestamp，保留 archive finalizer、spec/status。DeleteCollection 逐项遵循同一限制，dry-run 也执行校验。重复删除幂等；成功受理不表示源对象或数据已经删除。
-2. 上层调用方对非终态 Job 先调用 `/abort`，确认终态后再 DELETE。Job Controller 核验终态及非零 endTime 后推进归档，不在删除流程中调用 `/abort`；异常的非终态删除对象保留并报错。
-3. delete 意图须先确认已持久化的 OldJob 收到删除标记，再移除源 archive finalizer；真正的数据清理等待源消失，防止重启丢失删除意图。
-4. OldJob DELETE 仅设置 deletionTimestamp 并保留 cleanup finalizer。Job Controller 按 [数据清理流程](controller-manager~job-controller.md#64-oldjob-数据清理) 清理成功后移除 cleanup，最终物理删除遵循下节 CAS 规则。
-5. 任一阶段失败或结果未知均保留对应对象和恢复记录，不通过超时强制移除 finalizer。dry-run 仅校验，不写意图、归档或数据面。
-
-内部提供 Project-scoped PUT jobs/{name}/finalizers 与 PUT oldjobs/{name}/finalizers，请求体与 archive 相同，携带 preconditions.uid/resourceVersion，仅在删除中移除自身条目，保留业务字段、删除标记和其它 finalizer。源 Job 移除 archive 前，服务端检查持久化归档的 UID 和摘要与冻结快照一致；若当前 action=delete，还须确认同 UID OldJob 已删除中，不能用旧 retain 决策完成收尾。OldJob finalizer 移除还要求源迁移为 Transferred。普通归档收尾不再发送 Job DELETE，以免升级保留意图。
-
-Gateway 不开放这些内部入口。组件细粒度授权仍待实现，当前 mTLS 身份识别不等于已经限制上述调用。
-
-### 归档意图与快照
-
-归档请求只接受两个必填前置条件，不接收客户端 Job 正文：
-
-```json
-{
-  "preconditions": {
-    "uid": "3ba54647-c46c-4361-93c3-d5874a4c4faa",
-    "resourceVersion": "123456789"
-  }
-}
-```
-
-迁移状态分布在两个已有对象中，不另建协调资源：
-
-- 源 Job 的服务端专有 annotation `ebs.io/job-archive-action` 保存 retain/delete。普通创建会清除该输入，普通更新不允许修改；/status 保留原 metadata。
-- 意图与 deletionTimestamp 在同一次 etcd CAS 中更新；Job 处于删除中且达到终态时，业务内容冻结。源 Job 自身就是不可变业务快照，仅允许受控生命周期更新和其它 finalizer 的移除。删除入口要求终态，归档前在 CAS 内核验终态及非零 endTime。
-- OldJob 使用公共 `Document`，完整 Job 存在 `data`，不额外保存归档记录。UID 从 Job metadata 读取，digest 按规范化后的业务内容动态计算；源消失后，action 由 OldJob 的 deletionTimestamp 推导（存在为 delete，否则为 retain）。OldJob 对外 resourceVersion 使用 ES 并发版本；源 resourceVersion 只用于 CAS，不作为快照标识。
-
-| action | 登记入口 | OldJob 处理 |
-| --- | --- | --- |
-| retain | 历史 archive 策略首次调用 POST archive | 迁移后保留，直到显式 DELETE OldJob |
-| delete | 普通 Job DELETE、历史 delete 或 Build 删除 | 迁移后继续删除 OldJob |
-
-首次 retain 要求源 Job 终态、endTime 非零、未删除，并检查 build-name 对应的父 Build 存在且未删除。已有 delete 意图的归档不检查父 Build 是否仍存在。已有意图恢复不受父对象删除阻断。
-
-DELETE 可将 retain 单向升级为 delete，不能反向降级。升级与源 finalizer 收尾竞争同一源版本：DELETE 先成功，旧 retain 收尾发生冲突；源对象先消失，DELETE 返回 404，调用方可显式删除 OldJob。
-
-冻结快照保留身份、creationTimestamp、generation、labels、业务 annotations、ownerReferences、spec/status。OldJob 清除源 resourceVersion、删除时间、managedFields、迁移 annotation 和所有源 finalizer，重新初始化 cleanup finalizer；其它 finalizer 的拥有者仍在源对象上完成收尾。快照摘要不包含可变的生命周期 metadata，因此意图升级或移除其它 finalizer 不改变冻结内容。
-
-### 归档提交与删除并发
-
-ES 归档仅使用 create-only 写入。冲突后实时 GET，只有 UID 和快照摘要一致才确认原归档；不以 CAS 覆盖已有归档，不重置删除标记或 finalizer。
-
-delete 意图先条件 DELETE OldJob 并确认删除标记，再通过源 finalizers 接口收尾。服务端在源 CAS 内检查当前 action 和归档确认；删除源时再次核对 UID/resourceVersion，避免标记升级与最后删除竞争。其它 finalizer 未完成时源对象继续保留。
-
-源 finalizer 移除与物理删除是两次写入。若前者成功、后者失败，源 Job 会以空 finalizers 保留；Job Controller 重新读取最新 UID/resourceVersion 后调用同一 finalizers 接口，服务端仍校验归档及删除意图，再完成物理删除。此时归档阶段仍为 Stored，不能提前清理 OldJob 数据。
-
-OldJob 最后一个 finalizer 移除时，ES 按当前 seq_no/primary_term 通过 CAS 物理删除整个文档，不保留删除凭据。上层业务须保证清理前所有归档写入及重试（包括已发出但尚未完成的请求）已结束，删除后不再发起归档；源 Job 不存在本身不能证明在途请求已排空。apiserver 不额外实现跨实例写入排空或阻止迟到重建的协议。源 Job 消失后，etcd 不保留完整归档副本。
-
-内部 GET archive 返回 `{uid, action, digest, phase}`，不返回正文：
-
-| phase | 含义 |
-| --- | --- |
-| Pending | 源意图已登记，尚未确认 ES 归档；不返回 digest |
-| Stored | 同 UID、同快照摘要的 ES 归档已确认；源 Job 尚存在 |
-| Transferred | 归档已确认，实时读取源 Job 返回 NotFound |
-
-源存在时 action 以源对象为准，并重新计算源 Job 与 OldJob 的规范化摘要进行核对；源消失后 action 从 OldJob 的 deletionTimestamp 推导。GET 不触发归档写入，读取失败不报告迁移完成，身份或摘要不一致返回冲突。OldJob 与源 Job 都删除后，GET archive 返回 404，不再提供迁移确认。
-
-| 场景 | 处理 |
-| --- | --- |
-| ES 写失败、结果未知或服务重启 | 保留冻结源；下轮读取迁移阶段，必要时对同一快照重试 create-only |
-| ES 已保存、源删除失败 | 确认已有归档后重试 finalizer，不写入另一个快照 |
-| OldJob 提前收到 DELETE | 可以标记删除，但清理与 finalizer 收尾都等待 Transferred |
-| retain 被升级为 delete | 先将删除意图交给 OldJob，再释放源 finalizer |
-| OldJob 已删除中 | 同一归档只确认，不覆盖删除状态 |
-| OldJob 已最终删除 | GET OldJob 与 GET archive 返回 404；上层保证不会再有归档写入 |
-| 权限、参数或接口契约错误 | 报错并保留恢复入口，修复后继续 |
-
-写入遵循 UID/resourceVersion CAS。Unknown 后重新读取原对象和迁移状态，不用新 resourceVersion 重放旧决定。POST archive 的 200 表示不可变快照已持久化且内容核对通过，不表示源对象已经删除。
-
-### 文档、mapping 与查询
-
-稳定 alias 为 ebs-oldjobs，初始索引为 ebs-oldjobs-v1，1 shard、1 replica，使用独立 oldJobIndexMapping。文档 ID 为 `{project}/{jobName}`，同一 Project 下 Job 名不复用；UID 仍须核验。
-
-| ES 字段 | mapping / 语义 |
-| --- | --- |
-| apiVersion、kind、documentID、metadata.name、metadata.namespace | keyword |
-| metadata.creationTimestamp、data.metadata.deletionTimestamp | date |
-| metadata.labels | nested，key/value 为 keyword |
-| data | object, dynamic: false；保存完整归档 Job |
-| data.status.phase、data.status.stage、data.status.runner | keyword |
-| data.status.startTime、data.status.endTime | date |
-
-根 mapping 使用 dynamic: strict，业务正文保存在 data，不动态索引 payload、message 等字段。所有生命周期写入同步 metadata 投影和 data，使用 ES seq_no/primary_term CAS 及 refresh=wait_for。OldJob 的公开 resourceVersion 采用通用 ES 编码，不再保留源 etcd 版本作为公开版本。
-
-GET 使用实时 ES 文档接口。GET/LIST 支持 includeFields/excludeFields，labelSelector 沿用公共规则；fieldSelector 保留 metadata.name、metadata.namespace、status.phase、status.stage、status.runner，并增加 `metadata.deletionTimestamp!=null` 筛选删除中的对象，其语义为字段存在且非空。Job 的 etcd List 同样提供该删除筛选；两种 Job 意图登记时均设置删除标记，生命周期轮询只需查询删除中的 Job/OldJob，不需要按默认 finalizer 扫描全部历史 Job。
-
-List 按 creationTimestamp desc、documentID desc 排序，使用 PIT、limit/continue；token 绑定资源、Project、过滤与投影。拒绝 watch=true、resourceVersion 和 resourceVersionMatch，不将单对象 ES 版本解释为 Watch 游标。物理删除后的文档不再参与查询。
-
-OldJob 不设置 TTL。DELETE 不判断父 Build 或保留期，只执行生命周期与并发控制；内部调用方使用最新 OldJob UID/resourceVersion。
-
-<a id="验证要求-2"></a>
-
-### 归档与删除验证要求
-
-通用校验见 [统一验证要求](#统一验证要求)。归档与删除专项验证如下：
-
-| 场景 | 断言 |
-| --- | --- |
-| 意图登记或冻结事务失败 | 不发生部分提交、不写 ES，源 finalizer 保留 |
-| retain/delete、Build 删除与源收尾竞争 | retain 只能升级为 delete；父对象缺失不阻断删除归档；删除意图不丢失、不形成等待环 |
-| ES 成功、失败、响应丢失及多实例接管 | create-only 与 UID/摘要确认幂等；未知时保留源，不凭同名或 phase 确认 |
-| 生命周期版本及 metadata 变化 | OldJob 使用 ES 版本；快照摘要不受生命周期字段影响，旧请求不覆盖删除标记 |
-| 其它 finalizer 阻塞、OldJob 提前删除 | 不清空其它条目，数据清理等待 Transferred |
-| 非终态删除或 ES 持续故障 | 非终态返回 409 且不写意图；ES 故障不跳过归档 |
-| 意图登记、ES 写入、源 finalizer 移除及物理删除前后重启 | 从持久化阶段恢复；源 finalizer 已空仍可收尾；OldJob 接续删除，无保留策略漂移 |
-| 迁移完成与最终清理 | 源消失后 etcd 不留完整副本；上层排空在途归档及重试后，OldJob 通过 CAS 物理删除 |
-| 分页、投影及删除筛选 | 无漏页，删除中 Job/OldJob 可被发现；无 Watch 或历史全量常驻缓存 |
-
-跨实例及未知写入必须以实际 etcd/ES 和可延迟落库的故障注入测试验证，不能以 Fake、进程内锁或取消 context 代替。
-
-## 启动、运行与可观测性
+## 八、启动、运行与可观测性
 
 ### 启动与初始化
 
@@ -1376,7 +1376,7 @@ etcd 故障会影响 Job/Runner 访问、Watch 和归档迁移；ES 故障会影
 
 容量评估至少覆盖大型 Project/BuildGraph/BuildInfo、并发条件写入、分页/PIT、Watch 数量与重连、IAM 密码核验和占用恢复扫描。记录请求延迟与错误率、RSS、存储空间及恢复耗时；字段投影可减少读取量，但不能代替对象容量限制。当前不承诺未经目标环境压测的 QPS、启动时限或 SLA。
 
-## 升级、回滚与数据恢复
+## 九、升级、回滚与数据恢复
 
 ### 服务级升级边界
 
@@ -1487,7 +1487,7 @@ mapping 更新没有本方案可用的版本 CAS，alias 的前后核验也不�
 
 <a id="统一验证要求"></a>
 
-## 测试与验收
+## 十、测试与验收
 
 各章节的字段、错误和状态表是测试依据；通用要求按下表验收，协议章节仅补充独有的并发及恢复场景。
 
@@ -1505,7 +1505,7 @@ mapping 更新没有本方案可用的版本 CAS，alias 的前后核验也不�
 
 <a id="待完善项"></a>
 
-## 当前限制与待完善事项
+## 十一、当前限制与待完善事项
 
 | 限制或缺口 | 影响与详细约束 |
 | --- | --- |
@@ -1515,7 +1515,7 @@ mapping 更新没有本方案可用的版本 CAS，alias 的前后核验也不�
 | ES 持续就绪检查尚未实现 | 就绪不保证 ES 运行期可用；见 [探针与依赖故障](#探针与依赖故障) |
 | 自动索引重建及业务数据迁移尚未实现 | 超出增量 mapping 更新范围的升级需另行制定方案；见 [历史数据与回滚边界](#历史数据与回滚边界) |
 
-故障恢复、升级和容量的待验证项统一见测试与验收章节。
+故障恢复、升级和容量的待验证项统一见第十章。
 
 ## 附录：实现与操作参考
 
