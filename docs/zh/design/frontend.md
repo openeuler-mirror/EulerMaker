@@ -214,8 +214,9 @@ Project 默认引用保留 Branch/Tag 类型选择及名称输入；软件包引
 `Succeeded`，计入成功数量并参与成功状态筛选，不单独提供安装失败筛选项，也不因此加入失败仓库列表。
 后端安装检查状态不变，包级诊断仍直接展示 `message`。PrepareFailed、BuildFailed、RpmDependsMissing 计入失败，
 RpmDependsMissing 展示“依赖不满足”并参与状态过滤，ArchUnsupported 单独统计。解析失败时显示来源 key，
-只有存在 specName 的条目可以展开 Job 列表。失败仓库列表从 PrepareFailed、BuildFailed、RpmDependsMissing、
-ArchUnsupported 条目的 key 去重推导。Snapshot、BuildInfo 和 RpmRepo 为控制器维护的只读资源，前端不提供创建入口。
+只有存在 specName 的条目可以展开 Job 列表。失败仓库列表仅从 PrepareFailed、BuildFailed、RpmDependsMissing
+条目的 key 去重推导，ArchUnsupported 不加入失败列表，但仍保留独立计数、Spec 状态展示和筛选。
+Snapshot、BuildInfo 和 RpmRepo 为控制器维护的只读资源，前端不提供创建入口。
 
 Project 普通配置使用结构化表单。复杂且可能丢失未知字段的对象不能通过“读取—局部表单—整体 PUT”更新，应发送 Merge Patch，并携带当前 `resourceVersion`。发生 409 时保留用户草稿，重新加载服务端对象并提示用户比较后重试。
 
