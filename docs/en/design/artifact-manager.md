@@ -523,7 +523,7 @@ Authenticate Runner, validate metadata/quotas, then register Pending, stream and
 
 Project/JobName from the containing directory, idempotencyKey and upload metadata define the scope. Matching metadata with a Completed record returns the original result; an active upload returns `409 UploadInProgress`; previous failure/interruption allows cleanup of old temporary content and whole-file retry. Different metadata with the same key returns `409 IdempotencyConflict`.
 
-Returning Completed does not require consuming all duplicate request bytes. Runner may accept early closure of its send pipe after validating the successful receipt. Back off using the original key/metadata for UploadInProgress; other 409s are not uniformly retryable. See [Runner 8.3.4 and 8.5](../../zh/design/runner.md).
+Returning Completed does not require consuming all duplicate request bytes. Runner may accept early closure of its send pipe after validating the successful receipt. Back off using the original key/metadata for UploadInProgress; other 409s are not uniformly retryable. See [Runner 8.3.4 and 8.5](runner.md).
 
 ##### 5.1.1 Multipart parsing limits
 
@@ -734,7 +734,7 @@ A request contains raw bytes for one sequence, optionally gzip-compressed. Seque
 
 Do not buffer out-of-order chunks. On SequenceGap, Runner retransmits from returned nextSequence. Keep sequence, size and SHA-256 for the last 1024 chunks for duplicate checks; older duplicates return 409, requiring status query and continuation from nextSequence.
 
-Submit serially per stream and retain unacknowledged bytes. Unknown outcomes retry identical sequence/body. Handle 429/503 with Retry-After and exponential backoff. Runner defines flushing, buffering and spill-to-disk policy in its [design](../../zh/design/runner.md).
+Submit serially per stream and retain unacknowledged bytes. Unknown outcomes retry identical sequence/body. Handle 429/503 with Retry-After and exponential backoff. Runner defines flushing, buffering and spill-to-disk policy in its [design](runner.md).
 
 ##### 6.2.2 Query log-stream status
 
@@ -1066,7 +1066,7 @@ Eight concurrent requests require roughly 8 GiB of temporary-content budget plus
 
 #### 7.6 Retry, cancellation and cleanup
 
-Signing belongs to the build step, not PostRun upload. Invoke Signatrust once per request; never retry a potentially mutated payload server-side. The build client resends original content, checks response length/digest and delivers the signed file. Runner only streams in memory, without host-file reads, body persistence or automatic replay. [Runner 13.4](../../zh/design/runner.md#134-构建侧客户端与重试) defines retry, Token refresh and .sig delivery. Explicit retryable=false in a valid APIError overrides generic 5xx retry rules. Subsequent RPM digests cover packaged RPMs; Manifest still separates original/final RPM digests.
+Signing belongs to the build step, not PostRun upload. Invoke Signatrust once per request; never retry a potentially mutated payload server-side. The build client resends original content, checks response length/digest and delivers the signed file. Runner only streams in memory, without host-file reads, body persistence or automatic replay. [Runner 8.8.4](runner.md#884-build-client-and-retries) defines retry, Token refresh and .sig delivery. Explicit retryable=false in a valid APIError overrides generic 5xx retry rules. Subsequent RPM digests cover packaged RPMs; Manifest still separates original/final RPM digests.
 
 Stop I/O and close files, confirm child exit, remove the directory, then release the slot. Never clean while execution continues. Remove temporary configuration immediately after normal execution, retaining content through response completion. Delete failed payloads even if mutated; never reuse them. Timeout/disconnect/shutdown first cancels request/child, then cleans; disconnected requests receive no further writes. New unstarted requests during shutdown return 503 SigningDependencyUnavailable, not a false Job-aborted result. Runner abort closes signing requests; authorization rechecks remain required. Refreshed credentials allow explicit original-input resubmission.
 
@@ -1076,7 +1076,7 @@ Job DELETE (10.3) blocks new signing requests for the Job, cancels active signin
 
 #### 7.7 Runner integration boundary
 
-Runner implements the [build-file signing proxy](../../zh/design/runner.md#十三构建阶段文件签名代理): build-side code handles files; a per-Job Unix socket accepts multipart and forwards only to that Job's signing endpoint with Token injection. It accepts no host path/arbitrary URL and exposes no Runner Token, Signatrust credentials or server keys to containers.
+Runner implements the [build-file signing proxy](runner.md#88-build-stage-file-signing-proxy): build-side code handles files; a per-Job Unix socket accepts multipart and forwards only to that Job's signing endpoint with Token injection. It accepts no host path/arbitrary URL and exposes no Runner Token, Signatrust credentials or server keys to containers.
 
 Select instances using Job ebs.io/artifacts, service endpoints and internal/external modes; fix one instance for the execution attempt and retries. Artifact Manager adds no instance-ID validation. Temporary brp-ebs-sign adaptation is in the [Script contract](../../zh/design/data-models~script.md#构建阶段文件签名); types/keys follow 7.2. Runner owns local protocol, refresh, concurrency and cancellation, not this document. File-signing acceptance is in 12.4.1; observability is centralized above.
 

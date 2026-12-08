@@ -984,7 +984,7 @@ status:                                            # apiserver forces initial Pe
 | annotations[ebs.io/artifacts] | Frozen selected Project instance or default; immutable after creation; Runner uses it for uploads |
 | spec.priority | Held parent Build priority, defaulted by apiserver to community 5/personal 0; same for all types/generations, not duplicated in BuildInfo |
 | spec.runtime | ct; matching server fallback |
-| spec.runtimeSpec | RawExtension with frozen image and networkMode=host; Runner configures Docker/containerd host networking ([Runner](../../zh/design/runner.md)) |
+| spec.runtimeSpec | RawExtension with frozen image and networkMode=host; Runner configures Docker/containerd host networking ([Runner](runner.md)) |
 | spec.scriptRefs | One observed Script name/UID/resourceVersion; default rpmbuild or selected script. Failed GET prevents creation; reference does not freeze execution-time body |
 | spec.timeoutSeconds | 10800 (3 hours), matching server default |
 | spec.resources | Deep-copy CPU/memory requests/limits from Config/build-resource: default → packages[specName].default → packages[specName].arches[arch], fieldwise. Unavailable configuration pauses under E-27 ([matching rules](../../zh/design/data-models~config.md#32-匹配与校验)) |
