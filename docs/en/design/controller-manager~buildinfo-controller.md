@@ -2,8 +2,6 @@
 
 [中文](../../zh/design/controller-manager~buildinfo-controller.md) | English
 
-> This English installment covers sections 1–11, Appendix A, and B.1–B.2. For B.3–B.9 and algorithms/edge cases, see the [Chinese appendices](../../zh/design/controller-manager~buildinfo-controller.md#附录-b数据契约); references to B.10/B.11 correspond to Chinese sections 15.10/15.11 until their translation is published.
-
 ## 1. Role, goals, and non-goals
 
 BuildInfo Controller assembles spec dependencies, constructs and persists dependency graphs, dispatches Jobs with cycle breaking, and aggregates build results. It uses the [Controller Manager framework](controller-manager.md) and public [data models](../../zh/design/data-models.md); Section 2.5 defines upstream contracts.
@@ -986,3 +984,532 @@ SpecDepend is a controller-internal specparse/cache type, not public API:
 | status.specResults | [Source keys/unified fields](../../zh/design/data-models.md#buildinfostatus); persist the complete parsed build set and preparation failures before Job creation |
 
 Backfill forms source keys from immutable payload package_name/spec_file_name and verifies result specName against validated Job identity. Missing/mismatched fields only log; never guess keys or overwrite PrepareFailed. A temporary specName→key index supports dependency calculations and is rebuilt from results after restart, not persisted.
+
+### B.3 Jobs (creation and label-based readback)
+
+#### B.3.1 Creation fields (dispatchSpec / jobForSpec)
+
+**Names and idempotency:** creation identity is `(BuildInfo.UID, specName, dispatchGeneration)`. Generation starts at 1 and is backfilled DispatchCount+1. Same-generation retry/Unknown/AlreadyExists never increments it. Confirm new Jobs in memory and batch-persist; next-round List restores failed persistence.
+
+Hash exactly the bytes of `json.Marshal([]string{string(buildInfo.UID), specName, strconv.FormatInt(dispatchGeneration, 10)})` using SHA-256, taking its first 8 bytes as 16 lowercase hex digits. Exclude time, resourceVersion, randomness, and mutable payload. Name is `EncodeSpecName(specName) + "-" + hash`, with no visible generation segment.
+
+EncodeSpecName adds no fixed prefix. Preserve ASCII alphanumerics and nonfinal hyphen/dot; escape other UTF-8 bytes as uppercase `_HH`. If the initial byte is nonalphanumeric or literal X, encode it as X_HH for legal initial label syntax. Escape underscore and final hyphen/dot too. Encoding is reversible; overlong names are not currently handled.
+
+Write decimal ebs.io/dispatch-generation and the Project's frozen ebs.io/artifacts (default default). Decode original specName from its label. On create success/Unknown GET/AlreadyExists GET, verify namespace, build/spec labels, generation, and recomputed UID-based name. Mismatch returns PermanentError without overwrite/random replacement. Accept only the 16-hex naming form without visible generation. AlreadyExists verification precedes generic Conflict; failed confirmation reads use read classification.
+
+AlreadyExists followed by GET 404 is retryable, not main-object disappearance, and does not increment count. Retry the same identity/name only if dispatch/terminal guards still permit it. Restart fully lists/validates Jobs and restores at least the highest confirmed generation without decrementing when old Jobs were cleaned. Jobs without generation annotation neither backfill identity/count nor qualify for conflict reuse.
+
+Example after a complete lifecycle (comments identify writers):
+
+```yaml
+apiVersion: ebs/v1
+kind: Job
+metadata:
+  uid: 7f3a2b10-9c4e-4d21-8b6a-1e5f0a2c3d44         # apiserver
+  name: ${jobName}                                  # controller: encoded specName-hash
+  namespace: ${project.metadata.name}               # controller: same as BuildInfo
+  resourceVersion: "102457"                         # apiserver
+  generation: 1                                    # apiserver
+  creationTimestamp: "2026-09-01T08:30:15Z"          # apiserver; generation ordering (6.4.3)
+  labels:                                          # controller; G-08 labels
+    ebs.io/build-name: ${build.metadata.name}
+    ebs.io/spec-name: ${EncodeSpecName(specName)}    # reversible specName
+    ebs.io/package-name: ${specDepends[specName].repoName} # encoded under labels.md, not raw repoName
+    ebs.io/target-arch: ${build.spec.arch}
+  annotations:
+    ebs.io/dispatch-generation: "${dispatchGeneration}"
+    ebs.io/artifacts: "${project.metadata.annotations['ebs.io/artifacts'] or default}"
+spec:
+  priority: ${build.spec.priority}                  # Build defaults: community 5, personal 0
+  runtime: ct                                      # controller constant; same apiserver fallback
+  runtimeSpec:
+    image: ${buildInfo.spec.image}                  # frozen at BuildInfo creation
+    networkMode: host                              # host networking for the build container
+  timeoutSeconds: 10800                            # 3 hours; same apiserver fallback
+  resources:                                       # Config/build-resource rules
+    requests:
+      cpu: "8"
+      memory: 16Gi
+    limits:                                        # omitted limit defaults to same-level request
+      cpu: "16"
+      memory: 32Gi
+  nodeSelector:
+    ebs.io/runner-arch: ${build.spec.arch}
+  payload: |                                       # controller-generated JSON string
+    {"spec_name":"example","spec_file_name":"example.spec","repo":[{"url":"http://.../repositories/{project}/builds/{buildName}/<uid>/","priority":10},{"url":"http://.../everything/aarch64","priority":99}],"origin_url":"https://atomgit.com/src-openeuler/example.git","origin_ref":"refs/heads/master","clone_url":"git-server:///git/atomgit.com/src-openeuler/example.git","commit_id":"<commit>"}
+status:                                            # apiserver forces initial Pending/Pending
+  phase: Pending
+```
+
+| Explicit controller field | Value and contract |
+| --- | --- |
+| apiVersion / kind | ebs/v1 / Job from public TypeMeta |
+| metadata.name / namespace | Deterministic name above; same Project as BuildInfo |
+| labels[ebs.io/build-name] | Parent name (= BuildInfo.name), required for association/listing |
+| labels[ebs.io/spec-name] | Reversible EncodeSpecName; decode before grouping |
+| labels[ebs.io/package-name] | Encode repoName like spec-name; truncate beyond 63 characters and trim final -/underscore/dot. No same-name annotation. Required ownership label; apiserver validates syntax. Supports package-history queries, but this Controller lists by build/spec, not this truncated value |
+| labels[ebs.io/target-arch] | Build.spec.arch, required for RpmRepo target checks |
+| annotations[ebs.io/dispatch-generation] | Decimal generation, verified with UID-based name; no resource-configuration provenance annotation |
+| annotations[ebs.io/artifacts] | Frozen selected Project instance or default; immutable after creation; Runner uses it for uploads |
+| spec.priority | Held parent Build priority, defaulted by apiserver to community 5/personal 0; same for all types/generations, not duplicated in BuildInfo |
+| spec.runtime | ct; matching server fallback |
+| spec.runtimeSpec | RawExtension with frozen image and networkMode=host; Runner configures Docker/containerd host networking ([Runner](../../zh/design/runner.md)) |
+| spec.scriptRefs | One observed Script name/UID/resourceVersion; default rpmbuild or selected script. Failed GET prevents creation; reference does not freeze execution-time body |
+| spec.timeoutSeconds | 10800 (3 hours), matching server default |
+| spec.resources | Deep-copy CPU/memory requests/limits from Config/build-resource: default → packages[specName].default → packages[specName].arches[arch], fieldwise. Unavailable configuration pauses under E-27 ([matching rules](../../zh/design/data-models~config.md#32-匹配与校验)) |
+| spec.nodeSelector | ebs.io/runner-arch=Build.arch; gating adds ebs.io/pool=gating based on frozen Build ebs.io/build-purpose, never current Project labels |
+| spec.tolerations | Empty normally; gating adds key=ebs.io/dedicated,value=gating,operator=Equal,effect=NoSchedule and label ebs.io/build-purpose=gating ([labels](../../zh/design/labels.md#34-门禁构建用途)); same for redispatch |
+| spec.payload | Whitelisted/derived JSON string below |
+| status.phase / stage | Pending/Pending, overridden authoritatively by apiserver |
+
+**Payload construction:**
+
+1. Decode validated frozen buildPayload YAML as a map; invalid input stops under E-31, never `{}` fallback. Start an empty Job payload. Read only macros, preinstall, prefer, disable_check_path, use_kmod_libs, use_git_lfs, use_root, use_xz, unuse_gcc_secure, and repo. Copy macros/preinstall unchanged when present; the script validates types and loads macros for root/non-root users ([environment parameters](../../zh/design/data-models~script.md#构建环境参数)). Compute prefer rather than forwarding it. Convert the six repository-name lists to optional booleans; normalize repo. Do not forward unparsable_spec, rpmbuild_script, cpu, memory, or unknown keys.
+2. Derive fields from this round's in-memory specDepends and fixed Snapshot:
+   - spec_name is the map key, not the redundant entry field; package_name is repoName (always present); spec_file_name is the basename.
+   - origin_url is the matched Snapshot repository's original URL, for all types including LFS. origin_ref is its ref or Snapshot.defaultRef, or empty if both empty. Preserve full branch/tag/PR references; user payload cannot override them. The reference is context only; commit_id pins sources ([source contract](../../zh/design/data-models~script.md#源码输入与获取)).
+   - clone_url is status cloneURL (`git-server:///git/...`) unchanged; internal Runner resolves the internal Git address, external Runner substitutes origin_url locally, retaining commit_id. commit_id comes from Snapshot status.
+   - source_plan uses complete fixed Snapshot input under [multi-source dispatch](#multi-source-dispatch). Missing repository status, unread manifest, or unready associated source prevents Job creation and retries even with a specDepends cache hit. Permanent package errors become PrepareFailed with diagnostics.
+   - Each of disable_check_path/use_kmod_libs/use_git_lfs/use_root/use_xz/unuse_gcc_secure is true only if repoName is in its matching list; otherwise omit the key. Multiple specs in one repository get identical flags. Runner does not interpret these script options.
+   - disable_check_path requests the script's RPATH-check switch. use_kmod_libs installs kmod-libs from Job repositories after builddep and before rpmbuild.
+   - use_git_lfs is independent of source_plan. After fixed-commit checkout of main and associated sources, fetch actual LFS contents before exports; associated-source names need not be listed separately. Without a manifest, retain the existing fixed src-openeuler package checkout/LFS path. See [multi-source Script contract](../../zh/design/data-models~script.md#8-多源码清单与脚本消费).
+   - use_root changes only rpmbuild -ba: root if true, eulermaker otherwise. Source preparation, dependencies, and artifact copying stay root. Build root is /workspace/rpmbuild; Maven configuration uses /root/.m2 or /home/eulermaker/.m2 according to build user.
+   - use_xz archives each nonhidden SOURCES directory as same-name .tar.xz; otherwise .tar.gz. Keep original directories.
+   - The default script installs gcc_secure before preinstall/builddep unless unuse_gcc_secure=true or package_name=gcc-10. Only the script owns the gcc-10 special case; management does not synthesize the flag.
+   - Calculate prefer for each buildRequires after buildRemoves exclusions. Only with at least two version-satisfying providers in the current priority layer and an actual ordered Project prefer match (C.1) record the selected RPM base name. Traverse dependencies lexicographically, preserve first occurrence for deduplication, and join names with spaces in a JSON string. Omit if no match/configuration. Single-candidate/highest-version fallback is not a prefer match. Do not include install dependencies; Runner does not calculate prefer.
+   - Non-single repo starts with nonempty current RpmRepo.status.repository.contentURL, retaining logical artifact:// instance references; old instance-less references remain valid, and /repositories/... normalizes to artifact:///repositories/.... Initial full/first-round empty contentURL omits it; incremental starts with inherited version, later batches use the current materialized version. Append architecture-expanded frozen bootstrap URLs in order. If the resulting list is empty, normalize configured repo string/list fallback; omit if still empty.
+   - Single uses only confirmed stable release + bootstrap under 6.2.3, with no RpmRepo or configured repo fallback.
+   - Serialize repo as ordered `{url, priority}` objects: staging/stable first at 10, bootstrap/configured fallback at 99. No top-level repo_priority; the script applies per-entry DNF priorities for builddep and install checks.
+3. Serialize to Job.spec.payload JSON; Project/BuildInfo input remains YAML. Logical artifact references contain no management internal address. Runner resolves accessible endpoints and writes /workspace/payload.json for script JSON consumption.
+4. Reuse this round's BuildInfo, parent-guard Project/Build, and Snapshot (init step 0 or Processing step 2.2). Snapshot errors retry, including defensive 404; never silently skip source injection. Non-single repository/prefer reads use the same current contentURL and frozen bootstrap sources, refreshed before creation rather than stale initial-graph metadata. Unavailable XML prevents new Jobs; never forward global prefer directly. Single follows 6.2.3.
+
+**Server defaults/overrides:** SetDefaults_Job fills empty runtime with ct and zero timeout with 10800. PrepareForCreate replaces the entire status with Pending/Pending. Apiserver assigns UID/resourceVersion/generation/creationTimestamp; creationTimestamp supplies generation ordering.
+
+**Execution-side writes (read-only here):** Runner writes runner/startTime/endTime/message (execution/upload errors), stage Pending → Running → PostRun, and terminal phase Succeeded/Failed/Aborted. PostRun is a stage, not a phase. Runner copies structured script result for 6.4.6 backfill.
+
+#### B.3.2 Fields consumed by backfillJobs
+
+| Field | Use |
+| --- | --- |
+| payload package_name/spec_file_name | Form repository/spec-file key; require existing matching specName and verified identity. Never recover repoName from truncated labels |
+| label ebs.io/spec-name | Decode/group; missing or outside current build set logs/skips OrphanJob (E-05). Init uses selected set; Processing uses parsed result specNames, not the larger specDepends view |
+| metadata.creationTimestamp | Primary generation order; direct metav1.Time comparison, zero earliest |
+| metadata.name | Lexicographically greatest tie-break; failure diagnostic and upstream sourceJobNames confirmation |
+| status.phase | 6.4.4 result mapping; Pending forces Running |
+| status.result | Backfill on Succeeded; absence is not install success |
+| status.startTime | Not consumed; queued rebuilds make it unsuitable for ordering |
+| status.stage / runner / endTime | Not consumed |
+
+#### Multi-source dispatch
+
+Parse, graph, and dispatch only package entries satisfying SourcesReady(). Source preparation failure is PrepareFailed with source diagnostics, not ArchUnsupported.
+
+Consume complete successful package Snapshots without rereading Project/manifests or resolving refs. Query `includeFields=metadata,spec.defaultRef,spec.packageRepos,status.packageRepoStatuses`, retaining sourceManifest/sources. [Data models](../../zh/design/data-models.md#多源码快照与任务计划) defines immutable source_plan and same-package multi-spec rules. Put main first, associated sources sorted by name, exports/exclude normalized, without mutating Snapshot. Confirmed no-manifest input omits source_plan and uses top-level clone_url/commit_id. A manifest, including empty/main-only manifests, emits the plan with manifest_present=true.
+
+Runner converts only access addresses in its local payload. The rpmbuild script fetches, pins commits, and exports within the same business container. Default RPM/declared CT consumers use the plan; custom-command Jobs do not automatically opt in. Runner conversion and default-script consumption are implemented; enabling requires coordinated Runner/Script upgrades, not Controller alone.
+
+Tests cover nonempty main commit with incomplete manifest/associated sources blocking dispatch, PrepareFailed source errors, user payload unable to override plans, and identical plans for same-Snapshot multi-spec/retries.
+
+### B.4 RpmRepo (read-only)
+
+Normal business reads apply only to non-single: GET same-name RpmRepo. 404 waits; network/timeout/5xx retries; deterministic 4xx stops under E-29. Single repositories follow 6.2.3. Deletion's CleanupReady read is separately defined in 7.1.
+
+| Field | Type | Use |
+| --- | --- | --- |
+| status.repository.contentURL | string | Current physical-version logical artifact:// URL; absent instance means default. Keep logical URLs in Job payload; resolve Config/services internal HTTP(S) only for management XML downloads |
+| status.repository.repositoryUID | string | Version provenance, possibly inherited; not the publication gate |
+| status.repository.sourceJobNames | []string | Cumulative successfully materialized Jobs for this Build; excludes skipped inputs and baseline Jobs; gate in 6.4.5 |
+| status.release.phase | string | Failed triggers E-28 stop/wait/Completed; all other values or nil release permit normal progression. No single query; other release fields belong to Build Controller consumption |
+| status.conditions | []metav1.Condition | Not used for normal publication gating; deletion reads CleanupReady under 7.1 |
+
+RpmRepo stores no RpmMeta. This Controller downloads/parses it under B.10.
+
+### B.5 Build (read-only)
+
+| Field | Use |
+| --- | --- |
+| metadata.name | Same as BuildInfo, used for parent lookup |
+| spec.buildType | Step-0 type dispatch; single direct path |
+| spec.arch | Job runner-arch selector and exclusiveArch check; reuse held parent |
+| spec.packages | Frozen incremental seeds or user-selected single/specified repositories; no single expansion |
+| status.phase | Aborted triggers BuildInfo Aborted/cache invalidation; 404 similarly aborts; query failure retries |
+| status.stage / other status | Not consumed; never write Build (G-01) |
+
+B.3.1 additionally defines copying priority and frozen build-purpose into new Jobs.
+
+### B.6 Project (read-only)
+
+Read `includeFields=metadata,status.phase` once and reuse. Sources come from Snapshot; bootstrapRepos/buildPayload come from BuildInfo, not current Project.spec.
+
+| Field | Use |
+| --- | --- |
+| annotation ebs.io/artifacts | New Job upload instance and single stable-entry confirmation |
+| status.phase | Terminating → Aborted (E-20); 5xx retries; 404 logs/waits without terminal state (E-21). Project name comes solely from BuildInfo.namespace |
+
+### B.7 Snapshot (read-only)
+
+| Field | Use |
+| --- | --- |
+| spec.packageRepos | Selected-repository existence and original URLs; enumeration uses status keys |
+| spec.defaultRef | Fallback origin_ref context, never commit re-resolution |
+| status.packageRepoStatuses[].sourceManifest / sources | SourcesReady and normalized fixed source_plan/exports; no manifest reread/ref resolution |
+| status.packageRepoStatuses | commitID + spec URL for Git reads; cloneURL/commitID for Job payload. No historical comparison. Missing/retryable status is defensive transient waiting; permanent failure uses E-24 |
+| status.phase | Not consumed; Build Controller's Prepared gate guarantees Active before BuildInfo creation |
+
+### B.8 Shared substructures
+
+metav1.Condition comes from k8s.io/apimachinery/pkg/apis/meta/v1; 8.1.1 defines PascalCase/True/upsert/removal semantics. VersionConstraint has string GT/GE/EQ/LE/LT fields with omitempty; all-empty means unconstrained. It represents buildRequires/requires and feeds VersionSatisfies.
+
+<a id="159-buildgraph-持久化与-dcg-缓存g-02"></a>
+
+### B.9 BuildGraph persistence and DCG cache (G-02)
+
+BuildGraph has the same Project and name as BuildInfo and is persisted separately by this controller. Its structure and lifecycle follow the [data model](../../zh/design/data-models.md#buildgraph构建依赖图). single neither creates nor queries BuildGraph. No separate controller or polling source is introduced.
+
+#### Acquisition and caching
+
+- `DcgCache` is protected by `sync.RWMutex`, keyed by `<namespace>/<buildinfo.name>`. Each entry holds the BuildInfo UID, BuildGraph UID/resourceVersion, and parsed DcgDict. I/O and graph computation run outside the lock. The cache is not persistence; invalidation follows 4.4.
+- Each round requiring the graph calls `GetBuildGraph(metadataOnly=true)` with `includeFields=metadata` and checks ownership, deletion, UID, and resourceVersion. Reuse a cache entry at the same version; otherwise perform a full GET, validate it, and replace the cache. Subsequent steps share that graph snapshot. A projected response is never used for full graph validation or writes.
+- Initial creation is permitted only when BuildInfo is Pending, parsed specResults is empty (PrepareFailed entries do not prevent creation), all dispatchCount values are zero, the complete Job List is empty, and neither a confirmed graph cache entry nor `BuildGraphUnavailable` exists. Only then may GET NotFound trigger construction from current inputs. An empty initial build set may persist empty nodes; `len(nodes)==0` does not mean uncreated.
+- NotFound outside those conditions, wrong ownership, deletion, or an invalid full graph pauses dispatch with `BuildGraphUnavailable`. Do not rebuild from current RpmRepo metadata. A cached graph cannot mask confirmed loss. Earlier parent-abort/configuration guards retain priority so graph failure cannot block their terminal paths.
+- If a newly created graph is externally deleted before any BuildInfo build state is written, followed by process restart, existing state cannot prove that it previously existed. This narrow window permits initial creation again; G-02 guarantees no Job has yet been dispatched. Once the build set is written or Processing begins, automatic reconstruction is forbidden.
+
+#### Initial creation and additional edges
+
+1. `POST buildgraphs` atomically writes metadata.ownerReferences and complete `status.nodes`. After confirmation, retain the server graph and cache it, write the BuildInfo build set, and only then dispatch Jobs.
+2. An existing correctly owned graph is authoritative and is not rebuilt when RpmRepo/prefer changes. Recover the build set from its node set. Reassembled specDepends supplies parsed data for those nodes without adding or removing nodes. Missing required data waits for recovery or follows existing parsing-error handling; never dispatch specs outside the graph. POST AlreadyExists takes precedence over generic Conflict: full GET and identity validation reuse the existing graph instead of overwriting it. A confirming GET NotFound requeues after 1s without another POST that round.
+3. Runtime additions deep-copy the confirmed graph and submit the candidate through `PUT buildgraphs/{name}/status` with the graph's own resourceVersion. Only installInDep, corresponding outDep, and newly selected break points may change. Preserve nodes, versions, initial build edges, and existing break points. No graph change means no write.
+4. A successful response must contain the expected Project/name, valid UID/resourceVersion, correct owner, and a semantically matching full graph. Updates also require the original UID; creation accepts the server-generated UID. An anomalous success response is Unknown. After successful or confirmed writes, continue with the server object, not an old graph with only its version replaced.
+5. There is no cross-object transaction. If graph persistence succeeds but BuildInfo backfill fails, retain the graph and recover from it next round; do not roll it back. Job-list and dispatch-count recovery still follows 6.4.2. A crash after adding edges may delay dispatch, but an unpersisted candidate must never authorize dispatch.
+
+#### Graph write errors and confirmation
+
+| Result | Handling |
+| --- | --- |
+| NotSent | Classify local permanent/transient errors using 6.5; no Unknown confirmation |
+| PUT 409 Conflict | Discard the candidate, invalidate the graph cache, requeue after 1s, and recompute from the latest graph |
+| PUT 404 or changed UID on confirmation | Invalidate cache and stop graph-driven actions this round; GET again next round and apply unavailable/ownership rules, without rebuilding the old graph |
+| 400/401/403/422 | PermanentError; do not dispatch from the failed candidate or convert it into a spec failure |
+| 408/429/5xx or read network/timeout errors | Retry with framework backoff; honor Retry-After for 429/503 |
+| Unknown | Full GET the same BuildGraph once using the still-valid reconcile context; confirm the original intent below, without replaying the old request |
+
+Before an Unknown write, retain identity and intended nodes. Creation identity is Project/name plus owner BuildInfo UID; updates additionally require the original BuildGraph UID. Success requires matching identity and semantic equivalence of **all intended graph fields**: nodes, edges, version constraints, and bootstrapBreak. Nil and empty maps are equivalent; outDep is compared as a multiset, preserving duplicate counts but ignoring order. Matching identity with different contents invalidates cache and requeues after 1s for recomputation. Creation confirmation NotFound also requeues; a subsequent GET may permit creation under the same name. Wrong ownership records graph unavailability. Confirmation GET failures follow read-error classification; cancellation never starts background confirmation.
+
+#### Derived state
+
+`DcgNode` mirrors `BuildGraphNode` in memory, normalizing an empty Version to `"NA"`. In-degree is `len(InDep) + len(InstallInDep)`. Field definitions belong to the data model.
+
+| DcgDict member | Meaning |
+| --- | --- |
+| `cycleNodes: map[string]struct{}` | All nodes in SCCs of size >1 plus self-loop nodes in the combined build/install graph. `DispatchRequirements()` returns required=2 for these and 1 otherwise. This pure derived state can be lazily recomputed by `ensureCycleDetection` after loading, and recomputed after install edges are added |
+| `bootstrapBreaks: []string` | Persisted `BuildGraphNode.BootstrapBreak` flags are authoritative. Initial `ToState()` writes them; runtime cycles append them; loading never reselects them. For each SCC, incremental Kahn processing selects the unprocessed node with the largest outDep at a deadlock, breaking ties by greatest lexical name, and continues until all nodes are processed. Deduplicate and sort deterministically |
+
+cycleNodes need not be persisted: SCC computation is a deterministic function of the edges, with SCCs processed by their smallest node name and the stated total ordering for break selection. Recomputing after install additions yields the initial and new cycle nodes. Conversely, bootstrapBreaks must be persisted: selecting again over the whole graph could move initial break points already dispatched from 0→1 (G-09). installInDep must also be persisted because inherited RpmRepo metadata contributes installation requirements and may be overwritten by current outputs; reconstructing it after restart could change the graph and violate G-02. Unified build-dependency validation uses this round's specDepends.buildRequires (B.2.2/B.11), not BuildGraph.status.nodes, so persisting a single node set is sufficient.
+
+### B.10 Cache.rpmMetaSources: layered in-memory RpmMeta cache
+
+The controller downloads repository XML, parses RpmMeta, and caches it in process memory. This is a regenerable acceleration layer, unlike dcgDict persisted through `BuildGraph.status.nodes`.
+
+```go
+// Cache.rpmMetaSources: sync.RWMutex-protected map[string]*RpmMetaSources
+// key = <namespace>/<buildinfo.name>; lifecycle follows Cache.dcgDict (4.4/B.9).
+
+// One URL's parsed metadata; sources remain separate to preserve query priority.
+type rpmMetaSource struct {
+    URL          string                              // contentURL or BootstrapRepo.repo
+    RpmByName    map[string]RpmMeta                  // Direct RPM-name fallback index
+    ProvidesInfo map[string]map[string]ProvideEntry  // Capability -> RPM -> {version, specName}
+}
+
+// Layered metadata for one BuildInfo.
+type RpmMetaSources struct {
+    RepoLayer      *rpmMetaSource    // RpmRepo contentURL metadata
+    BootstrapLayer []*rpmMetaSource  // BuildInfo.spec.bootstrapRepos declaration order
+}
+```
+
+The top-level key matches Cache.dcgDict. Within each BuildInfo, RepoLayer precedes BootstrapLayer entries in declaration order, matching repository injection priority (B.3.1). Every source maintains separate RpmByName and ProvidesInfo indexes; sources are never merged.
+
+**XML discovery and parsing:** first download uncompressed `<URL>/repodata/repomd.xml`, find the `type="primary"` data entry, and follow its `location href`. Do not assume a fixed filename: checksum-prefixed `.gz` or `.zst` paths may change when metadata is regenerated. Download that path, decompress according to the suffix, and enforce the size limit after decompression; checksum validation is optional. Build each RpmMeta as follows:
+
+- `name` is the RpmByName key; prefer the target architecture when a source contains multiple architectures for the same name.
+- `version` is `epoch:version-release`, used in constraint comparisons.
+- `specName` removes `-<version>-<release>.src.rpm` from sourcerpm, falling back to the RPM name if sourcerpm is missing or invalid. Materialization ownership is described in [Artifact Manager](artifact-manager.md).
+- `provides` maps capabilities to versions, combining `rpm:provides/rpm:entry` with `format/file`. File paths use the owning RPM's full version, including regular files and `type="dir"`/`type="ghost"` entries. For identical paths, use the file entry's RPM version. Generate ProvidesInfo after architecture and same-name RPM version filtering; both process and bootstrap repositories use it for path dependencies.
+- `requires` maps names to VersionConstraint, translating XML flags/ver.
+
+`RpmMeta` lives in `pkg/controllers/buildinfo/rpmver/rpmcache.go`, not the public API. Its version feeds comparisons; specName identifies the producer; provides builds the reverse index and supplies step-0 capabilities; requires supplies installation dependencies and step-0 intersection scans (6.2.2). Only RepoLayer identifies project outputs by `specName ∈ specDepends`. Bootstrap packages are external; coincidentally matching sourcerpm names must not classify them as project outputs.
+
+**Population, refresh, and invalidation:**
+
+- Populate lazily when graph construction, dependency decisions, or dynamic-edge lookup first needs metadata.
+- Each advancing round holding RpmRepo compares RepoLayer.URL with the held contentURL (6.3 step 2.2). Download and replace only if the URL changes; otherwise reuse without downloading. Initial incremental metadata may point to an inherited version before materialization advances to the current version. XML always represents the currently published physical version.
+- bootstrapRepos is copied at BuildInfo creation and never overwritten. Parse bootstrap sources once, lazily; do not compare or refresh them each round.
+- Follow dcgDict terminal/deletion tombstones and `dcgCachePruneGrace` cleanup (4.4/B.9). There is no independent lifecycle or persistence.
+
+Query RepoLayer first, then bootstrap sources in declaration order, stopping at the first match. Each source independently applies C.1's version-filter → single-candidate → prefer → highest-version chain; never merge candidates across sources.
+
+| Consumer | Sources |
+| --- | --- |
+| Build/install graph edges, unified dependency availability (6.4.1), runtime additions (6.4.6), per-Job prefer (B.3.1) | Layered queries |
+| RPM capabilities and installation requirements for direct-downstream selection (6.2.2), RpmMeta.requires for install-edge construction (C.1) | RepoLayer only; build-time selection also uses parsed specs |
+
+For non-single builds, use the following classification. On escalation, clear `RpmRepoRetrying` and set `RpmRepoUnavailable` in one status write, then converge under 5.5. Recovery clears the retry condition. Temporary absence, query/download failures, and successful reads reset consecutive XML-parse failures. Empty contentURL is a normal empty state.
+
+| Input/error | Handling |
+| --- | --- |
+| Temporary absence, query/XML-download failure: 404, network/timeout, 429/5xx | Set RpmRepoRetrying, leave dependency decisions pending, retry without count-based stopping |
+| Invalid URL or deterministic request rejection | Stop immediately with RpmRepoConfigInvalid, BootstrapRepoConfigInvalid, or RpmRepoQueryRejected |
+| XML parsing failure | Set RpmRepoRetrying below the threshold; stop at `--rpmrepo-ready-retry-limit` (default 3), with RpmRepoXmlParseFailed or BootstrapRepoXmlParseFailed |
+
+single first confirms the stable entry before each new dispatch (6.2.3), then reads the selected repository's RPM metadata only when prefer is nonempty. It does not construct a graph or apply dependency gates. Metadata download/parse failures first persist `RpmRepoRetrying=True`, deduplicated under 8.1.1, then return a retryable error. Once recovered, confirm removal of the condition before dispatch. An unconfirmed condition write/removal exits through the write-error protocol. Configuration/deterministic request errors return PermanentError without a retry condition. single does not count XML failures toward stopping or set a business terminal phase for them.
+
+Large bootstrap primary metadata, such as everything, is parsed once per BuildInfo and reused. Cross-BuildInfo URL sharing is a possible future optimization, not current behavior. The extra repomd.xml lookup is small.
+
+### B.11 Cache.specDependsCache and Cache.specFileCache
+
+Parsed specDepends is cached per BuildInfo; raw spec contents use a global LRU. Both are in-memory acceleration layers and are not written to spec/status.
+
+#### B.11.1 Cache.specDependsCache (per BuildInfo)
+
+```go
+// Cache.specDependsCache: sync.RWMutex-protected map[string]map[string]SpecDepend
+// key = <namespace>/<buildinfo.name>, as for dcgDict/rpmMetaSources
+// value = the complete BuildInfo specDepends view; inner key = specName
+```
+
+The lifecycle matches dcgDict/rpmMetaSources, including terminal/re-get-404 invalidation and `--build-info-dcg-prune-grace` tombstone cleanup (4.4/B.9). There is no TTL. Pending/initBuildInfo step 0 reassembles and overwrites it every round, allowing transient repository failures to recover; Pending never skips assembly on a cache hit. Processing reuses a hit directly. After restart, rebuild from Snapshot URLs and fixed commits, subject to parsing-environment constraints below and in 10.2.4. buildinfo.name is BuildInfo.metadata.name, matching the parent Build.
+
+#### B.11.2 Cache.specFileCache (global LRU)
+
+```go
+// Cache.specFileCache: locked two-key LRU, --specfile-cache-size (default 10000).
+// First key = <commitID>; second key = <specFileName>, a basename including .spec.
+// Only root-directory specs are enumerated (6.2.2), so names are unique within a commit.
+// value = raw spec contents (string).
+// Standard LRU behavior: both reads and writes update entry recency.
+```
+
+Share raw contents across BuildInfo, Snapshot, and Project. BuildInfo termination does not invalidate them. Capacity eviction removes individual least-recently-used spec entries, not entire commits. Raw globally shared contents and per-BuildInfo parsed results have independent lookup/population paths.
+
+#### B.11.3 Assembly flow
+
+Run every Pending round and only on Processing cache misses:
+
+1. RLock specDependsCache by `<namespace>/<buildinfo.name>`. A Processing hit becomes this round's view and skips steps 2–5; Pending always continues.
+2. Enumerate the current Snapshot.status.packageRepoStatuses keys. The build-level admission gate introduces no per-repository filtering (6.2.2).
+3. Outside the lock, read root-level `*.spec` through git-server using original URL and resolved commitID. Check specFileCache by commitID/specFileName first; hits increment `build_info_controller_specfile_cache_hits_total`. On a miss, download with git show and cache the raw text **before parsing**, even if parsing subsequently fails. Parse using C.3 and emit required file-level warnings. Slow I/O must not block other cache keys.
+4. Once the whole round has no transient failures, apply `unparsable_spec` BuildRequires overrides (6.2.2), then Lock and replace the complete specDepends view. Incomplete Pending assembly retries; deterministic exclusions are not transient gaps.
+5. Use that view for build-set/graph decisions and payload assembly.
+
+Fixed URL/commit inputs alone do not guarantee identical macro results: architecture, macros, environment, time, and randomness also matter (10.2.4). Losing parsed cache does not authorize changing an already confirmed graph. Transient Git failures leave Pending incomplete; a Processing miss returns an error with backoff and no new dispatch. A deterministic bad file records a warning and message-only PrepareFailed entry and skips that file, not the whole repository.
+
+| Cache | Purpose |
+| --- | --- |
+| Per-BuildInfo specDependsCache | Build-set and graph inputs, availability checks, payload assembly, reuse within the BuildInfo |
+| Global specFileCache | Raw file reuse across builds, independent of parsing success |
+
+## Appendix C: Core algorithm rules
+
+This appendix defines the core algorithms referenced above through rules and Go pseudocode. Go implementation semantics must follow these rules.
+
+### C.1 Version-aware edges and reverse dependency lookup
+
+Implementation: `dcg.go`, `rpmrepo.go`, and `rpmcache.go`.
+
+**providesInfo:** independently index each XML source (B.10) as capability → RPM → {version, specName}; never merge sources:
+
+```go
+providesInfo := map[string]map[string]ProvideEntry{}
+for rpmName, meta := range source.RpmByName {
+    for provideName, version := range meta.Provides {
+        providesInfo[provideName][rpmName] = ProvideEntry{Version: version, SpecName: meta.SpecName}
+    }
+}
+```
+
+Register each provider of a shared capability. Invalid data during index generation counts as that source's XML-parse failure: wait below the consecutive-failure threshold, then apply E-29, without incorrectly marking a package Failed.
+
+**Provider selection:** for each buildRequire `(name, versionConst)` of spec S, query RepoLayer followed by bootstrap sources in order. Stop at the first layer that matches. Within each layer:
+
+1. Filter versioned Provides against every nonempty gt/ge/eq/le/lt constraint. Unversioned Provides matches by capability name alone; do not compare the provider RPM version against the constraint. Zero candidates means no match.
+2. Select a sole candidate directly.
+3. With multiple candidates, process buildPayload.prefer in order. Normalize candidate keys to the base name before `@` (or the unchanged key without `@`); the first matching prefer entry wins.
+4. Otherwise choose the highest version using `vrCompare(current, "LT", candidate)`. Sort versioned Provides by capability version and unversioned Provides by provider RPM version. If a required sorting version is empty, the entire provide query misses. This query-level dirty-data result does not increment E-29 readiness counters.
+
+The same chain calculates per-Job prefer (B.3.1), returning both the selected RPM base name and whether step 3 selected it. Steps 2 and 4 are not prefer hits. Job creation uses current metadata; G-02 keeps the initial graph frozen across materialized repository versions.
+
+If the selected provider specName belongs to this build set, add `outDep[provider] += S` and `inDep[S][provider] = versionConst`. Build-time self-provision creates a self-loop handled by cycle breaking (6.2.1/E-14). An external bootstrap provider establishes availability without a graph edge. If every layer misses, add no edge; unified dependency validation decides availability later (6.4.1).
+
+**Install edges:**
+
+1. For S, union parsed `SpecDepend.requires` with `RpmMeta.requires` from every RepoLayer RPM whose specName is S, including inherited outputs and generated soname requirements absent from the spec. Bootstrap metadata does not participate. A new package without inherited entries uses only explicit requirements. Intersect constraints for shared names; on contradiction, RpmMeta.requires wins.
+2. Apply the same four-step layered provider selection.
+3. A provider in the build set adds `installInDep[S][provider] = versionConst` and appends S to the shared outDep. Filter self-install edges: subpackages from one spec can depend on one another within one build. This differs from build-time self-provision. Missing install providers add neither edges nor dispatch gates; runtime install validation supplies the fallback (6.4.6).
+4. RpmMeta.requires comes from standard repository XML (B.10). The two-stage static/runtime treatment of remaining dependencies, newly formed cycles, and convergence is defined in 6.4.6.
+
+**buildPayload decoding:** YAML must decode to a map. Failure or a non-map value sets BuildPayloadInvalid and stops dispatch under E-31; never silently substitute `{}` and lose prefer semantics. This algorithm consumes prefer; C.3 consumes macros. Existing tolerance for a non-list prefer value, treated as `[]`, remains.
+
+**Two-stage RPM availability matching:**
+
+```go
+func rpmAvailable(sources []rpmMetaSource, name, constraint) bool {
+    // RepoLayer first, then bootstrap sources in declaration order (B.10).
+    for _, src := range sources {
+        // Stage 1: capability lookup with constraint filtering and no prefer.
+        if getProvideInfo(name, src.ProvidesInfo, nil, constraint).SpecName != "" { return true }
+        // Stage 2: direct RPM-name fallback for self-provision.
+        if meta, ok := src.RpmByName[name]; ok {
+            if meta.Version != "" && versionSatisfies(meta.Version, constraint) { return true }
+            // An empty version does not prevent trying subsequent sources.
+        }
+    }
+    return false
+}
+```
+
+Dirty-data handling uses explicit empty checks and false results, not try/recover. Invalid/missing versions make that candidate unavailable; continue through subsequent sources. Once repository data is ready, failure across all sources produces deterministic RpmDependsMissing rather than an endless reconcile error.
+
+**buildRemoves:** negative buildRequires keys are stripped of their `-` prefix and excluded. Unified validation checks buildRequires keys minus buildRemoves keys using the two-stage lookup (6.4.1).
+
+### C.2 RPM version comparison
+
+Implementation: `rpmver.go`.
+
+`vrCompare(x, op, y)` accepts GT, GE, EQ, LE, and LT; an invalid operator returns an error.
+
+1. If either side lacks `-`, remove the first `-` and everything after it from both sides. Release participates only when present on both sides. Thus `1.0-2` equals `1.0`, an accepted difference from rpmvercmp, where it is greater.
+2. Prefix a missing epoch with `0:`.
+3. Split on `.`, `:`, and `-`.
+4. Compare matching segments numerically only when both contain decimal digits and neither begins with `0`; otherwise compare lexically. The first difference determines the operator result. In particular, `02` and `2` are unequal.
+5. With an equal prefix, the longer segment sequence is greater (`1.0.1 > 1.0`).
+6. If every segment and the segment counts match, EQ/GE/LE are true.
+
+This is not full rpmvercmp: it does not split alternating digit/letter runs, so mixed segments such as `10a` and `9b` are compared as whole strings. Leading-zero segments also use string ordering (`1.05 < 1.5`). These are declared, accepted differences.
+
+| constraint | actual | versionSatisfies result |
+| --- | --- | --- |
+| All five fields empty (a Go value, not nil) | Any nonempty value | true, unconstrained |
+| Nonempty | Empty/missing version | false; unified validation yields RpmDependsMissing |
+| Nonempty | Nonempty | isResolvable: AND the vrCompare result for every specified operator |
+
+### C.3 *.spec parsing rules
+
+Implementation: `specparse.go`, producing SpecDepend.
+
+This describes the current local parser. Distribution/architecture environment reuse and per-call sandboxing are planned in 10.2. That plan retains the command arguments, bounded supplementary source retrieval, result model, and prohibition on raw-text fallback below; environment-level versus package-level failures follow 10.2.4.
+
+Raw contents enter global specFileCache before parsing. Results merge by specName into the full per-BuildInfo specDependsCache view (B.11), never BuildInfo.spec.
+
+**Command and supplementary files:** use `rpmspec --target=<arch> -P <spec-path> --load=<macro-file> --define "_sourcedir <isolated-SOURCES-directory>"`. Before execution, statically scan SourceN declarations and prefetch only root-level text files explicitly referenced by `%{load:%{SOURCEN}}`, Lua `io.open(rpm.expand("%SOURCEN"))`, or `io.lines(...)`. Filenames must be literals or expand `%{name}` using a literal Name; do not interpret arbitrary macros or Lua. Ordinary SourceN declarations do not trigger fetching.
+
+If `No such file or directory` or Lua `Unable to open` identifies a file inside the isolated SOURCES directory, fetch that root-level file from the same repository and commit and retry. Prefetch plus retries may retrieve at most three files, each at most 1 MiB. Other paths/errors do not trigger retrieval. An unavailable command, timeout, final nonzero exit, or empty stdout fails that spec without raw-text fallback. Skip it, record PrepareFailed by source key, and put diagnostics only in SpecResult.message, not BuildInfo conditions. `No compatible architectures found for build` is also a parse failure, not ArchUnsupported. Continue with other specs in the repository. The controller-manager image must include rpm-build, which supplies rpmspec.
+
+exec.Command runs a local subprocess without a shell wrapper, but RPM expansion itself executes `%(...)` and `%{lua:...}`. Specs and loaded macros can therefore run code as controller-manager. Current parsing requires trusted package sources and provides no isolation.
+
+**Python dependencies:** explicitly install python3 and python3-unversioned-command. The latter provides `/usr/bin/python` running Python 3 for expansion such as python(abi). openEuler-rpm-config, a dependency of rpm-build, supplies `%{__python}`, `%{__python3}`, and `%{python3_version}`; do not hardcode the ABI. This uses the Controller Manager image's Python, not a full target-distribution environment. Python 2 and automatic installation of all BuildRequires are not provided. Missing dependencies fail parsing; do not ignore errors or fabricate versions.
+
+**--load file format:**
+
+- UTF-8 plain text, not JSON. Write each item of buildPayload.macros verbatim followed by `\n`; do not add `%define`/`%global`, escape, sort, deduplicate, or validate it. rpmspec interprets the lines.
+- Empty items create blank lines. Missing/non-list macros still creates an empty file.
+- The temporary directory lasts for one parsing call and is deleted afterward. rpmspec consumes the macro file; the package parser extracts fields from stdout.
+
+**Expanded text line grammar:**
+
+- Parse independent lines with no continuation joining. A trailing `\` stays literal. Blank/comment lines are ignored except during multiline accumulation.
+- Try an ordered pattern table and use the first matching tag. `%package`, `%define`, `%global`, `%description`, and `%changelog` precede the fallback for a line starting with `%` plus a lowercase letter or underscore. Patterns anchor at the start. Tag names are case-insensitive, permit whitespace before `:`, and preserve value case. Unmatched lines, including `%Package devel` and plain text, are discarded outside multiline accumulation.
+- Single-value tags such as Name/Version/Epoch/Release/URL take the first non-whitespace token after `:`. Requires/BuildRequires/Provides/ExclusiveArch/ExcludeArch take the entire remainder for later tokenization.
+- Case-sensitive `%package <name>` and `%package -n <name>` switch the subpackage context. The -n form takes the final whitespace-delimited field; otherwise use `<main-name>-<name>`. `%prep`, `%build`, `%install`, `%files`, `%check`, `%setup`, `%ifarch`, `%if`, and `%endif` are ignored rather than structural boundaries; tag collection crosses sections and conditionals. `%changelog` resets the subpackage context.
+- Subpackage Requires/BuildRequires/Provides/ExclusiveArch/ExcludeArch stay on the subpackage object and are not merged into spec-level results. Source/Patch tags fall back to the spec object but are not consumed by this controller.
+
+| Repeated tag category | Merge rule |
+| --- | --- |
+| Single-value tags, including Name/Version/Epoch/Release/URL/Summary | Last assignment wins |
+| ExclusiveArch/ExcludeArch | Accumulate whitespace-delimited entries; later lines precede earlier entries; whitelist checks ignore order |
+| Requires/BuildRequires/Provides | Append lines in order; for the same name/operator, the last version wins |
+| Source/Patch with optional numeric suffix | Append to a list and index by tag name; last assignment for an index wins; not consumed |
+| %define/%global | Last macro definition wins; also write a spec property when the name is not an existing tag |
+
+%description/%changelog start multiline accumulation without producing a same-name value; the next matching tag ends it. These fields are not consumed.
+
+**Residual macro expansion after rpmspec -P:**
+
+- Recognize only `%{...}` without whitespace inside braces; preserve `%{ name }`. Do not interpret shell forms or bare `%name`.
+- Lookup order is spec macros (%define/%global), simple buildPayload.macros definitions, then spec properties such as Name/Version/Release/Epoch.
+- Preserve undefined or empty ordinary macros literally. RPM system macros are handled by the preceding rpmspec invocation.
+- `%{?x}` yields x when defined, otherwise empty. `%{?x:body}` expands body when defined; `%{!?x:body}` and `%{!x:body}` expand it when undefined. Parse nested bodies with matching braces. Undefined `%{!x}` without a body is parseFailed under existing rules.
+- Repeat expansion until a pass makes no change.
+- Expand whole constraint/list lines before tokenization, and field values including version, release, epoch, provides names, specName, architecture entries, and constraint versions.
+
+**Result model:** consume only spec-level fields, never the equivalent subpackage fields.
+
+| Input tag/property | Output |
+| --- | --- |
+| name | specName |
+| version/release/epoch | Combined version |
+| requires | requires |
+| buildRequires | buildRequires and buildRemoves |
+| provides | Capability names only |
+| exclusiveArchList/excludeArchList | Normalized exclusiveArch |
+
+Apply expandMacros to string values. Each file produces one specparse.SpecDepend, an internal producer-owned type rather than an API schema. Attach specFileName (basename including .spec) and repoName. Merge within/across repositories by specName, with the later result replacing the earlier one.
+
+**Requirement parsing:** tokenizeRequirements and parseRequirement share these rules for spec-level requires/buildRequires.
+
+Stage A converts lines into `{name, operator, version}` entries:
+
+1. Expand macros first, so newly introduced whitespace/commas create tokens.
+2. Split only on `[\t\n, ]` and discard empty strings. Carriage return, form feed, vertical tab, and full-width space are not delimiters.
+3. Tokens `>=`, `!=`, `>`, `<`, `<=`, `==`, or `=` combine with the preceding token and then the following token into `<name> <op> <version>`. An operator without a preceding token fails the whole spec (E-23).
+4. Match `(.*?)\s+([<>]=?|=)\s+(\S+)`, requiring whitespace on both sides of the operator. Otherwise retain the whole string as name without operator/version.
+5. `=>`/`=<` are not merged in Stage A; three separate tokens are handled by Stage B's flag. `name==version` also falls through to Stage B. Although `!=` can be merged, the regex excludes `!`, so the combined expression remains a name.
+
+Stage B converts entries into `{name: {op: version}}`:
+
+- Recognized operators are `>` → GT, `=`/`==` → EQ, `<` → LT, `>=`/`=>` → GE, and `=<`/`<=` → LE. No others are recognized.
+- Skip an entry whose name is exactly `with`, the rich-dependency joining word.
+- A bare recognized operator sets a flag: the next token's name becomes the version for the most recently inserted name (LIFO).
+- Inline `name==version` creates `{name: {EQ: version}}`, replacing the entire existing name entry.
+- Strip one leading `(` from name and one trailing `)` from version.
+- Otherwise register an empty dictionary for a new name. Without a version, leave it registered; with a version, assign the expanded version under the mapped operator. Last assignment wins for the same name/operator.
+
+Negative keys go to buildRemoves with the prefix removed; others go to buildRequires. Prepend `epoch:` only when epoch is nonempty and not `0`; append `-release` when release is nonempty. provides keeps expanded names only, without versions.
+
+**Architecture normalization:** expand exclusiveArchList entries. Missing/empty input uses a copied package-level array `var defaultExclusiveArch = [...]string{"x86_64", "aarch64", "loongarch64", "riscv64", "ppc64le", "sw_64"}` from specparse.go; filtering must not mutate the original. Expand excludeArchList too. Normalize x86 on either side by also adding x86_64, then remove excluded entries. The normalized list is the architecture whitelist and is specified as nonempty. specName is the expanded spec.name.
+
+## Appendix D: Edge cases
+
+This table indexes scenarios and handling. The referenced sections are authoritative for complete decisions, failures, and gates.
+
+| ID | Scenario | Handling | Reference |
+| --- | --- | --- | --- |
+| E-01 | Empty specResults in Processing | Log an error and wait for manual handling; no rollback or automatic completion | 6.3 step 1 |
+| E-02 | Transient network error | Apply unified in-call retries and exhausted-retry handling | 6.5 / 9.1.1 |
+| E-03 | Parent Build deleted | Treat as parent abort; set Aborted and retain BuildInfo | 6.1 / 5.4 |
+| E-04 | Empty Job list | Normal during initialization; continue | 6.2 step 1 |
+| E-05 | Job lacks spec-name or is outside the build set | Skip backfill and record OrphanJob; stopped-dispatch completion still covers all associated Jobs | B.3.2 / 5.5 |
+| E-06 | dcgDict construction fails due to invalid specDepends | Record DcgBuildFailed, return nil, and wait without advancing phase | 6.2 step 2 / 8.1.1 |
+| E-07 | Cycle node reaches dispatch limit | Stop dispatching it; otherwise advance against effective required | 6.4.2 / 5.4 |
+| E-08 | RpmRepo GET 5xx/timeout | Persist RpmRepoRetrying=True, reason RpmRepoQueryFailed; return an error for the round and back off, without incrementing stop counters. Deterministic 4xx follows E-29 | 6.1 / 6.5 / E-29 |
+| E-09 | Duplicate enqueue for one key | Serialize by key; use the unified status-write conflict protocol | 8.2.1 / 8.2.2 |
+| E-10 | BuildInfo deleted during reconciliation | A status-write 404 exits quietly with nil, without backoff | 6.5 / 8.2.2 |
+| E-11 | Unknown Job creation outcome | Confirm creation intent; later List backfill remains the fallback | 8.2.3 |
+| E-12 | Unknown BuildInfo phase | Log UnknownPhase and skip with nil | 8.1.1 |
+| E-13 | Every node is cyclic and undispatched | Select break points and apply bootstrap gates | 6.2.1 / 6.4.5 |
+| E-14 | Self-loop | Include the node in cycle selection and dispatch gates | 6.2.1 / 6.4.5 |
+| E-15 | Missing/invalid Job generation timestamps | Use the generation ordering rules | 6.4.3 |
+| E-32 | single stable publication probe | Only 404/ReleaseNotPublished normally omits the stable repo. Network/timeout, 408/429/5xx, other 404, or malformed/incomplete responses retry without consuming package failure budget. 401/403, invalid requests, missing Config/instance, and configuration errors return PermanentError. Pause new dispatch but allow existing Job backfill; probe again after recovery, without stale results. Confirmed unpublished state with no bootstrap repos persists RpmRepoUnavailable, reason BootstrapRepoRequired, and stops permanently under 5.5 | 6.2.3 / Artifact Manager 9.3 |
+| E-16 | RpmRepo absent | Non-single records RpmRepoRetrying, reason RpmRepoNotFound, and holds no RpmRepo that round. Initial graph/dependency decisions wait while Job backfill continues. Clear after resource/metadata readiness; repeated 404 does not stop dispatch permanently. single does not GET RpmRepo. Empty contentURL is normal; download failures retry, parse/deterministic failures follow E-29 | 6.1 / B.4 / B.10 |
+| E-17 | Direct upstream Failed | Do not propagate failure recursively; decide using effective required and dependency availability | 6.4.2 / 6.4.1 |
+| E-18 | Missing dependency or unsatisfied version | Distinguish unsatisfiable dependencies from temporarily unavailable data | 6.4.1 / B.10 |
+| E-19 | Target architecture outside exclusiveArch | Set ArchUnsupported with empty message, without a Job or downstream marker propagation. Do not retroactively mark specs with active Jobs. Check before initialization/advancement dispatch, including single. Missing/empty arch is anomalous: warn and skip the check this round, resuming when data recovers | 6.2 steps 1.5/3 / C.3 / 8.1.1 |
+| E-20 | Project Terminating | parentAbortGuard sets Aborted, retains BuildInfo for cascading cleanup, and invalidates dcgDict. Project name comes only from BuildInfo.namespace | 6.1 |
+| E-21 | Project GET 5xx/404 | 5xx returns an error/backoff; 404 logs and returns nil for reevaluation, without a terminal phase. This differs from parent Build 404 | 6.1 |
+| E-23 | Deterministic spec download/parse failure | All build types skip the failed spec; repository read failure skips that repository. Record PrepareFailed with diagnostics only in SpecResult.message. Empty incremental/specified sets complete normally; empty single follows 6.2.3. Transient failure stays Pending | 6.2.2 / 6.2.3 / 8.1.1 |
+| E-24 | Snapshot repository entry unavailable | A missing status with the repository still in spec.packageRepos, or retryable=true, stays Pending. Permanent failure or a missing seed repository degrades incremental/specified with SpecCommitMissing and PrepareFailed. Empty single follows its own closure rules | 6.2.2 / 8.1.1 |
+| E-27 | Config/build-resource unavailable | 404 follows ResourceConfigUnavailable's lifecycle. Other read/contract/decode errors prevent new Jobs and retry under 6.5, without package failure. Valid content merges resources under B.3.1 | 8.1.1 / B.3.1 / [Config](../../zh/design/data-models~config.md) section 3 |
+| E-28 | Non-single release.phase=Failed | Set ReleaseUnavailable, reason RpmRepoReleaseFailed, with the RpmRepo name; stop dispatch and wait for existing Jobs | 5.5 / 2.5 |
+| E-29 | Deterministic repository error or consecutive XML parse failures | Apply B.10 classification/counters/recovery reset. Escalation atomically clears RpmRepoRetrying and sets RpmRepoUnavailable, then converges under 5.5 | B.10 / 5.5 |
+| E-30 | Snapshot GET repeatedly returns 404/5xx/timeout | At the threshold (default three rounds, at most one count per round), persist SnapshotUnavailable with SnapshotNotFound/ SnapshotQueryFailed and object/error/count diagnostics. Stop dispatch, wait for all Jobs, then write Completed. Successful checks reset counts before stopping; confirmed stop writes clear counts and restart recovers from the marker. Parent closure follows 2.5 | 4.4 / 5.5 / 6.1 / 8.1.1 |
+| E-31 | Invalid buildPayload | Invalid YAML/top-level type or rpmbuild_script type/name persists BuildPayloadInvalid, reason BuildPayloadParseFailed, before new Jobs. Include bounded diagnostics without echoing the full payload. Reuse paginated parent-abort scanning with at most 100 best-effort /abort calls per round; log JobAbortFailed on failures. After attempts, set Failed without waiting for Job termination, retaining current results. Parent Build/RpmRepo follow that phase. Project fixes affect only new Builds | 2.5 / 5.5 / 6.1 / 8.1.1 / B.2.2 |
