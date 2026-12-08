@@ -60,7 +60,7 @@ A normal cycle filters and scores a cache snapshot, then commits with Assume and
 | Question | Reference |
 |----------|-----------|
 | Which Jobs and Runners are eligible? | [API interaction](#3-api-interaction), [resources](#5-resource-model), [plugins](#6-scheduling-plugins) |
-| How are unknown writes and restarts handled? | [Assumed Cache](#8-assumed-cache-and-concurrency), [results](#9-scheduling-results-and-error-handling), [Watch and shutdown](../../zh/design/scheduler.md#十watch重同步与关闭) |
+| How are unknown writes and restarts handled? | [Assumed Cache](#8-assumed-cache-and-concurrency), [results](#9-scheduling-results-and-error-handling), [Watch and shutdown](#10-watch-resync-and-shutdown) |
 | How do queues and internal interfaces cooperate? | Sections 4, 7, and 13 |
 | How is Scheduler deployed and verified? | Sections 11–14; exclusions in sections 1 and 15 |
 
@@ -92,7 +92,7 @@ The full Job Key separates Projects; UID separates same-name recreations; resour
 
 ## Operations, upgrades, and rollback
 
-An independent client connects directly to API Server for Job/Runner List-Watch and Job status writes. See [configuration](../../zh/design/scheduler.md#十一配置) and the [Scheduler README](../../../backend/scheduler/README.md) for configuration, certificates, deployment, and builds.
+An independent client connects directly to API Server for Job/Runner List-Watch and Job status writes. See [configuration](#11-configuration) and the [Scheduler README](../../../backend/scheduler/README.md) for configuration, certificates, deployment, and builds.
 
 - **Startup:** load flags and TLS configuration; create Cache, Queue, Informers, and handlers. Start workers and the assumed confirmer after both Informers and both handler registrations synchronize. Never schedule after failed initial synchronization.
 - **Operation:** Jobs remain Pending without eligible Runners. Diagnose queue depths, results, Runner conditions, and API errors; do not force binding by manually editing status.
@@ -960,6 +960,188 @@ After every successful Pop, finalize exactly once with the specified action. Sta
 
 Validate results before finalization. Unknown QueueAction or empty Job UID is an internal contract error: log/count, fail readiness, and safely Done the current inFlight entry. Never guess AddBackoff. Valid QueueDone calls only Done; valid QueueAddBackoff calls only AddBackoff.
 
-## Operational reference
+<a id="operational-reference"></a>
 
-Sections 10–15 (Watch and shutdown, configuration, observability, implementation structure, testing, and future extensions) are available in the [Chinese detailed reference](../../zh/design/scheduler.md#十watch重同步与关闭).
+## 10. Watch, resync, and shutdown
+
+- Start Watch at the List resourceVersion.
+- On expiration, relist and refresh informer cache with Replace semantics.
+- Default informer resync is 60 seconds, retriggering event handling without another full-cache refresher.
+- Support DeletedFinalStateUnknown tombstones for DELETED events.
+- Use client-go watch/retry recovery for temporary API unavailability.
+
+Logical graceful-shutdown sequence:
+
+1. Fail readiness.
+2. Stop accepting new cycles.
+3. Close SchedulingQueue and wake Pop.
+4. Cancel/Discard active cycles that have not bound.
+5. Stop confirmer and cancel active GETs.
+6. Wait for workers/confirmer.
+7. Stop Informers.
+
+Do not roll back Binds already committed to API Server. The operations section describes current shared-cancellation behavior.
+
+## 11. Configuration
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--apiserver` | Required | ebs-apiserver address |
+| `--apiserver-ca` | Conditionally required | Server CA; may be omitted with insecure-skip-verify |
+| `--apiserver-client-cert` / `--apiserver-client-key` | Conditionally required | Provide together when internal certificate authentication is enabled |
+| `--insecure-skip-verify` | `false` | Explicit development-only bypass of server certificate validation |
+| `--workers` | `4` | Scheduling workers |
+| `--resync-period` | `60s` | Informer resync interval |
+| `--backoff-initial` | `1s` | Initial backoff |
+| `--backoff-max` | `300s` | Maximum backoff |
+| `--assume-timeout` | `30s` | Initial Bind Watch confirmation timeout |
+| `--assume-scan-interval` | `5s` | Expiration scan interval; no greater than assume-timeout |
+| `--assume-retry-interval` | `5s` | Recheck interval after claiming/failing confirmation |
+| `--assume-batch-size` | `100` | Maximum records per scan; positive |
+| `--assume-workers` | `4` | Concurrent confirmation GET workers; positive |
+| `--client-qps` | `20` | API client QPS |
+| `--client-burst` | `40` | API client Burst |
+| `--request-timeout` | `30s` | Non-Watch timeout |
+| `--health-address` | `:8080` | Health/metrics listener |
+
+Independent mTLS client certificates are supported; API Server can identify Scheduler by URI SAN. Restricting permissions to required Job/Runner/status operations remains unimplemented. Default development Compose does not enable client-certificate verification.
+
+Server verification requires apiserver-ca unless insecure-skip-verify is explicitly enabled; otherwise startup fails. Bypassing verification emits a conspicuous warning and must remain false in production.
+
+CA file changes are not watched. Update mounted files and restart Scheduler while preserving one active instance. Do not log certificates or sensitive TLS handshake information.
+
+## 12. Observability
+
+Current probes:
+
+- `/healthz`: Run's healthy flag, cleared on health-listener failure; no individual worker-stall detection.
+- `/readyz`: true after initial Informer/handler sync, false on shutdown, result-contract errors, or terminal-client-error scheduling results. It does not guarantee continuous authentication validity or lag-free Watch.
+- `/metrics`: Prometheus metrics.
+
+Metric contracts follow; [current limitations](#current-implementation-and-limitations) distinguish actual counters from placeholders. Fixed zero does not prove that rejection or overcommit never occurred.
+
+- `scheduler_queue_depth{queue="active|backoff|inflight"}`
+- `scheduler_scheduling_attempts_total{result}`
+- `scheduler_scheduling_duration_seconds`
+- `scheduler_plugin_duration_seconds{plugin,extension_point}`
+- `scheduler_filter_rejections_total{plugin,reason}`
+- `scheduler_bind_total{result}`
+- `scheduler_bind_unknown_release_total`
+- `scheduler_assumed_jobs`
+- `scheduler_assume_confirmation_total{result}`
+- `scheduler_invalid_jobs_total{reason}`
+- `scheduler_resource_overcommit_total{resource}`
+
+Cycle logs include jobKey, runner, result, and reason, but not Job UID.
+
+## 13. Go implementation structure
+
+```text
+backend/scheduler/
+├── cmd/scheduler/main.go          # entry point, signals, and wiring
+├── pkg/
+│   ├── action/allocate/allocate.go # Allocate Action
+│   ├── cache/cache.go             # internal state, snapshots, and assumptions
+│   ├── client/client.go           # ebs-apiserver REST client
+│   ├── framework/
+│   │   ├── framework.go           # snapshots, Session, Plugin, and result types
+│   │   └── resource.go            # CPU/memory arithmetic
+│   ├── statement/statement.go     # Assume/Forget and Job status orchestration
+│   ├── plugin/plugins.go          # static Filter and Score
+│   ├── queue/queue.go             # activeQ, backoffQ, inFlight
+│   ├── scheduler/
+│   │   ├── scheduler.go           # Informer wiring, events, lifecycle, and workers
+│   │   └── metrics.go             # current metric collection and output
+│   └── options/options.go         # flag parsing, validation, and REST configuration
+├── Dockerfile
+├── go.mod
+├── go.sum
+└── README.md
+```
+
+Dependency direction:
+
+```text
+cmd -> scheduler -> action/framework
+                -> cache/client
+                -> queue
+                -> statement
+action -> framework/statement
+statement -> cache/client/framework
+plugin -> framework
+cache -> framework/API types
+framework -> API types
+```
+
+framework must not import other Scheduler packages. plugin and queue do not depend on concrete HTTP clients. Only client constructs RESTClient; statement depends on client.JobInterface. scheduler currently assembles Informers and calls client, while cache constructs framework snapshots. Section 3.4's ListerWatcher examples define adaptation contracts, not two independent adapters already implemented in client. Dependencies remain one-way: no framework → cache or cache/client → statement.
+
+## 14. Testing and acceptance
+
+These are verification scenarios and acceptance criteria, not evidence of completed deployment testing. Retain fault injection for BindUnknown, Watch reconnection, and shutdown write confirmation. Measure capacity and recovery time in the target environment.
+
+### 14.1 Unit tests
+
+- go list ./... loads all packages; framework imports only standard library, public API module, and Kubernetes base types, never other Scheduler packages.
+- Every Filter's success, rejection, and invalid input; every Score's bounds, weights, and ties.
+- Quantity CPU/memory parsing and subtraction; LeastAllocated decimal-scale/big.Int floors and final average without floating-point loss or overflow.
+- activeQ priority, FIFO, deduplication, dirty handling, and shutdown; backoff growth, cap, jitter, and ActivateAll.
+- Pop waits for earliest ReadyAt, advances expired batches, resets for earlier entries, and all waiting Pops wake on shutdown.
+- Concurrent Pops neither lose nor duplicate expired entries; remaining active work wakes more workers.
+- Atomic Assume, confirmation, timeout, UID changes; ClaimExpiredAssumed limits, nonpositive-limit empty results, advanced NextCheckAt, and DeepCopy.
+- A batch finishes before another claim; no record is confirmed concurrently by two workers.
+- During confirmation GET, handler deletion/replacement prevents old Generation from cleaning Queue/new records.
+- GET of target Running does not release assumptions before informer Running usage catches up.
+- Two workers assuming the same snapshot cannot oversubscribe; changed Runner UID/Revision yields ErrStaleSnapshot.
+- Delayed Forget cannot delete a newer Generation; initial delivery/resync cannot double-count Running usage.
+- Informer HasSynced without registration HasSynced does not start workers/report ready; handlers do not hold Cache and Queue locks together.
+- Statement permits only valid New/Assumed/Committed/Unknown/Discarded transitions.
+- Repeated Commit/Discard cannot repeat Assume, GET, UpdateStatus, or Forget; defer Discard preserves successful/unknown assumptions; definite failure/Discard forgets at most once.
+- Every state obeys ownership rules; no Statement method Forgets after Committed/Unknown.
+- Nil or invalid successful UpdateStatus responses (UID, phase, runner, version) enter Unknown with errors.Is-compatible ErrBindOutcomeUnknown and retain assumptions.
+- Anomalous success never updates Cache or replays; Action returns BindUnknown/QueueDone for Watch/confirmer resolution.
+- Explicit conflict triggers Statement's second GET: eligible same-UID Job → ErrConflictRetryable/QueueAddBackoff, otherwise ErrJobNoLongerSchedulable/QueueDone.
+- REST write failures preserve APIStatus and classify NotSent/Rejected/Unknown, defaulting unprovable outcomes to Unknown.
+- Action returns CycleResult; Action, Plugin, and Statement never call Queue. Each Pop gets exactly one worker finalization.
+- Every result includes JobUID and valid QueueAction; worker performs no extra GET. Invalid action safely Dones inFlight and fails readiness.
+- Priority maps directly from spec.priority and follows event precedence in active/backoff/inFlight states.
+- Invalid requests/toleration operator/effect never write status and finish QueueDone; relevant same-UID updates can reactivate.
+- Tombstone deletion handling.
+
+Run tests inside the backend/scheduler module. Existing files are pkg/cache/cache_test.go, pkg/queue/queue_test.go, pkg/statement/statement_test.go, pkg/plugin/plugins_test.go, pkg/framework/resource_test.go, and pkg/options/options_test.go. Their existence does not establish coverage of every scenario. Real API Server behavior, Watch interruption, authentication failure, and late writes during shutdown need separate verification.
+
+Concurrency tests must pass:
+
+```bash
+go test -race ./...
+```
+
+### 14.2 Integration tests
+
+- No scheduling before initial sync; same-name Jobs in different Projects remain distinct.
+- Concurrent workers do not oversubscribe one Runner; Bind conflict preserves other status fields.
+- Successful Bind with delayed Watch retains assumed accounting.
+- Timed-out response after actual write success retains assumption without repeating UpdateStatus. If success arrives after confirmation release, record the undercount window and eventually correct usage through Running Watch.
+- Timed-out Bind without server write is released/requeued by confirmation.
+- Runner deletion between Assume and Bind may still allow success; later cycles exclude it and assumptions clean up normally.
+- Deleted/recreated Job UID does not inherit assumptions.
+- New Runner, increased capacity, or Running completion activates backed-off Jobs.
+- Expired Watch resourceVersion relists and resumes; restart rebuilds Running usage.
+
+### 14.3 Acceptance criteria
+
+- Bind only to Runners matching runtime, selectors, taints, and capacity.
+- No oversubscription during ordinary concurrent scheduling or simple Watch delay; section 8's late BindUnknown-success undercount remains accepted.
+- Preserve status fields not owned by Scheduler.
+- Jobs without candidates remain Pending and resume when conditions improve.
+- Recover from API failures/restarts without manual assumed-state cleanup.
+- Unit, integration, and race tests pass.
+
+## 15. Future extensions
+
+- Unified capacity model for ephemeral-storage and extended resources.
+- Precise unschedulable activation indexes.
+- Project Queue, quotas, and fair scheduling.
+- Reservation, preemption, and reclamation.
+- Multi-replica leader election.
+- Configurable Actions, Plugins, and tiers.
+- Cache, image, and ccache affinity.
