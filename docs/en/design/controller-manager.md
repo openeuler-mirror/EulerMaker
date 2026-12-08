@@ -64,7 +64,7 @@ Manager does not interpret business state machines, field ownership, or object s
 | BuildInfo | Dependency graph, Job dispatch, and result propagation | [BuildInfo](controller-manager~buildinfo-controller.md) |
 | RpmRepo | Process repositories, publication, and repository cleanup | [RpmRepo](controller-manager~rpmrepo-controller.md) |
 | Job | Lost-agent convergence, archival, and data cleanup | [Job](controller-manager~job-controller.md) |
-| Runner | Heartbeat timeout confirmation and Offline transition | [Runner](../../zh/design/controller-manager~runner-controller.md) |
+| Runner | Heartbeat timeout confirmation and Offline transition | [Runner](controller-manager~runner-controller.md) |
 
 BuildInfo spec parsing runs in the Controller Manager container without independent network, filesystem, or resource isolation. Parse only controlled, trusted repositories and macro definitions.
 

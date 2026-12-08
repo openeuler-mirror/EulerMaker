@@ -1,10 +1,12 @@
 # Runner Controller 设计
 
-## 1. 定位与范围
+中文 | [English](../../en/design/controller-manager~runner-controller.md)
+
+## 1. 定位、目标与非目标 <a id="1-定位与范围"></a>
 
 Runner Controller 是 `controller-manager` 中负责 Runner 健康状态收敛的控制器。它参考 Kubernetes Node Lifecycle Controller 的健康判定思路，但只实现当前 EBS 数据模型需要的最小能力：根据 Runner 持久化的最后心跳时间识别失联实例，并把 Runner 标记为 `Offline`。
 
-首版职责：
+职责：
 
 - 监听 Runner 的创建、更新和删除事件；
 - 根据 `status.heartbeat`、`metadata.creationTimestamp` 和当前时间计算下一次健康检查时间；
@@ -36,7 +38,7 @@ Runner Controller 的离线超时与 Job Controller 的 Runner 丢失宽限期�
 
 ## 2. 依赖与代码组织
 
-建议实现目录：
+实现目录：
 
 ```text
 backend/controller-manager/pkg/controllers/runner/
@@ -80,100 +82,7 @@ PUT /apis/ebs/v1/runners/{name}/status
 
 `UpdateRunnerStatus` 使用完整的最新 Runner 对象和当前 `metadata.resourceVersion`。适配器必须保留 `apiserver.WriteError` 的 `WriteRejected`、`WriteNotSent`、`WriteUnknown` 分类以及 HTTP 状态判断能力。
 
-## 3. 配置
-
-Go 配置结构放在独立的 Controller 层级，命令行名称保持扁平：
-
-```go
-type RunnerControllerOptions struct {
-    HeartbeatTimeout   time.Duration
-    StartupGracePeriod time.Duration
-}
-
-type Config struct {
-    HeartbeatTimeout   time.Duration
-    StartupGracePeriod time.Duration
-    MaxRetries         int
-}
-```
-
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| `--runner-heartbeat-timeout` | `2m` | 从最后一次持久化心跳起允许无新心跳的时长 |
-| `--runner-startup-grace-period` | `5m` | 新建 Runner 尚未写入首次心跳时的最大启动时长 |
-
-两个时间值都必须大于 0，`Config.MaxRetries` 必须大于等于 0。Runner 默认心跳周期为 30 秒，`2m` 允许连续丢失数次心跳并吸收短暂网络波动。生产环境应保证心跳超时显著大于正常心跳周期。
-
-Runner Controller 不增加独立的重试次数命令行参数。`MaxRetries` 的唯一来源是 controller-manager 全局的 `ManagerOptions.ControllerMaxRetries`，对应 `--controller-max-retries`。`pkg/options` 只解析和校验 Options；`cmd/controller-manager` 或 `pkg/app` 作为组装层，在创建 initializer map 时显式完成转换：
-
-```go
-runnerConfig := runnercontroller.Config{
-    HeartbeatTimeout:   options.Runner.HeartbeatTimeout,
-    StartupGracePeriod: options.Runner.StartupGracePeriod,
-    MaxRetries:         options.Manager.ControllerMaxRetries,
-}
-
-initializers[runnercontroller.Name] = runnercontroller.Initializer(runnerConfig)
-```
-
-`Initializer` 闭包持有完整且已经校验的业务 `Config`。公开的 `New` 保持测试友好的默认入口；内部 `newController` 额外接收 BaseController 选项，使生产组装能够传入 Manager 的全局慢速退避配置：
-
-```go
-func New(runners source.CachedSource, client Client, clk clock.Clock, config Config) (*Controller, error) {
-    return newController(runners, client, clk, config)
-}
-
-func newController(
-    runners source.CachedSource,
-    client Client,
-    clk clock.Clock,
-    config Config,
-    baseOptions ...controller.Option,
-) (*Controller, error) {
-    if err := config.validate(); err != nil {
-        return nil, err
-    }
-    c := &Controller{runners: runners, client: client, clock: clk, config: config}
-    base, err := controller.New(Name, c.sync, config.MaxRetries, baseOptions...)
-    if err != nil {
-        return nil, err
-    }
-    c.BaseController = base
-    // 注册 Runner handler。
-    return c, nil
-}
-```
-
-Initializer 从 `manager.InitContext.Config` 读取已经由 Manager 校验的全局慢速退避参数，并在创建生产实例时显式传给 BaseController：
-
-```go
-func Initializer(config Config) manager.InitFunc {
-    return func(_ context.Context, init manager.InitContext) (controller.Controller, bool, error) {
-        runners, err := init.Dependencies.WatchFactory.ForResource(source.RunnersGVR)
-        if err != nil {
-            return nil, false, err
-        }
-        value, err := newController(
-            runners,
-            newAPIClient(init.Dependencies.Client),
-            clock.RealClock{},
-            config,
-            controller.WithSlowRetry(
-                init.Config.SlowRetryInitial,
-                init.Config.SlowRetryMax,
-                init.Config.SlowRetryJitter,
-            ),
-        )
-        return value, err == nil, err
-    }
-}
-```
-
-Runner Controller 不得直接依赖 `options.ManagerOptions`、读取 flag 或在内部写死重试次数。`MaxRetries` 只表示进入慢速阶段前允许的快速连续重试次数；慢速退避参数不复制到 Runner Controller 的业务 `Config`，只能通过 `InitContext.Config -> controller.WithSlowRetry` 传入。测试直接调用 `New` 时使用 BaseController 默认值；需要验证慢速调度边界时调用内部 `newController` 并注入 `controller.WithSlowRetry`、`controller.WithClock` 和 `controller.WithJitter`。
-
-首版不需要独立的轮询周期。每次事件根据对象时间戳计算 `RequeueAfter`；超过单次安全定时上限时按 5.2 节截断并定期复查。进程重启后，初始 List 会重新为全部 Runner 计算截止时间。
-
-## 4. 字段所有权
+### 2.1 字段所有权 <a id="4-字段所有权"></a>
 
 Runner agent 与 Runner Controller 都会更新 `/status`，必须明确字段所有权：
 
@@ -204,10 +113,54 @@ Runner agent 允许通过带有更新心跳的状态写入将 `Offline` 恢复�
 
 Runner 的 `Evicted` 为合法驱逐状态：不入队处理心跳超时，也不恢复为 Online；直接读取遇到该状态时结束当前周期，保留驱逐状态。
 
+## 3. 事件与队列语义 <a id="7-事件与队列语义"></a>
 
-## 5. 健康判定
+Runner 事件处理器只更新队列，不执行 API 写入：
 
-### 5.1 有效时间基准
+- `Add`：可处理的 Runner 按心跳或创建时间计算健康检查截止时间；已到期立即入队，未到期通过延迟队列安排。`Offline`、`Evicted` 或删除中的对象不入队；状态或时间戳非法时立即入队，由调谐记录错误；
+- `Update`：仅当下述 `shouldEnqueueRunnerUpdate` 返回 true 时，按同一截止时间规则安排新对象；心跳更新和 informer resync 不立即入队健康的 Runner；
+- `Delete`：不需要入队。队列中已有 key 后续读取不到对象会自然结束。
+
+入队条件固定实现为：
+
+```go
+func shouldEnqueueRunnerUpdate(oldRunner, newRunner *ebsv1.Runner) bool {
+    return oldRunner.UID != newRunner.UID ||
+        oldRunner.ResourceVersion == newRunner.ResourceVersion ||
+        deletionTimestampChanged(oldRunner.DeletionTimestamp, newRunner.DeletionTimestamp) ||
+        oldRunner.Status.Phase != newRunner.Status.Phase ||
+        !oldRunner.Status.Heartbeat.Equal(&newRunner.Status.Heartbeat)
+}
+
+func deletionTimestampChanged(oldTime, newTime *metav1.Time) bool {
+    if oldTime == nil || newTime == nil {
+        return oldTime != newTime
+    }
+    return !oldTime.Equal(newTime)
+}
+```
+
+各条件语义如下：
+
+- UID 变化表示同名 Runner 已被删除重建，必须按新对象重新安排检查；
+- `old.ResourceVersion == new.ResourceVersion` 表示 informer resync，即使业务字段没有变化也要重新安排截止时间；
+- `deletionTimestamp` 的 nil/非 nil 转换或时间值变化触发重新判断；删除中的对象不再安排检查；
+- phase 或 heartbeat 变化直接影响健康状态或截止时间，必须重新安排检查；
+- `Heartbeat.Equal` 同时正确处理零值和时间语义，不能比较指针地址或格式化字符串。
+
+若 resourceVersion 正常变化，但 UID、deletionTimestamp、phase 和 heartbeat 均未变化，则不入队。capacity、allocatable、conditions、addresses、info、spec、labels、annotations 或其他 metadata 的单独变化不影响 Runner 健康截止时间，因此不作为 Update 入队条件；已有 `AddAfter` 和 BaseController 慢速重入不受影响。
+
+Update Handler 收到 nil、类型不符、`oldRunner.Name != newRunner.Name` 或新对象 name 为空时，记录 `UnexpectedRunnerUpdate` 内部错误和指标，不构造不可靠 key，也不尝试 API 写入。正常路径直接使用 `newRunner.Name` 作为集群级 key，不调用 namespace key 生成函数。
+
+`BaseController` 的 dirty/processing 语义负责合并相同 Runner key。多个 worker 可以并发处理不同 Runner，同一 key 不会同时执行两个 `Sync`。Controller 不维护独立定时扫描 goroutine，也不直接调用工作队列的 `Done`、`Forget` 或 `AddRateLimited`。
+
+临时错误先由 BaseController 执行有上限的快速限速重试，耗尽后进入框架统一的慢速指数退避并持续 `AddAfter`，直到成功、对象删除或永久错误。Runner Controller 不维护自己的失败次数或退避表。该机制是健康收敛的必要保障：已经失联的 Runner 不再产生心跳事件，不能在快速重试耗尽后仅等待下一次 Watch 事件。新事件会按最新截止时间安排检查；只有一次成功调谐才清除其慢速失败历史。
+
+对象更新会按最新截止时间对同一 key 调用 `Add` 或 `AddAfter`。旧的延迟条目可能在新心跳后提前唤醒；`Sync` 必须基于最新对象重新计算截止时间，未超时则再次延迟入队，不能仅凭定时器到点写 Offline。实现使用 client-go delaying queue 的标准语义，不维护独立的可取消定时器表。
+
+## 4. 健康判定 <a id="5-健康判定"></a>
+
+### 4.1 有效时间基准 <a id="51-有效时间基准"></a>
 
 只有以下 phase 参与心跳超时判定：
 
@@ -229,7 +182,7 @@ Online
 
 正常的 `Online` 写入必须同时携带非零心跳。为安全处理异常或不完整对象，`Online` 但心跳为零时使用创建时间和启动宽限期；超过启动宽限期后允许标记为 `Offline`，不能永久保持可调度。
 
-### 5.2 截止时间安全计算
+### 4.2 截止时间安全计算 <a id="52-截止时间安全计算"></a>
 
 缓存判断、权威 GET 和 `WriteUnknown` 确认读取不得各自拼接时间逻辑，必须调用同一个纯函数：
 
@@ -267,7 +220,7 @@ func calculateHealthDeadline(
 
 函数错误分类固定为：Controller 初始化已经可以发现的 duration 配置错误导致启动失败；来自对象的零时间或溢出时间属于永久对象错误；nil Runner、零 now 或与函数约定矛盾的计算结果属于临时内部错误并报警。永久对象错误等待后续 Runner 更新事件重新激活，内部错误进入 BaseController 的快速及慢速退避。
 
-### 5.3 缓存阶段
+### 4.3 缓存阶段 <a id="53-缓存阶段"></a>
 
 `Sync(key)` 首先读取缓存对象：
 
@@ -281,7 +234,7 @@ func calculateHealthDeadline(
 
 缓存只用于快速判断和安排时间，不能作为写 `Offline` 的最终依据。
 
-### 5.4 权威确认阶段
+### 4.4 权威确认阶段 <a id="54-权威确认阶段"></a>
 
 到期后必须调用 `GetRunner`：
 
@@ -297,9 +250,9 @@ func calculateHealthDeadline(
 
 权威 GET 是必要步骤：Watch 缓存可能暂时落后，而 Runner 的新心跳可能已经成功写入 apiserver。
 
-## 6. 并发与写入结果
+## 5. 并发与写入结果 <a id="6-并发与写入结果"></a>
 
-### 6.1 与 Runner 心跳并发
+### 5.1 与 Runner 心跳并发 <a id="61-与-runner-心跳并发"></a>
 
 Runner Controller 的 PUT 携带权威对象的 `resourceVersion`。若 Runner 在 GET 后写入了新心跳，Controller 的旧版本 PUT 应返回 Conflict；Controller 不覆盖新心跳，立即重新入队并重新判断。
 
@@ -307,7 +260,7 @@ Runner Controller 的 PUT 携带权威对象的 `resourceVersion`。若 Runner �
 
 为了避免旧 Runner 实例覆盖同名新对象，GET 响应 UID 必须有效，成功响应 UID 必须与请求 UID 相同。Runner 删除重建导致 resourceVersion 或 UID 变化时，以新对象为准。
 
-### 6.2 成功响应校验
+### 5.2 成功响应校验 <a id="62-成功响应校验"></a>
 
 共享 API Client 首先执行通用成功响应校验：响应对象非 nil；name、namespace、UID 与请求一致；resourceVersion 非空。Runner Controller 随后执行资源专属校验，固定实现为：
 
@@ -354,9 +307,9 @@ func validateOfflineStatusResponse(response, request *ebsv1.Runner) error {
 
 不得只校验 `phase`，也不得使用整个 Runner 的 `reflect.DeepEqual`。`apiequality.Semantic.DeepEqual` 是上述字段的固定比较方式，不自行把 nil map/slice 与空 map/slice 归一化；apiserver 若意外改写这些字段，必须进入确认流程。
 
-HTTP 2xx 并不代表 Controller 可以无条件结束成功。共享 Client 通用校验失败时直接返回 `WriteUnknown`；资源专属校验失败时，Runner Controller 将该异常成功响应按 `WriteUnknown` 交给 6.4 节的确认读取流程。两种情况都不能作为 `WriteRejected` 直接重放原 PUT，也不能计入 Offline 成功指标。
+HTTP 2xx 并不代表 Controller 可以无条件结束成功。共享 Client 通用校验失败时直接返回 `WriteUnknown`；资源专属校验失败时，Runner Controller 将该异常成功响应按 `WriteUnknown` 交给 5.4 节的确认读取流程。两种情况都不能作为 `WriteRejected` 直接重放原 PUT，也不能计入 Offline 成功指标。
 
-### 6.3 写入结果矩阵
+### 5.3 写入结果矩阵 <a id="63-写入结果矩阵"></a>
 
 | 结果 | 处理 |
 |------|------|
@@ -371,7 +324,7 @@ HTTP 2xx 并不代表 Controller 可以无条件结束成功。共享 Client 通
 | 请求明确未发送且配置或编码错误 | 永久错误 |
 | 请求已发送但响应超时、连接中断或响应异常 | 进入结果未知确认 |
 
-### 6.4 结果未知确认
+### 5.4 结果未知确认 <a id="64-结果未知确认"></a>
 
 发生 `WriteUnknown` 时：
 
@@ -387,52 +340,7 @@ HTTP 2xx 并不代表 Controller 可以无条件结束成功。共享 Client 通
 
 结果未知确认不得直接重放原 PUT，否则可能在未读取最新心跳的情况下重复写入。
 
-## 7. 事件与队列语义
-
-Runner 事件处理器只更新队列，不执行 API 写入：
-
-- `Add`：可处理的 Runner 按心跳或创建时间计算健康检查截止时间；已到期立即入队，未到期通过延迟队列安排。`Offline`、`Evicted` 或删除中的对象不入队；状态或时间戳非法时立即入队，由调谐记录错误；
-- `Update`：仅当下述 `shouldEnqueueRunnerUpdate` 返回 true 时，按同一截止时间规则安排新对象；心跳更新和 informer resync 不立即入队健康的 Runner；
-- `Delete`：不需要入队。队列中已有 key 后续读取不到对象会自然结束。
-
-入队条件固定实现为：
-
-```go
-func shouldEnqueueRunnerUpdate(oldRunner, newRunner *ebsv1.Runner) bool {
-    return oldRunner.UID != newRunner.UID ||
-        oldRunner.ResourceVersion == newRunner.ResourceVersion ||
-        deletionTimestampChanged(oldRunner.DeletionTimestamp, newRunner.DeletionTimestamp) ||
-        oldRunner.Status.Phase != newRunner.Status.Phase ||
-        !oldRunner.Status.Heartbeat.Equal(&newRunner.Status.Heartbeat)
-}
-
-func deletionTimestampChanged(oldTime, newTime *metav1.Time) bool {
-    if oldTime == nil || newTime == nil {
-        return oldTime != newTime
-    }
-    return !oldTime.Equal(newTime)
-}
-```
-
-各条件语义如下：
-
-- UID 变化表示同名 Runner 已被删除重建，必须按新对象重新安排检查；
-- `old.ResourceVersion == new.ResourceVersion` 表示 informer resync，即使业务字段没有变化也要重新安排截止时间；
-- `deletionTimestamp` 的 nil/非 nil 转换或时间值变化触发重新判断；删除中的对象不再安排检查；
-- phase 或 heartbeat 变化直接影响健康状态或截止时间，必须重新安排检查；
-- `Heartbeat.Equal` 同时正确处理零值和时间语义，不能比较指针地址或格式化字符串。
-
-若 resourceVersion 正常变化，但 UID、deletionTimestamp、phase 和 heartbeat 均未变化，则不入队。capacity、allocatable、conditions、addresses、info、spec、labels、annotations 或其他 metadata 的单独变化不影响 Runner 健康截止时间，因此不作为 Update 入队条件；已有 `AddAfter` 和 BaseController 慢速重入不受影响。
-
-Update Handler 收到 nil、类型不符、`oldRunner.Name != newRunner.Name` 或新对象 name 为空时，记录 `UnexpectedRunnerUpdate` 内部错误和指标，不构造不可靠 key，也不尝试 API 写入。正常路径直接使用 `newRunner.Name` 作为集群级 key，不调用 namespace key 生成函数。
-
-`BaseController` 的 dirty/processing 语义负责合并相同 Runner key。多个 worker 可以并发处理不同 Runner，同一 key 不会同时执行两个 `Sync`。Controller 不维护独立定时扫描 goroutine，也不直接调用工作队列的 `Done`、`Forget` 或 `AddRateLimited`。
-
-临时错误先由 BaseController 执行有上限的快速限速重试，耗尽后进入框架统一的慢速指数退避并持续 `AddAfter`，直到成功、对象删除或永久错误。Runner Controller 不维护自己的失败次数或退避表。该机制是健康收敛的必要保障：已经失联的 Runner 不再产生心跳事件，不能在快速重试耗尽后仅等待下一次 Watch 事件。新事件会按最新截止时间安排检查；只有一次成功调谐才清除其慢速失败历史。
-
-对象更新会按最新截止时间对同一 key 调用 `Add` 或 `AddAfter`。旧的延迟条目可能在新心跳后提前唤醒；`Sync` 必须基于最新对象重新计算截止时间，未超时则再次延迟入队，不能仅凭定时器到点写 Offline。实现使用 client-go delaying queue 的标准语义，不维护独立的可取消定时器表。
-
-## 8. 错误分类
+### 5.5 错误分类 <a id="8-错误分类"></a>
 
 读取错误矩阵：
 
@@ -452,20 +360,21 @@ Update Handler 收到 nil、类型不符、`oldRunner.Name != newRunner.Name` �
 
 临时错误不会因为超过 `--controller-max-retries` 而丢弃：快速阶段结束后由 BaseController 使用 `--controller-slow-retry-initial-delay`、`--controller-slow-retry-max-delay` 和统一抖动配置持续慢速重入。GET、状态写入和 `WriteUnknown` 确认读取中的临时错误均适用同一规则。
 
-## 9. 重启与可用性
+## 6. 配置 <a id="3-配置"></a>
 
-Runner Controller 不保存进程内的业务健康观察状态。BaseController 可以保存仅用于临时错误重试的慢速退避计数，该计数不参与 Runner 超时判定，进程重启后丢失也不改变业务截止时间。所有健康截止时间都由持久化对象计算，因此：
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `--runner-heartbeat-timeout` | `2m` | 从最后一次持久化心跳起允许无新心跳的时长 |
+| `--runner-startup-grace-period` | `5m` | 新建 Runner 尚未写入首次心跳时的最大启动时长 |
 
-- 重启不会重新开始心跳超时；
-- 初始 List 中已经超时的 Runner 会立即进入权威确认；
-- 尚未超时的 Runner 会重新安排剩余时间；
-- 多副本同时运行时依赖 resourceVersion 乐观并发，最多一个写入成功。
+两个时间值都必须大于 0，`Config.MaxRetries` 必须大于等于 0。Runner 默认心跳周期为 30 秒，`2m` 允许连续丢失数次心跳并吸收短暂网络波动。生产环境应保证心跳超时显著大于正常心跳周期。
 
-首版仍建议运行单个 active controller-manager 实例，因为框架尚未设计 leader election。多副本不会破坏 Runner 状态，但会产生重复 GET、Conflict、指标和日志；这不等价于完整高可用方案。
 
-Runner Controller 不需要自定义 `HealthChecker`。Manager 的默认 ping checker 足够表示 worker 生命周期；Runner 是否存在、是否 Offline 以及 API 临时失败属于业务状态，不应令进程 `/healthz` 失败。共享 Source 的同步和陈旧状态继续由 Manager `/readyz` 负责。
+快速重试上限统一取 --controller-max-retries；慢速退避通过 InitContext.Config 传入 BaseController，不在业务 Config 中重复保存。启动装配位于 cmd/controller-manager，Runner Controller 不读取 flag 或依赖 options.ManagerOptions。测试通过注入 clock、jitter 和 BaseController 选项验证时间边界，不在文档中复制构造函数。
 
-## 10. 权限
+不增加独立轮询周期；事件按对象时间戳计算 RequeueAfter，安全定时上限见 4.2。重启后初始 List 重新计算剩余时间，不重新开始心跳超时。
+
+## 7. 权限 <a id="10-权限"></a>
 
 最小权限：
 
@@ -476,7 +385,7 @@ runners/status: update
 
 不需要 Runner create、普通对象 update/patch/delete，不需要 Job 或其他业务资源权限。Controller Manager 直接访问 ebs-apiserver，其服务身份必须与 Runner agent 身份隔离，不能复用某个 Runner 的 token。
 
-## 11. 日志与指标
+## 8. 日志与指标 <a id="11-日志与指标"></a>
 
 关键日志统一包含：
 
@@ -498,7 +407,21 @@ runner_controller_invalid_timestamp_total
 
 不把 Runner name 作为指标 label，避免高基数。具体对象信息只写结构化日志。
 
-## 12. 测试要求
+## 9. 重启与可用性
+
+Runner Controller 不保存进程内的业务健康观察状态。BaseController 可以保存仅用于临时错误重试的慢速退避计数，该计数不参与 Runner 超时判定，进程重启后丢失也不改变业务截止时间。所有健康截止时间都由持久化对象计算，因此：
+
+- 重启不会重新开始心跳超时；
+- 初始 List 中已经超时的 Runner 会立即进入权威确认；
+- 尚未超时的 Runner 会重新安排剩余时间；
+
+当前整个 Controller Manager 只支持单活动实例。Runner 状态写入的 resourceVersion 保护不能推导出所有 Controller 的多副本安全性；部署边界统一见 [Controller Manager](controller-manager.md#9-运行边界升级与回滚)。
+
+Runner Controller 不需要自定义 `HealthChecker`。Manager 的默认 ping checker 足够表示 worker 生命周期；Runner 是否存在、是否 Offline 以及 API 临时失败属于业务状态，不应令进程 `/healthz` 失败。共享 Source 的同步和陈旧状态继续由 Manager `/readyz` 负责。
+
+升级或回滚须核对 Runner 心跳字段、phase 和 instanceID 的身份语义；调整超时会按同一已持久化心跳重新计算截止时间，应评估网络抖动和 Job 离线宽限期的叠加影响。Controller 不驱逐容器、不自动删除 Runner，也不直接结束 Job。
+
+## 10. 测试要求 <a id="12-测试要求"></a>
 
 单元测试至少覆盖：
 
