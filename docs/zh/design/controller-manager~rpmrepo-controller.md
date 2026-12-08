@@ -108,234 +108,6 @@ PollingSources ─key────────▶   reconcile（经包内 Client�
 - 满足发布条件时在当前对象的调谐中继续推进发布；后续轮询仍用相同 key 恢复在途工作，不需要独立的发布事件源。
 - 首次同步：manager 等待全部 Source `HasSynced` 后才启动 Worker；重启后由业务与删除源的首轮 List 为所有待处理对象重建 `{namespace}/{name}` 键（Job 侧不做全量 List：候选按对象名逐一 `ListJobs` 过滤）。
 
-## 三、类型化客户端与 Fake
-
-框架不新增完整类型化 CRUD；由 rpmrepo controller 包自行实现。
-
-### 3.1 Client 接口
-
-```go
-package rpmrepo
-
-type Client interface {
-    // Project 级资源读取
-    GetBuild(ctx context.Context, project, name string) (*v1.Build, error)
-    GetBuildInfo(ctx context.Context, project, name string) (*v1.BuildInfo, error)
-    GetRpmRepo(ctx context.Context, project, name string) (*v1.RpmRepo, error)
-    // ListJobs 按项目作用域读取全部分页；成功返回完整集合，失败返回 nil、error。
-    // 调用方以 labelSelector=ebs.io/build-name=<RpmRepo 名> 做服务端归属过滤，相位、spec-name 与 target-arch 在控制器侧校验。
-    ListJobs(ctx context.Context, project string, options metav1.ListOptions) ([]v1.Job, error)
-    // ListRpmRepos 按项目作用域读取全部分页；成功返回完整集合，失败返回 nil、error。
-    // 调用方以 labelSelector（ebs.io/target-arch）做服务端目标过滤，并按 fieldSelector 排除发布终态。
-    ListRpmRepos(ctx context.Context, project string, options metav1.ListOptions) ([]v1.RpmRepo, error)
-
-    // RpmRepo 状态与清理 finalizer 写入
-    // UpdateRpmRepoStatus 走 /status：写 RpmRepo.status，apiserver 保留受保护 metadata
-    UpdateRpmRepoStatus(ctx context.Context, obj *v1.RpmRepo) (*v1.RpmRepo, error)
-    // UpdateRpmRepo 走主资源 PUT，仅用于移除自身清理 finalizer。
-    UpdateRpmRepo(ctx context.Context, obj *v1.RpmRepo) (*v1.RpmRepo, error)
-}
-```
-
-`ListJobs` / `ListRpmRepos` 通过共享 client 的 `ListProjectPage` 分别调用 `jobs` / `rpmrepos` 的项目级路径；Get 类方法在 404 时返回保留状态码的读取错误，不包装为写错误。本控制器不需要读取 Project 对象；若未来策略需要 Project 对象，再扩展 `PublishPolicyInput`。
-
-**完整分页契约**（由类型化 Client 实现，不由 reconcile 手动翻页）：
-
-- 每次调用从首页开始，复制 `ListOptions` 并清空 `Continue`，不修改调用方参数、不沿用上次调用的游标。`Limit > 0` 时作为每页大小，`Limit == 0` 时默认每页 500 条；负数为本地输入错误。`Limit` 不是结果总数上限，也不使用批次的 Job 数量上限截断列表。
-- 循环调用 `ListProjectPage`，下一页 `Continue` 原样取上一页返回值。整个调用保持 resource、project、labelSelector、fieldSelector、Limit 及其它查询条件不变，不解析或自行构造游标。
-- 仅当响应 `Continue` 为空时结束。空页或不足一页但仍有 Continue 时必须继续读取；不得根据页长度、当前已有候选数或找到在途对象提前返回。
-- 所有页面读取成功后才返回完整集合；无对象返回空集合与 `nil`。完整结果的排序、候选选择与批次截断由 reconcile 执行；列表读取期间不得基于已读页面写 status、提交物化或启动发布。
-- 任意页请求、解码或对象转换失败，丢弃本次已累计数据，返回 `nil, error`，保留读取错误的状态码、原因与重试提示，不包装为 `WriteError`。临时错误按读取错误规则重试；游标过期（410）同样结束本次调用并作为可重试读取错误返回，下一周期从首页重新读取，不拼接新旧扫描结果，也不在本次调用中无限重新扫描。
-- 全部分页共用调用方 context；取消或超时立即结束并丢弃部分结果。响应重复返回已使用的非空游标时终止扫描，作为响应契约错误返回 `PermanentError`，不得无限翻页或返回部分集合。
-- 只有完整成功的列表才能参与“没有剩余 Job”“没有在途发布”等判断。完整分页不等于跨资源事务快照：首次发布仍须遵守 BuildInfo Completed 契约、最新对象复核与 RpmRepo CAS 写入规则。
-
-### 3.2 路径约定
-
-- 子资源单对象：`GET /apis/ebs/v1/projects/{project}/{resource}/{name}`，`{resource}` 取 `builds` / `buildinfos` / `rpmrepos`；
-- Job 列表：`GET /apis/ebs/v1/projects/{project}/jobs?labelSelector=ebs.io/build-name=<buildName>`（`buildName` 等于 RpmRepo 名；仅按归属 label 服务端过滤，不附加 `status.phase` 字段选择器）；
-- RpmRepo 列表（发布候选）：`GET /apis/ebs/v1/projects/{project}/rpmrepos?fieldSelector=status.release.phase!=Ready,status.release.phase!=Failed,status.release.phase!=Skipped&labelSelector=ebs.io/target-arch=<arch>`（两个选择器与 Project 路径隐含的 namespace 条件按 AND 组合）；
-- RpmRepo finalizer：`PUT /apis/ebs/v1/projects/{project}/rpmrepos/{name}`。
-- RpmRepo status：`PUT /apis/ebs/v1/projects/{project}/rpmrepos/{name}/status`。
-
-Artifact Manager 的路径与 `ArtifactManagerClient` 一一对应，统一列在 3.3。
-
-写请求必须携带对象的 UID 与 `metadata.resourceVersion`。成功响应必须校验非 nil、UID、name、namespace 一致且 `resourceVersion` 非空；任一不满足都按 `WriteUnknown` 处理。
-
-### 3.3 ArtifactManagerClient 接口
-
-```go
-type ArtifactManagerClient interface {
-    // SubmitRepository 幂等：相同 repositoryUID 与相同请求摘要是重试，不重复物化。
-    SubmitRepository(ctx context.Context, req CreateRepositoryRequest) (RepositoryResponse, error)
-    GetRepository(ctx context.Context, project, buildName, repositoryUID string) (RepositoryResponse, error)
-    // SubmitRelease 幂等：相同 buildName 与相同请求摘要是重试，不重复发布。
-    SubmitRelease(ctx context.Context, req CreateReleaseRequest) (ReleaseResponse, error)
-    GetRelease(ctx context.Context, project, buildName string) (ReleaseResponse, error)
-    // DeleteBuildRepositories 仅 204 返回 true；202 返回 false，其余异常返回 error。
-    DeleteBuildRepositories(ctx context.Context, project, buildName string) (bool, error)
-    DeleteBuildReleases(ctx context.Context, project, buildName string) (bool, error)
-}
-```
-
-- `SubmitRepository` 对应 `POST /internal/v1/projects/{project}/builds/{buildName}/repositories`；
-- `GetRepository` 对应 `GET /internal/v1/projects/{project}/builds/{buildName}/repositories/{repositoryUID}`；
-- `SubmitRelease` 对应 `POST /internal/v1/projects/{project}/builds/{buildName}/releases`；
-- `GetRelease` 对应 `GET /internal/v1/projects/{project}/builds/{buildName}/releases`；
-- `DeleteBuildRepositories` 对应 `DELETE /internal/v1/projects/{project}/builds/{buildName}/repositories`，不带请求体；
-- `DeleteBuildReleases` 对应 `DELETE /internal/v1/projects/{project}/builds/{buildName}/releases`，不带请求体；两个删除接口分别清理过程仓和发布仓，仅 204 返回 true，202 返回 false，其余异常返回 error。
-- 创建请求的 Project、BuildName 只编码到 URL 路径，不重复写入 JSON 正文。过程仓 GET 必须携带 Project、BuildName 和检查点中的 repositoryUID；发布 GET 携带 Project、BuildName，服务端核对记录归属。
-- 客户端必须保留 Artifact Manager 的稳定错误码与 `retryable` 语义，并把 HTTP 状态、`Retry-After` 与稳定错误码映射为可分类错误（见第八章）；分类错误必须携带 HTTP 状态与 `Retry-After`（>0 表示服务端要求的最短等待），控制器据此换算为 `RequeueAfter`；不得解析 `message` 做判定。
-- 发布接口的响应语义：`202` 表示首次接受、`Creating` 或可重试重放；`200` 表示已 `Ready` 的相同请求；`409 ReleaseIdentityConflict`（同 `buildName`、请求摘要不同；摘要由 Artifact Manager 服务端计算）与 `422`（非法集合或源仓不满足条件）为不可重试；`429` 为可重试并带 `Retry-After`。
-
-`ArtifactManagerClient` 使用的类型与字段说明：
-
-| 类型 | 字段说明 |
-| --- | --- |
-| `RepositoryState` | 过程仓状态：`Creating` / `Ready` / `Failed` / `Deleting` |
-| `CreateRepositoryRequest` / `ManifestReference` | 物化请求：`repositoryUID`、`repositoryName`、`project`、`buildName`、`targetArch`、可选的 `baseRepositoryUID`，以及按 `jobName` 排序的 `manifests` |
-| `RepositoryResponse` | 物化响应：`repositoryUID`、`state`、`attempt`（重试预算的权威计数）、可选的 `pollAfterSeconds`、`contentURL`、`failure` 与 `createdAt` / `updatedAt`（退避窗口锚点，见 §8）/ `completedAt`；RPM 元数据和内容摘要只保留在 Artifact Manager 内部，不在响应中返回 |
-| `FailureInfo` | 失败详情：稳定错误码 `code`、诊断信息 `message`、是否可重试 `retryable` 与发生时间 |
-| `ReleaseState` | 发布状态：`Creating` / `Ready` / `Failed` / `Deleting` |
-| `CreateReleaseRequest` | 发布请求：`buildName`、`project`、`targetArch`、`sourceRepositoryUID`、`excludeSpecs` |
-| `ReleaseResponse` | 发布响应：`buildName`、`state`、可选的 `pollAfterSeconds`、`contentURL`、`failure` 与 `createdAt` / `updatedAt` / `completedAt`（请求摘要与发布摘要由 Artifact Manager 服务端持有，不在响应中返回） |
-| `Timestamp` | 统一的时间字段类型 |
-
-"是否需要发布"与"排除哪些 spec"都由策略决定，控制器不内置业务判定：
-
-```go
-type PublishPolicyInput struct {
-    Project             string
-    Build               *v1.Build
-    BuildInfo           *v1.BuildInfo
-    SourceRepositoryUID string
-    TargetArch          string
-}
-
-type PublishDecision struct {
-    Publish      bool
-    ExcludeSpecs []string
-}
-
-type PublishPolicy interface {
-    Decide(ctx context.Context, input PublishPolicyInput) (PublishDecision, error)
-}
-
-// DefaultPublishPolicy 是首版默认实现：不排除任何 spec，并按内置规则决定是否发布。
-type DefaultPublishPolicy struct{}
-```
-
-- `PublishPolicyInput` 覆盖当前可得的全部依据（Project、Build、BuildInfo、源过程仓 UID、目标架构），后续策略调整只需替换实现；
-- `Decide` 一次返回两项决策：`Publish`（是否需要正式发布）与 `ExcludeSpecs`（发布时排除的 spec 集合），避免两次调用之间依据不一致；
-- 首版默认实现 `DefaultPublishPolicy`：`Publish=false` **当且仅当** `spec.publish=false`；其余情形 `Publish=true`；`ExcludeSpecs` 恒为空；`buildType` 不参与判定；
-- `ExcludeSpecs` 在构造请求前**去重并按字典序排序**，与 Artifact Manager §8.13.2 中 `requestDigest`（服务端计算）的规范化口径一致；
-- 策略返回 error 时按**可重试错误**处理：不提交发布、不写 `PublishSucceed`，记录日志与指标；
-- 策略在 initializer 注入；首版固定 `DefaultPublishPolicy`。
-
-### 3.4 Fake
-
-- 类型化 Client Fake 支持预设对象、读取错误、写错误 Outcome 与 resourceVersion 冲突，模拟成功写入，并记录查询条件和写入请求。
-- ArtifactManagerClient Fake 支持预设每个方法的响应序列（状态、attempt、时间、Retry-After 与错误），记录调用次数及请求体，支持重置。
-- 完整分页使用共享 client 的 HTTP 测试服务或单页接口替身验证，不能仅用直接返回完整切片的 Fake 替代。具体响应组合和断言见第十四章。
-
-## 四、对象样例与字段来源
-
-`RpmRepo` 与 `Build` 同名同 namespace，一对一，仅包含 metadata 与 status，由 Build Controller 在 Pending 阶段 ensure。
-
-初始对象：
-
-```yaml
-apiVersion: ebs/v1
-kind: RpmRepo
-metadata:
-  name: ${build.metadata.name}
-  namespace: ${build.metadata.namespace}
-status:
-  repository:
-    contentURL: artifact://{instance}/repositories/{project}/builds/{baseBuildName}/<base-repositoryUID>/  # Build Controller 创建时预置：上一个发布成功 Build 同名 RpmRepo 的 contentURL
-    repositoryUID: <base-repositoryUID>                                       # Build Controller 创建时预置：同上
-    sourceJobNames: []       # 为空表示本对象尚未产出过版本；仅有继承基线时不可发布
-    transition: null
-  release: null             # 尚未进入发布阶段
-  conditions: []
-```
-
-推进中与发布后示例：
-
-```yaml
-# 物化进行中（存在 repository.transition，尚无新版本）
-status:
-  repository:
-    contentURL: artifact://{instance}/repositories/{project}/builds/{buildName}/<previous-repositoryUID>/
-    repositoryUID: <previous-repositoryUID>
-    sourceJobNames: ["job-0"]
-    transition:
-      inputs:
-        - jobName: job-gcc
-          jobName: uid-job-1
-          specName: gcc
-      baseRepositoryUID: <previous-repositoryUID>
-      repositoryUID: <next-repositoryUID>
-
-# 重试耗尽（或不可重试失败）：transition 原样保留，发布终局同次写入
-status:
-  repository:
-    contentURL: artifact://{instance}/repositories/{project}/builds/{buildName}/<previous-repositoryUID>/
-    repositoryUID: <previous-repositoryUID>
-    sourceJobNames: ["job-0"]
-    transition:
-      inputs:
-        - jobName: job-gcc
-          jobName: uid-job-1
-          specName: gcc
-      baseRepositoryUID: <previous-repositoryUID>
-      repositoryUID: <next-repositoryUID>
-    updatedAt: "2026-09-14T09:30:00Z"
-  release:
-    phase: Failed
-    transition: null
-    updatedAt: "2026-09-14T09:30:00Z"
-  conditions:
-    - type: RepositoryReady
-      status: "False"
-      reason: RepositoryCreationFailed
-    - type: PublishSucceed
-      status: "False"
-      reason: RepositoryCreationFailed
-
-# 发布后
-status:
-  repository:
-    contentURL: artifact://{instance}/repositories/{project}/builds/{buildName}/<repositoryUID>/
-    repositoryUID: <repositoryUID>
-    sourceJobNames: ["job-1"]
-    transition: null
-    updatedAt: "2026-09-14T10:00:00Z"
-  release:
-    phase: Ready            # 发布完成；publish=false 时为 Skipped
-    sourceRepositoryUID: <repositoryUID>
-    contentURL: artifact://{instance}/repositories/<project>/<arch>/
-    transition: null
-    updatedAt: "2026-09-14T10:00:00Z"
-  conditions:
-    - type: PublishSucceed
-      status: "True"
-      reason: ReleaseActivated
-```
-
-字段来源：
-
-| 字段 | 来源/写入方 | 说明 |
-| --- | --- | --- |
-| `RpmRepo.metadata.name` / `namespace` | Build Controller | 与 Build 同名同 namespace |
-| `RpmRepo.metadata.labels` | Build Controller（创建时写入） | 写入 `ebs.io/target-arch`，值取 `Build.spec.arch` ；本控制器只读、不补写、不改写，用于发布候选的服务端 `arch` 过滤 |
-| `RpmRepo.status.repository.contentURL` | Build Controller（创建时预置基础仓）/ RpmRepo Controller（物化提升时覆盖） | 创建时预置为上一个发布成功 Build 同名 RpmRepo 的 `contentURL`，即本对象的基础仓；提升后为本对象当前可读版本的地址；失败路径不清空。将 Artifact Manager 返回的相对路径记为逻辑地址 `artifact://{instance}/repositories/{project}/builds/{buildName}/{repositoryUID}/`；产出判据见 `sourceJobNames` |
-| `RpmRepo.status.repository.repositoryUID` | Build Controller（创建时预置基础仓）/ RpmRepo Controller（物化提升时覆盖） | 创建时预置为基础仓的 `repositoryUID`（`SubmitRepository` 的 `baseRepositoryUID` 来源）；提升后为本对象当前版本的物理标识。产出判据见 `sourceJobNames` |
-| `RpmRepo.status.repository.sourceJobNames` | RpmRepo Controller | 已成功纳入当前版本的 Job 名称；写入时去重并按字典序排序；不记录失败 Job。为空表示本对象尚未产出过版本（Build Controller 预置的继承基线不计入），其非空是「本对象已产出可发布版本」的唯一判据，不以 repositoryUID / contentURL 或 RepositoryReady 条件代替 |
-| `RpmRepo.status.repository.transition` | RpmRepo Controller | 在途批次或已放弃批次的固定输入（`inputs`）、`baseRepositoryUID` 与 `repositoryUID`；不承载重试计数（计数以 Artifact Manager 的 `attempt` 为准，见 §8）。成功提升时随 `transition=nil` 一起清除，失败收口时原样保留 |
-| `RpmRepo.status.repository.updatedAt` | RpmRepo Controller | 过程仓 status 最近一次有效写入时间（提交批次、失败收口、提升版本时更新）；**不用作退避锚点**（退避以 Artifact Manager 响应的 `updatedAt` 为准，见 §8） |
-| `RpmRepo.status.release` | RpmRepo Controller | 发布状态：`phase`（`Pending` / `Creating` / `Ready` / `Failed` / `Skipped`）/ `sourceRepositoryUID` / `contentURL`（Project / 架构的稳定仓库入口，将 Artifact Manager 返回的相对路径记为 `artifact://{instance}/repositories/{project}/{arch}/`）/ `transition`（`sourceRepositoryUID` + 规范化 `excludeSpecs`）/ `updatedAt`；提交前先写 `release.transition`，它即请求的全部可变输入，重启后据此重放同一请求（请求摘要由 Artifact Manager 服务端计算，不落本状态） |
-| `RpmRepo.status.conditions` | RpmRepo Controller | 过程仓、正式发布条件及 CleanupReady 清理确认（见第九章） |
-
 ## 五、状态机
 
 ### 5.1 发布状态机（`release.phase`）
@@ -394,7 +166,7 @@ Job 主动中止以 apiserver 持久化的终态为准：Aborted 即使已有 Co
 
 **状态写入原子性**：每次 status 迁移先构造完整目标 `RpmRepo.status`，再调用一次 `UpdateRpmRepoStatus`——`repository.*`、`release.*` 与 `conditions` 的变更合并到同一次写入；写入冲突（Rejected / 409）立即结束本周期，返回 `ReconcileResult{RequeueAfter: 1s}` + `nil`；下一周期重新 GET 对象与依赖后计算。不得在本周期重做该步骤、继续提交，也不得仅替换 resourceVersion 重放旧目标。
 
-**状态写错误分类**：仅适用于 `UpdateRpmRepoStatus`。先按共享 apiserver 客户端返回的 `WriteError.Outcome` 分流，不根据错误文本或“是否超时”覆盖 Outcome；Artifact Manager 错误按第八章处理，其 409 不是 apiserver CAS Conflict。成功响应违反 3.2 的契约时由适配层归为 Unknown。
+**状态写错误分类**：仅适用于 `UpdateRpmRepoStatus`。先按共享 apiserver 客户端返回的 `WriteError.Outcome` 分流，不根据错误文本或“是否超时”覆盖 Outcome；Artifact Manager 错误按第八章处理，其 409 不是 apiserver CAS Conflict。成功响应违反 A.2 的契约时由适配层归为 Unknown。
 
 | Outcome / 原因 | 返回与处理 |
 | --- | --- |
@@ -427,7 +199,7 @@ Manager context 已取消时返回零值 + `ctx.Err()`，停止后续请求，�
 
 **依赖读取的统一语义**
 
-本节只适用于本章各阶段对依赖对象的读取：同名 `Build`（`spec.arch`）与同名 `BuildInfo`（`status.phase` 门禁与策略输入）。以下三者**不适用**本节：本键驱动对象 `RpmRepo` 的缺失（按 7.2 的分支处理）；Artifact Manager 的 `GetRepository` / `GetRelease` 返回（含 `404` 与 `Creating` / `Failed`，按 7.2 / 7.3 / 第八章处理）；`Project`（只作为字符串在 `PublishPolicyInput` 中透传、不读取对象，见 3.3）。除 `NotFound`（不进入通用分类，单独按下方角色表处理）外，读取错误按下列分类：
+本节只适用于本章各阶段对依赖对象的读取：同名 `Build`（`spec.arch`）与同名 `BuildInfo`（`status.phase` 门禁与策略输入）。以下三者**不适用**本节：本键驱动对象 `RpmRepo` 的缺失（按 7.2 的分支处理）；Artifact Manager 的 `GetRepository` / `GetRelease` 返回（含 `404` 与 `Creating` / `Failed`，按 7.2 / 7.3 / 第八章处理）；`Project`（只作为字符串在 `PublishPolicyInput` 中透传、不读取对象，见 A.3）。除 `NotFound`（不进入通用分类，单独按下方角色表处理）外，读取错误按下列分类：
 
 - 其它读取错误（网络、超时、`408` / `429` / `5xx`）→ 返回零值 + 原始错误（框架退避重试）；例外：若 `apierrors.SuggestsClientDelay(err) > 0`（仅 `429` / `503`，防御性分支——ebs-apiserver 当前不返回该提示），返回 `ReconcileResult{RequeueAfter: <提示值>}` + `nil`，不写 status、不叠加框架退避；
 - 永久错误（`401` / `403` / `400` / `422` 或响应身份契约错误）→ 返回零值 + `controller.NewPermanentError`；Manager / round context 取消 → 返回 `ctx.Err()`；以上分支一律不写 `RpmRepo.status`、不写条件、不调用 Artifact Manager、不使用 `RequeueAfter`（返回形态见 7.4）。该分支**仅通过日志暴露**（框架 `result=permanent-error` 日志行已含 `key` 与错误内容；控制器不新增固定 reason、不新增计数、不写 status），RpmRepo 保留在轮询集合中，控制器权限 / apiserver 配置修复后下一轮自动继续；持续出现时按运维手册排查控制器权限与 apiserver 配置。
@@ -482,7 +254,7 @@ Manager context 已取消时返回零值 + `ctx.Err()`，停止后续请求，�
 | 其它不可重试失败：`200 Failed{retryable=false}`、`409 RepositoryIdentityConflict`、`409 RepositoryDeleting`、`422 BaseRepositoryNotReady` / `InvalidRepositoryRequest` / `RepositoryUIDMismatch` / `InvalidManifestReference` 等 | 直接进入「失败收口」（不重试、不消耗预算；上述输入错误缺少有效 `jobName` 时同样如此） |
 | `200 Deleting`（该 `repositoryUID` 的记录正在删除） | 直接进入「失败收口」（不等待删除收尾，与 `409 RepositoryDeleting` 同口径），并记录 `reason=RepositoryCreationFailed` 告警 |
 
-4. **收口**（写入字段清单见第四章字段来源表，本节只列特有判定）：
+4. **收口**（写入字段清单见附录 B字段来源表，本节只列特有判定）：
    - **成功收口**：把本批 Job 名称并入 `repository.sourceJobNames`（去重排序），一次 CAS 提交目标 status——`repository.contentURL` 将 Artifact Manager 的 Ready 响应相对路径转为 `artifact://{instance}/` 逻辑地址、`repository.repositoryUID` 取本批 `repository.transition.repositoryUID`、`repository.transition=nil`、`repository.updatedAt` 与 `RepositoryReady=True/reason=RepositoryCreated` 条件；随后若仍有可入选 Job 则重新入队本键组下一批，否则进入第 5 步；
    - **重试**（`200 Failed{retryable=true}` 且响应 `attempt < --rpmrepo-materialize-retry-limit + 1` 且已过退避窗口，或 `429` / `503` / 网络 / 超时 / 未解析）：**不写 status**（`transition` 与版本字段原样保留），计一次 `rpmrepo_controller_materialize_retries_total`，按退避 `RequeueAfter` 用同一请求重放 `SubmitRepository`（`429`/`503` 优先按其 `Retry-After`；未落到记录的错误不影响预算）。退避窗口未过（锚点为响应 `updatedAt`）时本轮只返回剩余等待（`RequeueAfter`）+ `nil`：不调用 `SubmitRepository`、不写 status、不计 `rpmrepo_controller_materialize_retries_total`；
    - **失败收口**（可重试失败且响应 `attempt >= --rpmrepo-materialize-retry-limit + 1`，或遭遇不可重试失败）：一次 CAS 提交目标 status——`repository.transition` **原样保留**（`inputs` / `baseRepositoryUID` / `repositoryUID` 均为失败时刻取值）、`repository.updatedAt`、`RepositoryReady=False` 条件（reason `RepositoryCreationFailed`），并同次写发布失败终局 `release.phase=Failed`、`release.transition=nil`、`release.updatedAt` 与 `PublishSucceed=False` 条件（reason `RepositoryCreationFailed`）；计一次 `rpmrepo_controller_repository_failed_total`；不清空 `repository.repositoryUID` / `contentURL` 等版本字段；不调用 `SubmitRelease`、不再推进发布；本轮返回零值 + `nil`。
@@ -499,7 +271,7 @@ Manager context 已取消时返回零值 + `ctx.Err()`，停止后续请求，�
 - `fieldSelector=status.release.phase!=Ready,status.release.phase!=Failed,status.release.phase!=Skipped`：该字段只支持 `Equals` / `NotEquals`、不支持 `NotIn`，因此用三个 `!=` 表达「非发布终态或无 `release`」；字段缺失（`release` 为 null）的对象会保留；
 - `labelSelector=ebs.io/target-arch={arch}`：`{arch}` 取自同名 `Build.spec.arch`；标签由 Build Controller 在创建 RpmRepo 时写入、apiserver 创建校验强制存在。
 
-返回集合即本键候选集、顺序不保证：集合内先取 `release.transition` 非空的在途对象（在途判据不受候选谓词约束），无在途对象时才用候选谓词筛出发布候选——`repository.transition==nil`、`repository.sourceJobNames` 非空（产出含义见第四章）且 `release.phase` 不属于 `{Ready, Failed, Skipped}`。
+返回集合即本键候选集、顺序不保证：集合内先取 `release.transition` 非空的在途对象（在途判据不受候选谓词约束），无在途对象时才用候选谓词筛出发布候选——`repository.transition==nil`、`repository.sourceJobNames` 非空（产出含义见附录 B）且 `release.phase` 不属于 `{Ready, Failed, Skipped}`。
 
 选对象与前置判定（本键候选集内一律按 `creationTimestamp`、`metadata.name` 升序取第一个）：
 
@@ -558,7 +330,7 @@ Manager context 已取消时返回零值 + `ctx.Err()`，停止后续请求，�
 | `429` / `503` 且 Artifact Manager 返回 `Retry-After` | 保留检查点，返回 `ReconcileResult{RequeueAfter: <Retry-After>}` + `nil` |
 | 网络错误 / `5xx` / 响应无法解析 / 响应契约错误（`attempt < 1`、`updatedAt` 缺失、响应身份不一致）/ 无 `Retry-After` 的 `429`、`503` | 保留检查点，返回原始可重试错误（框架退避） |
 
-- 收尾动作（本节定义完整写入字段；字段含义见第四章）：
+- 收尾动作（本节定义完整写入字段；字段含义见附录 B）：
   - 成功收口（条件：`SubmitRelease` 返回 `200`+`Ready`、`GetRelease` 返回 `Ready`）：一次 CAS 提交目标 status——`release.phase=Ready`、`release.sourceRepositoryUID`（取 `release.transition.sourceRepositoryUID`）、`release.contentURL`（将响应相对路径转为 `artifact://{instance}/` 逻辑地址）、`release.updatedAt`、`release.transition=nil` 与 `PublishSucceed=True` 条件（reason `ReleaseActivated`）；返回 `ReconcileResult{Requeue: true}` + `nil`，立即处理同目标下一个候选；
   - 失败收口（条件：不可重试失败）：一次 CAS 提交目标 status——`release.phase=Failed`、`release.updatedAt`、保留原 `release.transition`（业务终态停止普通轮询，检查点用于删除排空）与 `PublishSucceed=False` 条件（reason `ReleaseFailed`）；失败详情只进日志（`reason=ReleaseFailed`）；终态写入成功后返回零值 + `nil`，不因原始业务失败触发框架重试——发布终局已持久化，该对象随即被发布候选与轮询过滤排除，失败不会阻塞同 Project/Arch 的其他 Build（后续候选由对象键 resync 重新入队）。
 
@@ -589,7 +361,7 @@ Manager context 已取消时返回零值 + `ctx.Err()`，停止后续请求，�
 | 7.2 的等待或收敛分支；7.3 全部候选跳过或在途对象阻塞；无状态变化 | 零值 + `nil`。无检查点候选的“跳过”只继续扫描，不提前返回 Sync |
 | BuildInfo 可读且为 Pending/Processing | 不阻止过程仓推进；只阻止该对象发布，按所在流程等待或继续候选扫描；Failed 按 7.2/7.3 失败收口 |
 | 对象键 RpmRepo NotFound 且 Build 可读 | 零值 + 可重试错误 |
-| 依赖读取失败 | 按本章“依赖读取的统一语义”；列表额外遵循 3.1 的完整分页契约 |
+| 依赖读取失败 | 按本章“依赖读取的统一语义”；列表额外遵循 A.1 的完整分页契约 |
 | 等待 Artifact Manager 的 Creating | `ReconcileResult{RequeueAfter: pollAfterSeconds}` + `nil`；缺失或非正值默认 5s |
 | 过程仓可重试失败、预算未耗尽或响应契约错误 | `ReconcileResult{RequeueAfter: <退避或剩余等待>}` + `nil`，预算与退避规则见第八章 |
 | 发布侧临时错误或响应契约错误 | 有效 Retry-After 转为 `RequeueAfter` + `nil`；其余返回零值 + 原始可重试错误 |
@@ -606,7 +378,7 @@ Manager context 已取消时返回零值 + `ctx.Err()`，停止后续请求，�
 
 ## 八、Artifact Manager 契约
 
-接口路径与类型统一见 3.3，Artifact Manager 物化协议见 `artifact-manager.md` 第八章；本节规定正常业务的响应、幂等与重试语义。删除路径见第一章，Controller 不直接操作仓库文件。
+接口路径与类型统一见 A.3，Artifact Manager 物化协议见 `artifact-manager.md` 第八章；本节规定正常业务的响应、幂等与重试语义。删除路径见第一章，Controller 不直接操作仓库文件。
 
 提交响应处理：
 
@@ -729,7 +501,7 @@ builds:          get
 buildinfos:      get
 ```
 
-- 不能 create / update / delete Job，不能写 Build / BuildInfo / Job status，不能 create / delete RpmRepo（RpmRepo 由 Build Controller ensure，见第四章）；
+- 不能 create / update / delete Job，不能写 Build / BuildInfo / Job status，不能 create / delete RpmRepo（RpmRepo 由 Build Controller ensure，见附录 B）；
 - Artifact Manager 内部接口当前不校验 Token，只允许部署在受信任网络；控制器不得把该地址暴露给其他组件或用户；
 - 本轮不配置部署侧 mTLS 身份与 apiserver 授权，联调与投产前再补。
 
@@ -839,3 +611,230 @@ buildinfos:      get
 - 发布重启（逐崩溃窗口）：① 策略判定后未写检查点 → 重启后重新判定得到相同 `excludeSpecs`，不产生第二个 release；② 检查点已写、`SubmitRelease` 未被接受 → `GetRelease` 返回 `404` 时用同一请求重放；③ 提交已受理、相位未补齐 → `GetRelease` 返回 `Creating` 时补齐相位后继续等待；④ 激活成功后收口写入前 → `GetRelease` 返回 `Ready` 时直接成功收口；⑤ 失败收口写入前 → `GetRelease` 仍不可重试失败时重新收口；⑥ 收口写入结果未知后重启 → 基于最新对象恢复，删除中则恢复第一章的清理流程；否则完成父资源清理检查后，业务终态停止推进，非终态重新读取依赖与发布结果计算决策；不沿用旧收口目标；⑦ `Requeue: true` 丢失 → 由 RpmRepo 轮询按同一对象 key 重新入队；全部窗口均不产生第二个 release 版本。
 
 验收场景沿用 `docs/zh/design/artifact-manager.md` §8.12 的 11 条并改写为可断言用例。
+
+## 附录 A：类型化客户端与 Fake <a id="三类型化客户端与-fake"></a>
+
+框架不新增完整类型化 CRUD；由 rpmrepo controller 包自行实现。
+
+### A.1 Client 接口 <a id="31-client-接口"></a>
+
+```go
+package rpmrepo
+
+type Client interface {
+    // Project 级资源读取
+    GetProject(ctx context.Context, project string) (*v1.Project, error)
+    GetBuild(ctx context.Context, project, name string) (*v1.Build, error)
+    GetBuildInfo(ctx context.Context, project, name string) (*v1.BuildInfo, error)
+    GetRpmRepo(ctx context.Context, project, name string) (*v1.RpmRepo, error)
+    // ListJobs 按项目作用域读取全部分页；成功返回完整集合，失败返回 nil、error。
+    // 调用方以 labelSelector=ebs.io/build-name=<RpmRepo 名> 做服务端归属过滤，相位、spec-name 与 target-arch 在控制器侧校验。
+    ListJobs(ctx context.Context, project string, options metav1.ListOptions) ([]v1.Job, error)
+    // ListRpmRepos 按项目作用域读取全部分页；成功返回完整集合，失败返回 nil、error。
+    // 调用方以 labelSelector（ebs.io/target-arch）做服务端目标过滤，并按 fieldSelector 排除发布终态。
+    ListRpmRepos(ctx context.Context, project string, options metav1.ListOptions) ([]v1.RpmRepo, error)
+
+    // RpmRepo 状态与清理 finalizer 写入
+    // UpdateRpmRepoStatus 走 /status：写 RpmRepo.status，apiserver 保留受保护 metadata
+    UpdateRpmRepoStatus(ctx context.Context, obj *v1.RpmRepo) (*v1.RpmRepo, error)
+    // UpdateRpmRepo 走主资源 PUT，仅用于移除自身清理 finalizer。
+    UpdateRpmRepo(ctx context.Context, obj *v1.RpmRepo) (*v1.RpmRepo, error)
+}
+```
+
+`ListJobs` / `ListRpmRepos` 通过共享 client 的 `ListProjectPage` 分别调用 `jobs` / `rpmrepos` 的项目级路径；Get 类方法在 404 时返回保留状态码的读取错误，不包装为写错误。`GetProject` 用于读取制品实例 annotation；实例地址通过公共服务配置提供者读取 Config/services。发布策略不因该读取而扩展为直接操作 Project。
+
+**完整分页契约**（由类型化 Client 实现，不由 reconcile 手动翻页）：
+
+- 每次调用从首页开始，复制 `ListOptions` 并清空 `Continue`，不修改调用方参数、不沿用上次调用的游标。`Limit > 0` 时作为每页大小，`Limit == 0` 时默认每页 500 条；负数为本地输入错误。`Limit` 不是结果总数上限，也不使用批次的 Job 数量上限截断列表。
+- 循环调用 `ListProjectPage`，下一页 `Continue` 原样取上一页返回值。整个调用保持 resource、project、labelSelector、fieldSelector、Limit 及其它查询条件不变，不解析或自行构造游标。
+- 仅当响应 `Continue` 为空时结束。空页或不足一页但仍有 Continue 时必须继续读取；不得根据页长度、当前已有候选数或找到在途对象提前返回。
+- 所有页面读取成功后才返回完整集合；无对象返回空集合与 `nil`。完整结果的排序、候选选择与批次截断由 reconcile 执行；列表读取期间不得基于已读页面写 status、提交物化或启动发布。
+- 任意页请求、解码或对象转换失败，丢弃本次已累计数据，返回 `nil, error`，保留读取错误的状态码、原因与重试提示，不包装为 `WriteError`。临时错误按读取错误规则重试；游标过期（410）同样结束本次调用并作为可重试读取错误返回，下一周期从首页重新读取，不拼接新旧扫描结果，也不在本次调用中无限重新扫描。
+- 全部分页共用调用方 context；取消或超时立即结束并丢弃部分结果。响应重复返回已使用的非空游标时终止扫描，作为响应契约错误返回 `PermanentError`，不得无限翻页或返回部分集合。
+- 只有完整成功的列表才能参与“没有剩余 Job”“没有在途发布”等判断。完整分页不等于跨资源事务快照：首次发布仍须遵守 BuildInfo Completed 契约、最新对象复核与 RpmRepo CAS 写入规则。
+
+### A.2 路径约定 <a id="32-路径约定"></a>
+
+- 子资源单对象：`GET /apis/ebs/v1/projects/{project}/{resource}/{name}`，`{resource}` 取 `builds` / `buildinfos` / `rpmrepos`；
+- Job 列表：`GET /apis/ebs/v1/projects/{project}/jobs?labelSelector=ebs.io/build-name=<buildName>`（`buildName` 等于 RpmRepo 名；仅按归属 label 服务端过滤，不附加 `status.phase` 字段选择器）；
+- RpmRepo 列表（发布候选）：`GET /apis/ebs/v1/projects/{project}/rpmrepos?fieldSelector=status.release.phase!=Ready,status.release.phase!=Failed,status.release.phase!=Skipped&labelSelector=ebs.io/target-arch=<arch>`（两个选择器与 Project 路径隐含的 namespace 条件按 AND 组合）；
+- RpmRepo finalizer：`PUT /apis/ebs/v1/projects/{project}/rpmrepos/{name}`。
+- RpmRepo status：`PUT /apis/ebs/v1/projects/{project}/rpmrepos/{name}/status`。
+
+Artifact Manager 的路径与 `ArtifactManagerClient` 一一对应，统一列在 A.3。
+
+写请求必须携带对象的 UID 与 `metadata.resourceVersion`。成功响应必须校验非 nil、UID、name、namespace 一致且 `resourceVersion` 非空；任一不满足都按 `WriteUnknown` 处理。
+
+### A.3 ArtifactManagerClient 接口 <a id="33-artifactmanagerclient-接口"></a>
+
+```go
+type ArtifactManagerClient interface {
+    // SubmitRepository 幂等：相同 repositoryUID 与相同请求摘要是重试，不重复物化。
+    SubmitRepository(ctx context.Context, req CreateRepositoryRequest) (RepositoryResponse, error)
+    GetRepository(ctx context.Context, project, buildName, repositoryUID string) (RepositoryResponse, error)
+    // SubmitRelease 幂等：相同 buildName 与相同请求摘要是重试，不重复发布。
+    SubmitRelease(ctx context.Context, req CreateReleaseRequest) (ReleaseResponse, error)
+    GetRelease(ctx context.Context, project, buildName string) (ReleaseResponse, error)
+    // DeleteBuildRepositories 仅 204 返回 true；202 返回 false，其余异常返回 error。
+    DeleteBuildRepositories(ctx context.Context, project, buildName string) (bool, error)
+    DeleteBuildReleases(ctx context.Context, project, buildName string) (bool, error)
+}
+```
+
+- `SubmitRepository` 对应 `POST /internal/v1/projects/{project}/builds/{buildName}/repositories`；
+- `GetRepository` 对应 `GET /internal/v1/projects/{project}/builds/{buildName}/repositories/{repositoryUID}`；
+- `SubmitRelease` 对应 `POST /internal/v1/projects/{project}/builds/{buildName}/releases`；
+- `GetRelease` 对应 `GET /internal/v1/projects/{project}/builds/{buildName}/releases`；
+- `DeleteBuildRepositories` 对应 `DELETE /internal/v1/projects/{project}/builds/{buildName}/repositories`，不带请求体；
+- `DeleteBuildReleases` 对应 `DELETE /internal/v1/projects/{project}/builds/{buildName}/releases`，不带请求体；两个删除接口分别清理过程仓和发布仓，仅 204 返回 true，202 返回 false，其余异常返回 error。
+- 创建请求的 Project、BuildName 只编码到 URL 路径，不重复写入 JSON 正文。过程仓 GET 必须携带 Project、BuildName 和检查点中的 repositoryUID；发布 GET 携带 Project、BuildName，服务端核对记录归属。
+- 客户端必须保留 Artifact Manager 的稳定错误码与 `retryable` 语义，并把 HTTP 状态、`Retry-After` 与稳定错误码映射为可分类错误（见第八章）；分类错误必须携带 HTTP 状态与 `Retry-After`（>0 表示服务端要求的最短等待），控制器据此换算为 `RequeueAfter`；不得解析 `message` 做判定。
+- 发布接口的响应语义：`202` 表示首次接受、`Creating` 或可重试重放；`200` 表示已 `Ready` 的相同请求；`409 ReleaseIdentityConflict`（同 `buildName`、请求摘要不同；摘要由 Artifact Manager 服务端计算）与 `422`（非法集合或源仓不满足条件）为不可重试；`429` 为可重试并带 `Retry-After`。
+
+`ArtifactManagerClient` 使用的类型与字段说明：
+
+| 类型 | 字段说明 |
+| --- | --- |
+| `RepositoryState` | 过程仓状态：`Creating` / `Ready` / `Failed` / `Deleting` |
+| `CreateRepositoryRequest` / `ManifestReference` | 物化请求：`repositoryUID`、`repositoryName`、`project`、`buildName`、`targetArch`、可选的 `baseRepositoryUID`，以及按 `jobName` 排序的 `manifests` |
+| `RepositoryResponse` | 物化响应：`repositoryUID`、`state`、`attempt`（重试预算的权威计数）、可选的 `pollAfterSeconds`、`contentURL`、`failure` 与 `createdAt` / `updatedAt`（退避窗口锚点，见 §8）/ `completedAt`；RPM 元数据和内容摘要只保留在 Artifact Manager 内部，不在响应中返回 |
+| `FailureInfo` | 失败详情：稳定错误码 `code`、诊断信息 `message`、是否可重试 `retryable` 与发生时间 |
+| `ReleaseState` | 发布状态：`Creating` / `Ready` / `Failed` / `Deleting` |
+| `CreateReleaseRequest` | 发布请求：`buildName`、`project`、`targetArch`、`sourceRepositoryUID`、`excludeSpecs` |
+| `ReleaseResponse` | 发布响应：`buildName`、`state`、可选的 `pollAfterSeconds`、`contentURL`、`failure` 与 `createdAt` / `updatedAt` / `completedAt`（请求摘要与发布摘要由 Artifact Manager 服务端持有，不在响应中返回） |
+| `Timestamp` | 统一的时间字段类型 |
+
+"是否需要发布"与"排除哪些 spec"都由策略决定，控制器不内置业务判定：
+
+```go
+type PublishPolicyInput struct {
+    Project             string
+    Build               *v1.Build
+    BuildInfo           *v1.BuildInfo
+    SourceRepositoryUID string
+    TargetArch          string
+}
+
+type PublishDecision struct {
+    Publish      bool
+    ExcludeSpecs []string
+}
+
+type PublishPolicy interface {
+    Decide(ctx context.Context, input PublishPolicyInput) (PublishDecision, error)
+}
+
+// DefaultPublishPolicy 是首版默认实现：不排除任何 spec，并按内置规则决定是否发布。
+type DefaultPublishPolicy struct{}
+```
+
+- `PublishPolicyInput` 覆盖当前可得的全部依据（Project、Build、BuildInfo、源过程仓 UID、目标架构），后续策略调整只需替换实现；
+- `Decide` 一次返回两项决策：`Publish`（是否需要正式发布）与 `ExcludeSpecs`（发布时排除的 spec 集合），避免两次调用之间依据不一致；
+- 首版默认实现 `DefaultPublishPolicy`：`Publish=false` **当且仅当** `spec.publish=false`；其余情形 `Publish=true`；`ExcludeSpecs` 恒为空；`buildType` 不参与判定；
+- `ExcludeSpecs` 在构造请求前**去重并按字典序排序**，与 Artifact Manager §8.13.2 中 `requestDigest`（服务端计算）的规范化口径一致；
+- 策略返回 error 时按**可重试错误**处理：不提交发布、不写 `PublishSucceed`，记录日志与指标；
+- 策略在 initializer 注入；首版固定 `DefaultPublishPolicy`。
+
+### A.4 Fake <a id="34-fake"></a>
+
+- 类型化 Client Fake 支持预设对象、读取错误、写错误 Outcome 与 resourceVersion 冲突，模拟成功写入，并记录查询条件和写入请求。
+- ArtifactManagerClient Fake 支持预设每个方法的响应序列（状态、attempt、时间、Retry-After 与错误），记录调用次数及请求体，支持重置。
+- 完整分页使用共享 client 的 HTTP 测试服务或单页接口替身验证，不能仅用直接返回完整切片的 Fake 替代。具体响应组合和断言见第十四章。
+
+## 附录 B：对象样例与字段来源 <a id="四对象样例与字段来源"></a>
+
+`RpmRepo` 与 `Build` 同名同 namespace，一对一，仅包含 metadata 与 status，由 Build Controller 在 Pending 阶段 ensure。
+
+初始对象：
+
+```yaml
+apiVersion: ebs/v1
+kind: RpmRepo
+metadata:
+  name: ${build.metadata.name}
+  namespace: ${build.metadata.namespace}
+status:
+  repository:
+    contentURL: artifact://{instance}/repositories/{project}/builds/{baseBuildName}/<base-repositoryUID>/  # Build Controller 创建时预置：上一个发布成功 Build 同名 RpmRepo 的 contentURL
+    repositoryUID: <base-repositoryUID>                                       # Build Controller 创建时预置：同上
+    sourceJobNames: []       # 为空表示本对象尚未产出过版本；仅有继承基线时不可发布
+    transition: null
+  release: null             # 尚未进入发布阶段
+  conditions: []
+```
+
+推进中与发布后示例：
+
+```yaml
+# 物化进行中（存在 repository.transition，尚无新版本）
+status:
+  repository:
+    contentURL: artifact://{instance}/repositories/{project}/builds/{buildName}/<previous-repositoryUID>/
+    repositoryUID: <previous-repositoryUID>
+    sourceJobNames: ["job-0"]
+    transition:
+      inputs:
+        - jobName: job-gcc
+          specName: gcc
+      baseRepositoryUID: <previous-repositoryUID>
+      repositoryUID: <next-repositoryUID>
+
+# 重试耗尽（或不可重试失败）：transition 原样保留，发布终局同次写入
+status:
+  repository:
+    contentURL: artifact://{instance}/repositories/{project}/builds/{buildName}/<previous-repositoryUID>/
+    repositoryUID: <previous-repositoryUID>
+    sourceJobNames: ["job-0"]
+    transition:
+      inputs:
+        - jobName: job-gcc
+          specName: gcc
+      baseRepositoryUID: <previous-repositoryUID>
+      repositoryUID: <next-repositoryUID>
+    updatedAt: "2026-09-14T09:30:00Z"
+  release:
+    phase: Failed
+    transition: null
+    updatedAt: "2026-09-14T09:30:00Z"
+  conditions:
+    - type: RepositoryReady
+      status: "False"
+      reason: RepositoryCreationFailed
+    - type: PublishSucceed
+      status: "False"
+      reason: RepositoryCreationFailed
+
+# 发布后
+status:
+  repository:
+    contentURL: artifact://{instance}/repositories/{project}/builds/{buildName}/<repositoryUID>/
+    repositoryUID: <repositoryUID>
+    sourceJobNames: ["job-1"]
+    transition: null
+    updatedAt: "2026-09-14T10:00:00Z"
+  release:
+    phase: Ready            # 发布完成；publish=false 时为 Skipped
+    sourceRepositoryUID: <repositoryUID>
+    contentURL: artifact://{instance}/repositories/<project>/<arch>/
+    transition: null
+    updatedAt: "2026-09-14T10:00:00Z"
+  conditions:
+    - type: PublishSucceed
+      status: "True"
+      reason: ReleaseActivated
+```
+
+字段来源：
+
+| 字段 | 来源/写入方 | 说明 |
+| --- | --- | --- |
+| `RpmRepo.metadata.name` / `namespace` | Build Controller | 与 Build 同名同 namespace |
+| `RpmRepo.metadata.labels` | Build Controller（创建时写入） | 写入 `ebs.io/target-arch`，值取 `Build.spec.arch` ；本控制器只读、不补写、不改写，用于发布候选的服务端 `arch` 过滤 |
+| `RpmRepo.status.repository.contentURL` | Build Controller（创建时预置基础仓）/ RpmRepo Controller（物化提升时覆盖） | 创建时预置为上一个发布成功 Build 同名 RpmRepo 的 `contentURL`，即本对象的基础仓；提升后为本对象当前可读版本的地址；失败路径不清空。将 Artifact Manager 返回的相对路径记为逻辑地址 `artifact://{instance}/repositories/{project}/builds/{buildName}/{repositoryUID}/`；产出判据见 `sourceJobNames` |
+| `RpmRepo.status.repository.repositoryUID` | Build Controller（创建时预置基础仓）/ RpmRepo Controller（物化提升时覆盖） | 创建时预置为基础仓的 `repositoryUID`（`SubmitRepository` 的 `baseRepositoryUID` 来源）；提升后为本对象当前版本的物理标识。产出判据见 `sourceJobNames` |
+| `RpmRepo.status.repository.sourceJobNames` | RpmRepo Controller | 已成功纳入当前版本的 Job 名称；写入时去重并按字典序排序；不记录失败 Job。为空表示本对象尚未产出过版本（Build Controller 预置的继承基线不计入），其非空是「本对象已产出可发布版本」的唯一判据，不以 repositoryUID / contentURL 或 RepositoryReady 条件代替 |
+| `RpmRepo.status.repository.transition` | RpmRepo Controller | 在途批次或已放弃批次的固定输入（`inputs`）、`baseRepositoryUID` 与 `repositoryUID`；不承载重试计数（计数以 Artifact Manager 的 `attempt` 为准，见 §8）。成功提升时随 `transition=nil` 一起清除，失败收口时原样保留 |
+| `RpmRepo.status.repository.updatedAt` | RpmRepo Controller | 过程仓 status 最近一次有效写入时间（提交批次、失败收口、提升版本时更新）；**不用作退避锚点**（退避以 Artifact Manager 响应的 `updatedAt` 为准，见 §8） |
+| `RpmRepo.status.release` | RpmRepo Controller | 发布状态：`phase`（`Pending` / `Creating` / `Ready` / `Failed` / `Skipped`）/ `sourceRepositoryUID` / `contentURL`（Project / 架构的稳定仓库入口，将 Artifact Manager 返回的相对路径记为 `artifact://{instance}/repositories/{project}/{arch}/`）/ `transition`（`sourceRepositoryUID` + 规范化 `excludeSpecs`）/ `updatedAt`；提交前先写 `release.transition`，它即请求的全部可变输入，重启后据此重放同一请求（请求摘要由 Artifact Manager 服务端计算，不落本状态） |
+| `RpmRepo.status.conditions` | RpmRepo Controller | 过程仓、正式发布条件及 CleanupReady 清理确认（见第九章） |
