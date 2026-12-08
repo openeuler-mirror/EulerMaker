@@ -388,7 +388,7 @@ Business validation is organized under `pkg/apis/ebs/validation`:
 
 #### Multi-source state and Job validation
 
-See the [shared fields](data-models.md#multi-source-snapshots-and-execution-plans) and [manifest/script contract](../../zh/design/data-models~script.md#8-多源码清单与脚本消费). Apiserver validates persisted plans and immutability; Runner's local address rewriting never updates Job.
+See the [shared fields](data-models.md#multi-source-snapshots-and-execution-plans) and [manifest/script contract](data-models~script.md#8-multiple-source-manifests-and-script-consumption). Apiserver validates persisted plans and immutability; Runner's local address rewriting never updates Job.
 
 Validate manifest/state fields, source membership, and export boundaries. `SourcesReady()` derives readiness from the main source, non-nil manifest, complete associated-source commits/cloneURLs, and errors; no independent marker is stored. Confirmed main commits, normalized manifests, and source commits cannot change; completed plans are immutable. Controllers read repository files and resolve sources; apiserver does not query Git.
 

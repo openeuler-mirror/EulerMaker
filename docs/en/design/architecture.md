@@ -58,7 +58,7 @@ The frontend and ebsctl are clients of Gateway and the artifact APIs. The option
 
 1. **Accept build intent**: a user creates a Build through Gateway. API Server validates the input, and Build Controller prepares child resources by stage. Build targets are identified by Project and architecture.
 2. **Pin source and environment inputs**: Snapshot Controller resolves source references and records commits. Build Controller selects an image from `Config/build-target` and records it in BuildInfo. See [Build Controller](../../zh/design/controller-manager~build-controller.md) for when other inputs are captured.
-3. **Resolve and dispatch**: BuildInfo Controller persists the dependency graph, selects packages ready to build, reads `Config/build-resource` and the selected Script, and creates Jobs. See [Script](../../zh/design/data-models~script.md) for source preparation and default RPM behavior.
+3. **Resolve and dispatch**: BuildInfo Controller persists the dependency graph, selects packages ready to build, reads `Config/build-resource` and the selected Script, and creates Jobs. See [Script](data-models~script.md) for source preparation and default RPM behavior.
 4. **Schedule and execute**: Scheduler assigns a Runner. The Runner receives jobs through its own scoped list/watch, prepares the payload and scripts, starts the build container, and continuously collects logs.
 5. **Seal uploads and report results**: after execution ends, Runner enters PostRun, seals logs, artifacts, and the manifest, then reports the final Job state. Build results, installation-check results, and upload outcomes are handled separately; retrying uploads does not rerun the build.
 6. **Advance the process repository**: for non-single builds, RpmRepo Controller queries successful Jobs, freezes an input batch, and requests materialization from Artifact Manager. Artifact Manager validates the inputs and generates an immutable version. After confirming the result, the controller advances the process-repository pointer for subsequent dependent builds.
@@ -121,7 +121,7 @@ References without an English edition link to the Chinese documents:
 | Resource fields, labels, and configuration | [Data models](data-models.md), [labels](../../zh/design/labels.md), [Config](data-models~config.md) |
 | APIs, authentication, and authorization | [API Server](ebs-apiserver.md), [Gateway](ebs-gateway.md) |
 | Sources and dependency orchestration | [Git Server](git-server.md), [Snapshot Controller](../../zh/design/controller-manager~snapshot-controller.md), [BuildInfo Controller](../../zh/design/controller-manager~buildinfo-controller.md) |
-| Scheduling and execution recovery | [Scheduler](scheduler.md), [Runner](runner.md), [Script](../../zh/design/data-models~script.md) |
+| Scheduling and execution recovery | [Scheduler](scheduler.md), [Runner](runner.md), [Script](data-models~script.md) |
 | Artifacts and publication | [Artifact Manager](artifact-manager.md), [RpmRepo Controller](../../zh/design/controller-manager~rpmrepo-controller.md) |
 | Deployment constraints and procedures | [Kubernetes deployment design](../../zh/design/kubernetes-deployment.md), [deployment guide](../../../deploy/kubernetes/README.md), [Compose development environment](../../../hacks/README.md) |
 
