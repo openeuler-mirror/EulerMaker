@@ -426,7 +426,15 @@ delay(n) = min(retryBaseDelay * 2^(n-1), retryMaxDelay)
 
 其中 `n` 从 1 开始，表示即将安排的第 `n` 次自动重试。默认 `retryBaseDelay=1s`、`retryMaxDelay=1m`。`max-retries=5` 表示首次执行失败后最多再执行 5 次，因此单个 revision 最多执行 6 次；设置为 0 表示不自动重试。`RetryCount` 表示当前 revision 已经安排或开始执行的自动重试序号，首次执行时为 0，第一次调用 `AddRateLimited` 后为 1，最大不超过 `max-retries`。操作成功、新的非合并显式意图到达时将 RetryCount 和 Error 清零；合并的 sync 请求保持当前值；不可重试失败和重试耗尽时保留最终 RetryCount 和 Error 供 status 查询。
 
-可重试错误发生且当前 `RetryCount < max-retries` 时，Worker 先令 RetryCount 加一、保存 Error，再调用 `AddRateLimited`；到期取出后 RetryCount 不再增加，只有该次执行再次失败并确实安排下一次重试时才增加。网络超时、临时 DNS/连接错误和远端 5xx 属于可重试错误；URL/认证错误、仓库格式错误和本地权限错误默认不可重试。不可重试错误或重试耗尽时记录 Error 并调用 `Forget`。新的显式 sync/delete 请求增加 revision，可以重新激活已停止重试的 key，并在 Worker 处理该 revision 前清除旧 rate limiter 计数。
+可重试错误发生且当前 `RetryCount < max-retries` 时，Worker 先令 RetryCount 加一、保存 Error，再调用 `AddRateLimited`；到期取出后 RetryCount 不再增加，只有该次执行再次失败并确实安排下一次重试时才增加。不可重试错误或重试耗尽时记录 Error 并调用 `Forget`。新的显式 sync/delete 请求增加 revision，可以重新激活已停止重试的 key，并在 Worker 处理该 revision 前清除旧 rate limiter 计数。
+
+clone/fetch 按执行阶段和结构化错误分类，不通过 Git 错误文本判断是否重试：
+
+- URL 与认证配置校验失败、本地仓库存储或格式校验失败保持不可重试；Git 进程启动失败单独返回 `GitStartFailed`，不作为远端故障重试。
+- 超时返回可重试的 `OperationTimeout`；Git 进程已启动后的其余 clone/fetch 执行失败统一返回 `GitOperationFailed`、`retryable=true`，错误文本仅作为脱敏诊断保留，不参与重试决策。
+- 因此远端认证拒绝、证书错误、仓库不存在，以及 Git 子进程报告的磁盘等错误也会消耗有限重试预算。接受这些故障可能无法自行恢复的取舍，不修改凭据、不跳过证书校验，也不无限重试。错误码本身不能替代 `retryable` 判断。
+
+故障在预算内消失后可自动完成同步；耗尽预算后仍需新的显式 sync 请求。Controller 将可重试同步错误归为临时故障，沿用自身的重试与失败收敛规则，而非立即按仓库输入校验失败跳过。此规则仅用于 clone/fetch，不改变 `/command` 查询的错误分类，也不重置已有 Snapshot 的失败状态。
 
 Worker 每次只终结一次队列项：成功、不可重试失败、重试耗尽以及发现更新 revision 时调用 `Forget` 后 `Done`；仅当前 revision 的可重试失败调用 `AddRateLimited` 后 `Done`。handler 和只读请求不得调用 `Done`、`Forget` 或 `AddRateLimited`。
 
@@ -510,7 +518,7 @@ Git Server 是内部服务，HTTP API 不执行调用方身份认证或角色授
 2. `path_prefix` 去除开头的 `/`，为空表示匹配该 host 下全部仓库，非空匹配完整路径段前缀，`team/` 不得匹配 `team-other/`；
 3. 先匹配 scheme 和 host，再选择最长的 `path_prefix`；相同优先级存在多条规则属于启动配置错误；
 4. HTTP、HTTPS 和 Git 协议没有匹配规则时按匿名方式访问，不回退尝试其他凭证；SSH 没有匹配规则时返回 `AuthNotConfigured`，避免隐式使用运行用户的 SSH 配置、私钥或 agent；
-5. 认证失败属于不可重试错误，错误响应和日志不得包含用户名之外的认证内容。
+5. 本地认证配置准备失败不可重试；Git 子进程报告的远端认证失败按同步执行失败进行有限重试，规则见 5.2 节。错误响应和日志不得包含用户名之外的认证内容。
 
 端口不参与认证规则匹配，同一个 host 的默认端口和非默认端口使用同一组规则。需要按端口隔离凭证时应使用不同域名；首版不增加端口匹配字段。
 
@@ -675,7 +683,13 @@ readiness 检查数据目录可读写且 Worker 已启动；单个远端仓库�
 
 ## 10. 可观测性
 
-结构化日志记录仓库 key、操作类型、Worker、耗时、重试次数和稳定错误类型，不记录凭证、Authorization header、私钥内容或完整命令输出。
+使用 klog 结构化日志，默认输出到标准错误，支持 `--v`、`--logtostderr` 等标准参数，退出时刷新日志。
+
+- 后台同步或删除失败记录仓库 key、操作类型、revision、耗时、当前重试次数、重试上限和稳定错误码；可重试错误耗尽预算后另记一条终止日志。不可重试错误不误报为重试耗尽。
+- `/command` 的进程启动失败和执行超时记录仓库 key、允许列表中的命令名、耗时和错误码。成功查询及普通 Git 非零退出不逐次打印，后者仍由响应返回；请求取消或服务退出不重复记为执行异常。
+- 仓库恢复、临时目录清理和 Smart HTTP 后端异常使用安全字段记录，不拼接原始错误正文。
+
+日志不记录原始仓库 URL、命令参数、请求正文、Authorization header、凭证、私钥、子进程环境或 stdout/stderr。仓库 key 仅包含规范化的主机和仓库路径；错误定位依靠操作、revision 和稳定错误码，不依赖可能含敏感内容的 Git 错误文本。
 
 首版指标包括：
 
@@ -710,6 +724,8 @@ readiness 检查数据目录可读写且 Worker 已启动；单个远端仓库�
 - HTTPS askpass、SSH wrapper、加密私钥 askpass 和临时认证目录清理；
 - origin 不包含凭证，Git stderr、错误响应和日志完成敏感信息脱敏；
 - 重试耗尽后由新请求重新激活；
+- clone/fetch 执行失败不依赖错误文本进行有限重试、故障恢复后的自动收敛，以及命令启动失败不重试；
+- 后台失败与重试耗尽日志、命令启动失败与超时日志，以及成功操作静默、正常取消不误报和敏感字段不泄露；
 - 关闭时 Worker 和 Git 子进程正确退出。
 
 ## 12. 多源码读取与保留边界

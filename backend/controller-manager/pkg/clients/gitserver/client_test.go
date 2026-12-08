@@ -116,13 +116,25 @@ func TestCheckSyncedReadinessAndPathContract(t *testing.T) {
 	}
 }
 
-func TestRepositoryFailureIsPackageValidationError(t *testing.T) {
-	client := newTestClient(t, func(*http.Request) (*http.Response, error) {
-		return response(http.StatusOK, `{"error":{"code":"InvalidRepositoryURL","message":"invalid","retryable":false}}`), nil
-	})
-
-	_, err := client.CheckSynced(context.Background(), "https://example.com/repo.git", time.Time{})
-	assertKind(t, err, ErrorValidation)
+func TestRepositoryFailureClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		kind ErrorKind
+	}{
+		{name: "invalid input", body: `{"error":{"code":"InvalidRepositoryURL","message":"invalid","retryable":false}}`, kind: ErrorValidation},
+		{name: "execution failure", body: `{"error":{"code":"GitOperationFailed","message":"Failed to connect to atomgit.com port 443","retryable":true}}`, kind: ErrorTemporary},
+		{name: "certificate failure", body: `{"error":{"code":"GitOperationFailed","message":"SSL certificate problem: unknown CA","retryable":true}}`, kind: ErrorTemporary},
+		{name: "start failure", body: `{"error":{"code":"GitStartFailed","message":"could not start Git command","retryable":false}}`, kind: ErrorValidation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newTestClient(t, func(*http.Request) (*http.Response, error) {
+				return response(http.StatusOK, tc.body), nil
+			})
+			_, err := client.CheckSynced(context.Background(), "https://example.com/repo.git", time.Time{})
+			assertKind(t, err, tc.kind)
+		})
+	}
 }
 
 func TestResolveCommitID(t *testing.T) {

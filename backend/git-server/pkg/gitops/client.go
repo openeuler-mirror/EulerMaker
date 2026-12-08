@@ -86,7 +86,7 @@ func (c *Client) run(parent context.Context, env []string, name string, args ...
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Start(); err != nil {
-		return "", "", err
+		return "", "", &OperationError{Code: "GitStartFailed", Message: "could not start Git command", Retryable: false}
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
@@ -104,18 +104,16 @@ func classify(err error, stderr string) error {
 	if err == nil {
 		return nil
 	}
-	message := sanitizedMessage(stderr, err)
-	lower := strings.ToLower(message)
+	var operationErr *OperationError
+	if errors.As(err, &operationErr) {
+		return operationErr
+	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return &OperationError{Code: "OperationTimeout", Message: "Git operation timed out", Retryable: true}
 	}
-	if strings.Contains(lower, "authentication failed") || strings.Contains(lower, "permission denied") || strings.Contains(lower, "could not read username") || strings.Contains(lower, "host key verification failed") || strings.Contains(lower, "repository not found") {
-		return &OperationError{Code: "AuthenticationFailed", Message: message, Retryable: false}
-	}
-	if strings.Contains(lower, "could not resolve host") || strings.Contains(lower, "connection timed out") || strings.Contains(lower, "connection reset") || strings.Contains(lower, "remote end hung up") || strings.Contains(lower, "the requested url returned error: 5") {
-		return &OperationError{Code: "RemoteUnavailable", Message: message, Retryable: true}
-	}
-	return &OperationError{Code: "GitOperationFailed", Message: message, Retryable: false}
+	// Retry clone/fetch execution failures within the manager's budget without
+	// depending on Git versions, transports or localized error messages.
+	return &OperationError{Code: "GitOperationFailed", Message: sanitizedMessage(stderr, err), Retryable: true}
 }
 
 func sanitizedMessage(stderr string, err error) string {

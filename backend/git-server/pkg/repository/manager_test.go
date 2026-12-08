@@ -139,6 +139,74 @@ func TestManagerSyncCoalescesPendingRequest(t *testing.T) {
 	}
 }
 
+func TestManagerSyncRecoversAfterExecutionFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		existing bool
+		exhaust  bool
+	}{
+		{name: "clone automatic retry"},
+		{name: "fetch automatic retry", existing: true},
+		{name: "clone after exhausted retries", exhaust: true},
+		{name: "fetch after exhausted retries", existing: true, exhaust: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := storage.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			client := &fakeGit{}
+			manager, err := NewManager(context.Background(), store, client, ManagerConfig{
+				Workers: 1, MaxRetries: 1, RetryBase: time.Millisecond, RetryMax: time.Millisecond,
+				CleanupPeriod: time.Hour,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer manager.queue.ShutDown()
+			origin := "https://example.com/repo.git"
+			sync := func() {
+				t.Helper()
+				if _, err := manager.Sync(origin); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.existing {
+				sync()
+				manager.processNext(context.Background())
+			}
+			failure := &gitops.OperationError{Code: "GitOperationFailed", Message: "unrecognized upstream failure", Retryable: true}
+			client.cloneErr, client.fetchErr = failure, failure
+			sync()
+			manager.processNext(context.Background())
+			s := manager.states["example.com/repo.git"]
+			revision := s.Revision
+			if !s.OperationPending || s.RetryCount != 1 || s.Error == nil || !s.Error.Retryable {
+				t.Fatalf("execution failure did not schedule retry: %+v", s)
+			}
+			if tc.exhaust {
+				manager.processNext(context.Background())
+				if s.OperationPending || s.RetryCount != 1 || manager.queue.NumRequeues(s.Key) != 0 {
+					t.Fatalf("retry budget did not terminate the cycle: %+v", s)
+				}
+				sync()
+				if s.Revision <= revision {
+					t.Fatal("new sync did not reactivate exhausted repository")
+				}
+			}
+			client.cloneErr, client.fetchErr = nil, nil
+			manager.processNext(context.Background())
+			if s.OperationPending || s.Error != nil || s.RetryCount != 0 || s.SyncTime == nil || !s.Available {
+				t.Fatalf("repository did not recover: %+v", s)
+			}
+			if !tc.exhaust && s.Revision != revision {
+				t.Fatal("automatic recovery started a new sync cycle")
+			}
+		})
+	}
+}
+
 func waitFor(t *testing.T, condition func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(time.Second)

@@ -758,7 +758,8 @@ Controller 在 applyJobPhase 中回填最新一代 Job：
 | 父 Build 查询失败                                  | 记录日志 | error（快速退避，达上限转慢速退避） |
 | buildPayload 配置校验失败（E-31） | 先写 `BuildPayloadInvalid=True/reason=BuildPayloadParseFailed` 停止派发，再尽力中止已有 Job；所有可见非终态 Job 已尝试后写 `phase=Failed`，不等待中止成功或 Job 终态，不以 `PermanentError` 留下 Pending | 批次未结束时延迟重入；Failed 成功写入返回零值 + nil；List/写入失败按 7.5、10.2/10.3 分流 |
 | RpmRepo 查询失败（7.1 前置守卫，apiserver 5xx/超时，E-08） | 写 `RpmRepoRetrying` 并记录日志，不计 XML 解析失败次数；后续轮次继续重试。确定性 4xx 拒绝立即按 E-29 停止 | error（快速退避，达上限转慢速退避） |
-| RpmMeta XML 下载/解析失败（15.10，含 bootstrap 层） | 未达停止条件时写 `RpmRepoRetrying` 并继续重试；连续 XML 解析失败达阈值才按 E-29 停止；无效 URL 或确定性 4xx 请求立即停止 | `ReconcileResult{}`（等待下轮）；single prefer 路径返回 requeue |
+| 非 single 的 RpmMeta XML 下载/解析失败（15.10，含 bootstrap 层） | 未达停止条件时写 `RpmRepoRetrying` 并继续重试；连续 XML 解析失败达阈值才按 E-29 停止；无效 URL 或确定性 4xx 请求立即停止 | `ReconcileResult{}`（等待下轮） |
+| single prefer 元数据下载/解析失败（15.10，含 bootstrap 层） | 可重试错误写 `RpmRepoRetrying`，相同 reason 不重复写入，恢复后清除；不计 XML 解析停止次数 | error（快速退避，达上限转慢速退避）；配置或确定性请求错误返回 `PermanentError` |
 | 当前 Snapshot 查询失败（Pending 步骤 0a / Processing 步骤 2.2，与本 Build 同名，含 404 异常瞬态） | 记录日志；计入当前 Snapshot 连续失败计数（`Cache.snapshotReadyFailures`，E-30），未达阈值（`--snapshot-ready-retry-limit`，默认 3）时返回可重试错误 | error（快速退避，达上限转慢速退避） |
 | 当前 Snapshot 查询连续失败达阈值（E-30） | 持久化 SnapshotUnavailable，停止派发并按 6.5 等待已有 Job 收敛后 Completed | 等待返回零值 + nil，List/写入失败按 7.5、10.2/10.3 分流 |
 | spec 下载/解析确定性失败（E-23） | 所有构建类型均跳过受影响 spec 或仓库，记录 PrepareFailed 条目，诊断仅写入该条目的 `SpecResult.message`，不汇总到 BuildInfo conditions；`single` 全部跳过导致空集时按 7.2.3 失败收口 | 其余可用 spec 继续推进；`incremental`/`specified` 空集正常完成 |
@@ -804,7 +805,7 @@ Job 与 BuildInfo 通过 label 关联，无 ownerReference；仅进入 Aborted �
 | `DcgBuildFailed` | 从构建集筛选后的 specDepends 条目首次建图失败（数据异常）；破环算法异常兜底亦复用此 type | 恢复即清除：按 15.9 取得有效图后移除该 condition；已有图不可用使用 `BuildGraphUnavailable`，不重建 |
 | `ReleaseUnavailable` | E-28：非 single 的 release.phase=Failed，reason/message 见对应错误条目 | status=True 为持久化停止派发标记，不因依赖恢复移除；按 6.5 等待已有 Job 收敛后 Completed，保留条件 |
 | `ResourceConfigUnavailable` | E-27：Config/build-resource GET 404，reason 为 `ResourceConfigMissing` | 可恢复的派发暂停条件，不是永久停止标记；不写包级失败、不提前结束 BuildInfo，继续回填已有 Job，5 秒后重新入队。派发前成功读取配置后清除此条件并继续，相同条件不重复写入 |
-| `RpmRepoRetrying` | 非 single 的 RpmRepo 查询或仓库元数据错误 | status=True 仅描述可重试异常，不是停止派发标记；具体计数与恢复见 15.10。single 的稳定入口确认及 prefer 元数据错误返回分类错误，不写此条件 |
+| `RpmRepoRetrying` | 非 single 的 RpmRepo 查询或仓库元数据错误，以及 single prefer 元数据可重试错误 | status=True 仅描述可重试异常，不是停止派发标记；具体计数与恢复见 15.10。single 的稳定入口确认错误仍只返回分类错误，不写此条件 |
 | `RpmRepoUnavailable` | E-29：无效 URL、确定性请求拒绝，或过程仓/bootstrap 仓 XML 连续解析失败达阈值（默认 3 轮）；E-32：single 确认尚未发布且 bootstrap 仓为空（reason=BootstrapRepoRequired） | status=True 为持久化停止派发标记；按 6.5 等待已有 Job 收敛后 Completed，保留明确 reason/message |
 | `SnapshotUnavailable` | E-30：当前 Snapshot GET 404/5xx/超时连续失败达阈值（默认 3 轮，每轮至多计一次），reason/message 见对应错误条目 | status=True 为持久化停止派发标记，不因依赖恢复移除；按 6.5 等待已有 Job 收敛后 Completed，保留条件 |
 
@@ -1375,7 +1376,7 @@ type RpmMetaSources struct {
 | 无效 URL、确定性请求拒绝 | 立即停止；reason 使用 `RpmRepoConfigInvalid`、`BootstrapRepoConfigInvalid` 或 `RpmRepoQueryRejected` |
 | XML 解析失败 | 未达阈值时写 `RpmRepoRetrying`；连续达到 `--rpmrepo-ready-retry-limit`（默认 3）后停止，reason 为 `RpmRepoXmlParseFailed` 或 `BootstrapRepoXmlParseFailed` |
 
-- single 的发布确认与 RPM 元数据读取是两步：每轮新派发前按 7.2.3 确认稳定入口，仅配置非空 prefer 时继续读取选定仓库的 RPM 元数据；不建图、不执行构建依赖门禁，元数据下载或解析失败返回可重试错误，配置或确定性请求错误返回 PermanentError，不计停止次数、不写业务终态。
+- single 的发布确认与 RPM 元数据读取是两步：每轮新派发前按 7.2.3 确认稳定入口，仅配置非空 prefer 时继续读取选定仓库的 RPM 元数据；不建图、不执行构建依赖门禁。元数据下载或解析失败先写 `RpmRepoRetrying=True`，再返回可重试错误，按 9.1 去重。所需元数据恢复后先清除该条件，再派发 Job；条件写入或清除未确认时按写错误协议退出本轮，不继续派发。配置或确定性请求错误仍返回 `PermanentError`，不写重试条件；single 不计 XML 解析停止次数、不因此写业务终态。
 - 性能注：bootstrap 仓（如 everything）primary 元数据文件较大，per-BuildInfo 一次解析终身复用；跨 BuildInfo 不共享（后续可按 URL 全局共享优化，非本期范围）。repomd.xml 体积很小，两步寻址的额外开销可忽略。
 
 ### 15.11 Cache.specDependsCache 与 Cache.specFileCache：specDepends 与 spec 文件内容内存缓存
