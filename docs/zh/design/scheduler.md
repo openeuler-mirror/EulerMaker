@@ -2,7 +2,11 @@
 
 中文 | [English](../../en/design/scheduler.md)
 
-## 一、定位与范围
+Scheduler 将尚未绑定的 Pending Job 分配给满足条件的 Runner。本文先说明职责、设计取舍、数据所有权和运行边界，再给出[接口与调度契约](#详细契约与验收)。详细章节中的要求是实现和验收依据，已发现的实现差距单独列在[当前实现与限制](#当前实现与限制)。
+
+<a id="一定位与范围"></a>
+
+## 一、定位、目标与非目标
 
 Scheduler 负责监听 `ebs/v1` Job 和 Runner，将尚未绑定的 Pending Job 分配到合适的 Runner：
 
@@ -12,7 +16,7 @@ scheduler -> ebs-apiserver -> etcd
 
 Scheduler 只通过 ebs-apiserver 读写资源，不直接访问 etcd，不执行 Job，也不维护 Runner 的本地执行状态。持久化绑定关系以 `Job.status.runner` 为准。
 
-首版范围：
+当前范围与非目标：
 
 - 单个 Job 独立调度，不实现 PodGroup、Gang Scheduling 或 Project Queue。
 - 不实现抢占、资源回收和资源预定。
@@ -33,6 +37,89 @@ Scheduler 只通过 ebs-apiserver 读写资源，不直接访问 etcd，不执�
 | 幂等绑定 | 只绑定 Pending 且未设置 Runner 的 Job，使用 resourceVersion 处理冲突 |
 | 可恢复 | watch 重连、全量 relist 和指数退避形成完整恢复闭环 |
 | 可观测 | 暴露队列、调度周期、插件结果、Bind 和预占相关指标 |
+
+## 核心流程
+
+```mermaid
+flowchart LR
+    AP[ebs-apiserver] -->|List/Watch| C[Scheduler Cache]
+    C -->|Job 事件| Q[Scheduling Queue]
+    C -->|Runner/Job 条件改善| Q
+    Q -->|Pop Job Key| W[Worker]
+    W --> S[Session]
+    C -->|Snapshot| S
+    S --> A[Allocate Action]
+    A --> F[Filter Plugins]
+    A --> P[Score Plugins]
+    A --> ST[Statement]
+    ST -->|Commit: Assume + Bind| AP
+    A -->|CycleResult| W
+    W -->|Done / AddBackoff| Q
+```
+
+正常调度先根据缓存快照执行过滤和评分，再以 Assume + 条件 Bind 提交分配；结果未知时进入确认路径，而不是立即重复绑定。设计选择单活动实例下的本地预占，以减少正常并发超卖，但不提供跨副本预占事务；BindUnknown 恢复窗口的限制见第八章。
+
+| 阅读问题 | 入口 |
+| --- | --- |
+| 哪些 Job、Runner 可以参与调度 | [API 与筛选](#三api-交互)、[资源模型](#五资源模型)、[调度插件](#六调度插件) |
+| 写入结果未知、重启后如何恢复 | [Assumed Cache](#八assumed-cache-与并发)、[结果分类](#九调度结果与错误处理)、[Watch 与关闭](#十watch重同步与关闭) |
+| 队列、内部接口和实现分层 | 第四章、第七章、第十三章 |
+| 部署参数、运行信号和验证 | 第十一章至第十四章；不支持的能力见第一章和第十五章 |
+
+## 关键设计决策
+
+| 决策 | 选择与原因 | 代价或限制 |
+|------|------------|------------|
+| 单活动实例、本地预占 | Assume 在缓存锁内复算容量，协调同进程的多个 worker | 不提供跨副本容量事务；resourceVersion 不能替代选主 |
+| 快照与提交分离 | Filter/Score 使用只读快照，提交时校验 UID、Runner Revision 和当前容量 | 快照过期后重开周期，不能直接沿用旧评分绑定 |
+| 事件驱动与退避 | 对象变化激活队列，临时不可调度任务进入退避 | 当前 ActivateAll 会唤醒全部退避任务，不提供 Project 公平队列 |
+| 条件写入与结果确认 | Bind 携带 resourceVersion，结果未知时保留 assumed，等待 Watch 或 GET 确认 | 确认释放后写请求晚到成功的窗口仍可能低估占用 |
+| 状态字段按职责维护 | Scheduler 只在绑定时设置 phase 和 runner | 不接管执行、心跳超时、Job 中止或删除收敛 |
+| 静态插件集合 | 固定 Allocate Action 与 Filter/Score，启动配置控制并发和退避 | 不支持运行时插件加载；策略变更需升级进程 |
+
+## 状态与数据所有权
+
+| 数据 | 事实来源与写入方 | Scheduler 的边界 |
+|------|------------------|------------------|
+| Job.spec、priority、资源请求与约束 | 上游创建方；API Server 负责业务校验 | 只读；发现无法解析的输入时不写失败终态 |
+| Job.status.runner / phase | API Server 持久化；Scheduler 绑定时条件写入 | 只绑定同一 UID、Pending 且未绑定的 Job，保留其他 status 字段 |
+| Job 执行进度、startTime 与结果 | Runner 执行链路 | 不把绑定时间当作实际执行开始时间 |
+| Runner 能力、容量与心跳 | Runner 上报；Runner Controller 判定失联 | 消费 API 状态，不自行探测宿主机或接管心跳判定 |
+| Job 失联失败与删除收敛 | Job Controller | 已绑定 Job 不由 Scheduler 重新分配 |
+| Running 资源占用 | Cache 中已观察到的 Running Job | 按 Job Key 与 UID 更新，不以重复事件累加占用 |
+| assumed、Revision、Generation | 当前 Scheduler 进程 | 仅用于并发控制和结果确认，不写入 API、不跨进程持久化 |
+| activeQ / backoffQ / inFlight | 当前 Scheduler 进程 | 可由对象事件重建；重启不保留原退避次数或队列位置 |
+
+完整 Job Key 隔离不同 Project 的同名对象，UID 隔离同名重建，resourceVersion 防止覆盖并发更新；Runner Revision 与 assumed Generation 只约束本进程的快照和预占。上述标识不能互相替代，也不能作为授权凭据。
+
+## 运维、升级与回滚
+
+Scheduler 使用独立客户端直连 API Server，依赖 Job/Runner List-Watch 与 Job status 写入。配置和证书入口见[配置](#十一配置)，部署与构建入口见 [Scheduler README](../../../backend/scheduler/README.md)。
+
+- **启动**：加载参数及 TLS 配置，创建 Cache、Queue、Informer 和 handler，等待两个 Informer 及两个 handler registration 同步后启动 worker 和 assumed confirmer。首次同步失败不得开始调度。
+- **运行**：没有可用 Runner 时 Job 保持 Pending；结合队列深度、调度结果、Runner 条件和 API 错误定位原因，不通过手改 Job status 强制绑定。
+- **停止**：SIGINT/SIGTERM 取消生命周期 context，撤销 readiness、关闭队列并等待 worker 和 confirmer 退出。当前实现的 Informer 与请求共用取消信号，不能将第十章的逻辑关闭顺序理解为已实现逐阶段等待。健康 HTTP 服务另有 5 秒关闭期限，该期限不是所有 Bind 请求完成的保证。
+- **升级与回滚**：始终只保留一个活动 Scheduler；停止旧实例后再启动新实例，避免普通滚动更新产生双活动窗口。回滚前核对目标版本与现有 API、Job/Runner 字段和启动参数兼容，不通过清空绑定恢复旧版本。
+- **恢复**：重启通过初始 List 和事件交付重建 Running 占用及待调度队列；本地 assumed 和退避状态不会恢复。已提交的 Bind 不回滚，停机前在途写请求仍需考虑结果未知窗口。
+- **证书与配置轮换**：更新部署配置或挂载文件后重启加载；当前未实现 CA 文件热加载。对 API 的细粒度身份授权仍需单独完成，不能将证书身份识别视为权限隔离已验收。
+
+## 当前实现与限制
+
+当前已实现静态插件调度、资源快照、本地 Assume、条件 Bind、队列退避及到期确认。以下差距依据当前源码列出；后续详细契约保留目标要求，不能据此宣称相应验收已经通过。
+
+| 范围 | 当前实现与验证边界 |
+|------|--------------------|
+| 启动检查 | `pkg/scheduler/scheduler.go` 等待 Informer 和 handler 同步，但未执行第四章要求的独立缓存不变量校验 |
+| assumed 确认错误 | `confirmOne` 将 GET 错误统一计为 error 并保留记录；尚未按第八章区分 NotFound 清理与 401/403 停止确认、撤销 readiness |
+| 探针 | `/healthz` 反映 Run 生命周期及健康服务状态，不逐个检测 worker；`/readyz` 不持续验证 Watch 新鲜度或所有认证错误 |
+| 指标 | 周期、队列、Bind 和确认有基础计数；插件耗时、过滤拒绝和超卖指标仍为固定零占位；unknown release 计数包含所有确认释放，不能精确量化 BindUnknown 窗口 |
+| 配置校验 | 已校验 worker、batch、QPS、Burst 及部分超时；`assume-retry-interval` 的正值要求尚未在参数解析中落实 |
+| 并发保证 | 单实例正常并发 Assume 和 Watch 延迟通过本地占用保护；BindUnknown 晚到成功、重启及多活动实例不具备同等保证 |
+| 尚未支持 | 多副本选主、Project 配额与公平调度、Gang、抢占、资源预定及动态插件均不属于当前能力 |
+
+## 详细契约与验收
+
+以下保留 API、内部协作、队列与错误处理的详细契约及原有章节编号。接口示例表达职责边界；具体文件组织见第十三章，实现差距以上表为准。
 
 ## 三、API 交互
 
@@ -227,24 +314,9 @@ REST client 必须在 transport 的请求生命周期中记录是否已经开始
 
 测试使用同一组接口注入线程安全 fake client。fake 必须支持 resourceVersion 冲突、NotFound、延迟 watch、watch 关闭和 context 取消，不能通过直接访问具体 RESTClient 模拟这些场景。
 
-## 四、总体架构
+<a id="四总体架构"></a>
 
-```mermaid
-flowchart LR
-    AP[ebs-apiserver] -->|List/Watch| C[Scheduler Cache]
-    C -->|Job 事件| Q[Scheduling Queue]
-    C -->|Runner/Job 条件改善| Q
-    Q -->|Pop Job Key| W[Worker]
-    W --> S[Session]
-    C -->|Snapshot| S
-    S --> A[Allocate Action]
-    A --> F[Filter Plugins]
-    A --> P[Score Plugins]
-    A --> ST[Statement]
-    ST -->|Commit: Assume + Bind| AP
-    A -->|CycleResult| W
-    W -->|Done / AddBackoff| Q
-```
+## 四、内部协作
 
 ### 4.1 Cache
 
@@ -892,7 +964,7 @@ GET 返回目标 Runner 上的 Running Job 时，确认协程不能立即 Forget
 
 `ErrBindOutcomeUnknown` 产生的 assumed 使用上述同一确认机制。在其被确认或清理前，不得为同一 Job 启动新 Bind 或重放原 UpdateStatus。
 
-首版明确接受 BindUnknown 恢复窗口内可能短暂低估 Runner 占用：确认 GET 观察到 Job 仍为 Pending 并成功 Forget 后，原 UpdateStatus 仍可能在 apiserver 晚到成功；在对应 Running watch 事件进入 Cache 前，该 Job 暂时既不计入 assumed，也不计入 Running。该窗口可能造成短暂资源超卖，不属于首版的一致性保证。后续应补充 `scheduler_bind_unknown_release_total` 指标；若补充该窗口的诊断日志，应使用 Job Key、Runner、Generation 和原 resourceVersion 定位问题，不输出 Job UID。不得以此为由立即重放 UpdateStatus。后续可通过带调度周期幂等键的 Bind API 消除此限制。
+首版明确接受 BindUnknown 恢复窗口内可能短暂低估 Runner 占用：确认 GET 观察到 Job 仍为 Pending 并成功 Forget 后，原 UpdateStatus 仍可能在 apiserver 晚到成功；在对应 Running watch 事件进入 Cache 前，该 Job 暂时既不计入 assumed，也不计入 Running。该窗口可能造成短暂资源超卖，不属于首版的一致性保证。`scheduler_bind_unknown_release_total` 已有基础计数，但尚未区分普通确认释放与该窗口释放，需完善统计口径；若补充该窗口的诊断日志，应使用 Job Key、Runner、Generation 和原 resourceVersion 定位问题，不输出 Job UID。不得以此为由立即重放 UpdateStatus。后续可通过带调度周期幂等键的 Bind API 消除此限制。
 
 ## 九、调度结果与错误处理
 
@@ -988,13 +1060,13 @@ Scheduler 已支持使用独立的 mTLS 客户端证书直连 ebs-apiserver，ap
 
 ## 十二、可观测性
 
-健康检查：
+当前健康检查：
 
-- `/healthz`：进程和 worker 主循环存活。
-- `/readyz`：认证有效，Job/Runner informer 已同步，队列已启动。
+- `/healthz`：Run 生命周期中的 healthy 标志；健康服务监听失败会置为失败，不独立探测各 worker 是否停滞。
+- `/readyz`：初始 Job/Runner informer 及 handler 同步后置为成功，关闭、结果契约错误或调度返回 terminal-client-error 时置为失败；不保证持续认证有效或 Watch 无延迟。
 - `/metrics`：Prometheus 指标。
 
-至少提供：
+指标契约如下；当前统计口径及占位项见[当前实现与限制](#当前实现与限制)，不能将固定零解释为从未发生拒绝或超卖：
 
 - `scheduler_queue_depth{queue="active|backoff|inflight"}`
 - `scheduler_scheduling_attempts_total{result}`
@@ -1014,30 +1086,21 @@ Scheduler 已支持使用独立的 mTLS 客户端证书直连 ebs-apiserver，ap
 
 ```text
 backend/scheduler/
-├── cmd/scheduler/
-│   └── main.go
+├── cmd/scheduler/main.go          # 入口、信号处理与装配
 ├── pkg/
-│   ├── action/allocate/           # Allocate Action
-│   ├── cache/                     # informer、Indexer、内部状态和 assumed
-│   ├── client/                    # ebs-apiserver REST client
-│   ├── framework/                 # 纯模型、快照、Session、Plugin 接口和结果类型
-│   │   ├── resource.go
-│   │   ├── snapshot.go
-│   │   ├── session.go
-│   │   ├── plugin.go
-│   │   └── result.go
-│   ├── statement/                 # Assume/Forget 与 Job status 事务编排
-│   ├── plugin/
-│   │   ├── phase/
-│   │   ├── unschedulable/
-│   │   ├── runtime/
-│   │   ├── nodeselector/
-│   │   ├── taint/
-│   │   ├── capacity/
-│   │   └── score/
-│   ├── queue/                     # activeQ、backoffQ、inFlight
-│   ├── scheduler/                 # 生命周期和 worker
-│   └── options/                   # 参数与配置校验
+│   ├── action/allocate/allocate.go # Allocate Action
+│   ├── cache/cache.go             # 内部状态、快照与 assumed
+│   ├── client/client.go           # ebs-apiserver REST client
+│   ├── framework/
+│   │   ├── framework.go           # 快照、Session、Plugin 与结果类型
+│   │   └── resource.go            # CPU/Memory 资源计算
+│   ├── statement/statement.go     # Assume/Forget 与 Job status 编排
+│   ├── plugin/plugins.go          # 静态 Filter 与 Score
+│   ├── queue/queue.go             # activeQ、backoffQ、inFlight
+│   ├── scheduler/
+│   │   ├── scheduler.go           # Informer 装配、事件处理、生命周期与 worker
+│   │   └── metrics.go             # 当前指标采集与输出
+│   └── options/options.go         # 参数解析、校验与 REST 配置
 ├── Dockerfile
 ├── go.mod
 ├── go.sum
@@ -1054,13 +1117,15 @@ cmd -> scheduler -> action/framework
 action -> framework/statement
 statement -> cache/client/framework
 plugin -> framework
-cache -> client/framework/API types
+cache -> framework/API types
 framework -> API types
 ```
 
-framework 不得导入 scheduler 内的任何其他包。plugin 和 queue 不得依赖具体 HTTP client。只有 client 包构造 `RESTClient`；statement 依赖 `client.JobInterface` 抽象而不依赖其具体实现，cache 依赖 `client.Interface` 创建 informer并依赖 framework 构造快照。上述依赖必须保持单向，不允许 framework 反向依赖 cache，也不允许 cache 或 client 反向依赖 statement。
+framework 不得导入 scheduler 内的任何其他包。plugin 和 queue 不得依赖具体 HTTP client。只有 client 包构造 `RESTClient`；statement 依赖 `client.JobInterface` 抽象而不依赖其具体实现，当前 informer 由 scheduler 装配并调用 client，cache 依赖 framework 构造快照；3.4 节的 ListerWatcher 示例描述适配契约，不代表两个独立适配器已实现在 client 包。上述依赖必须保持单向，不允许 framework 反向依赖 cache，也不允许 cache 或 client 反向依赖 statement。
 
 ## 十四、测试与验收
+
+本节是验证场景与判定标准，不将场景清单等同于已完成的部署验收。BindUnknown、Watch 重连及退出中的写入确认需保留故障注入；容量和恢复时间须在目标环境测量。
 
 ### 14.1 单元测试
 
@@ -1099,6 +1164,8 @@ framework 不得导入 scheduler 内的任何其他包。plugin 和 queue 不得
 - 非法 Job request、toleration operator 和 effect 不触发 status 写入，以 `QueueDone` 结束；同一 UID 的调度相关更新可以重新激活。
 - tombstone 删除事件。
 
+测试在 `backend/scheduler` module 内运行。当前测试文件集中在 `pkg/cache/cache_test.go`、`pkg/queue/queue_test.go`、`pkg/statement/statement_test.go`、`pkg/plugin/plugins_test.go`、`pkg/framework/resource_test.go` 和 `pkg/options/options_test.go`；文件存在不代表上述所有场景均已覆盖。真实 API Server、Watch 中断、认证失效和停机中的晚到写入仍需单独验证。
+
 所有并发相关测试必须通过：
 
 ```bash
@@ -1120,7 +1187,9 @@ go test -race ./...
 - watch resourceVersion 过期后重新 List 并继续调度。
 - Scheduler 重启后根据 Running Job 重建资源占用。
 
-### 14.3 首版完成标准
+<a id="143-首版完成标准"></a>
+
+### 14.3 验收判定
 
 - 只将 Job 调度到 runtime、selector、taint 和容量均匹配的 Runner。
 - 正常并发调度和单纯 watch 延迟下不发生资源超卖；允许 8 节定义的 BindUnknown 晚到成功窗口内短暂低估占用。
