@@ -189,6 +189,9 @@ func (c *Controller) dispatchSpec(
 			if deterministicRpmRepoError(err) {
 				return controller.ReconcileResult{}, controller.NewPermanentError(err)
 			}
+			if result, writeErr := c.recordRpmRepoRetrying(ctx, round, reason, err.Error()); writeErr != nil || result != (controller.ReconcileResult{}) {
+				return result, writeErr
+			}
 			return controller.ReconcileResult{}, fmt.Errorf("single repository metadata (%s): %w", reason, err)
 		}
 		if result, err := c.clearRpmRepoRetrying(ctx, round); err != nil || result != (controller.ReconcileResult{}) {

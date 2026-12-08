@@ -811,6 +811,108 @@ func testScriptRef() ebsv1.ScriptRef {
 	return ebsv1.ScriptRef{Name: "rpmbuild", UID: "61304b92-72cf-4a41-8bf7-8e0a9d14f6a5", ResourceVersion: "1"}
 }
 
+func TestSingleDispatchMetadataRetryCondition(t *testing.T) {
+	for _, bootstrap := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bootstrap=%v", bootstrap), func(t *testing.T) {
+			c, client, _, _ := newTestController(t)
+			round, _ := dispatchRound(t, c, client, "single-metadata", "a")
+			round.current.Spec.BuildPayload = "prefer:\n- rpm-a\n"
+			repoURL := testRepoURL
+			downloadReason, parseReason := ReasonRpmRepoXMLDownloadFailed, ReasonRpmRepoXMLParseFailed
+			if bootstrap {
+				round.current.Spec.BootstrapRepos = []ebsv1.BootstrapRepo{{URL: testRepoURL}}
+				repoURL = ""
+				downloadReason, parseReason = ReasonBootstrapRepoXMLUnavail, ReasonBootstrapRepoXMLParseFailed
+			}
+			client.SeedBuildInfo(round.current)
+			oldFetch := rpmMetaFetch
+			t.Cleanup(func() { rpmMetaFetch = oldFetch })
+			cause := errors.New("dial tcp: i/o timeout")
+			rpmMetaFetch = func(context.Context, string) ([]byte, error) { return nil, cause }
+			dispatch := func() error {
+				t.Helper()
+				round = &reconcileRound{
+					key:               round.key,
+					current:           getBuildInfo(t, client),
+					build:             testBuildObj("single"),
+					failures:          c.newRoundFailures(round.key),
+					singleRepoChecked: true,
+					singleRepoURL:     repoURL,
+				}
+				depend := dependEntry("a")
+				result, err := c.dispatchSpec(context.Background(), round, "a", &depend, readyJobSnapshot(), testImage, "", nil)
+				if result != (controller.ReconcileResult{}) {
+					t.Fatalf("unexpected requeue: %+v", result)
+				}
+				return err
+			}
+			if err := dispatch(); !errors.Is(err, cause) || controller.IsPermanent(err) {
+				t.Fatalf("download error not retained for retry: %v", err)
+			}
+			first := getBuildInfo(t, client)
+			cond := requireCondition(t, first.Status.Conditions, ConditionRpmRepoRetrying, downloadReason)
+			if cond.Status != metav1.ConditionTrue || !strings.Contains(cond.Message, cause.Error()) || client.statusWrites != 1 {
+				t.Fatalf("condition=%+v status writes=%d", cond, client.statusWrites)
+			}
+			cause = errors.New("another download timeout")
+			if err := dispatch(); !errors.Is(err, cause) {
+				t.Fatalf("repeat failure: %v", err)
+			}
+			repeated := getBuildInfo(t, client)
+			if client.statusWrites != 1 || !reflect.DeepEqual(first.Status.Conditions, repeated.Status.Conditions) {
+				t.Fatal("same reason rewrote the condition")
+			}
+			rpmMetaFetch = func(context.Context, string) ([]byte, error) { return []byte("<repomd>"), nil }
+			if err := dispatch(); err == nil || controller.IsPermanent(err) {
+				t.Fatalf("parse error not retained for retry: %v", err)
+			}
+			requireCondition(t, getBuildInfo(t, client).Status.Conditions, ConditionRpmRepoRetrying, parseReason)
+			if client.statusWrites != 2 || len(listJobs(t, client)) != 0 {
+				t.Fatal("changed reason not recorded or Job dispatched during failure")
+			}
+			rpmMetaFetch = singleMetadataFixture
+			if err := dispatch(); err != nil {
+				t.Fatal(err)
+			}
+			requireNoCondition(t, getBuildInfo(t, client).Status.Conditions, ConditionRpmRepoRetrying)
+			if client.statusWrites != 3 || len(listJobs(t, client)) != 1 {
+				t.Fatalf("recovery: status writes=%d jobs=%d", client.statusWrites, len(listJobs(t, client)))
+			}
+		})
+	}
+}
+
+func TestSingleDispatchMetadataConditionWriteFailure(t *testing.T) {
+	for _, recovering := range []bool{false, true} {
+		for _, statusCode := range []int{409, 503} {
+			t.Run(fmt.Sprintf("recovering=%v/status=%d", recovering, statusCode), func(t *testing.T) {
+				c, client, _, _ := newTestController(t)
+				round, _ := dispatchRound(t, c, client, "single-metadata-write", "a")
+				round.current.Spec.BuildPayload = "prefer:\n- rpm-a\n"
+				round.build = testBuildObj("single")
+				round.singleRepoChecked, round.singleRepoURL = true, testRepoURL
+				oldFetch := rpmMetaFetch
+				t.Cleanup(func() { rpmMetaFetch = oldFetch })
+				rpmMetaFetch = func(context.Context, string) ([]byte, error) { return nil, errors.New("download failed") }
+				if recovering {
+					upsertCondition(&round.current.Status.Conditions, ConditionRpmRepoRetrying, ReasonRpmRepoXMLDownloadFailed, "old failure")
+					rpmMetaFetch = singleMetadataFixture
+				}
+				round.current = client.SeedBuildInfo(round.current)
+				client.InjectWrite("update-status", clientpkg.WriteRejected, statusCode, false)
+				depend := dependEntry("a")
+				result, err := c.dispatchSpec(context.Background(), round, "a", &depend, readyJobSnapshot(), testImage, "", nil)
+				if err == nil && result == (controller.ReconcileResult{}) {
+					t.Fatal("failed condition write was ignored")
+				}
+				if client.statusWrites != 0 || len(listJobs(t, client)) != 0 {
+					t.Fatal("unconfirmed condition write allowed dispatch")
+				}
+			})
+		}
+	}
+}
+
 func TestDispatchBatchWritesStatusOnce(t *testing.T) {
 	c, client, _, _ := newTestController(t)
 	bi := testBuildInfoObj(ebsv1.BuildInfoProcessing)
