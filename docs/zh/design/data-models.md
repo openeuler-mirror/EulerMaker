@@ -4,7 +4,17 @@
 
 ## 概述
 
-本文档完整定义 EulerMaker 系统中所有 RESTful 资源的结构体，每个字段均标明 Go 类型、JSON tag 与业务含义。所有资源遵循 `apiVersion: ebs/v1`。
+本文说明 EBS 资源的字段语义、作用域、状态归属和跨组件约束，不作为完整 Schema 的手工副本。公共结构以 [api/ebs/v1](../../../api/ebs/v1) 和 [api/iam/v1](../../../api/iam/v1) 为准，对外可访问接口以 Gateway 生成的 OpenAPI 为准。本文 EBS 资源使用 `apiVersion: ebs/v1`；IAM 资源及其校验边界见 [API Server 设计](ebs-apiserver.md)。
+
+## 公共 API 约定
+
+- **输入与观测分离**：`spec` 表达输入，`status` 记录组件观测和执行结果；主资源与 `/status` 的允许修改范围由 API Server 按资源校验，Gateway 可以进一步收紧对外方法。
+- **身份与版本分离**：名称用于定位，UID 区分同名重建，resourceVersion 用于条件写入。客户端把 resourceVersion 当作不透明值，不比较不同对象或存储的版本大小，也不用 generation 替代并发保护。
+- **删除与完成分离**：deletionTimestamp 表示进入删除流程，finalizer 表示仍需完成清理；业务终态不代表物理删除或外部操作排空。
+- **Condition 与 phase 分工**：phase 表示对象主流程，Condition 表示具体判断及原因。Condition 是否足以确认外部操作，由对应资源的检查点和状态校验协议决定，不是所有对象的通用事务凭证。
+- **列表约定集中维护**：List 类型统一使用 TypeMeta、ListMeta 与 items；items 的元素类型与资源对应，不在每个资源章节重复声明相同包装。
+
+默认值、不可变字段及创建/更新校验由各资源章节说明；写入确认、投影查询、删除与存储版本细节见 [API Server 设计](ebs-apiserver.md)。
 
 ---
 
@@ -38,6 +48,18 @@ metav1.TypeMeta `json:",inline"`
 metav1.ListMeta `json:"metadata,omitempty"`
 Items           []Xxx `json:"items"`
 ```
+
+常用 List 类型的元素对应关系如下；BuildGraph、Config 和 Script 的 List 遵循相同规则。
+
+| List 类型 | items 元素 |
+| --- | --- |
+| <a id="projectlist"></a>`ProjectList` | `Project` |
+| <a id="snapshotlist"></a>`SnapshotList` | `Snapshot` |
+| <a id="buildlist"></a>`BuildList` | `Build` |
+| <a id="buildinfolist"></a>`BuildInfoList` | `BuildInfo` |
+| <a id="rpmrepolist"></a>`RpmRepoList` | `RpmRepo` |
+| <a id="joblist"></a>`JobList` | `Job` |
+| <a id="runnerlist"></a>`RunnerList` | `Runner` |
 
 Project 下的子资源使用嵌套路由，路径中的 `{project}` 是 Snapshot、Build、BuildInfo、BuildGraph、RpmRepo、Job 的唯一项目归属来源。Config 和 Script 为集群级资源。
 
@@ -155,16 +177,6 @@ type ProjectStatus struct {
 
 Project 不保存最新构建状态。调用方按 Project 路径查询 Build，通过 `ebs.io/target-arch` label 过滤，并使用默认的创建时间倒序和 `limit=1` 获取目标下最新 Build；构建状态以该 Build 的 `status` 为准。
 
-### ProjectList
-
-```go
-type ProjectList struct {
-    metav1.TypeMeta `json:",inline"`
-    metav1.ListMeta `json:"metadata,omitempty"`
-    Items []Project `json:"items"`
-}
-```
-
 ---
 
 ## 二、Snapshot（快照）
@@ -215,16 +227,6 @@ type SnapshotStatus struct {
 | `phase` | `SnapshotPhase` | 公共 `ebs/v1` API 定义的稳定取值：`Pending` / `Processing` / `Active` |
 | `packageRepoStatuses` | map[string]PackageRepoStatus | Snapshot Controller 根据 `spec.packageRepos` 写入的各包解析状态；成功记录 commit，失败记录包级 error |
 | `conditions` | []metav1.Condition | 记录 Snapshot 整体异常；包级错误记录于 `packageRepoStatuses` |
-
-### SnapshotList
-
-```go
-type SnapshotList struct {
-    metav1.TypeMeta `json:",inline"`
-    metav1.ListMeta `json:"metadata,omitempty"`
-    Items []Snapshot `json:"items"`
-}
-```
 
 ---
 
@@ -343,16 +345,6 @@ type BaseBuildRef struct {
 | `endTime` | metav1.Time | 结束时间 |
 | `baseBuildRef` | BaseBuildRef | 仅非 single 使用的基础 Build 名称，single 保持为空；未设置表示尚未查询，`{}` 表示已查询但没有基础 Build；过程仓 UID 和地址从同名 RpmRepo 获取 |
 | `conditions` | []metav1.Condition | 状态条件；BuildInfo 因 buildPayload 配置错误进入 `Failed` 时，`BuildSucceed=False/reason=BuildPayloadParseFailed`，错误详情见同名 BuildInfo 的 condition message |
-
-### BuildList
-
-```go
-type BuildList struct {
-    metav1.TypeMeta `json:",inline"`
-    metav1.ListMeta `json:"metadata,omitempty"`
-    Items []Build `json:"items"`
-}
-```
 
 ---
 
@@ -480,16 +472,6 @@ type MissingDep struct {
 | `versionRequests` | VersionConstraint | 版本约束 |
 
 ---
-
-### BuildInfoList
-
-```go
-type BuildInfoList struct {
-    metav1.TypeMeta `json:",inline"`
-    metav1.ListMeta `json:"metadata,omitempty"`
-    Items []BuildInfo `json:"items"`
-}
-```
 
 ---
 
@@ -671,16 +653,6 @@ Build/BuildInfo 不持久化子资源创建请求登记。删除按当前可见�
 | `contentURL` | string | Project/架构稳定仓库入口 |
 | `transition` | *ReleaseTransition | 正在准备或激活的固定发布输入 |
 | `updatedAt` | *metav1.Time | 正式发布状态最近更新时间 |
-
-### RpmRepoList
-
-```go
-type RpmRepoList struct {
-    metav1.TypeMeta `json:",inline"`
-    metav1.ListMeta `json:"metadata,omitempty"`
-    Items []RpmRepo `json:"items"`
-}
-```
 
 ---
 
@@ -904,16 +876,6 @@ type JobResult struct {
 - 安装依赖失败但上传封账成功时，`result.status=InstallFailed`、`phase=Succeeded`，产物仍可物化。
 - `result=nil` 不表示成功，也不因进程退出码为 0 自动补齐结果。
 
-### JobList
-
-```go
-type JobList struct {
-    metav1.TypeMeta `json:",inline"`
-    metav1.ListMeta `json:"metadata,omitempty"`
-    Items []Job `json:"items"`
-}
-```
-
 ### Job 删除生命周期
 
 Job 创建默认带 `ebs.io/job-archive`，仅终态允许删除；非终态由上层先调用 `/abort` 并确认终态，再发起 DELETE。删除必先迁移为 OldJob，源 Job 不执行制品清理或自动中止。OldJob 默认带 `ebs.io/job-cleanup`，其删除流程统一清理产物和日志。两类 finalizer 分属不同对象，不需要切换。
@@ -1066,16 +1028,6 @@ type RunnerInfo struct {
 | `arch` | string | CPU 架构 |
 | `runtimeVersion` | string | 执行运行时版本，当前 runner agent 暂不主动填充 |
 | `agentVersion` | string | Runner 构建时注入的完整 Git commit；未注入时为 `unknown` |
-
-### RunnerList
-
-```go
-type RunnerList struct {
-    metav1.TypeMeta `json:",inline"`
-    metav1.ListMeta `json:"metadata,omitempty"`
-    Items []Runner `json:"items"`
-}
-```
 
 ---
 

@@ -469,7 +469,7 @@ Scheduler assigns status.runner/phase; Runner never claims Pending Jobs itself.
 
 ### 7.1 Multiple-source Address Resolution
 
-BuildInfo supplies a pinned plan; see [model](../../zh/design/data-models.md#多源码快照与任务计划) and [Script contract](../../zh/design/data-models~script.md#8-多源码清单与脚本消费). Runner only converts logical addresses. It does not clone, verify checkout, apply exports, or read manifests. Default rpmbuild inside the business container handles source retrieval/checkout/export; no preparation container, Agent preparation program, or source-ready checkpoint is added.
+BuildInfo supplies a pinned plan; see [model](data-models.md#multi-source-snapshots-and-execution-plans) and [Script contract](../../zh/design/data-models~script.md#8-多源码清单与脚本消费). Runner only converts logical addresses. It does not clone, verify checkout, apply exports, or read manifests. Default rpmbuild inside the business container handles source retrieval/checkout/export; no preparation container, Agent preparation program, or source-ready checkpoint is added.
 
 1. Use the Job's pinned endpoint snapshot/mode independently for main and every source_plan.sources[] entry. internal resolves git-server:///git/... through the internal Git endpoint; external uses each source's own origin_url, not main's or Git Server's external endpoint.
 2. Modify only local /workspace/payload.json. Preserve origin_url, commit_id, manifest_present, exports, and source order. Convert top-level clone_url consistently with main. Missing endpoints/invalid protocols follow existing retry/failure behavior, without unresolved logical URLs or automatic mode switching.
