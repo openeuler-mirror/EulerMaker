@@ -1,6 +1,10 @@
 # Git Server 设计
 
-## 1. 定位
+中文 | [English](../../en/design/git-server.md)
+
+<a id="1-定位"></a>
+
+## 1. 定位、目标与非目标
 
 多源码构建中的职责与源码保留边界见本文[多源码读取与保留边界](#12-多源码读取与保留边界)。本服务不解释包清单或打包规则。
 
@@ -35,7 +39,81 @@ Controller / internal client
 6. 执行构建流程需要的有限 Git 只读查询；
 7. 通过 Smart HTTP 提供只读 clone/fetch。
 
-首版只持久化最近成功同步时间，不持久化队列意图、错误和重试状态；不支持 Git LFS、submodule 递归同步、Snapshot commit 保留、磁盘配额和自动 GC。
+裸仓库及其 origin 持久化到数据目录；最近成功同步时间 SyncTime、队列意图、错误和重试状态只保存在内存，重启后需重新同步确认；不支持 Git LFS、submodule 递归同步、Snapshot commit 保留、磁盘配额和自动 GC。
+
+## 核心流程与职责边界
+
+调用方提交仓库同步意图后，服务按规范化 key 合并请求，Worker 串行执行同仓库的 clone/fetch 或删除。首次 clone 在临时目录完成并原子发布；调用方查询同步结果后自行固定 commit 和更新业务状态。只读查询与 Smart HTTP 使用同仓库读锁，避免与同步、删除同时操作仓库。
+
+| 参与方 | 职责 |
+|--------|------|
+| Git Server | URL 规范化、镜像同步、有限只读查询、只读 clone、进程内重试及本地目录清理 |
+| Snapshot Controller | 发起同步、确认本轮同步基线、解析并固化主包与关联源 commit |
+| BuildInfo Controller | 使用已固定 commit 查询构建所需内容；解析 spec 与依赖 |
+| Runner / 构建脚本 | 解析逻辑克隆地址，按固定 commit 获取源码并执行构建；external 模式按 Runner 契约使用 origin_url |
+| 运维与部署 | 单活动实例、数据卷、远端凭证、网络访问边界及备份恢复 |
+
+Git Server 不解释多源码清单，不决定增量构建集合，不回写 Project、Snapshot、BuildInfo 或 Job，不把镜像可用性等同于某次构建输入已经确认。资源字段和业务状态由[数据模型](data-models.md)及对应 Controller 定义。
+
+## 关键设计决策
+
+| 决策 | 选择与理由 | 代价或限制 |
+|------|------------|------------|
+| 可读的规范化仓库 key | 同 host/path 的不同协议共享镜像，路径可供运维识别 | 不同凭证不形成租户隔离；后续请求不自动替换已有 origin |
+| 单实例、每仓库串行写入 | Worker 共享稳定状态指针及 operationLock，读写操作按锁排序 | 无分布式锁；不能让多个进程共享目录并发写入 |
+| 最新意图与 revision | 合并未完成的重复 sync，旧操作结果不能覆盖新意图 | 意图和退避不持久化，重启需要调用方重新提交 |
+| 临时 clone 后原子发布 | 在 dataDir 同一文件系统中准备并用 RENAME_NOREPLACE 发布 | Linux 文件系统原语是运行前提；不通过复制降级处理 EXDEV |
+| 删除先隔离再清理 | 先从可见路径移走，再清理隔离目录，避免半删除仓库继续服务 | 逻辑删除不代表临时磁盘空间已全部释放 |
+| 固定提交由调用方维护 | 镜像服务只提供同步和 Git 查询事实 | 不提供 Snapshot commit pin、长期保留或不可变源码归档 |
+| 远端认证与 API 信任分离 | Secret 只供访问上游 Git；管理 API 依赖内部网络隔离 | 当前没有调用方身份授权或远端 host 白名单 |
+
+## 状态与数据所有权
+
+| 数据 | 事实来源及生命周期 | 使用边界 |
+|------|--------------------|----------|
+| 裸仓库对象、refs、origin | 本地数据目录持久化；同步操作维护 | 存在不代表已满足调用方本轮同步基线；固定 commit 不保证永久保留 |
+| 仓库 key | 统一 URL 转换规则 | sync/status/delete/command 共用，不以请求协议生成重复镜像 |
+| SyncTime | 本进程最后成功操作的 UTC 时间 | 重启为空；失败 fetch 不抹去此前成功时间，不作为跨重启检查点 |
+| DesiredAction、revision、错误和退避 | 当前进程内存 | 保护最新意图和自动重试，不是持久任务队列 |
+| operationLock | 同 key 稳定状态对象 | 协调本进程读写，不替代文件系统安全操作或跨进程锁 |
+| clone/delete/auth 临时目录 | 服务生成的随机单级名称 | 只服务当前操作或待清理残留；不得复用未知目录 |
+| Snapshot commit / source plan | Snapshot Controller 与 API Server | Git Server 不改写、不重新选择构建提交 |
+| Config/services 与认证 Secret | 运维分别维护服务入口和远端凭证 | 地址配置不携带密钥；修改入口不迁移镜像数据 |
+
+## 一致性与恢复边界
+
+- **请求受理与完成分开**：同步、删除的受理结果不能替代后台完成确认；调用方依据第四章响应和第五章恢复契约推进。
+- **旧结果隔离**：同步/删除切换以内部 revision 判断最新意图；旧操作的成功、失败和重试不能覆盖较新请求。
+- **目录发布与清理分开**：原子移动确立仓库可见性或逻辑删除，后续清理失败仍须记录并重试，不能恢复已经失效的同步时间。
+- **读取只保证当前请求**：command 和单次 Smart HTTP 持读锁；一次 clone/fetch 的多个 HTTP 请求之间可能发生同步或删除，客户端仍需重试。
+- **重启重新确认**：扫描恢复合法 bare repository 和 origin，但不恢复 SyncTime、排队意图及错误。调用方重新提交 sync，成功 fetch 后才恢复 status 的 sync_time/clone_path。
+
+## 运维、升级与回滚
+
+启动先解析参数、安全打开 dataDir、加载认证文件并扫描仓库，再启动 Worker 和 HTTP 服务。部署与参数见第八、九章；具体入口和构建方法见 [Git Server README](../../../backend/git-server/README.md)。
+
+- **健康与诊断**：/healthz 只确认 HTTP handler 可响应；/readyz 读取 Manager ready 标志，不持续验证磁盘可写、每个 Worker 存活或上游可达。故障诊断结合稳定错误码、队列/Worker 指标和安全日志，不能仅凭 200 推断同步成功。
+- **停机**：取消根 context、撤销 readiness、关闭队列并等待 Worker；HTTP Shutdown 使用独立期限。`--shutdown-timeout` 只约束 HTTP 等待，不是全部磁盘清理已完成的保证；调用方重启后重新提交未确认意图。
+- **升级与回滚**：先停止旧实例再启动新实例，保持 dataDir 独占。回滚前核对 Git 版本、裸仓库格式、命令约束、配置及 Linux 系统调用支持；不通过删除镜像来恢复旧版本。
+- **备份恢复**：当前没有在线一致性备份屏障。停止写入及进程后备份完整裸仓库数据和 origin；凭证按 Secret 管理单独保护。恢复后重新扫描、提交 sync，并验证构建固定 commit 可获取；临时认证目录不是可复用的备份凭证。
+- **容量**：持久镜像与 .tmp 共用文件系统，需为并发 clone、删除残留和 Git 操作留出空间。当前无磁盘配额、自动 GC 或按 Snapshot 生命周期保留；容量与恢复耗时需在目标环境实测。
+- **凭证轮换**：认证 TOML 只在启动时加载，更换后重启；服务地址在 Config/services 维护。切换地址仍需保证仓库路径与已固化提交可用。
+
+## 当前实现与限制
+
+URL 规范化、安全目录操作、队列同步/删除、受限查询、Smart HTTP 及安全异常日志已有实现。协议示例是职责与接口参考，测试清单不是全部场景已通过的证明。
+
+| 范围 | 当前边界 |
+|------|----------|
+| Ready 标志 | NewManager 完成扫描后设置 ready，Run 取消时清除；不是持续磁盘探测，也不是逐个 Worker 的存活确认 |
+| 指标 | 已有队列深度、活动 Worker、可用仓库数、sync/delete 结果计数、重试及耗时总和/次数；尚无独立 clone/fetch/command 耗时指标 |
+| 重启与保留 | 内存意图、错误、SyncTime 不恢复；没有持久化任务重放或固定 commit 保留保证 |
+| 访问边界 | 管理 API 无身份授权，远端无 host 白名单；远端认证规则不构成 API 调用方权限 |
+| 扩展能力 | 不支持 push、分片、多副本协调、Git LFS、递归 submodule、磁盘配额及自动 GC |
+
+## 详细契约与验收
+
+以下保留原有章节编号、请求响应、状态和文件系统协议。概览不替代接口错误处理、并发规则和凭证边界。
 
 ## 3. 仓库存储路径
 
@@ -633,6 +711,7 @@ git-server \
 | `--clone-workers` | `100` | Smart HTTP 同时处理的最大请求数，与同步 Worker 独立 |
 | `--allow-insecure-http-auth` | `false` | 是否允许通过明文 HTTP 使用用户名和密码；生产环境必须保持关闭 |
 | `--auth-config` | 无 | 远端 Git 认证 TOML 文件，未配置时只允许匿名访问远端仓库 |
+| `--shutdown-timeout` | `30s` | HTTP 优雅关闭等待期限，必须大于 0；超时后关闭 HTTP 连接，主进程仍等待同步 Worker 退出 |
 
 Git Server 仅返回与部署地址无关的 `clone_path`，不根据请求 Host 推断克隆地址。`workers`、`clone-workers`、超时、重试次数、退避参数和输出限制必须在启动时完成范围校验，非法值导致进程启动失败。
 
@@ -679,7 +758,7 @@ ca = """-----BEGIN CERTIFICATE-----
 - 配置 liveness、readiness 和优雅终止；
 - HTTP 管理路径仅向受信任组件开放；对外代理只转发 `/git/`。
 
-readiness 检查数据目录可读写且 Worker 已启动；单个远端仓库不可访问不影响整个服务的 readiness。
+readiness 返回 Manager 的 ready 标志：仓库恢复扫描完成后置为成功，关闭时置为失败。当前不持续检查数据目录可读写或每个 Worker 存活；单个远端仓库不可访问不影响整个服务的 readiness。
 
 ## 10. 可观测性
 
@@ -691,15 +770,22 @@ readiness 检查数据目录可读写且 Worker 已启动；单个远端仓库�
 
 日志不记录原始仓库 URL、命令参数、请求正文、Authorization header、凭证、私钥、子进程环境或 stdout/stderr。仓库 key 仅包含规范化的主机和仓库路径；错误定位依靠操作、revision 和稳定错误码，不依赖可能含敏感内容的 Git 错误文本。
 
-首版指标包括：
+当前 `/metrics` 输出：
 
-- 同步和删除队列深度；
-- 同步成功、失败和重试次数；
-- clone、fetch、删除和查询耗时；
-- 当前工作的 Worker 数量；
-- 本地仓库数量。
+| 指标 | 语义 |
+|------|------|
+| `git_server_queue_depth` | 工作队列长度，不等于全部排队、执行及延迟重试意图的总数 |
+| `git_server_active_workers` | 当前活动 Worker 数 |
+| `git_server_repositories` | 内存状态中 Available 为 true 的仓库数 |
+| `git_server_operations_total{operation,result}` | sync/delete 的 success/failure 计数 |
+| `git_server_retries_total` | 自动重试计数 |
+| `git_server_operation_duration_seconds_sum/count{operation}` | sync/delete 累计耗时及次数，不提供延迟分位数 |
+
+sync 统计合并首次 clone 和后续 fetch；当前未单独采集 Smart HTTP clone/fetch 和 `/command` 查询耗时。计数在进程重启后重新开始，不代替持久化审计或调用方结果确认。
 
 ## 11. 测试要求
+
+以下为验证场景与验收要求，不表示已完成目标环境联调或容量测试。单元测试位于 `pkg/repository`、`pkg/storage`、`pkg/gitops`、`pkg/command`、`pkg/server` 和 `pkg/options` 对应的 `*_test.go`；运行时进入 `backend/git-server` module。目录安全与并发需结合 Linux 文件系统故障注入，真实上游认证、反向代理、停机及固定提交可达性需部署验证。仅修改本文时不声称运行了业务测试。
 
 至少覆盖：
 
