@@ -14,7 +14,7 @@ COPY api /build/api
 COPY backend/ebs-apiserver .
 RUN go mod tidy && go build -ldflags="-s -w" -o ebs-apiserver ./cmd/
 
-FROM openeuler/openeuler:24.03-lts
+FROM openeuler/openeuler:24.03-lts-sp4
 
 RUN dnf update -y && \
     dnf install -y ca-certificates shadow-utils && \

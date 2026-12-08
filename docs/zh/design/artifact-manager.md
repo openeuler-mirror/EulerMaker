@@ -2,8 +2,6 @@
 
 中文 | [English](../../en/design/artifact-manager.md)
 
-<a id="一定位"></a>
-
 ## 一、定位、目标与非目标
 
 Artifact Manager 是 EulerMaker 的构建结果数据服务，负责接收 Runner 上传的构建产物和日志，并提供查询、下载、保留与清理能力，同时提供 RPM 过程仓物化和正式仓库发布能力。过程仓物化和正式发布均由 Controller Manager 中的 RpmRepo Controller 驱动。
@@ -13,8 +11,6 @@ Artifact Manager 管理文件正文及其元数据，文件正文存储在本地
 可选 RPM 签名属于 Manifest 封账流程：上传完成后由服务端自动签名，成功后才提交最终清单；Runner 不为 RPM 调用独立签名接口。
 
 构建阶段的 EFI、内核模块和 IMA 文件签名另见[构建阶段文件签名](#七构建阶段文件签名)：接口、Runner 代理和默认构建脚本临时适配已实现，真实签名环境仍需验收；在 RPM 打包前完成文件签名，不替代封账时的 RPM 签名。
-
-<a id="二设计目标"></a>
 
 ### 目标
 
@@ -36,8 +32,6 @@ Artifact Manager 管理文件正文及其元数据，文件正文存储在本地
 
 本文按职责、核心流程、状态与数据、一致性与故障恢复、安全与运行边界组织主说明，随后提供详细参考与验收。协议编号沿用原编号，已有链接锚点保持可用。
 
-<a id="三总体架构"></a>
-
 ## 二、总体架构与核心请求流程
 
 ```mermaid
@@ -56,8 +50,6 @@ Runner 直接访问 Artifact Manager，上传正文不经过 ebs-gateway，避�
 Artifact（包含上传幂等信息）和 Job 上传清单均以元数据文件形式存放在本地持久化目录，不依赖独立数据库。Artifact、LogStream 和 JobUploadManifest 元数据均按需读取，本地元数据文件是事实来源。
 
 普通产物、实时日志和构建文件签名是不同协议：普通产物以完整文件重传，日志按 chunk/sequence 恢复，文件签名在单次请求中返回结果。不能混用三者的幂等与重试规则。
-
-<a id="32-实现分层"></a>
 
 ### 2.1 实现分层
 
@@ -86,8 +78,6 @@ Artifact（包含上传幂等信息）和 Job 上传清单均以元数据文件�
 | 资源清理 | 上层停止写入和使用输入 → 调用 DELETE → 确认完成 | Job 删除仅 204 确认完成；Build 仓库删除先持久停止标记，202 表示仍需等待 |
 
 正常流程不替代第五至十章的崩溃恢复协议。Controller 对业务对象的状态回填和 finalizer 编排见对应 Controller 文档，Artifact Manager 仅提供数据面事实。
-
-<a id="十四与-job-status-的关系"></a>
 
 ### 2.3 与业务状态的关系
 
@@ -158,8 +148,6 @@ RpmRepo Controller 根据 Job phase 与 labels 选批，不预查 Manifest；Art
 
 <a id="121-容量与性能模型"></a>
 
-<a id="171-容量与性能模型"></a>
-
 ### 容量与性能模型
 
 限额不是容量承诺。部署前按目标并发和实际 RPM 分布测量下列数据；本节示例用于估算，不是已完成压测的结论。
@@ -182,8 +170,6 @@ RpmRepo Controller 根据 Job phase 与 labels 选批，不预查 Manifest；Art
 压测至少覆盖空闲、多 Job 并发上传/日志、物化与发布重叠、长日志重放及大量历史记录重启。记录吞吐、请求 P95/P99、RSS 峰值、磁盘与 inode 使用、fsync 延迟、排队时间和启动到 HTTP 可用的时间。当前没有经验证的 QPS、启动时限或 SLA 承诺；容量告警阈值和资源余量由部署方根据测量结果确定。
 
 <a id="122-可观测性与健康检查"></a>
-
-<a id="172-可观测性与健康检查"></a>
 
 ### 可观测性与健康检查
 
@@ -213,8 +199,6 @@ GET /readyz    # HTTP 监听后固定返回 200
 上传、日志与仓库的必要恢复及签名初始化在 HTTP 监听之前执行，期间探针无法连接。Completed 日志正文校验跳过，过期上传临时文件清理及首次历史发布保留扫描异步执行，就绪不等待这两项清理完成。监听后两项探针都不持续检查存储可用性、current 指针或后台 worker 健康，也没有停机状态切换；不能把 `/readyz` 的 200 视为所有业务依赖正常。
 
 <a id="123-备份恢复与磁盘故障"></a>
-
-<a id="173-备份恢复与磁盘故障"></a>
 
 ### 备份、恢复与磁盘故障
 
@@ -246,15 +230,9 @@ GET /readyz    # HTTP 监听后固定返回 200
 
 以下保留原有协议编号，便于按接口、状态和故障场景定位；完整结构、请求样例、错误分支及配置集中在此分区。前部概览不替代这些协议，也不改变调用方契约。
 
-<a id="架构详细参考"></a>
-
-<a id="五数据模型"></a>
-
 ### 四、数据模型与存储布局
 
 本章定义产物与日志记录；仓库和发布模型分别见 8.5、9.2，公共请求响应类型见附录 B。
-
-<a id="四文件归属与存储键"></a>
 
 #### 4.1 文件归属与存储布局
 
@@ -338,8 +316,6 @@ const (
 )
 ```
 
-<a id="51-artifact"></a>
-
 #### 4.2 Artifact
 
 ```go
@@ -385,8 +361,6 @@ Failed -> Pending（相同上传元数据重试）
 只有 `Completed` Artifact 可以公开下载。
 
 `ID`、路径、大小、摘要、`StorageKey` 和 `IdempotencyKey` 创建后不可变；上传管理层维护的 Job 归属也不可变。`IdempotencyKey` 仅用于普通文件上传，由服务端根据请求填写；日志流封账产生的 Artifact 不设置。`Size` 必须大于等于 0；`SHA256` 是 64 位小写十六进制，不带 `sha256:` 前缀。`FileName` 用于展示，当前不校验其是否等于 `RelativePath` 的最后一段。`StorageKey` 仅由服务端生成，不接受客户端赋值，也不在普通列表响应中用于构造本地路径。
-
-<a id="52-jobuploadmanifest"></a>
 
 #### 4.3 JobUploadManifest
 
@@ -447,8 +421,6 @@ relativePath\0artifactID\0category\0size\0sha256\0required\n
 
 `Digest` 和 `UploadDigest` 均表示为 `sha256:<64位小写十六进制>`。
 
-<a id="53-logstream"></a>
-
 #### 4.4 LogStream
 
 ```go
@@ -498,8 +470,6 @@ type LogStream struct {
 
 字段顺序不是读取协议的一部分；实现必须按 JSON 字段名解析并拒绝未知字段。`sha256` 是对应 chunk 解压后正文的 64 位小写十六进制摘要。索引只能追加，不能就地修改已有记录。
 
-<a id="54-上传幂等"></a>
-
 #### 4.5 上传幂等
 
 整文件上传的幂等键保存在 Artifact 元数据中，不创建独立幂等记录。上传时在 Job 锁内读取当前 Job 的 Artifact 元数据，按 `idempotencyKey` 查找已有记录；相同作用域和 key 只能对应一个 Artifact，重启后仍能识别重复请求。
@@ -507,8 +477,6 @@ type LogStream struct {
 重复请求须与原 Artifact 的 `category`、`fileName`、规范化后的 `relativePath`、`contentType`、`size` 和 `sha256` 逐项一致；不比较 multipart boundary、header 顺序或文件正文。
 
 创建 `Pending` Artifact 时必须持有 `(project,jobName)` 对应的 Job 锁，并先持久化元数据再读取正文。相同作用域和 key 的并发请求只能有一个进入正文读取阶段。`Failed` Artifact 保留幂等键，允许上传元数据相同的请求复用原 Artifact ID 整文件重传。
-
-<a id="56-通用格式与校验约束"></a>
 
 #### 4.6 通用格式与校验约束
 
@@ -536,8 +504,6 @@ Artifact API 使用独立前缀：
 ```text
 /artifacts/v1
 ```
-
-<a id="61-上传-artifact"></a>
 
 #### 5.1 上传 Artifact
 
@@ -581,8 +547,6 @@ Artifact 元数据持久化 `idempotencyKey` 和上传元数据，所在目录�
 
 返回原 Completed Artifact 时无需读取本次重复上传的完整正文。Runner 校验成功回执后可以接受发送管道被提前关闭；遇到 `UploadInProgress` 时使用原幂等键和元数据退避重试，不将其他 409 一律视为可重试错误。回执校验和重试规则见 [Runner 设计 8.3.4、8.5](runner.md)。
 
-<a id="611-multipart-解析限制"></a>
-
 ##### 5.1.1 Multipart 解析限制
 
 首版 multipart 请求必须满足：
@@ -599,8 +563,6 @@ Artifact 元数据持久化 `idempotencyKey` 和上传元数据，所在目录�
 - HTTP 请求头读取超时为 10 秒；`--upload-timeout` 设置上传处理的 context 超时，当前未给正文读取设置独立 deadline，不能保证中断阻塞中的 `io.Copy`。最低上传速率限制尚未实现。
 
 首个 metadata 或第二个 file part 的格式、顺序、header 校验失败返回 `400 InvalidMultipartRequest`；metadata 解码或字段校验失败返回 `422 InvalidArtifactMetadata`。文件读取异常、大小或摘要不符，以及 file 后仍有额外 part，返回 `422 ArtifactChecksumMismatch`，不统一返回 413。
-
-<a id="612-可恢复提交顺序"></a>
 
 ##### 5.1.2 可恢复提交顺序
 
@@ -676,8 +638,6 @@ Content-Type: application/json
 
 清单完成后禁止为该 Job 创建或完成新的 Artifact 上传。该接口是一次 Job 产物集合的唯一封账边界，不能通过扫描当前已有 Artifact 推断上传是否结束。
 
-<a id="621-签名提交与恢复"></a>
-
 ##### 5.2.1 签名、提交与恢复
 
 1. 校验通过后先原子持久化 `.seal.json`，记录规范化的原始文件集合、`uploadDigest`、签名指纹及已完成文件的最终大小和摘要。它是内部恢复记录，不是另一个可选 Manifest；同一 Job 仅一个冻结输入，同输入失败可重试，不允许替换输入或密钥。
@@ -699,8 +659,6 @@ Content-Type: application/json
 
 签名失败不改变业务执行结果，但 Runner 在后处理期限内不能确认封账成功时按现有规则将 Job 标记为失败。成功封账后清理 `.seal.json` 和临时目录，不能清理仍被最终 Manifest 使用的 `.signed` 文件；失败时保留原始正文、已核验副本及恢复记录供重试。未登记成功的临时副本在请求结束时清理，崩溃遗留在同 Job 下次恢复时清理。此流程不新增 Artifact/Manifest TTL；按 Job 删除的范围、调用前提和并发边界统一见 10.3。已建硬链接的仓库不受原始或签名产物目录后续删除影响。
 
-<a id="622-签名后端"></a>
-
 ##### 5.2.2 签名后端
 
 签名策略仅由 Artifact Manager 部署配置决定，Job、Project、Runner 和封账请求不能指定后端、程序或密钥。模式为 `disabled`（默认）、`local-gpg` 或 `signatrust`；不签名 `repomd.xml`、updateinfo 或任意代码文件。
@@ -719,10 +677,6 @@ GET /artifacts/v1/projects/{project}/jobs/{job}/manifest
 
 接口返回该 Job 唯一清单的状态、最终文件列表、`uploadDigest`、`digest` 和签名指纹。仓库物化只使用 `Completed` 清单；RpmRepo Controller 不预查该接口，也无需记录摘要。Runner 使用 `uploadDigest` 确认原始封账意图，其他消费者使用最终文件元数据。消费者不得直接读取本地元数据文件。
 
-<a id="七查询与下载-api"></a>
-
-<a id="71-查询-job-产物"></a>
-
 #### 5.4 查询 Job 产物
 
 ```http
@@ -732,8 +686,6 @@ GET /artifacts/v1/projects/{project}/jobs/{job}/artifacts
 返回该 Job 的全部 Completed Artifact，支持按 `category` 过滤；排序和列表结构见 B.1。
 
 已封账 Job 的列表按 Manifest 投影：签名 RPM 保持 Artifact ID 和逻辑路径，大小、SHA-256 使用最终值；非签名文件不变。未封账时仍可查询、下载已上传的原始文件，但这些文件尚不具备封账可用性。普通上传接口的重复请求始终返回原始上传回执，与封账后的下载投影区分。
-
-<a id="72-下载文件"></a>
 
 #### 5.5 下载文件
 
@@ -747,17 +699,11 @@ GET /artifacts/v1/projects/{project}/jobs/{job}/artifacts/{artifactID}/content
 
 公开查询和下载是系统明确的数据访问策略。部署方必须通过网络边界决定 Artifact Manager 是否向公网开放，并为公开接口配置请求速率和下载带宽限制。
 
-<a id="十日志处理"></a>
-
 ### 六、实时日志与恢复
-
-<a id="101-最终日志文件"></a>
 
 #### 6.1 最终日志文件
 
 容器运行期间的实时日志和 Job 结束后的最终日志使用同一份活动日志正文。Artifact Manager 持续追加实时日志；Runner 封账后，服务原子移动正文，再分别提交 Artifact 和日志流元数据，形成 `relativePath=logs/container.log`、`category=log` 的普通 `Completed` Artifact，用于归档、查询和下载，不再要求 Runner 重复上传完整日志文件。整个封账并非跨文件原子事务，恢复规则见 6.2.6。
-
-<a id="102-实时日志"></a>
 
 #### 6.2 实时日志
 
@@ -793,8 +739,6 @@ SSE 仅保留活跃连接的订阅通道，最后一个连接退出或被移除�
 4. 只有以上步骤全部成功后才向 Runner 返回确认。
 
 `.combined.index.jsonl` 是已提交 chunk 边界的事实来源，`.combined.json` 是可重建的汇总和状态来源。只有正文已写入、对应完整索引未持久化的尾部才需要截断。完整索引落盘后，即使步骤 3 未完成或响应丢失，也保留该 chunk 并从索引重建汇总；Runner 重试时按 sequence、大小和摘要确认幂等结果。索引残缺和正文短缺的处理统一见 6.2.6。
-
-<a id="1021-追加日志块"></a>
 
 ##### 6.2.1 追加日志块
 
@@ -836,8 +780,6 @@ X-Content-SHA256: <解压后正文的sha256>
 
 客户端对同一日志流串行提交 chunk，只在确认后释放待确认字节；结果未知时使用相同 sequence 和正文重试。429、503 按 `Retry-After` 和指数退避处理。发送周期、本地缓冲与溢写策略统一见 [Runner 设计](runner.md)。
 
-<a id="1022-查询日志流状态"></a>
-
 ##### 6.2.2 查询日志流状态
 
 ```http
@@ -856,8 +798,6 @@ Authorization: Bearer <runner-token>
 ```
 
 Runner 启动、重连或遇到结果未知时查询该接口，并以 `nextSequence` 作为恢复点。Runner 必须在本地保留尚未被服务端确认的日志；如果服务端请求的 sequence 已不在 Runner 本地缓冲或落盘文件中，Runner 将 Job 标记为日志不完整，不能伪造缺失数据继续封账。
-
-<a id="1023-sse-实时读取"></a>
 
 ##### 6.2.3 SSE 实时读取
 
@@ -904,8 +844,6 @@ X-Artifact-ID: art-log-01
 
 `X-Artifact-ID` 只在日志已经封账时返回。日志流完成后，接口继续返回相同正文和这些响应头，避免 Web UI 因重定向产生不同处理流程；最终日志的独立下载仍使用 Artifact 内容接口。
 
-<a id="1024-日志客户端接入"></a>
-
 ##### 6.2.4 日志客户端接入
 
 当前 Web UI 使用末尾 Range 轮询，见 [前端日志设计](frontend.md#八实时日志与产物)。服务端同时提供 6.2.3 的 SSE 接口，接入方可按以下规则实现增量读取：
@@ -914,8 +852,6 @@ X-Artifact-ID: art-log-01
 2. 使用该 sequence 作为 `afterSequence`，按事件 ID 更新进度；Base64 解码后按字节累计 offset，以流式 UTF-8 解码处理跨 chunk 字符。
 3. 回放窗口失效时关闭 SSE，从已读取的 byte offset 发起 Range 补齐，再使用新快照的 sequence 重连。不能依赖原生 EventSource 读取 409 响应正文。
 4. 收到 complete 后刷新解码器并关闭连接；完整日志下载使用带 Project、Job 和 Artifact ID 的内容接口。
-
-<a id="1025-日志封账"></a>
 
 ##### 6.2.5 日志封账
 
@@ -958,8 +894,6 @@ Content-Type: application/json
 ```
 
 重复完成请求必须返回同一个 Artifact；相同幂等键或已完成日志流携带不同的 `lastSequence`、大小或摘要时返回 409。最终日志 Artifact 可以加入 JobUploadManifest；日志是否为必需文件由 Job 类型决定。日志封账失败时保留活动正文和可恢复状态，不能要求 Runner 从头上传。
-
-<a id="1026-崩溃恢复和清理"></a>
 
 ##### 6.2.6 崩溃恢复和清理
 
@@ -1811,11 +1745,7 @@ Ready、Failed 记录在查询、重复提交或删除时按需从磁盘读取�
 
 历史保留扫描由后台任务在初始化完成后执行首轮，之后每小时执行一次；首次扫描不阻塞 HTTP 监听和就绪。扫描磁盘上的 Ready 记录并临时分组，处理后释放扫描结果。按 `UpdatedAt` 倒序保留指定数量，并额外保护当前版本；非当前且超出数量的记录，只有 `UpdatedAt` 距今超过 TTL 才可删除。服务停止时取消扫描并等待扫描任务退出；磁盘错误记录脱敏日志，后续周期重新尝试。当前没有独立激活历史，也不以被替换时刻计时；恢复可能刷新 `UpdatedAt`。配置统一见附录 C。清理只处理 `releases`，不连带删除源过程仓或 Artifact。
 
-<a id="十三清理与保留"></a>
-
 ### 十、并发、删除与生命周期
-
-<a id="33-并发与锁模型"></a>
 
 #### 10.1 并发与锁模型
 
@@ -1925,11 +1855,7 @@ DELETE /internal/v1/projects/{project}/builds/{buildName}/repositories
 
 构建级停止、删除及故障恢复验收统一见 12.4。
 
-<a id="十一上传-token-校验"></a>
-
 ### 十一、认证、配额与安全
-
-<a id="111-runner-上传"></a>
 
 #### 11.1 Runner 认证与访问边界
 
@@ -1975,8 +1901,6 @@ SSE 和活动日志正文读取遵循公开只读策略，不使用 Runner Token
 
 `/auth/check` 不接受调用方指定待校验 scope；Runner 身份检查遵循本节前述约定。上传和下载文件正文不会经过 Gateway。
 
-<a id="十二配额与安全"></a>
-
 #### 11.2 配额与安全
 
 当前实现的限制：
@@ -2005,13 +1929,7 @@ Project 配额、单 Job 文件数、服务端 Runner 上传并发、速率和 S
 
 <a id="十二容量运维与验收"></a>
 
-<a id="十七容量运维与验收"></a>
-
-<a id="验收矩阵"></a>
-
 ### 十二、验收矩阵
-
-<a id="174-验收矩阵"></a>
 
 #### 12.4 验收矩阵
 
@@ -2036,10 +1954,6 @@ Project 配额、单 Job 文件数、服务端 Runner 上传并发、速率和 S
 | 容量与备份演练 | [容量与性能模型](#容量与性能模型)、[备份、恢复与磁盘故障](#备份恢复与磁盘故障)：记录峰值与恢复时间，验证整目录恢复后的内容及元数据一致性 |
 
 <a id="197-runner-接入与验收"></a>
-
-<a id="1741-文件签名"></a>
-
-<a id="文件签名验收"></a>
 
 ##### 12.4.1 文件签名
 
@@ -2068,8 +1982,6 @@ Project 配额、单 Job 文件数、服务端 Runner 上传并发、速率和 S
 | 输入生命周期 | 原 Artifact 删除不破坏已有硬链接；尚未打开的输入被删除以 MaterializationInputExpired 失败，不发布半成品 |
 | 内容访问 | Ready 前不可读，按路径和末级文件类型检查；不提供目录列表，父目录竞态按安全限制验收 |
 
-<a id="97-可观测性与验收"></a>
-
 ##### 12.4.3 正式发布
 
 | 场景 | 必须验证 |
@@ -2082,8 +1994,6 @@ Project 配额、单 Job 文件数、服务端 Runner 上传并发、速率和 S
 上层删除协作另按 [Job Controller 验收矩阵](controller-manager~job-controller.md#113-删除与归档协议验收) 验证；Artifact Manager 的 204 是数据清理确认，不代表 API 对象及其 finalizer 已同时提交。
 
 <a id="十八待完善事项"></a>
-
-<a id="十八当前限制与后续工作"></a>
 
 ### 十三、当前限制与后续工作
 
@@ -2110,8 +2020,6 @@ Project 配额、单 Job 文件数、服务端 Runner 上传并发、速率和 S
 Artifact Manager、Runner 签名代理和默认 Script 临时适配均已实现；目标 Signatrust 的 EFI/KO/IMA 文件可用性、真实容器隔离和失败恢复仍按 [文件签名验收](#1241-文件签名)执行。自动化测试不能替代目标签名环境的联调结论。
 
 容量、启动时间、备份恢复及磁盘故障按[安全与运行边界](#安全与运行边界)中的要求实测；设计中的容量估算和验收场景不是已达成的性能或 SLA。
-
-<a id="31-api-通信矩阵"></a>
 
 ### 附录 A：API 通信矩阵
 
@@ -2155,8 +2063,6 @@ Artifact Manager、Runner 签名代理和默认 Script 临时适配均已实现�
 
 ### 附录 B：公共请求、响应与错误参考
 
-<a id="55-失败记录错误和列表结构"></a>
-
 #### B.1 失败记录、错误和列表结构
 
 `upload`、`repository`、`release` 各自定义 `FailureInfo`，不共享业务失败类型。
@@ -2186,8 +2092,6 @@ type ArtifactList struct {
 ```
 
 API 错误响应的 `Content-Type` 为 `application/json`，客户端只能依赖稳定的 `code` 和结构化 `details`，不能解析 `message`。列表按 `(completedAt,id)` 升序返回该 Job 的全部 `Completed` Artifact，支持 `category` 过滤，当前不提供分页游标或文件名过滤。
-
-<a id="57-http-请求与响应结构"></a>
 
 #### B.2 HTTP 请求与响应结构
 
@@ -2302,8 +2206,6 @@ type ReleaseResponse struct {
 }
 ```
 
-<a id="十五错误处理"></a>
-
 #### B.4 常见错误与调用方处理
 
 | 场景 | 处理 |
@@ -2334,13 +2236,9 @@ type ReleaseResponse struct {
 | SSE 普通网络中断 | 浏览器携带 `Last-Event-ID` 自动重连，服务端从下一 sequence 继续 |
 | Web UI 无法确认 SSE 恢复点 | 关闭 SSE，从已记录的 byte offset 通过 Range 补齐后重新连接 |
 
-<a id="十六配置"></a>
-
 ### 附录 C：配置参数
 
 本章集中定义服务参数；各业务章节只定义其行为。没有列出的内部常量不作为命令行参数开放。
-
-<a id="161-服务鉴权和上传"></a>
 
 #### C.1 服务、鉴权和上传
 
@@ -2367,8 +2265,6 @@ header 总大小上限 32 KiB；日志去重和 SSE 重放窗口均为 1024，SS
 最低上传速率、日志速率和活动日志过期清理尚未实现为可配置能力。
 日志刷新周期由 Runner 配置；每批物化的 Job 数量由 RpmRepo Controller 配置，不属于 Artifact Manager 参数。
 
-<a id="162-过程仓与签名"></a>
-
 #### C.2 过程仓与签名
 
 `--signatrust-config` 为 RPM 签名与[构建阶段文件签名](#七构建阶段文件签名)共用的连接配置参数。
@@ -2389,8 +2285,6 @@ RPM 与文件签名的并发和超时参数相互独立。
 | `--rpm-signing-signatrust-key-name` | `openeuler-default-key` | 固定密钥名，不接受请求覆盖 |
 | `--rpm-signing-timeout` | `2m` | 单个 RPM 签名及验签超时，同时受本次封账请求总期限约束 |
 | `--rpm-signing-workers` | `8` | 全服务 RPM 封账签名、验签并发上限，所有 Job 共用，不与文件签名共享并发槽 |
-
-<a id="163-正式发布"></a>
 
 #### C.3 正式发布
 

@@ -14,7 +14,7 @@ COPY api /build/api
 COPY backend/ebs-gateway .
 RUN go build -ldflags="-s -w" -o ebs-gateway ./cmd/
 
-FROM openeuler/openeuler:24.03-lts
+FROM openeuler/openeuler:24.03-lts-sp4
 
 RUN dnf update -y && \
     dnf install -y ca-certificates shadow-utils && \

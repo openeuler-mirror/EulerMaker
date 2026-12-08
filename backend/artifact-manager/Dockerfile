@@ -13,7 +13,7 @@ COPY api /build/api
 COPY backend/artifact-manager .
 RUN go build -ldflags="-s -w" -o /artifact-manager ./cmd/
 
-FROM openeuler/openeuler:24.03-lts
+FROM openeuler/openeuler:24.03-lts-sp4
 
 RUN dnf update -y && \
     dnf install -y ca-certificates xz-libs createrepo_c rpm rpm-sign gnupg2 shadow-utils tar curl && \

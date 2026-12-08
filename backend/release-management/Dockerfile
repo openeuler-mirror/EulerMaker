@@ -8,7 +8,7 @@ RUN go mod download
 COPY backend/release-management .
 RUN go build -ldflags="-s -w" -o release-management ./cmd
 
-FROM openeuler/openeuler:24.03-lts
+FROM openeuler/openeuler:24.03-lts-sp4
 RUN dnf install -y ca-certificates git shadow-utils && dnf clean all && \
     groupadd -g 1000 ebs && useradd -u 1000 -g ebs -s /sbin/nologin ebs && \
     mkdir -p /var/lib/release-management && chown ebs:ebs /var/lib/release-management
