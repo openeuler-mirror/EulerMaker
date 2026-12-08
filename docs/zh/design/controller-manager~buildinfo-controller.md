@@ -2,7 +2,7 @@
 
 ## 一、定位与范围
 
-BuildInfo Controller 负责组装 spec 依赖、构建和持久化依赖图、破环派发 Job，以及汇总构建结果。运行框架沿用 [controller-manager.md](controller-manager.md)，公共数据模型见 [data-models.md](data-models.md)，上游协作契约见第十七章。
+BuildInfo Controller 负责组装 spec 依赖、构建和持久化依赖图、破环派发 Job，以及汇总构建结果。运行框架沿用 [controller-manager.md](controller-manager.md)，公共数据模型见 [data-models.md](data-models.md)，上游协作契约见第 2.5 节。
 
 职责边界：
 
@@ -10,9 +10,21 @@ BuildInfo Controller 负责组装 spec 依赖、构建和持久化依赖图、�
 - Build Controller 创建同名 BuildInfo 并消费其终态；Snapshot Controller 解析并固定仓库 commit；Runner 执行 Job 并提供 install 结果；RpmRepo Controller 负责非 single 的物化和发布。
 - 关联 Job 的独立回收机制见 8.4；首版单副本部署。
 
-本文规则按以下位置维护，流程和测试仅引用：事件规则见第五章；状态与完成判定见第六章；构建集、派发及补边见 7.2.1～7.4.7；错误返回见 7.5；condition 见第九章；写入一致性见第十章；字段和缓存契约见第十五章；解析算法见第十六章。
+正常链路为：读取固定输入 → 解析 spec 并确定构建集 → 持久化依赖图与预建结果 → 按依赖及资源规则派发 Job → 回填结果并推进下游 → 汇总终态。single 复用固定源码和结果回填，但不建 BuildGraph、不做依赖排序；详细差异见 7.2.3。删除和父 Build 中止守卫先于正常阶段推进。
 
----
+| 阅读问题 | 规则入口 |
+| --- | --- |
+| 状态如何推进、何时完成 | [状态机](#六状态机)、[调谐流程](#七reconcile-流程) |
+| 如何避免重复派发和状态覆盖 | [并发与写入](#十并发与一致性)、第十三章的重启恢复 |
+| 如何停止并清理子资源 | [删除协作](#buildinfo-删除与-build-删除协作)、6.5 的停止派发收敛 |
+| 具体读取、算法和配置 | 第十五章 字段与缓存、附录 B 算法、第十二章配置 |
+| 还有哪些边界未保证 | [当前限制](#二十一假设与限制)、第十八章待验证目标 |
+| 发行版解析环境如何复用和隔离 | [解析环境与轻量沙箱（待实现）](#212-按发行版和架构复用解析环境待实现) |
+
+设计取舍：依赖图持久化用于重启恢复，解析和图计算缓存仅作加速，不成为第二份事实来源；Job 结果和过程仓确认分开，接受异步等待，不能把“构建进程成功”视为产物已可供下游使用。具体确认门禁见 7.4.6。
+
+
+非目标：不重新解析 Snapshot 已固定的引用，不执行 Job、不直接物化仓库，也不承担子资源的实际数据删除。当前产物异常等待与 rpmspec 隔离限制见 [待完善事项](#211-遗留事项)，不将它们描述为已实现的自恢复能力。
 
 ## 二、依赖与组件边界
 
@@ -22,51 +34,31 @@ BuildInfo Controller 运行在现有 `controller-manager` 框架内。
 
 - 队列 key 为 `{BuildInfo.metadata.namespace}/{BuildInfo.metadata.name}`，`BuildInfo.metadata.namespace` 即 Project 名，`BuildInfo.metadata.name` 与父 Build 同名。
 - Controller 配置项：轮询周期沿用框架全局 `--poll-period`（默认 10s），worker 数沿用框架全局 `--workers`（默认 6）；本控制器专有配置见 12.1。
-- 配置校验时机：所有静态配置（apiserver 地址与 CA、git-server 地址/超时/重试、请求超时）必须在 initializer 阶段完成校验；配置非法时 controller-manager 直接启动失败，不得延迟到单个 BuildInfo 的 reconcile 中处理，也不通过 HealthChecker 表达。构建镜像由 Build Controller 创建 BuildInfo 时固化为 spec.image，本控制器直接使用。
+- 配置校验时机：启动参数中的地址、CA、超时和重试配置必须在启动装配阶段完成校验；Git Server 地址由 Config/services 按轮读取，失败按服务配置契约处理。静态配置非法时 controller-manager 直接启动失败，不得延迟到单个 BuildInfo 的 reconcile 中处理，也不通过 HealthChecker 表达。构建镜像由 Build Controller 创建 BuildInfo 时固化为 spec.image，本控制器直接使用。
 
 ### 2.2 组件依赖与框架接口
 
-建议实现目录：
+实现入口按职责分为以下几组；具体函数签名以代码为准，不在设计中逐文件复制：
 
-```
-backend/controller-manager/
-  pkg/
-    clients/
-      apiserver/                   # 跨控制器共享的 API 客户端：REST 与通用 CRUD、写错误分类
-      gitserver/                   # 跨控制器共享的 git-server HTTP 客户端，提供 ExecCommand
-    controllers/buildinfo/         # 本控制器
-      client.go                    # BuildInfo 专用 Client 接口与 typed 适配层，包装共享 apiserver 客户端
-      rpmver/
-        rpmrepo.go                 # RpmRepo 消费：两阶段匹配（分层查询）、payload repo 注入（contentURL）
-        rpmcache.go                # RpmMetaSources 内存分层缓存：XML 下载/解析、分层索引（providesInfo/rpmByName）、contentURL 变化刷新、失效清扫复用 dcgDict（15.10）
-        rpmver.go                  # VersionSatisfies
-      specparse/
-        specparse.go               # *.spec 解析为 SpecDepend（规则见 16.3）
-      controller.go                # Initializer：注册 PollingSource handler + 构造 BaseController；注入 apiserver / gitserver 客户端与 clock.Clock
-      reconcile.go                 # reconcile 入口、parentAbortGuard、错误返回约定
-      init.go                      # initBuildInfo（步骤 0~5；含 single 直通分支，见 7.2.3）
-      advance.go                   # advanceBuildInfo（含步骤 3.1 install 补边处理）、advanceDownstream、发布确认门禁；single 简化路径（仅回填 + 完成度检查，见 7.2.3）
-      specdcache.go                # Cache.specDependsCache（per-BuildInfo：RWMutex，失效/prune 复用 dcgDict 机制，无 TTL）与 Cache.specFileCache（全局 LRU：commitID/specFileName 两层 key，--specfile-cache-size 上限，15.11）
-      specdepends.go               # 步骤 0：specDepends 组装（查 specdcache + miss 补源调度：specFileCache 命中直用/git-server 下载）、unparsable_spec 覆盖、以 Build.spec.packages 选种子及直接下游；single 指定包仓库集直通组装（见 7.2.3）
-      dcg.go                       # DcgDict/DcgNode、Kosaraju SCC、SCC 剥离选点、运行期 install 补边（含新环追加破环）、DispatchRequirements
-      graph.go                     # BuildGraph 获取、创建、补边持久化、写入确认与缓存版本核对
-      cache.go                     # dcgDict 缓存（RWMutex + tombstone + sweeper）
-      jobs.go                      # dispatchSpec、backfillJobs、多代 Job 排序
-      cleanup.go                   # BuildInfo 所属子资源的删除编排
-      conditions.go                # condition upsert/清除
-      metrics.go                   # build_info_controller_* 指标注册
-```
+| 职责 | 主要实现位置 |
+| --- | --- |
+| 装配、前置守卫与阶段推进 | `controller.go`、`reconcile.go`、`init.go`、`advance.go` |
+| 依赖解析、缓存与持久化图 | `specparse/`、`specdepends.go`、`specdcache.go`、`dcg.go`、`graph.go`、`cache.go` |
+| Job 派发、回填与子资源回收 | `jobs.go`、`cleanup.go` |
+| 仓库元数据及 single 输入 | `rpmver/`、`single_repository.go`、`bootstrap_repo.go` |
+| API 适配及可观测性 | `client.go`、`conditions.go`、`metrics.go`、`logging.go` |
+
+除共享客户端位于 `pkg/clients/` 外，上述入口均在 `pkg/controllers/buildinfo/`。
 
 > **客户端分层**：通用 apiserver 与 git-server 客户端位于 `pkg/clients/apiserver`、`pkg/clients/gitserver`，供多个控制器复用。`controllers/buildinfo/client.go` 定义本控制器所需的最小 `Client` 接口及 typed 适配层；git-server 侧注入共享的 `gitserver.GitServerClient` 接口，本控制器仅调用其中的 `ExecCommand` 方法。
 >
-> 本控制器仅消费 `ExecCommand`（7.2.2 spec 下载，以 `Snapshot.spec.packageRepos[].url` 和对应状态的 `commitID` 请求；**不做就绪判定、不发布同步任务**——镜像同步任务发布与新鲜度等待由 Snapshot Controller 在 Snapshot 解析期完成，本控制器直接复用其同步完成的本地镜像，接口见 4.2）。新增资源 GVR 常量（`BuildInfosGVR` / `BuildGraphsGVR` / `ProjectsGVR` / `RpmReposGVR` / `ConfigsGVR`）加入 `pkg/source`（复用已有 `SnapshotsGVR` / `BuildsGVR` / `JobsGVR`）。
+> 本控制器仅消费 `ExecCommand`（7.2.2 spec 下载，以 `Snapshot.spec.packageRepos[].url` 和对应状态的 `commitID` 请求；**不做就绪判定、不发布同步任务**——镜像同步任务发布与新鲜度等待由 Snapshot Controller 在 Snapshot 解析期完成，本控制器直接复用其同步完成的本地镜像，接口见 A.2）。资源 GVR 常量统一由 `pkg/source` 维护，不在本控制器重复定义。
 
 依赖与注入：
 
 - `Controller` 持有 `BaseController`（队列/Worker）、`Client`（apiserver）、`GitServerClient`、`clock.Clock` 与配置；
 - 构造时注入 `clock.Clock`（`k8s.io/utils/clock`）：生产用 `clock.RealClock{}`，测试用 `k8s.io/utils/clock/testing.FakeClock`；业务代码不得直接调用 `time.Now()` / `time.Since()`（见 9.2）；
 - initializer 负责构造 `Client`、注册 `buildinfos` PollingSource handler 并创建 `BaseController`；
-- 在 `backend/controller-manager/cmd/controller-manager/main.go` 的 `initializers` map 中加入 `buildinfo.Initializer(...)`。
 
 事件进入队列及 reconcile 的执行顺序分别见第五章、7.1。
 
@@ -86,14 +78,30 @@ BuildInfo 与父 Build 同项目、同名；创建输入字段见 15.2。
 - Build Controller 对 BuildInfo 的读取分为三步（终态收口 condition 优先于 specResults 判定）：
   1. 读 `BuildInfo.status.phase`：`Completed` 表示构建阶段流程终结（**不代表成功**）。
   2. 读 `BuildInfo.status.conditions`：`ReleaseUnavailable`、`RpmRepoUnavailable`、`SnapshotUnavailable` 为停止派发标记，按 6.5 收敛；`SpecDependsFillFailed` 的 `SpecifiedBuildSetEmpty` 仅用于 `single` 空集失败收口。`incremental` 与 `specified` 的包级解析失败只记录 PrepareFailed 条目及条目内诊断，不因种子失败或构建集为空直接失败收口。
-  3. 读 `BuildInfo.status.specResults` 汇总包级 build/install 结果：非 single 即使有失败 spec 也进入发布阶段，`BuildSucceed=False` 记录构建不完全成功；若发布 Ready，Build 仍可为 `Success/publish`，其失败 spec 供下一轮增量构建重试。`single` 按构建结果直接收口。增量构建集为空时按当前 Build Controller 的汇总契约处理；BuildInfo 只会在父 Build 进入 Prepared 后创建，此时种子已确认。
+  3. 读 `BuildInfo.status.specResults` 汇总包级 build/install 结果：启用发布的非 single 构建即使有失败 spec 也进入发布阶段，`BuildSucceed=False` 记录构建不完全成功；若发布 Ready，Build 仍可为 `Success/publish`，其失败 spec 供下一轮增量构建重试。`single` 或 `publish=false` 按 BuildSucceed 直接收口为 Success/Failed，stage 保持 build；未发布的非 single RpmRepo 仍独立完成过程仓收敛。增量构建集为空时按当前 Build Controller 的汇总契约处理；BuildInfo 只会在父 Build 进入 Prepared 后创建，此时种子已确认。
   - `Failed` → Build 直接进入 `Failed/build`，不等待 RpmRepo；`Pending` / `Processing` → Build 重新入队等待。
 - `BuildPayloadInvalid=True` 先持久化并停止新 Job 派发；复用父 Build 中止时的 Job 扫描和尽力 `/abort` 机制，所有可见非终态 Job 均尝试发送中止请求后写 `BuildInfo.status.phase=Failed`，不等待 Job 实际进入终态，也不以中止成功作为前提。父 Build 读到 `Failed` 时写 `Failed/build`，不按 `specResults` 汇总、不进入发布；RpmRepo 读到 `Failed` 时停止后续过程仓与正式发布，按自身失败终局收口。具体配置错误只在 BuildInfo condition message 中暴露。
 - 中止契约：Build `/abort` 同步写入 `Build.status.phase=Aborted`。BuildInfo Controller 在每轮前置守卫中发现该状态后停止新 Job 派发，按 Project 和 `ebs.io/build-name` 分页查询 Job，对非终态 Job 每轮最多发起 100 次中止请求（固定代码常量），逐个调用 `/abort`（携带所观察的 UID）；已终态 Job 保持原状，404 视为已删除。采用尽力中止：单个请求失败或结果未知时记录结构化日志并继续其余 Job，批次之间保持 BuildInfo 非终态并延迟 1 秒重新入队，每轮重新列出 Job；已尝试的 Job（名称和 UID）及失败摘要按 BuildInfo UID 保存在进程内，避免失败 Job 占满后续批次。重启后重新扫描，可能再次尝试失败 Job，依靠 `/abort` 的幂等语义恢复；对象删除、终态或缓存过期时清理进度。全部批次尝试结束后，把累计失败数量及最多三个示例写入 `JobAbortFailed=True/reason=JobAbortFailed` condition；列表读取失败也记录同一 condition。批次处理中不写 BuildInfo 状态；最终写 BuildInfo 为 `Aborted`，不等待失败 Job 或 Runner 实际停止，也不因这些失败继续调谐。BuildInfo 终态写入失败按通用写错误规则重试；进程 context 取消时结束当前尝试，留待恢复。该策略可能留下继续运行的 Job，由运维通过 Job `/abort` 单独处理；终态后的 BuildInfo 不承担后台补偿。父 Build 已物理删除及 Project Terminating 沿用直接终态规则；父 Build 正在删除时按下述删除协作契约停止生产，由 Build Controller 完成可靠清理，不能套用尽力中止后退出的规则。已经 Completed/Failed/Aborted 的 BuildInfo 不改业务终态，但其资源仍由 Build 删除流程回收。
 
----
+
+公共字段以 [数据模型](data-models.md) 和 api/ebs/v1 为准；本 Controller 的访问矩阵与字段消费见第十五章，跨组件验收见第十九章。
 
 ## 三、强约束
+
+本章仅列不变量，完整规则在对应章节维护。
+
+| 编号 | 不变量与规则位置 |
+|------|------------------|
+| G-01 | 禁止修改 Build；访问权限见 15.1。 |
+| G-02 | BuildGraph 持久化先于缓存更新及基于该图的 Job 创建；与 BuildInfo 分别进行版本控制，见 15.9。 |
+| G-03 | 派发计数与失败放宽按 7.4.2，不重复创建 Job。 |
+| G-04 | Job 不跨 BuildInfo 共享，关联规则见 8.1。 |
+| G-05 | 终态不再推进，事件与入口检查见 5.2/7.1。 |
+| G-06 | 父 Build 中止或已物理删除时按 7.1 写 Aborted；删除中停止生产并由 Build Controller 清理，见本章删除协作。 |
+| G-07 | 不阻塞等待 Job，等待返回值见 7.5。 |
+| G-08 | Job 创建须满足 15.3.1 标签契约。 |
+| G-09 | 已选破环点不重选；初始选点及新环追加见 7.2.1/7.4.7。 |
+
 
 ### BuildInfo 删除与 Build 删除协作
 
@@ -110,120 +118,6 @@ BuildInfo 删除顺序：
 本包的 `cleanup.go` 只编排清理所属 Job/OldJob 和 BuildGraph，资源访问统一通过 `client.go`；Build Controller 负责删除并等待其直接子资源 BuildInfo，不跨级接管。单独删除 BuildInfo 不修改父 Build；其后续行为仍按当前 phase/stage 的 ensure 或依赖缺失规则执行。RpmRepo Controller 观察到 Build/BuildInfo 删除后，先调用发布仓 DELETE，完成持久停止两类仓库生产、排空在途任务和发布版本清理；204 后写入不可撤销的 `CleanupReady=True/reason=OperationsDrained`，无需等待 RpmRepo 自身删除。过程仓保留到 BuildInfo 的 Job/OldJob 清理完成后再删除，避免循环等待或提前删除仍被 Job 使用的过程仓。BuildInfo Controller 只读取此确认，不代写；发布仓的 current 保护仍生效，清理失败时 Job 分支继续等待。
 
 删除协议要求单 active Controller Manager。子资源创建不做持久化预登记；超时、取消或进程退出不能证明服务端已停止处理。删除仅按当前可见对象收敛，接受极端故障下迟到创建导致子资源残留，由运维核对归属后清理；finalizer 不是跨存储创建屏障。
-
-删除验收覆盖：Completed 对象仍入队；单独删除 BuildInfo、父 Build 未删除；父 Build 已缺失时仍可清理所属子对象；RpmRepo 未排空时图可删除但 Job 保留；图失败/删除中不阻塞 Job 分支；中止后重新读取终态；等待 Job 归档与 OldJob 清理；失败分页不作为空列表；BuildGraph owner UID 核验；两条分支都完成才移除 finalizer，并保留业务状态及其它 finalizer；重启后的完整扫描及检查点等待。
-
-本章仅列不变量，完整规则在对应章节维护。
-
-| 编号 | 不变量与规则位置 |
-|------|------------------|
-| G-01 | 禁止修改 Build；访问权限见 15.1。 |
-| G-02 | BuildGraph 持久化先于缓存更新及基于该图的 Job 创建；与 BuildInfo 分别进行版本控制，见 15.9。 |
-| G-03 | 派发计数与失败放宽按 7.4.2，不重复创建 Job。 |
-| G-04 | Job 不跨 BuildInfo 共享，关联规则见 8.1。 |
-| G-05 | 终态不再推进，事件与入口检查见 5.2/7.1。 |
-| G-06 | 父 Build 中止或已物理删除时按 7.1 写 Aborted；删除中停止生产并由 Build Controller 清理，见本章删除协作。 |
-| G-07 | 不阻塞等待 Job，等待返回值见 7.5。 |
-| G-08 | Job 创建须满足 15.3.1 标签契约。 |
-| G-09 | 已选破环点不重选；初始选点及新环追加见 7.2.1/7.4.7。 |
-
----
-
-## 四、类型化客户端与 Fake（在 buildinfo controller 内实现）
-
-框架不新增完整类型化 CRUD；由 buildinfo controller 包自行实现，资源 × 方法 × 路径 × 权限 × 用途的唯一清单见 15.1。业务与删除能力统一在 `client.go` 中声明于 `Client` 并由 `apiClient` 实现，对应测试集中在 `client_test.go`。
-
-### 4.1 apiserver Client 接口与路径约定
-
-```go
-package buildinfo
-
-type Client interface {
-    // BuildInfo（主资源）
-    GetBuildInfo(ctx context.Context, namespace, name string) (*ebsv1.BuildInfo, error)
-    // UpdateBuildInfoStatus 走 /status：写 BuildInfo.status，不携带依赖图，
-    // apiserver 保留旧 spec；specDepends 不落库，不修改 spec；删除时仅通过主资源 PUT 移除自身 finalizer
-    UpdateBuildInfoStatus(ctx context.Context, obj *ebsv1.BuildInfo) (*ebsv1.BuildInfo, error)
-
-    // metadataOnly=true 时使用 includeFields=metadata，完整读图时不设置投影。
-    GetBuildGraph(ctx context.Context, project, name string, metadataOnly bool) (*ebsv1.BuildGraph, error)
-    CreateBuildGraph(ctx context.Context, project string, obj *ebsv1.BuildGraph) (*ebsv1.BuildGraph, error)
-    UpdateBuildGraphStatus(ctx context.Context, obj *ebsv1.BuildGraph) (*ebsv1.BuildGraph, error)
-
-    // Job（创建 + 按 label list 回读 + 创建 Unknown 按确定性名称 GET 确认）
-    CreateJob(ctx context.Context, project string, obj *ebsv1.Job) (*ebsv1.Job, error)
-    GetJob(ctx context.Context, project, name string) (*ebsv1.Job, error)
-    AbortJob(ctx context.Context, project, name string, uid types.UID, reason string) (*ebsv1.Job, error)
-    ListJobs(ctx context.Context, project string, selector labels.Selector, includeFields ...string) ([]ebsv1.Job, error)
-    ListOldJobs(ctx context.Context, project string, selector labels.Selector, includeFields ...string) ([]ebsv1.Job, error)
-
-    // 只读依赖
-    GetBuild(ctx context.Context, project, name string) (*ebsv1.Build, error)
-    GetRpmRepo(ctx context.Context, project, name string) (*ebsv1.RpmRepo, error)
-    GetSnapshot(ctx context.Context, project, name string, includeFields ...string) (*ebsv1.Snapshot, error)
-    GetProject(ctx context.Context, project string) (*ebsv1.Project, error)
-    GetScript(ctx context.Context, name string) (*ebsv1.Script, error)
-    // 读取并反序列化配置，同一 Job 创建批次共享解析结果。
-    GetBuildResourceContent(ctx context.Context) (*ebsv1.BuildResourceContent, error)
-
-    // 删除清理；CleanupTarget 保存 Resource 和 Name，Project 由调用方传入。
-    FinalizeBuildInfo(context.Context, *ebsv1.BuildInfo) error
-    DeleteCleanupChild(context.Context, string, CleanupTarget, metav1.Object) error
-}
-```
-
-资源访问路径与用途统一见 15.1。HTTP 实现复用共享 client 的 `Get` / `GetWithFields` / `ListPage` / `ListProjectPage` / `Create` / `UpdateStatus` / `PostSubresource` 等能力；写请求使用对象 `metadata.resourceVersion` 触发乐观锁。Config 的业务内容由 apiserver 在创建、更新时完整校验，类型化适配方法负责读取、响应校验和反序列化，本轮新 Job 共享已解析配置。
-
-`ListJobs` 与 `ListOldJobs` 共用分页读取和响应校验；不传字段选择时返回完整对象。`cleanup.go` 按第三章的字段投影和完整分页规则组合清理目标，保留列表对象供条件写入使用。
-
-删除清理复用 `AbortJob`，传入列表中 Job 的 Project、名称、UID 和 `reason=BuildDeleted`，沿用响应身份与终态校验；中止后下一轮重新 List，确认终态再删除。中止失败或结果未知时保留清理 finalizer，并基于下一轮列表的最新状态继续处理。
-
-清理读取复用 `GetBuildGraph(..., true)`、`ListJobs`、`ListOldJobs` 和 `GetRpmRepo`，沿用类型化客户端的响应校验、完整分页及 `ErrNotFound` 契约；不单独 GET Job/OldJob。`CleanupReady` 判断归属 `cleanup.go`，客户端只负责读取 RpmRepo。
-
-**写错误契约**：`UpdateBuildInfoStatus`、`CreateJob`、`CreateBuildGraph` 与 `UpdateBuildGraphStatus` 的失败必须返回可由 `errors.As` 识别的 `WriteError`，Controller 不解析错误文本或底层 HTTP 状态自行推断 Outcome。BuildGraph 的同名创建冲突和结果未知确认优先按 15.9 处理：
-
-```go
-var writeErr *apiserver.WriteError
-if errors.As(err, &writeErr) {
-    outcome := writeErr.Outcome // NotSent / Rejected / Unknown
-}
-```
-
-- `NotSent`（请求未发出）：按错误原因分类——本地输入/对象类型/序列化等客户端校验错误为 PermanentError；临时网络错误为可重试错误；无法证明是否发送时不得返回 NotSent，必须归为 `Unknown`；
-- `Rejected`（收到明确响应）：按 HTTP 状态码分类（7.5），无需确认；
-- `Unknown`（无法确认写入结果，如请求发出后连接中断、响应超时或无法解析）：必须先按 10.3 执行确认读取，**不允许重放旧请求**，仅基于最新对象重新计算；
-- 读取方法不返回 `WriteError`，但必须保留 `apierrors.IsNotFound` / `IsConflict` / `IsUnauthorized` / `IsForbidden` / `IsTooManyRequests` 判定能力；404 → 哨兵错误 `ErrNotFound`（调用方区分"不存在"与"查询失败"）；5xx/网络 → 普通 error（退避重试）；2xx 但响应为空、解码失败、类型错误或缺少 UID/resourceVersion → 内部临时错误；
-- `UpdateBuildInfoStatus` 必须验证成功响应非 nil、UID 与请求对象一致、resourceVersion 非空；任一成功响应异常都包装为 `Unknown`。
-
-### 4.2 git-server 客户端
-
-```go
-// 本轮从服务配置取得地址，使用固定地址的客户端。
-gitServer gitserver.GitServerClient
-```
-
-- 共享接口包含同步任务发布、同步状态检查、Commit 解析和命令执行；本控制器仅调用 `ExecCommand`，在已就绪的本地镜像上执行只读命令并获取 stdout。镜像定位由 git-server 服务端按仓库 key 完成，客户端不持有 storePath。7.2.2 spec 下载使用 `git ls-tree --name-only <commitID>` 枚举仓库根目录 spec 文件、`git show <commitID>:<path>` 读取内容。请求中的 `repo` 必须是 `Snapshot.spec.packageRepos` 对应仓库的原始 `url`，`commitID` 取自 `status.packageRepoStatuses`；`cloneURL` 只用于 Job payload 的 `clone_url`，不能传给 `/command`；
-- **不做就绪判定、不发布同步任务**：镜像同步任务发布与新鲜度等待由 Snapshot Controller 在 Snapshot 解析期完成，本控制器直接复用其同步完成的本地镜像；
-- 请求错误按性质二分：网络/超时/5xx 类瞬态失败使本轮组装不完整，保持 Pending；git 内容缺失或 spec 解析失败类确定性失败按仓库/spec 降级，记录 PrepareFailed 条目，其余可用 spec 继续处理。`incremental` 与 `specified` 采用相同规则。
-- 地址取自 `Config/services` 的 `gitServer.internalURL`；保留 `--git-server-timeout` / `--git-server-retry`（见 12.1）。同轮 Git 与 Artifact 请求共享一次配置读取，客户端固定地址和错误分类见 [服务配置消费规则](data-models~config.md#45-controller-manager-消费与更新边界)。
-
-### 4.3 稳定发布入口客户端
-
-BuildInfo 的 `checkReleasePublished(ctx context.Context, baseURL string) (bool, error)` 通过独立 HTTP Client 探测发布入口，测试可替换 Transport。baseURL 已按 Config 中的 internalURL 与安全目标路径解析；成功可用返回 true,nil，仅明确 ReleaseNotPublished 返回 false,nil，其余返回分类错误，不返回 false,nil 掩盖故障。响应校验、读取上限和调用频率以 7.2.3 第 3 条为准。单元测试覆盖三种结果及 context 取消。
-
-### 4.4 Fake
-
-`fake_test.go` 中的包内 fake 实现同一 `Client` 接口，不作为生产代码或独立子 package；内部用内存 map 保存对象，并模拟：
-
-- NotFound；
-- 409 Conflict（旧 resourceVersion 写返回 409）与 AlreadyExists（同名重复 CreateJob 返回 409，按 15.3.1 核验后沿用）；
-- resourceVersion 自增；
-- `/status` 保留旧 spec；
-- `WriteError` 三分类注入（NotSent / Rejected / Unknown），Unknown 后按确认读取返回当前持久化对象（`GetJob` 按名返回已持久化 Job 或 NotFound）；
-- `ListJobs` 按 `ebs.io/build-name` / `ebs.io/spec-name` label 过滤；
-- `GetBuildResourceContent` 返回注入的资源配置内容，支持读取失败等异常注入（E-27）；`GetScript` 提供 Job 创建批次使用的脚本快照。
-
----
 
 ## 五、事件与本地索引
 
@@ -264,8 +158,6 @@ PollingSource 默认每 10s（`--poll-period`）轮询一次，作为丢事件�
 | snapshotReadyFailures | 当前 Snapshot GET 404/5xx/超时，覆盖 Pending 与 Processing | 当前 Snapshot GET 成功 | 本控制器不读取历史 Snapshot |
 
 每轮至多递增一次，记录本轮首个解析失败检查点；阈值与默认值见 12.1，reason 见 E-29/E-30。RpmRepo 暂时缺失、网络错误、XML 下载失败持续等待，写 `RpmRepoRetrying=True` 而不因次数停止；无效 URL 或确定性 4xx 请求拒绝立即写停止标记。解析失败未达阈值时写 `RpmRepoRetrying`，连续达阈值时原子清除它并写 `RpmRepoUnavailable`，转入 6.5。标记确认写成功后清除计数；终态或删除时也清除，无 tombstone 宽限。停止标记尚未持久化时进程重启重新计数；已持久化时直接恢复 6.5，不恢复派发。
-
----
 
 ## 六、状态机
 
@@ -327,7 +219,6 @@ PrepareFailed、BuildFailed、RpmDependsMissing、ArchUnsupported 不等待派�
 准备失败条目也必须保留，防止同仓库部分成功掩盖失败。BuildInfo Completed 表示调谐结束，不表示全部成功。
 父 Build 按结果非空且全部 Succeeded 判断成功。Job 单独 Aborted 回填 BuildFailed；父 Build 中止走前置守卫。
 
----
 
 ### 6.5 停止派发后的异常收敛
 
@@ -340,13 +231,13 @@ E-31 不进入上述等待路径：前置校验失败后停止本轮新 Job 创�
 3. 按 ebs.io/build-name 完整分页 List 全部关联 Job，回填已有 spec 的最新 Job 状态。完成检查覆盖所有代际及构建集外的关联 Job，不只检查最新 Job；任一页失败不得使用部分结果或写 Completed，按 7.5 重试。
 4. 任一 Job 为 Pending/Running 或未知、空 phase 时继续等待。已创建 Job 全部终态后，将所有未完成条目置 `BuildFailed`，message 简述“dispatch stopped; see BuildInfo conditions”，具体停止原因仅保留在 BuildInfo Conditions 中；再写 Completed，已有终态及其诊断保留。尚在 Pending 或没有已解析条目时，为尚未记录的仓库补 `BuildFailed`（key=`仓库名/`、specName 为空、dispatchCount=0，使用相同的简短 message）：single/指定范围取 Build.spec.packages，其余读取 Snapshot 的 `metadata,spec.packageRepos.name`，不使用实时 Project；读取失败保留停止标记并重试。未决创建的迟到窗口见 6.5.1。
 5. 不中止或删除已有 Job，不等待物化/sourceJobNames，不要求环内重建次数；未派发 spec 写 BuildFailed 并记录停止原因，不伪造失败 Job。Completed 保留停止原因；父 Build 和 RpmRepo 按原契约处理。
-6. 等待期间仅有状态变化才 PUT，返回零值 + nil 等下一轮；不设等待超时，不将运行中的 Job 当作已完成。Completed 写入成功（含 Unknown 确认成功）后才清理缓存；写失败保留停止标记，下轮重新 List 判断。父 Build 中止或已物理删除、Project Terminating 仍按原规则写 Aborted；父 Build 删除中优先执行第三章删除协作。
+6. 等待期间仅有状态变化才 PUT，返回零值 + nil 等下一轮；不设等待超时，不将运行中的 Job 当作已完成。Completed 写入成功（含 Unknown 确认成功）后才清理缓存；写失败保留停止标记，下轮重新 List 判断。父 Build 中止或已物理删除、Project Terminating 仍按原规则写 Aborted；父 Build 删除中优先执行第 3 节删除协作。
 
-### 6.5.1 批量创建确认与重启恢复
+#### 6.5.1 批量创建确认与重启恢复
 
 派发使用确定性 Job 名称。每轮最多发起 20 次 CreateJob；已确认创建的 Job 在本轮内存态中立即更新 `dispatchCount` 与 build 状态，供后续门禁判断。不在每次 CREATE 前写父对象；整批结束后统一写入一次确认。本轮中途如需写入其他状态，该次写入合并已创建 Job 的确认。写入失败或进程崩溃时，下轮完整 List Job，按身份与代次回填；同名创建返回 409 时 GET 核验，Unknown 时 GET 命中则确认、404 则返回可重试错误，下轮按原确定性名称和代次重试。E-28/E-29/E-30 停止派发后仍通过完整 Job List 等待已有 Job 终态；E-31 仅扫描并尽力中止，不等待终态。
 
-创建请求结果未知时，404 不能证明原请求最终失败。停止派发后只处理当前可见 Job，不补发创建请求；迟到创建的残留风险见第三章删除协作。
+创建请求结果未知时，404 不能证明原请求最终失败。停止派发后只处理当前可见 Job，不补发创建请求；迟到创建的残留风险见第 3 节删除协作。
 
 ## 七、Reconcile 流程
 
@@ -432,7 +323,7 @@ ebs-apiserver (REST API)
 0. **组装与构建集判定**：读取当前 Snapshot 和父 Build 已固化的 `spec.packages`，按 7.2.2 判定构建集；不查询历史 Build、BuildInfo 或 Snapshot。specDepends 补源和缓存见 15.11。当前 Snapshot 查询失败计数见 5.4/E-30；触发停止条件立即转 6.5。瞬态补源失败不进入后续步骤；确定性失败按 E-23/E-24 分流。
 1. **读取既有 Job**：按 build-name 完整 List，供首次建图判定及后续回填共用。List 失败结束本轮。
 1.5. **确定目标架构**：复用 parentAbortGuard 持有的 Build；arch 为空时的防御行为见 E-19。
-2. **取得并持久化 DCG**：按 15.9 核对或创建 BuildGraph；首次建图要求本轮持有 RpmRepo 且所需元数据就绪。建边算法见 16.1、选点见 7.2.1。构图异常记录 DcgBuildFailed 并等待；持久化失败不更新缓存、不创建 Job。获取成功清除 DcgBuildFailed；图对象不可用按 15.9 记录 BuildGraphUnavailable。single 跳过此步。
+2. **取得并持久化 DCG**：按 15.9 核对或创建 BuildGraph；首次建图要求本轮持有 RpmRepo 且所需元数据就绪。建边算法见 B.1、选点见 7.2.1。构图异常记录 DcgBuildFailed 并等待；持久化失败不更新缓存、不创建 Job。获取成功清除 DcgBuildFailed；图对象不可用按 15.9 记录 BuildGraphUnavailable。single 跳过此步。
 3. **预建、回填并派发无上游 spec**：DCG 落盘后按图节点确定构建集；先持久化 Prepared 条目，再按 Job 的 payload 来源 key 回填，不覆盖已确认状态和派发计数。写入失败不派发。对无上游候选执行架构、依赖和资源校验后派发，每轮最多 20 次 CreateJob 请求，使用 BuildInfo.spec.image。
 4. **派发 bootstrap**：按 7.2.1 的破环点和 7.4.6 第 3 条门禁执行首次下发；已下发的不重复 bootstrap。破环异常记录 DcgBuildFailed 并等待。
 5. **完成初始化**：构建集为空且未被步骤 0 的确定性失败分支截获时，直接 Completed。构建集非空时，只有步骤 3、4 的派发遍历完成后才置 Processing；未派发条目已在步骤 3 预建，作为 6.4 完成判定的遍历基准。
@@ -468,7 +359,7 @@ specDepends 的组装与缓存见 15.11；构建集只在 Pending 阶段判定�
 
 该覆盖只取消命中 spec 的构建依赖边、`buildRequires` 下游反查和派发前的构建依赖可用性校验；`requires`/安装依赖、其他解析字段、spec 解析失败与实际 rpmbuild 的依赖检查均保持原规则。它不跳过 spec 解析，也不保证缺少构建依赖时 Job 能构建成功。`single` 已跳过建图和依赖门禁，配置对其派发结果无额外影响。该键仅供 BuildInfo Controller 使用，不透传到 Job payload；Project 后续修改不影响已创建 BuildInfo。
 
-**增量输入边界**：Build Controller 在 Snapshot Active 后，使用 `Build.status.baseBuildRef` 指向的最近一次成功发布 Build 计算变更仓库和上轮失败 spec 所属仓库，并将去重结果固化到本轮 `Build.spec.packages`，进入 Prepared 后才创建 BuildInfo。BuildInfo Controller 不再选择历史轮次、不比较历史 commit、不读取历史 BuildInfo。`incremental` 即使 `packages=[]` 也可表示合法的无种子结果；BuildInfo 只消费已进入 Prepared 的父 Build 输入。详细基准与写入规则见 [build-controller.md](controller-manager~build-controller.md) 7.2。
+**增量输入边界**：Build Controller 在 Snapshot Active 后，使用 `Build.status.baseBuildRef` 指向的最近一次成功发布 Build 计算变更仓库和上轮失败 spec 所属仓库，并将去重结果固化到本轮 `Build.spec.packages`，进入 Prepared 后才创建 BuildInfo。BuildInfo Controller 不再选择历史轮次、不比较历史 commit、不读取历史 BuildInfo。`incremental` 即使 `packages=[]` 也可表示合法的无种子结果；BuildInfo 只消费已进入 Prepared 的父 Build 输入。详细基准与写入规则见 [build-controller.md](controller-manager~build-controller.md#52-pending)。
 
 **失败仓库归属**：准备失败按真实来源 key 持久化。Build Controller 从非 Succeeded 的终态结果 key 提取仓库名、去重排序，作为下一轮增量种子；不从 condition message 或 Job label 反推。最终恢复成功的条目不再计为失败。
 
@@ -499,7 +390,7 @@ specDepends 的组装与缓存见 15.11；构建集只在 Pending 阶段判定�
 **git-server 读取**：BuildInfo 不发布同步任务，使用 Snapshot 中对应仓库的原始 `url` 和已固化的 `commitID` 读取；瞬态失败等待下轮重试，确定性失败按 E-23 记录并跳过受影响 spec 或仓库。
 
 1. **枚举 spec 文件**：`ExecCommand(originURL, "git-ls-tree --name-only <commitID>")`，按行过滤 `*.spec` 后缀路径（**仅枚举仓库根目录直接条目，不递归子目录**——子目录 spec 不枚举不解析；根目录内文件名唯一，specFileCache 第二层 basename key 无碰撞，15.11.2；根目录可含多个 spec 文件，全部解析）。
-2. **读取 spec 内容**：逐路径以 `commitID` + 路径 basename（含 `.spec`，即 `specFileName`）查全局 `Cache.specFileCache`（15.11，两层 key）：命中 → 直接取缓存的文件原始内容（不发起 git-server 请求）；miss → `ExecCommand(originURL, "git-show <commitID>:<path>")` 下载，下载成功即写入 specFileCache（LRU；写入与解析成败解耦——内容按 commit 定位且确定，解析失败的 spec 其内容对同 commit 的后续访问仍有效），内容按 16.3 规则解析为 `SpecDepend`。单仓库内的 spec 串行解析；单个 BuildInfo 最多并行处理 20 个仓库，结果按仓库及文件名字典序合并，保持同名 spec 的覆盖顺序确定。所有 BuildInfo 调谐合计最多同时运行 20 个 `rpmspec` 子进程。
+2. **读取 spec 内容**：逐路径以 `commitID` + 路径 basename（含 `.spec`，即 `specFileName`）查全局 `Cache.specFileCache`（15.11，两层 key）：命中 → 直接取缓存的文件原始内容（不发起 git-server 请求）；miss → `ExecCommand(originURL, "git-show <commitID>:<path>")` 下载，下载成功即写入 specFileCache（LRU；写入与解析成败解耦——内容按 commit 定位且确定，解析失败的 spec 其内容对同 commit 的后续访问仍有效），内容按 B.3 规则解析为 `SpecDepend`。单仓库内的 spec 串行解析；单个 BuildInfo 最多并行处理 20 个仓库，结果按仓库及文件名字典序合并，保持同名 spec 的覆盖顺序确定。所有 BuildInfo 调谐合计最多同时运行 20 个 `rpmspec` 子进程。
 
 单个 spec 下载/解析的确定性失败按 spec 粒度跳过，不影响同仓库其余 spec；仓库级读取失败跳过该仓库。`incremental`、`specified` 与 `single` 的包级错误分类一致，唯 `single` 构建集最终为空时执行 7.2.3 的失败收口。
 
@@ -523,7 +414,7 @@ buildSet = buildSet ∪ direct                                                # 
 
 要点：
 
-- **只选直接下游**：`P` 只包含原始种子的能力；反查命中的 spec 不再成为新种子。若 A 是种子、B 依赖 A、C 仅依赖 B，本轮只选 A 和 B；若 B 本身也是种子，则 C 也会入选。
+- **只选直接下游**：`P` 只包含原始种子的能力；反查命中的 spec 不再成为新种子。若 4 是种子、15 依赖 4、16 仅依赖 15，本轮只选 4 和 15；若 15 本身也是种子，则 16 也会入选。
 - **键集合交集，不做版本约束过滤**：扩散是粗粒度召回（宁多勿漏——多召回的包仅多一次不必要的重建）；精细的版本感知反查在建边阶段进行（7.4.1），两者职责分离。
 - 种子能力来自本轮已解析的 spec 名及显式 provides，并补充 RpmMetaSources RpmRepo 层（含继承版本，15.10）中属于种子的 RPM provides；构建期反查使用本轮 specDepends，安装期反查仅使用 RpmRepo 层。单次反查不产生 apiserver/git-server I/O。
 - **buildRequires 反查候选池为本轮全量 specDepends**（不再是历史落库形态下的上一轮 BuildInfo.specDepends）：上一轮为增量构建时原候选池可能不全、未入池的包无法被反查发现的缺陷**由全量组装后全集候选池天然修复**；requires 反查候选仍限 RpmMetaSources RpmRepo 层本工程产出的 rpm 条目（specName 有 rpm 条目即基准轮次实际构建产出或本轮已合并产物）。
@@ -541,7 +432,7 @@ buildSet = buildSet ∪ direct                                                # 
 - 仅定位 `Build.spec.packages` 各包（即包仓库名）对应的当前 Snapshot `packageRepoStatuses` 条目，以 `<namespace>/<buildinfo.name>` 查 per-BuildInfo specDepends 缓存：命中且 phase=Processing → 直接复用；Pending 重入 / miss 经 git-server 按各包在 `Snapshot.spec.packageRepos` 中的原始 `url` 和状态条目的 `commitID` 下载解析**全部指定包仓库**的 `*.spec`（spec 文件内容经全局 specFileCache 去重，下载完成后全量视图覆盖写回 per-BuildInfo 缓存，15.11；下载解析机制与条目就绪不变式同 7.2.2/E-23/E-24：任一条目不存在或仍解析中 → 条目就绪不变式下不出现（防御性观察到 → 视同瞬态失败：本轮跳过该仓库、保持 Pending 重试，7.2.2）；**指定包不在当前 Snapshot `spec.packageRepos`**（拼写错误/已删除，snapshot 层面确定性不存在——区别于在 packageRepos 但 statuses 无条目的瞬态等待）→ 按包**确定性**跳过该仓库（不进组装结果，记 condition `SpecCommitMissing`，message 注明"不在 packageRepos"）；**单个**包条目不可重试失败（E-24）→ 按包降级跳过该仓库（不进组装结果，记 condition `SpecCommitMissing`，语义同 `full`/`incremental` 降级分支）；**单个** spec 下载/解析确定性失败（E-23）→ 按 spec 粒度跳过（不影响同仓库其余 spec 与其他仓库，仅在对应 SpecResult 写诊断 message）；仓库就绪但无 `*.spec` → 记录 `repo/` 的 PrepareFailed 条目和条目内诊断；跳过后构建集为空 → init 确定性失败收口（见第 5 条））；
 - 不遍历其余仓库、构建门禁为 build 级判断且恒通过（7.2.2），无 repo 级门禁概念，`single` 与其余类型一致；
 - `packages` 为空 → init 确定性失败收口（写 condition `SpecDependsFillFailed`，reason=`SpecifiedBuildSetEmpty` + 直接置 `Completed` 终态，数据异常，specResults 保持空——父 Build 由 Build Controller 汇总规则收口 Failed）；
-- 组装结果即构建集（无扩散），BuildInfo 级内存视图不落库（无 PUT spec）；同一 url+commit 解析结果确定，缓存视图内容稳定（等价原冻结语义，E-01 不变量对 `single` 同样适用）。
+- 组装结果即构建集（无扩散），BuildInfo 级内存视图不落库（无 PUT spec）；single 与非 single 均遵循 15.11 的输入、环境和缓存有效性边界，不能只凭 url+commit 假定任意宏展开结果不变。
 
 **2. 直通下发（跳过中间步骤与全部门禁依赖）**：
 
@@ -557,12 +448,12 @@ buildSet = buildSet ∪ direct                                                # 
 
 - single 不读取当前/历史 RpmRepo、历史 Build 或 baseBuildRef。首次需要派发新 Job 时，使用本轮 Project 的 `ebs.io/artifacts`（缺省 default），与父 Build 的 Project、Arch 组成目标；实例选择与本批 Job 的上传 annotation 一致。
 - 构造逻辑入口 `artifact://{instance}/repositories/{project}/{arch}/`，路径段逐项安全编码，保留末尾斜线。从本轮 `Config/services` 快照读取 `artifactManagers[instance].internalURL`，拼接管理面 HTTP(S) 地址并 GET 稳定入口的 `repodata/repomd.xml`。不遍历发布历史、不解析目录页。
-- 确认接口、错误码与响应校验见 Artifact Manager 9.3「稳定入口的发布可用性确认」。200 且 repomd.xml 有效才注入稳定仓，priority=10；仅 `404 + code=ReleaseNotPublished` 表示当前没有已激活发布，此时省略稳定仓。普通 404、ReleaseNotFound、网络/超时、429/5xx 或已发布仓缺文件均不是“尚未发布”，本轮暂停新派发并重试，先回填已有 Job；认证/参数/配置错误返回 PermanentError，不能静默降级或标包失败。完整分类见 E-32。
+- 确认接口、错误码与响应校验见 Artifact Manager 20「稳定入口的发布可用性确认」。200 且 repomd.xml 有效才注入稳定仓，priority=10；仅 `404 + code=ReleaseNotPublished` 表示当前没有已激活发布，此时省略稳定仓。普通 404、ReleaseNotFound、网络/超时、429/5xx 或已发布仓缺文件均不是“尚未发布”，本轮暂停新派发并重试，先回填已有 Job；认证/参数/配置错误返回 PermanentError，不能静默降级或标包失败。完整分类见 E-32。
 - 按声明顺序追加 `BuildInfo.spec.bootstrapRepos[].url` 经目标架构展开的 URL，priority=99。稳定入口已含目标架构，不再追加架构。尚未发布时只使用 bootstrapRepos；single 不回退到 buildPayload.repo。最终没有任何 URL 时写入 `RpmRepoUnavailable=True`（reason=`BootstrapRepoRequired`），停止派发并按 6.5 收敛：没有已下发 Job 时直接完成，否则等待已有 Job 终态；未完成条目标为 `BuildFailed`，BuildInfo 置 `Completed`，父 Build 汇总为 `Failed`。停止标记持久化后不因仓库恢复重新派发。
 - 每轮首次需要创建 Job 时执行一次实例配置读取与发布确认，结果供本轮最多 20 次创建共用；不跨 reconcile 缓存“尚未发布”。仅确认既有 Job、结果回填或收敛时不发送发布确认请求。已创建 Job 保持原 payload，后续批次重新确认；创建重试沿用确定性名称。
 - 只确认发布入口，不扫描全部 RPM。HTTP 使用公共 `--artifact-manager-timeout`（默认 30s）与本轮 context；repomd.xml 上限 1 MiB，错误正文上限 64 KiB。拒绝跨源重定向；缺少 repomd 根元素或有效元数据引用、内容超限等响应异常不得按成功使用。
 - 配置 prefer 时基于本轮选定的稳定仓与 bootstrapRepos 读取 RPM 元数据；single 的稳定仓元数据不按 URL 永久复用，至少每轮重新获取 repomd，并按其实际引用更新元数据。元数据失败沿用 15.10，不静默使用旧版本。未配置 prefer 时无需下载 primary/filelists。
-- 接受稳定入口随正式发布更新：它只包含已正式发布的软件包，不含未发布过程仓产物；不同批次乃至同一 Job 的不同 HTTP 请求可能跨版本。源码仍由 Snapshot 固定，RPM 仓库使用可变的稳定入口。切换期间的元数据 404 及重试边界见 Artifact Manager 9.3。
+- 接受稳定入口随正式发布更新：它只包含已正式发布的软件包，不含未发布过程仓产物；不同批次乃至同一 Job 的不同 HTTP 请求可能跨版本。源码仍由 Snapshot 固定，RPM 仓库使用可变的稳定入口。切换期间的元数据 404 及重试边界见 Artifact Manager 20。
 
 **4. Processing 简化路径（advanceBuildInfo）**：
 
@@ -599,9 +490,9 @@ buildSet = buildSet ∪ direct                                                # 
 一个 spec S 的依赖满足，当且仅当**两个条件同时满足**：
 
 1. **上游 spec 全部终态（Succeeded/InstallFailed/PrepareFailed/BuildFailed/RpmDependsMissing/ArchUnsupported）**：`Cache.dcgDict.nodes[S].InDep ∪ Cache.dcgDict.nodes[S].InstallInDep`（build/install 边合并后的上游全集）中的所有上游 spec 均达终态。全部 `Succeeded` → 正常路径；存在 `Failed` 上游 → **不做上游级产物可用性裁决**（已下发的下游重建取消见 7.4.2；未下发的下游 Failed 上游跳过——失败的 Job 产物凭据不存在），其影响统一经下方条件 2 的依赖存在性裁决表达（缺失 → **S 自身**标 `RpmDependsMissing`，不创建 Job）——**自判非传播**（不沿 outDep 递归标记，其下游在各自判定时逐跳传导），见 E-17。
-2. **构建依赖统一可用性裁决**：S 的全部 `buildRequires`（取自本轮组装的 specDepends（15.11），剔除 `buildRemoves` 排除项）逐项在 RpmMetaSources 分层缓存中可查到（先 RpmRepo 层、后 BootstrapRepo 层按声明顺序兜底，两阶段匹配：provide 能力名反查 → rpm 名兜底，见 16.1；缓存机制见 15.10），且满足对应 `VersionConstraint` 版本约束。发布确认门禁通过（Succeeded 直接上游产物已发布，7.4.6）、Failed 上游不再产出 → 此时仍不可用即**真缺失**，标 `RpmDependsMissing`（message 记缺失依赖名），不创建 Job——依赖存在（上轮/v1 产物、替代提供方或 bootstrap 基础包已可用）则照常下发（best-effort）。仓库查询及元数据读取错误统一按 15.10 分类处理，未完成读取时依赖裁决保持待定；contentURL 为空（首轮/全量构建本轮首个物理版本物化前，15.4）为正常空态——RpmRepo 层无 XML 可解析、视为空数据源，分层查询自然短路至 BootstrapRepo 层照常裁决，不构成待定、不计入失败计数。install 依赖不参与本校验（不阻断下发，残余由 7.4.7 运行期 install 校验兜底）；install 边仅承担构建排序（把提供方纳入本批构建，见 16.1）。
+2. **构建依赖统一可用性裁决**：S 的全部 `buildRequires`（取自本轮组装的 specDepends（15.11），剔除 `buildRemoves` 排除项）逐项在 RpmMetaSources 分层缓存中可查到（先 RpmRepo 层、后 BootstrapRepo 层按声明顺序兜底，两阶段匹配：provide 能力名反查 → rpm 名兜底，见 B.1；缓存机制见 15.10），且满足对应 `VersionConstraint` 版本约束。发布确认门禁通过（Succeeded 直接上游产物已发布，7.4.6）、Failed 上游不再产出 → 此时仍不可用即**真缺失**，标 `RpmDependsMissing`（message 记缺失依赖名），不创建 Job——依赖存在（上轮/v1 产物、替代提供方或 bootstrap 基础包已可用）则照常下发（best-effort）。仓库查询及元数据读取错误统一按 15.10 分类处理，未完成读取时依赖裁决保持待定；contentURL 为空（首轮/全量构建本轮首个物理版本物化前，15.4）为正常空态——RpmRepo 层无 XML 可解析、视为空数据源，分层查询自然短路至 BootstrapRepo 层照常裁决，不构成待定、不计入失败计数。install 依赖不参与本校验（不阻断下发，残余由 7.4.7 运行期 install 校验兜底）；install 边仅承担构建排序（把提供方纳入本批构建，见 B.1）。
 
-> **spec 级依赖边推导**（dcgDict 构建依据）：spec S 依赖 spec U，当且仅当 S 的 `buildRequires`（build 边）或 install 依赖集（install 边，见 16.1）声明的 RPM 名命中了 U 的 `provides` 产出的 RPM 名（版本感知反查：providesInfo + prefer + 版本约束过滤；算法细则见 16.1）。由此得到 `outDep[S]`（S 的下游，两类边合并）、`inDep[S]`（S 的 build 边上游）与 `installInDep[S]`（S 的 install 边上游）。
+> **spec 级依赖边推导**（dcgDict 构建依据）：spec S 依赖 spec U，当且仅当 S 的 `buildRequires`（build 边）或 install 依赖集（install 边，见 B.1）声明的 RPM 名命中了 U 的 `provides` 产出的 RPM 名（版本感知反查：providesInfo + prefer + 版本约束过滤；算法细则见 B.1）。由此得到 `outDep[S]`（S 的下游，两类边合并）、`inDep[S]`（S 的 build 边上游）与 `installInDep[S]`（S 的 install 边上游）。
 >
 > **RPM 可用性的两阶段匹配**：buildRequire 声明的是 provide 能力名，与 rpm 名不总是相等（虚拟 provide / 库 soname 等）：第一阶段经 providesInfo 反查能力名（版本约束过滤已内置）；未命中时第二阶段按 rpm 名兜底（经各来源 `RpmByName` 直接索引，15.10，覆盖最常见的自提供场景，版本约束仍需满足）；两阶段均在层内执行，层间按 RpmRepo → BootstrapRepo 声明顺序短路（15.10 分层查询）。
 >
@@ -658,7 +549,7 @@ buildSet = buildSet ∪ direct                                                # 
    - 破环点自身的重建豁免——按定义它只能基于上游 v1 产物破环重建，若同样等待上游完成重建，环内节点互相等待形成活锁。
 2. **发布确认门禁**（除第 3 条 bootstrap 豁免外，适用于首次下发和重建，破环点重建不豁免）：
    - 对 build/install 边合并后的直接上游，若其 SpecResult 为构建成功状态（`Succeeded` 或 `InstallFailed`），则最新一代 Job 的名称必须已在同名 RpmRepo 的 `status.repository.sourceJobNames` 中；否则本轮等待。复用本轮已读取的 RpmRepo 和 Job 列表，不增加查询。构建失败上游不等待其产物物化，依赖是否满足仍由 7.4.1 条件 2 裁决；best-effort 重建失败同样适用。
-   - 批次成功后，RpmRepo Controller 累计写入已消费 Job 名称；可定位到具体 Job 的输入错误则记入 `skippedJobNames` 并重新组批，不视为已发布。批次选择、跳过和失败收口统一见 [RpmRepo Controller 设计](controller-manager~rpmrepo-controller.md) 第六章与 7.2。
+   - 批次成功后，RpmRepo Controller 累计写入已消费 Job 名称；可定位到具体 Job 的输入错误则记入 `skippedJobNames` 并重新组批，不视为已发布。批次选择、跳过和失败收口统一见 [RpmRepo Controller 设计](controller-manager~rpmrepo-controller.md) 第 5 节与 7.2。
    - 整批失败收口写入 `release.phase=Failed` 时，由 E-28 守卫触发 6.5 的停止派发流程。仅跳过异常 Job 时不会触发该守卫，依赖其产物的下游仍可能持续等待；当前收敛限制见 21.1 的 BI-01。
 3. **bootstrap 豁免门禁**：仅适用于 `BootstrapBreak=true` 且 `DispatchCount=0` 的破环点，包括初始破环点、进入 Processing 后仍未派发的初始破环点，以及运行期 install 补边追加的破环点。
    - Pending 的 `initBuildInfo` 步骤 4 与 Processing 的推进步骤使用同一判据。
@@ -670,7 +561,7 @@ buildSet = buildSet ∪ direct                                                # 
 
 #### 7.4.7 install 状态回填与运行期动态补边（Job status.result → SpecResult）
 
-> **前置消解与残余双层兜底**：spec 的安装期依赖参与建图（install 边，见 16.1），用于构建排序；运行期 install 失败后，先按本节规则动态补边。未修复的 InstallFailed 保留在 Completed 结果中，由下一轮 Build Controller 从 key 提取仓库纳入增量种子（见 build-controller 7.2）；本控制器不查询历史轮次。
+> **前置消解与残余双层兜底**：spec 的安装期依赖参与建图（install 边，见 B.1），用于构建排序；运行期 install 失败后，先按本节规则动态补边。未修复的 InstallFailed 保留在 Completed 结果中，由下一轮 Build Controller 从 key 提取仓库纳入增量种子（见 build-controller 7.2）；本控制器不查询历史轮次。
 
 构建脚本将统一结果写入 `/workspace/job-result.json`，Runner 回写 `Job.status.result`。
 仅安装依赖检查失败填写 missingDeps，例如：
@@ -711,7 +602,7 @@ Controller 在 applyJobPhase 中回填最新一代 Job：
 `advanceBuildInfo` 步骤 3.1（7.3，位于取得 dcgDict 之后、推进下发之前；install 状态已在步骤 2 回填最新）对 **`specResults[key].status == InstallFailed`** 的每个 S（含环内/环外）执行：
 
 1. **终止条件**：环内 S 已达 2 次下发（`DispatchCount >= 2`）→ 跳过（终态不再处理，维持第二层兜底）；环外 S 无重发语义（见第 7 条），补边仅修正图。
-2. **反查提供方**：对 `specResults[key].missingDeps` 逐项，经 providesInfo 选择链反查提供方 P——选择链与 16.1 四步完全一致（版本过滤 → 单候选 → prefer → 最高版本），版本约束取该条目 `MissingDep.versionRequests`（data-models.md「MissingDep」）；**数据源为当轮 reconcile 时点的 RpmMetaSources 分层缓存**（RpmRepo 层随 contentURL 变化重新解析、天然含最新物化批次——提供方刚物化才可能被反查命中，这正是补边优于初始建图的原因；15.10）。RpmRepo 未存在/查询失败/XML 下载解析失败 → 写 `RpmRepoRetrying`，本轮不补边，返回 nil 等下一轮（见 9.1）。
+2. **反查提供方**：对 `specResults[key].missingDeps` 逐项，经 providesInfo 选择链反查提供方 P——选择链与 B.1 四步完全一致（版本过滤 → 单候选 → prefer → 最高版本），版本约束取该条目 `MissingDep.versionRequests`（data-models.md「MissingDep」）；**数据源为当轮 reconcile 时点的 RpmMetaSources 分层缓存**（RpmRepo 层随 contentURL 变化重新解析、天然含最新物化批次——提供方刚物化才可能被反查命中，这正是补边优于初始建图的原因；15.10）。RpmRepo 未存在/查询失败/XML 下载解析失败 → 写 `RpmRepoRetrying`，本轮不补边，返回 nil 等下一轮（见 9.1）。
 3. **补边条件（三者同时满足才补入）**：
    - P ∈ 本轮待构建 spec；
    - P 的统一结果 **非终态**（所有终态均跳过——已终态不补边不重发，提供方产物凭据已定，交由依赖存在性裁决/第二层兜底表达）；
@@ -733,7 +624,7 @@ Controller 在 applyJobPhase 中回填最新一代 Job：
 
 - 网络请求瞬时失败（apiserver/git-server 超时、5xx、网络错误）在进程内重试最多 3 次（git-server 侧经 `--git-server-retry` 配置，默认 3；apiserver 查询为固定代码常量 3 次，无独立配置项——区别于 git-server 的 `--git-server-retry`，12.1/E-02），重试上限后报错退出；跳过还是失败由各业务条目裁决（全局边界 E-02）。
 
-**写错误分流（`WriteError.Outcome` 三分类）**：`UpdateBuildInfoStatus` / `CreateJob` 的失败先经 `errors.As` 取 `WriteError.Outcome`（客户端契约见 4.1），按下表分流；**禁止对任何 Outcome 重放旧请求**（10.2/10.3）：
+**写错误分流（`WriteError.Outcome` 三分类）**：`UpdateBuildInfoStatus` / `CreateJob` 的失败先经 `errors.As` 取 `WriteError.Outcome`（客户端契约见 A.1），按下表分流；**禁止对任何 Outcome 重放旧请求**（10.2/10.3）：
 
 | Outcome | 细分 | sync 返回 |
 |---------|------|-----------|
@@ -771,8 +662,6 @@ Controller 在 applyJobPhase 中回填最新一代 Job：
 
 > 说明：`409 Conflict`、写入结果未知（Unknown）与一般瞬时 apiserver 错误属于"可重试异常"，不写 condition，仅日志 + 延迟重入/退避重试；RpmRepo 查询和元数据读取异常按 9.1 写 `RpmRepoRetrying`，同一 reason 重试不重复写 status。
 
----
-
 ## 八、Job 关联与回收
 
 ### 8.1 关联与查询
@@ -781,9 +670,7 @@ BuildInfo 与 Build 同项目、同名；关联 Job 通过 ebs.io/build-name 过
 
 ### 8.4 回收说明
 
-Job 与 BuildInfo 通过 label 关联，无 ownerReference；仅进入 Aborted 不触发级联删除。BuildInfo 删除标记触发第三章的 finalizer 清理。
-
----
+Job 与 BuildInfo 通过 label 关联，无 ownerReference；仅进入 Aborted 不触发级联删除。BuildInfo 删除标记触发 BuildInfo 删除协作的 finalizer 清理。
 
 ## 九、条件与时间
 
@@ -830,8 +717,6 @@ message 经清洗并限制为 1024 字节，不保存逐次重试历史，也不
 - condition 的 `lastTransitionTime` 由 `meta.SetStatusCondition` 内部管理（其自身时钟），业务代码不直接赋值。
 - `BuildInfo.status` 无业务时间字段（区别于 Build 的 `startTime`/`endTime`——构建起止时间由 Build Controller 依据 Job/BuildInfo 终态写入 Build，本控制器不维护）。
 
----
-
 ## 十、并发与一致性
 
 ### 10.1 单键串行与共享状态
@@ -868,8 +753,6 @@ message 经清洗并限制为 1024 字节，不保存逐次重试历史，也不
 
 - reconcile context 已取消时不启动后台确认 goroutine，直接结束本轮。
 - **Job 创建的 Unknown**：以创建时确定性 Job 名 GET 确认存在性——存在则按 15.3.1 核验身份后沿用该 Job 回填 dispatchCount，不存在则返回可重试错误；下轮重新读取对象并按原确定性名称和代次重试，409 时核验已有对象。404 不证明原请求最终失败；停止派发路径不得借此补发新请求，创建结果未知的迟到窗口按 6.5.1 处理。
-
----
 
 ## 十一、可观测性
 
@@ -912,8 +795,6 @@ condition 对应的 reason 及含义以 9.1 为准；停止派发日志只表示
 
 同一 key 相同 reason 的高频重复日志做限速/聚合（如按轮去重），防止等待类分支每轮 poll 刷日志造成风暴。
 
----
-
 ## 十二、配置与权限
 
 ### 12.1 配置项
@@ -934,9 +815,7 @@ condition 对应的 reason 及含义以 9.1 为准；停止派发日志只表示
 
 ### 12.2 权限
 
-apiserver 权限以 15.1 资源访问矩阵为准；本控制器不访问 Runner；single 只读 Artifact Manager 的稳定发布入口及所需 RPM 元数据，不调用物化、发布或删除接口。git-server 仅调用 4.2 的只读 ExecCommand。
-
----
+apiserver 权限以 15.1 资源访问矩阵为准；本控制器不访问 Runner；single 只读 Artifact Manager 的稳定发布入口及所需 RPM 元数据，不调用物化、发布或删除接口。git-server 仅调用 A.2 的只读 ExecCommand。
 
 ## 十三、重启与可用性
 
@@ -960,55 +839,15 @@ apiserver 权限以 15.1 资源访问矩阵为准；本控制器不访问 Runner
 
 - 单 active Controller Manager 部署，无 leader election；乐观锁不等价于跨实例的生产者排他，删除协议不支持多个 active 实例。
 - Manager 完成 PollingSource 首次同步（`waitForSync`）后才启动 worker。
-- 不实现自定义 HealthChecker；可用性由「崩溃重启后 2 个 list 周期内恢复处理」（NFR-05）与启动打点日志（11.1）表达。
-
----
-
-## 十四、边界情况处理
-
-每条边界情况在本表仅做索引（场景 + 一句话处理 + 权威位置），完整判定规则、失败分支与门禁语义以权威小节为准。
-
-| 编号 | 场景 | 一句话处理 | 权威位置 |
-|------|------|-----------|----------|
-| E-01 | Processing 下 specResults 为空 | 记录错误并等待人工处理，不回退或自动完成 | 7.3 步骤 1 |
-| E-02 | 网络瞬时错误 | 调用内重试及耗尽后的返回统一按 7.5 | 7.5 / 12.1 |
-| E-03 | **父 Build 不存在（已删除）** | 视同父 Build 已中止，置 BuildInfo 为 `Aborted` 中止终态并保留对象 | 7.1 中止路径 / 6.4 |
-| E-04 | **Job list 返回空列表** | 正常情况（initBuildInfo 阶段首次执行），不报错，继续后续逻辑 | 7.2 步骤 1 |
-| E-05 | Job 缺失 spec-name 或不属于构建集 | 回填跳过并记录 OrphanJob；停止派发的完成检查仍覆盖所有关联 Job | 15.3.2 / 6.5 |
-| E-06 | **Cache.dcgDict 构建失败（specDepends 数据异常）** | 记录 condition `DcgBuildFailed`，返回 nil 等下一轮，不推进 phase | 7.2 步骤 2 / 9.1 |
-| E-07 | 环内节点达到派发次数 | 不再下发；未达到的按有效 required 推进 | 7.4.2 / 6.4 |
-| E-08 | RpmRepo GET 5xx/超时 | 写 `RpmRepoRetrying=True`（reason=`RpmRepoQueryFailed`）后整轮返回 error 并退避重试，不累计停止次数；确定性 4xx 请求拒绝按 E-29 处理 | 7.1 / 7.5 / E-29 |
-| E-09 | 同 key 重复入队 | 单键串行，状态写冲突按统一协议处理 | 10.1 / 10.2 |
-| E-10 | **BuildInfo 在 reconcile 过程中被外部删除** | 更新 status 时返回 404，捕获并静默退出本次 reconcile（返回 nil，不退避重试） | 7.5 写错误分流 / 10.2 |
-| E-11 | Job 创建结果未知 | 按创建意图确认，后续 List 回填兜底 | 10.3 |
-| E-12 | **BuildInfo.phase 为未知值（非 Pending/Processing/Completed/Failed/Aborted）** | reconcile 中跳过（返回 nil），记录 error 日志 | 9.1 瞬时事件（`UnknownPhase`） |
-| E-13 | 所有节点均在环中且未下发 | 选择破环点并执行 bootstrap 门禁 | 7.2.1 / 7.4.6 |
-| E-14 | 节点存在自环 | 按环节点参与选点及派发门禁 | 7.2.1 / 7.4.6 |
-| E-15 | 多代 Job 时间字段缺失或非法 | 按多代排序规则处理 | 7.4.4 |
-| E-32 | single 稳定发布入口确认 | 仅 404/ReleaseNotPublished 正常省略稳定仓；网络、超时、408/429/5xx、其他 404 及损坏/不完整响应均可重试，不消耗包级失败预算；401/403、非法请求、Config 缺失/实例缺失等配置错误返回 PermanentError。这些请求错误暂停新派发但不阻止已有 Job 回填；恢复后重新确认，不使用过期探测结果。确认尚未发布且 bootstrap 仓为空时，写 RpmRepoUnavailable=True（reason=BootstrapRepoRequired），按 6.5 停止派发并失败收敛，不再等待仓库恢复 | 7.2.3 / Artifact Manager 9.3 |
-| E-16 | **RpmRepo 资源不存在** | 非 single 写 `RpmRepoRetrying=True`（reason=`RpmRepoNotFound`）并记录日志，本轮不持有 RpmRepo；首次建图与依赖裁决等待后续轮次，已有 Job 仍可回填。资源及所需元数据就绪后清除该条件，不因 404 次数停止。single 不调用 RpmRepo GET。contentURL 为空也是正常空态；XML 下载失败继续重试，连续解析失败与确定性错误按 E-29 处理 | 7.1 / 15.4 / 15.10 / E-29 |
-| E-17 | 直接上游 Failed | 不递归传播失败；按有效 required 和依赖存在性裁决 | 7.4.2 / 7.4.1 |
-| E-18 | 构建依赖缺失或版本不满足 | 依赖不可满足与数据暂不可用分别处理 | 7.4.1 / 15.10 / E-29 |
-| E-19 | **目标架构不在 spec 的 exclusiveArch 白名单内** | `specResults[key].status=ArchUnsupported`，message 留空，不提交 Job；其下游按 E-17 自判（不传播标记）；已有进行中 Job 的 spec 不回溯标记。判定基准/空列表解析期归一（运行期不出现空列表）/父 Build 同轮持有与查询失败处理/挂载点（initBuildInfo 步骤 3、advanceDownstream 步骤 4 创建 Job 前，`single` 同样在创建前执行）见权威节；**arch 为空**（Build/标签缺失或 arch 值为空，异常数据）→ 本轮跳过 exclusiveArch 校验（视为通过，数据缺失不误杀构建）+ 告警日志，后续轮次数据恢复后恢复校验 | 7.2 步骤 1.5 / 7.2 步骤 3 / 16.3 / 9.1 |
-| E-20 | **所属 Project 处于 `Terminating`** | parentAbortGuard 置 BuildInfo 为 `Aborted` 中止终态并保留对象（Project 级联回收）+ 失效 dcgDict 缓存；Project 名 = `BuildInfo.metadata.namespace`（无 project-name label，取值来源唯一） | 7.1 级联路径 |
-| E-21 | **Project 查询失败（5xx）/ 不存在（404）** | 5xx → 返回 error 退避重试；404 → 记录日志返回 nil，下一轮重评估；404 **不触发置终态**，与 E-03 的 Build 404 语义不同 | 7.1 parentAbortGuard |
-| E-23 | spec 下载/解析确定性失败 | `full`、`incremental`、`specified` 和 `single` 均按 spec 粒度跳过；仓库级读取失败跳过该仓库，记录 PrepareFailed 条目，诊断仅写入该条目的 `SpecResult.message`，不汇总到 BuildInfo conditions。`incremental`/`specified` 空集正常完成；`single` 空集按 7.2.3 失败收口。瞬态失败保持 Pending。 | 7.2.2 / 7.2.3 / 9.1 |
-| E-24 | Snapshot 的包仓库条目不可用 | 条目缺失但仓库仍在 `spec.packageRepos`，或 `retryable=true` 时保持 Pending；确定性失败或种子仓库已不在 `spec.packageRepos` 时，`incremental`/`specified` 同样降级并记录 `SpecCommitMissing`、PrepareFailed 条目。`single` 空集按 7.2.3 收口。 | 7.2.2 / 9.1 |
-| E-27 | **`Config/build-resource` 不可用** | GET 404 按 9.1 的 `ResourceConfigUnavailable` 生命周期处理。其他读取错误、响应契约错误或内容反序列化失败时不创建本轮新 Job，记录错误并按 7.5 重试，不写包级失败；内容有效时按 15.3.1 合并资源规则 | 9.1 / 15.3.1 / [Config 设计](data-models~config.md) 第 3 章 |
-| E-28 | 非 single 的 release.phase=Failed | 写 ReleaseUnavailable=True（reason=RpmRepoReleaseFailed，message 记录 RpmRepo 名），按 6.5 停止派发并等待已有 Job 收敛 | 6.5 / 2.5 |
-| E-29 | RpmRepo 确定性错误或 XML 连续解析失败 | 按 15.10 的错误分类验证暂时错误重试、连续解析失败计数及恢复清零；升级时以一次 status 写入清除 `RpmRepoRetrying` 并写入 `RpmRepoUnavailable`，按 6.5 停止派发并收敛 | 15.10 / 6.5 |
-| E-30 | 当前 Snapshot GET 404/5xx/超时连续失败达阈值（默认 3 轮，每轮至多计一次） | 持久化 SnapshotUnavailable=True（reason=SnapshotNotFound / SnapshotQueryFailed，message 记录对象名、最后错误及连续失败次数），停止派发并按 6.5 等待已有 Job 全部终态后写 Completed。未触发停止时检查整体成功清零；停止标记写成功后清除计数，重启按标记恢复、不重新计数。Completed 后父 Build 按 2.5 对应 condition 收口 | 5.4 / 6.5 / 7.1 / 9.1 |
-| E-31 | `BuildInfo.spec.buildPayload` 配置校验失败 | YAML 语法或顶层结构错误，以及 `rpmbuild_script` 类型/名称错误均在新 Job 创建前写 `BuildPayloadInvalid=True/reason=BuildPayloadParseFailed`；message 写具体错误，不回显完整 payload。复用父 Build 中止的分页扫描与每轮最多 100 次 `/abort` 尽力尝试，失败记 `JobAbortFailed`；尝试结束即写 `phase=Failed`，无需等待 Job 终态，保留现有状态快照。父 Build 和 RpmRepo 按该 phase 收口；修正 Project 配置仅影响新 Build | 2.5 / 6.5 / 7.1 / 9.1 / 15.2.2 |
-
----
+- 不实现自定义 HealthChecker；通过启动打点日志（11.1）确认已恢复处理。NFR-05 是待压测目标，实际恢复时间还受首次同步、队列积压、API 和外部服务可用性影响，不是重启时限保证。
 
 ## 十五、数据契约
 
-本章给出 BuildInfo Controller 触达的全部资源的字段级数据契约。**字段以 [data-models.md](data-models.md) 为准**（Go 类型 `api/ebs/v1/types.go` 的对齐前置见十七）；JSON 线格式字段名为 camelCase。
+本章给出 BuildInfo Controller 触达的全部资源的字段级数据契约。**字段以 [data-models.md](data-models.md) 为准**（Go 类型以 `api/ebs/v1` 为准）；JSON 线格式字段名为 camelCase。
 
 ### 15.1 资源访问矩阵
 
-依赖的 API 统一经 4.1 的类型化 `Client` 适配层访问 ebs-apiserver。下表集中定义各资源的 HTTP 路径、权限与用途；接口签名及共享客户端能力不在此重复。字段消费明细见后续小节。
+依赖的 API 统一经 A.1 的类型化 `Client` 适配层访问 ebs-apiserver。下表集中定义各资源的 HTTP 路径、权限与用途；接口签名及共享客户端能力不在此重复。字段消费明细见后续小节。
 
 | 资源 | client 方法 | apiserver 路径 | 访问权限 | 用途 |
 |------|-----------|---------------|----------|------|
@@ -1021,7 +860,7 @@ apiserver 权限以 15.1 资源访问矩阵为准；本控制器不访问 Runner
 | `Snapshot` | `GetSnapshot` | `/apis/ebs/v1/projects/{project}/snapshots/{name}` | **只读** | 仅读取本轮同名 Snapshot，用 `spec.packageRepos[].url` 与 `status.packageRepoStatuses[].commitID` 定位 git-server 命令输入，`cloneURL` 用于 Job payload；其 GET 失败计入连续失败计数，达阈值按 E-30 收口；字段消费明细见 15.7 |
 | `Project` | `GetProject` | `/apis/ebs/v1/projects/{project}` | **只读** | 以 `includeFields=metadata,status.phase` 每轮读取一次，用于终止守卫和 Artifact Manager 实例选择；字段消费见 15.6 |
 | `Config/build-resource` | `GetBuildResourceContent` | `/apis/ebs/v1/configs/build-resource` | **只读** | 本轮 Job 批次共享资源规则；合并规则见 [Config 设计](data-models~config.md) 3.2，读取失败与恢复见 E-27 |
-| `Config/services` | 公共服务配置提供者 | `GET /apis/ebs/v1/configs/services` | **只读** | 同轮 Git Server 与 Artifact Manager 请求共用一次配置读取，见 4.2 |
+| `Config/services` | 公共服务配置提供者 | `GET /apis/ebs/v1/configs/services` | **只读** | 同轮 Git Server 与 Artifact Manager 请求共用一次配置读取，见 A.2 |
 | `Script` | `GetScript` | `GET /apis/ebs/v1/scripts/{name}`（集群级） | **只读** | 本轮首次创建 Job 前读取所选脚本，将响应的 name/UID/resourceVersion 写入新 Job 的单元素 `spec.scriptRefs`；读取失败不创建 Job |
 
 ### 15.2 BuildInfo（读写，主资源）
@@ -1030,24 +869,24 @@ apiserver 权限以 15.1 资源访问矩阵为准；本控制器不访问 Runner
 
 | 字段 | 类型 | 消费点 |
 |------|------|--------|
-| `metadata.name` | `{EncodeSpecName(specName)}-{hash}` | 确定性命名及同名核验见本节命名规则；不得在冲突或超时后改用随机名称 |
+| `metadata.name` | string | 与父 Build 同名，用于队列 key 和子资源关联；Job 的确定性名称另见 15.3.1 |
 | `metadata.namespace` | string | 即 project；Job 创建/查询、Build/RpmRepo/Project 查询的命名空间 |
 | `metadata.resourceVersion` | string | 乐观锁；409 冲突延迟重入重算、Unknown 确认读取（10.2/10.3） |
 | `metadata.creationTimestamp` | metav1.Time | 不消费（仅 Job 侧用于多代 Job 排序，见 15.3.2） |
 
 #### 15.2.2 spec
 
-specDepends 作为内存解析视图，不写 BuildInfo.spec；组装与缓存规则见 7.2.2/15.11，API 变更见 17.1。
+specDepends 作为内存解析视图，不写 BuildInfo.spec；组装与缓存规则见 7.2.2/15.11，公共字段以 [数据模型](data-models.md) 为准。
 
 `BuildInfoSpec.BootstrapRepos: []BootstrapRepo`：Build Controller 创建 BuildInfo 时从 `Project.spec.bootstrapRepos` 深拷贝写入，已有 BuildInfo 不覆盖（data-models.md「BuildInfoSpec」）；本 controller **只读**、不参与组装（非步骤 0 组装对象）——Job payload `repo` 注入来源之一（按声明顺序，见 15.3.1）；上游 repo 源更新不触发本工程 spec 重新构建。
 
-`BuildInfoSpec.Image: string`：创建时由 Build Controller 解析并固化，必填且不可修改；本控制器直接用于 Job 镜像，不再读取 Config/build-target。tag 与 digest 的内容固定边界见 [Config 设计](data-models~config.md) 2.5.3。
+`BuildInfoSpec.Image: string`：创建时由 Build Controller 解析并固化，必填且不可修改；本控制器直接用于 Job 镜像，不再读取 Config/build-target。tag 与 digest 的内容固定边界见 [Config 设计](data-models~config.md)。
 
-`BuildInfoSpec.BuildPayload: string`：Build Controller 创建 BuildInfo 时从 `Project.spec.buildPayload` 深拷贝写入，已有 BuildInfo 不覆盖（与 BootstrapRepo 同一固化语义，data-models.md「BuildInfoSpec」）；本 controller **只读**，BuildInfo 生命周期内不随 Project 后续变更。其 YAML 输入用于 `prefer` 建边选择与逐 Job 计算（16.1/15.3.1）、`macros` spec 解析（16.3）、`unparsable_spec` 依赖覆盖（7.2.2），并提供 Job payload 的已识别配置（15.3.1）；`preinstall` 原样下发，由默认构建脚本在 `dnf builddep` 前处理；`use_kmod_libs`、`use_git_lfs`、`use_root`、`use_xz` 和 `unuse_gcc_secure` 列表按包仓库名匹配后转为单 Job 的可选布尔标记。未识别字段不下发，Job `spec.resources` 不取自本字段（由 Config/build-resource 解析，见 15.3.1）。YAML 解析失败或顶层不是 map 不得按空配置继续，按 E-31 写停止标记；空字符串仍表示未配置。
+`BuildInfoSpec.BuildPayload: string`：Build Controller 创建 BuildInfo 时从 `Project.spec.buildPayload` 深拷贝写入，已有 BuildInfo 不覆盖（与 BootstrapRepo 同一固化语义，data-models.md「BuildInfoSpec」）；本 controller **只读**，BuildInfo 生命周期内不随 Project 后续变更。其 YAML 输入用于 `prefer` 建边选择与逐 Job 计算（B.1/15.3.1）、`macros` spec 解析（B.3）、`unparsable_spec` 依赖覆盖（7.2.2），并提供 Job payload 的已识别配置（15.3.1）；`preinstall` 原样下发，由默认构建脚本在 `dnf builddep` 前处理；`use_kmod_libs`、`use_git_lfs`、`use_root`、`use_xz` 和 `unuse_gcc_secure` 列表按包仓库名匹配后转为单 Job 的可选布尔标记。未识别字段不下发，Job `spec.resources` 不取自本字段（由 Config/build-resource 解析，见 15.3.1）。YAML 解析失败或顶层不是 map 不得按空配置继续，按 E-31 写停止标记；空字符串仍表示未配置。
 
 `BuildInfo.spec.buildPayload.rpmbuild_script` 可选择全局 Script；未配置或为空时固定选用 `rpmbuild`。BuildInfo Controller 在每轮前置校验此字段的字符串类型和 DNS subdomain 名称，不等到首个可派发 spec；错误按 E-31 停止派发。校验通过后，本轮首次需要创建 Job 时读取 Script；同一轮创建的 Job 共用观察到的 name、UID、resourceVersion，下一轮重新读取。确认已存在 Job 时不读取 Script。Script GET 的暂时失败仍按读取错误重试，不视为 buildPayload 配置错误。`rpmbuild_script` 不下发到 Job payload。观测值不锁定 Runner 执行时的脚本正文。
 
-`SpecDepend` 字段（控制器内部类型，不属于公共 API：`*.spec` 解析产物与 per-BuildInfo 缓存条目类型，16.3/15.11；下表"消费点"同时标注了组装时的来源；条目取自缓存命中的 specDepends 内存视图）：
+`SpecDepend` 字段（控制器内部类型，不属于公共 API：`*.spec` 解析产物与 per-BuildInfo 缓存条目类型，B.3/15.11；下表"消费点"同时标注了组装时的来源；条目取自缓存命中的 specDepends 内存视图）：
 
 | 字段 | Go 类型 | 本 controller 消费点 |
 |------|------|----------------------|
@@ -1057,9 +896,9 @@ specDepends 作为内存解析视图，不写 BuildInfo.spec；组装与缓存�
 | `version` | string | 写入 `DcgNode.Version`（展示/溯源，不参与调度判定；空按 `"NA"`） |
 | `release` | string | 不消费（version 已含完整 epoch:version-release） |
 | `epoch` | string | 不消费 |
-| `exclusiveArch` | []string | **架构白名单过滤**：目标架构（`Build.spec.arch`）不在列表内 → 该 spec 标 `ArchUnsupported`，不提交 Job，下游按 E-17 自判规则处理（见 E-19）。**未声明/空列表在步骤 0 解析期归一为默认架构全集 `defaultExclusiveArch`**（见 16.3，运行期不出现空列表，无"免查询快路径"——父 Build 由 parentAbortGuard 同轮查询持有、arch 直接复用） |
-| `provides` | []string | 不消费（建边/反查的数据源为 RpmMetaSources providesInfo——仓库 XML 解析产物，16.1/15.10；本字段为 16.3 spec 解析留存产物，无消费点） |
-| `requires` | map[string]VersionConstraint | **install 边建边输入**（安装期依赖）：与 RpmMetaSources RpmRepo 层中同 specName 的 `RpmMeta.requires`（rpm 真实运行时依赖，15.10 解析生成——RpmRepo 不再存储 RpmMeta）取**并集**构成 install 依赖集，同名依赖版本约束按交集收紧（权威定义见 16.1「install 边建边」；残余由 7.4.7 运行期补边兜底） |
+| `exclusiveArch` | []string | **架构白名单过滤**：目标架构（`Build.spec.arch`）不在列表内 → 该 spec 标 `ArchUnsupported`，不提交 Job，下游按 E-17 自判规则处理（见 E-19）。**未声明/空列表在步骤 0 解析期归一为默认架构全集 `defaultExclusiveArch`**（见 B.3，运行期不出现空列表，无"免查询快路径"——父 Build 由 parentAbortGuard 同轮查询持有、arch 直接复用） |
+| `provides` | []string | 不消费（建边/反查的数据源为 RpmMetaSources providesInfo——仓库 XML 解析产物，B.1/15.10；本字段为 B.3 spec 解析留存产物，无消费点） |
+| `requires` | map[string]VersionConstraint | **install 边建边输入**（安装期依赖）：与 RpmMetaSources RpmRepo 层中同 specName 的 `RpmMeta.requires`（rpm 真实运行时依赖，15.10 解析生成——RpmRepo 不再存储 RpmMeta）取**并集**构成 install 依赖集，同名依赖版本约束按交集收紧（权威定义见 B.1「install 边建边」；残余由 7.4.7 运行期补边兜底） |
 | `buildRequires` | map[string]VersionConstraint | **建边发起方**：版本感知反查 providesInfo，命中本批 spec 则建边；同时为构建依赖统一存在性裁决（7.4.1 条件 2）的校验对象（剔除 buildRemoves 后逐项两阶段匹配，缺失 → `RpmDependsMissing`） |
 | `buildRemoves` | map[string]VersionConstraint | 构建依赖统一校验的排除项（以 `-` 开头的 BuildRequires，非依赖，校验时剔除） |
 
@@ -1140,7 +979,7 @@ status:                                             # 创建时恒 Pending/Pendi
 | `metadata.labels["ebs.io/build-name"]` | 父 Build 名（= `BuildInfo.metadata.name`） | G-08 必写；list 过滤、状态归属的依据                                                                                                       |
 | `metadata.labels["ebs.io/spec-name"]` | `EncodeSpecName(specName)` | G-08 必写；回填时先解码，再按原始 specName 归组 |
 | `metadata.labels["ebs.io/package-name"]` | `specDepends[specName].repoName`（= `Snapshot.spec.packageRepos[].name`，spec 所属包仓库名）按 labels.md 第 7 节使用与 spec-name 相同的编码，超过 63 字符时截断并去掉末尾的 `-`/`_`/`.`；不写同名 annotation | G-08 必写；必填归属标签（新建 Job 缺失不可创建，值语法由 apiserver 校验，labels.md 第 7 节）；供工程详情按软件包查询 Job 构建历史（同一仓库多 spec 共享同值）；本控制器查询不消费（list 仅按 build-name/spec-name，8.1） |
-| `metadata.labels["ebs.io/target-arch"]` | `Build.spec.arch` | G-08 必写；RpmRepo 候选 Job 的目标架构校验字段，见 [RpmRepo Controller 设计](controller-manager~rpmrepo-controller.md) 第六章 |
+| `metadata.labels["ebs.io/target-arch"]` | `Build.spec.arch` | G-08 必写；RpmRepo 候选 Job 的目标架构校验字段，见 [RpmRepo Controller 设计](controller-manager~rpmrepo-controller.md) 第 5 节 |
 | `metadata.annotations["ebs.io/dispatch-generation"]` | 十进制派发代次 | 与基于 BuildInfo UID 计算的 Job 名共同核验创建身份；资源配置来源不写入 Job annotation，调度以 `spec.resources` 为准 |
 | `metadata.annotations["ebs.io/artifacts"]` | Project 选定的实例名；缺省为 `default` | 创建时固化，Runner 据此选择日志和产物上传地址，创建后不可修改 |
 | `spec.priority` | `Build.spec.priority` | 从本轮已读取的父 Build 传递；apiserver 创建 Build 时按工程类型补齐默认值（社区 `5`、个人 `0`）。所有构建类型及重派发 Job 均沿用相同值，不在 BuildInfo spec 中重复保存 |
@@ -1174,7 +1013,7 @@ status:                                             # 创建时恒 Pending/Pendi
    - `use_root` 同样按 `specDepends[specName].repoName` 匹配：命中时写入 `use_root: true`，否则不写。默认脚本仅对 `rpmbuild -ba` 切换身份：命中时直接以 root 运行，未命中时以普通用户 `eulermaker` 运行；准备源码、安装依赖和拷贝产物仍以 root 执行。构建目录均为 `/workspace/rpmbuild`，Maven 配置随构建用户写入 `/root/.m2` 或 `/home/eulermaker/.m2`。
    - `use_xz` 同样按 `specDepends[specName].repoName` 匹配：命中时写入 `use_xz: true`，否则不写。默认脚本在构建前把 `SOURCES` 下每个非隐藏目录另打包为同名 `.tar.xz`，未命中时打包为 `.tar.gz`；原目录保留。
    - `unuse_gcc_secure` 同样按 `specDepends[specName].repoName` 匹配：命中时写入 `unuse_gcc_secure: true`，否则不写。默认脚本在预装包和 `dnf builddep` 前安装 `gcc_secure`；标记为 true 或 `package_name` 为 `gcc-10` 时跳过。`gcc-10` 特例只由脚本判断，不由管理面写入标记。
-   - `prefer` 按当前 spec 的 `buildRequires` 逐项计算，排除 `buildRemoves`；仅在当前优先级仓库层中满足版本约束的提供者至少有两个、并按 16.1 的候选名归一与配置顺序命中项目级 `prefer` 时，记录实际命中的 RPM 基名。按依赖名字典序遍历、首次出现保留以去重，多个名称以空格连接为 JSON 字符串写入当前 Job；无命中或配置为空则不写 `prefer` 键。计算复用 16.1 的分层候选选择与版本比较，不另建一套规则；选择结果须能区分 `prefer` 命中和单候选/最高版本兜底，后两者不写入。只考虑 buildRequires，不将 install 依赖写入 Job `prefer`。Runner 不负责计算。
+   - `prefer` 按当前 spec 的 `buildRequires` 逐项计算，排除 `buildRemoves`；仅在当前优先级仓库层中满足版本约束的提供者至少有两个、并按 B.1 的候选名归一与配置顺序命中项目级 `prefer` 时，记录实际命中的 RPM 基名。按依赖名字典序遍历、首次出现保留以去重，多个名称以空格连接为 JSON 字符串写入当前 Job；无命中或配置为空则不写 `prefer` 键。计算复用 B.1 的分层候选选择与版本比较，不另建一套规则；选择结果须能区分 `prefer` 命中和单候选/最高版本兜底，后两者不写入。只考虑 buildRequires，不将 install 依赖写入 Job `prefer`。Runner 不负责计算。
    - 构建级仓库字段：
      - 非 single：`repo` = **本轮 RpmRepo 当前已发布物理版本的 `status.repository.contentURL`**（非空时保留 `artifact://{instance}/repositories/...` 逻辑地址并置首；无实例标识的旧地址继续有效；若为 `/repositories/...` 路径，则规范化为 `artifact:///repositories/...`；首批 Job 创建时：首轮/全量构建 `contentURL` 为空即省略该项；增量轮创建即指向继承版本（15.4）；后续批次 Job 注入当前已发布版本地址） + 本 BuildInfo `spec.bootstrapRepos[].url` 追加目标架构目录后的 URL（按声明顺序；Build Controller 创建时从 Project 深拷贝写入，本控制器只读），写成有序 `{url, priority}` 对象数组；结果为空时使用配置中的 `repo` 字符串或列表并归一，仍为空则不写该键；
      - single：稳定 release 的确认、bootstrapRepos 追加、优先级与错误处理统一见 7.2.3 第 3 条，不读取 RpmRepo、不回退 buildPayload.repo；
@@ -1359,12 +1198,12 @@ type RpmMetaSources struct {
 - **BootstrapRepo 层（外部 repo，不刷新）**：`spec.bootstrapRepos` 在 BuildInfo 生命周期内不变（Build Controller 创建时深拷贝写入、已有 BuildInfo 不覆盖）→ **不参与每轮对比与刷新**，一次解析终身复用（仅首次需要时惰性补齐一次）。
 - **整体生命周期**：复用 `Cache.dcgDict` 的失效/清扫规则（BuildInfo 终态/删除 → tombstone、宽限期 `dcgCachePruneGrace` 清扫，见 5.4/15.9），无独立生命周期管理、无持久化。
 
-**查询顺序与消费点矩阵**：逐层顺序查询（先 `RepoLayer`、后 `BootstrapLayer` 按声明顺序），**任一层命中即止**；每层内部独立执行 16.1 选择链（版本过滤 → 单候选 → prefer → 最高版本），不做跨层候选合并——与构建环境 repo 优先级、payload `repo` 注入顺序（15.3.1）天然对齐。
+**查询顺序与消费点矩阵**：逐层顺序查询（先 `RepoLayer`、后 `BootstrapLayer` 按声明顺序），**任一层命中即止**；每层内部独立执行 B.1 选择链（版本过滤 → 单候选 → prefer → 最高版本），不做跨层候选合并——与构建环境 repo 优先级、payload `repo` 注入顺序（15.3.1）天然对齐。
 
 | 消费点 | 数据源 |
 |--------|--------|
-| 建边反查（16.1 build/install 边）、构建依赖统一存在性裁决（7.4.1 条件 2）、运行期补边反查（7.4.7）、逐 Job `prefer`（15.3.1） | **分层查询**（RpmRepo 层 → BootstrapRepo 层按序） |
-| 直接下游选择中的 RPM 能力及安装期依赖（7.2.2）、install 依赖集的 RpmMeta.requires（16.1） | **仅 RpmRepo 层**（构建期还使用已解析 spec；bootstrap 层为外部上游包，不参与本工程产出判定） |
+| 建边反查（B.1 build/install 边）、构建依赖统一存在性裁决（7.4.1 条件 2）、运行期补边反查（7.4.7）、逐 Job `prefer`（15.3.1） | **分层查询**（RpmRepo 层 → BootstrapRepo 层按序） |
+| 直接下游选择中的 RPM 能力及安装期依赖（7.2.2）、install 依赖集的 RpmMeta.requires（B.1） | **仅 RpmRepo 层**（构建期还使用已解析 spec；bootstrap 层为外部上游包，不参与本工程产出判定） |
 
 **错误语义**：
 
@@ -1393,7 +1232,7 @@ specDepends 使用 per-BuildInfo 解析结果缓存和全局 spec 文件内容 L
 // value = 该 BuildInfo 的全部 specDepends（BuildInfo 级全量视图），内层 key = specName
 ```
 
-**生命周期**：与 dcgDict/rpmMetaSources **完全同构**——per-BuildInfo 生命周期（key 为 `<namespace>/<buildinfo.name>`，buildinfo.name 即 `BuildInfo.metadata.name`，与父 Build 同名）：Pending/initBuildInfo 步骤 0 **每轮重新组装并覆盖写回**（Pending 重入不消费缓存命中——瞬态失败仓库下轮重试，7.2.2），进入 Processing 后命中**直接复用**；进程重启后缓存丢失，首个到达轮按 Snapshot 各仓库 `url+commit` 重新组装回填（解析结果确定，内容与首次一致）。失效（BuildInfo 终态/re-get 404）与 tombstone 宽限清扫规则**完整复用** dcgDict 机制（5.4/15.9，含 `--build-info-dcg-prune-grace` 宽限期），**无 TTL、无过期时间**。
+**生命周期**：与 dcgDict/rpmMetaSources **完全同构**——per-BuildInfo 生命周期（key 为 `<namespace>/<buildinfo.name>`，buildinfo.name 即 `BuildInfo.metadata.name`，与父 Build 同名）：Pending/initBuildInfo 步骤 0 **每轮重新组装并覆盖写回**（Pending 重入不消费缓存命中——瞬态失败仓库下轮重试，7.2.2），进入 Processing 后命中**直接复用**；进程重启后缓存丢失，首个到达轮按 Snapshot 各仓库 `url+commit` 重新组装回填；恢复时的解析环境与输入约束见下文及 21.2.4。失效（BuildInfo 终态/re-get 404）与 tombstone 宽限清扫规则**完整复用** dcgDict 机制（5.4/15.9，含 `--build-info-dcg-prune-grace` 宽限期），**无 TTL、无过期时间**。
 
 #### 15.11.2 Cache.specFileCache（全局 LRU）
 
@@ -1413,17 +1252,17 @@ specDepends 使用 per-BuildInfo 解析结果缓存和全局 spec 文件内容 L
 
 1. **缓存查找**：以 `<namespace>/<buildinfo.name>` 为 key 读 specDependsCache（RLock）；命中且 phase=Processing → 直接复用条目作为本轮 specDepends 视图，跳过步骤 2~5（Pending 重入不命中跳过——每轮重新组装，7.2.2）；
 2. **枚举**：遍历当前 Snapshot `status.packageRepoStatuses` 键集合（构建门禁为 build 级判断、恒通过无 repo 级过滤，7.2.2），逐仓处理；
-3. **锁外补源**：**在锁外**逐仓经 git-server 按原始 `url` 和已解析的 `commitID` 获取全部 `*.spec`（仅根目录，7.2.2）——**每个 spec 文件先查 `Cache.specFileCache`**（两层 key：`commitID` → `specFileName`）：命中直接取原始内容（不重复下载，`build_info_controller_specfile_cache_hits_total` 计数）；miss 经 git-server `git show` 下载后**先写入 specFileCache 再解析**（写入与解析成败解耦：解析失败的文件内容仍在缓存中，同 commit 重复解析不再下载）；下载的原始内容解析为 `map[string]SpecDepend`（解析语义同 16.3，含 spec 文件级 warning 义务）——锁外执行避免慢速下载阻塞其他 key 的读写；
+3. **锁外补源**：**在锁外**逐仓经 git-server 按原始 `url` 和已解析的 `commitID` 获取全部 `*.spec`（仅根目录，7.2.2）——**每个 spec 文件先查 `Cache.specFileCache`**（两层 key：`commitID` → `specFileName`）：命中直接取原始内容（不重复下载，`build_info_controller_specfile_cache_hits_total` 计数）；miss 经 git-server `git show` 下载后**先写入 specFileCache 再解析**（写入与解析成败解耦：解析失败的文件内容仍在缓存中，同 commit 重复解析不再下载）；下载的原始内容解析为 `map[string]SpecDepend`（解析语义同 B.3，含 spec 文件级 warning 义务）——锁外执行避免慢速下载阻塞其他 key 的读写；
 4. **统一刷新回缓存**：一轮补源**全部完成后**（无瞬态失败），按 7.2.2 的 `unparsable_spec` 规则覆盖合并视图中的 `BuildRequires`，再加 Lock 将结果统一写回 specDependsCache（key = `<namespace>/<buildinfo.name>`，value = 各仓 `map[string]SpecDepend` 按 specName 合并的 BuildInfo 级全量视图）；存在瞬态失败仓库 → 本轮不判组装完成、保持 Pending（写回与否不影响正确性：Pending 下轮重新组装覆盖；进入 Processing 的前提是最近一轮组装无瞬态失败缺口——确定性失败降级仓库为有意排除，不算缺口）；
 5. **组装完成**：写回后的缓存条目即本轮 specDepends 视图，供本轮构建集判定、建图、统一校验与 Job payload 注入消费（15.3.1）；Processing 后续轮次回到步骤 1 直接命中（Pending 轮重入则每轮重新组装，7.2.2）。
 
-同一 url+commit 解析结果确定且 Snapshot 生命周期内 url/commit 不变，故重组装（Pending 每轮重入 / 进程重启或缓存失效后回填）内容稳定——等价原"进入 Processing 后冻结"语义（稳定性权威载体仍为 BuildGraph.status.nodes，G-02；构建门禁为 build 级判断、无 repo 级过滤，组装结果不含门禁过滤视图，7.2.2）。
+Snapshot 固定 url/commit 只保证源码输入不变，不保证任意宏展开结果确定。重组装还依赖相同架构、项目宏及解析环境，且不能消除 spec 对时间、随机数等外部因素的依赖；目标方案中的环境绑定和结果缓存边界见 21.2.4。已持久化的 BuildGraph.status.nodes 仍是依赖图的事实来源（G-02），缓存失效不能改写已经确认的图决策。
 
 
 **错误语义**：
 
 - git-server 下载/解析失败（超时/5xx/网络错误，瞬态）→ 该仓库本轮条目缺失（不误标 Failed、不写 condition）：Pending 阶段组装不完整 → 保持 Pending，下轮重入重新组装；Processing 阶段（仅进程重启后回填场景命中）→ 返回 error 退避重试，不基于不完整视图推进下发；
-- 单个 spec 文件解析失败 → 仓库级结果仍参与合并（跳过失败 spec + warning，语义同 16.3），不因单文件失败丢弃整仓；
+- 单个 spec 文件解析失败 → 仓库级结果仍参与合并（跳过失败 spec + warning，语义同 B.3），不因单文件失败丢弃整仓；
 
 **消费点矩阵**：
 
@@ -1433,13 +1272,298 @@ specDepends 使用 per-BuildInfo 解析结果缓存和全局 spec 文件内容 L
 | 跨轮次 specDepends 复用（避免每轮重组装） | **per-BuildInfo 缓存条目**（`Cache.specDependsCache`） |
 | 跨 BuildInfo / 跨 Snapshot 相同 commit+spec 文件内容复用、git-server 下载去重 | **全局 LRU 条目**（`Cache.specFileCache`） |
 
+## 十七、上游契约
+
+### 17.1 公共 API
+
+本设计使用以下公共类型，字段定义以 [数据模型](data-models.md) 和 `api/ebs/v1` 为准：
+
+| 类型 | 用途 | 规则位置 |
+|------|------|----------|
+| SpecResults | 按仓库/文件 key 保存统一结果 | 7.4.2 / 15.2.3 |
+| BuildInfoPhase | Aborted 中止终态 | 6.1 |
+| BuildGraph / BuildGraphStatus | 以 Nodes map[string]BuildGraphNode 保存依赖图检查点；BuildInfoStatus 不再携带 Dcg | 15.9 |
+| BuildInfoStatus | 保存各 spec 的构建、安装结果及已确认派发代次 | 6.5.1 |
+
+资源查询与标签前提见 15.1、7.2.2 和 labels.md。
+
+### 17.2 协作契约
+
+| 协作方 | 应验证的契约 |
+|--------|--------------|
+| apiserver / Build Controller | 2.5 的中止与异常 condition 汇总；15.2 的创建输入固化 |
+| Build Controller | 仍只 ensure BuildInfo 等既有子资源；BuildGraph 由 BuildInfo Controller 首次建图后创建，不加入 Build Controller 的 ensure 流程 |
+| apiserver | 15.1 资源访问、7.2.2 基准查询所需选择器与排序、labels.md 标签约束 |
+| Runner | 7.4.5 phase 映射、7.4.7 install 结果消息 |
+| RpmRepo Controller | 7.4.6 产物消费凭据及 6.5 Completed 收敛语义 |
+
 ---
 
-## 十六、核心算法细则
+## 十八、非功能指标
+
+Worker 数和轮询周期属于运行配置，统一见 12，不作为性能达成指标。下表仅保留待验证目标；压测应记录硬件、对象规模、依赖图结构、缓存命中率、API/远端延迟及故障条件，不代表当前已经达到的 SLA。NFR-07 描述算法选择，实际耗时仍需测试。
+
+| 编号     | 指标 | 目标值 |
+|--------|------|--------|
+| NFR-01 | 吞吐量 | 单 worker 每秒可处理 ≥ 10 个 BuildInfo reconcile |
+| NFR-04 | `Cache.dcgDict` 内存占用 | 单 BuildInfo < 2MB（2000 spec 场景，与 NFR-06 基准一致） |
+| NFR-05 | 可用性 | 控制器进程崩溃重启后，2 个 list 周期内恢复处理 |
+| NFR-06 | DAG 规模 | 支持单 BuildInfo 内 ≥ 2000 个 spec 的依赖图 |
+| NFR-07 | 环深度 | 支持检测和破除任意深度的环（含自环、多重环、交叉环）；SCC 分解 + 增量 Kahn 迭代剥离为多项式算法（单 SCC 总 O(V+E)，与破环点数无关），不枚举初等环、无指数风险，无需预算上限与回退分支 |
+
+## 十九、测试计划
+
+### 19.1 单元测试
+
+测试以规则章节的输入、分支和结果为断言依据，不另行定义业务语义。
+
+| 测试组 | 覆盖点与规则位置 |
+|--------|----------------|
+| 事件与状态 | 5.2 Add/Update/Delete；6.1～6.4 状态迁移、预建条目、空构建集、有效 required |
+| 构建集 | 7.2.2 各构建类型、父 Build 种子、仅选择直接下游（含新种子无既有 RPM 产物、多种子）而不选择传递下游；`unparsable_spec` 按 spec 名命中、多 spec 同仓库、缺失/无效项、重启重组装与缓存命中一致性，断言解析仍执行、buildRequires 边及门禁消失而 install 边保留；E-23/E-24 增量与指定增量共用的解析失败、空集和降级分支 |
+| single | 稳定发布确认的 Ready/尚未发布/请求失败/损坏输入、一次确认供本批共用、无 bootstrapRepos 的配置错误、仅回填无确认请求；7.2.3 的组装、派发、repo 注入与收敛 |
+| 依赖图 | 7.2.1 自环、多环、交叉环、确定性选点；7.4.2 计数及失败放宽；7.4.6 三类门禁 |
+| BuildGraph | 15.9 同名归属与版本校验、metadata 投影/完整加载、空图和 single、先图后状态再派发、AlreadyExists/Conflict/Unknown 分流、补边持久化、图缺失后的暂停与恢复 |
+| Job 回填 | 7.4.4 多代排序、7.4.5 phase 映射、7.4.7 install 三分支和动态补边 |
+| Job 构造 | 15.3.1 / 10.3：确定性名称、AlreadyExists 身份核验、确认 GET 404、迟到写入、重启恢复、payload 与标签编码、镜像跨轮复用；E-19/E-27：架构门禁及配置缺失/恢复，覆盖 single/full、重复等待的写入次数和已有 Job 回填 |
+| 停止派发 | 6.5/6.5.1、E-28～E-31：覆盖多页、旧代与构建集外 Job，Pending/Processing、零 Job/仍有运行中 Job，Conflict/Unknown、单项中止失败、分页及批次边界、重启恢复。E-31 另覆盖 YAML/顶层类型错误、脚本列表或非法名称、空 payload 默认值、诊断脱敏、Project 配置变更后的停止标记，以及 Failed 对象的轮询过滤；按对应规则断言新 Job 数量、最终状态及终态等待差异 |
+| 缓存 | 5.4 生命周期与计数边界；15.9 持久化顺序；15.10 刷新与分层；15.11 命中、LRU 淘汰、补源失败 |
+| 解析 | B.1～B.3 版本选择、约束比较、宏、架构归一、buildRemoves 与 rpmspec 失败不回退 |
+| 写入与队列 | 7.5 所有错误分类；10.2 Conflict 及同轮连续写入的对象/resourceVersion 衔接（普通成功与 Unknown 确认成功）；10.3 Unknown 意图比较、UID 变化、确认失败及 context 取消 |
+| condition 与观测 | 9.1 生命周期、9.2 FakeClock、11.2 指标计数时机 |
+
+全部单测使用 go test -race。
+
+### 19.2 集成测试
+
+- 四种构建类型从首轮 List 到 Job 派发、回填、Completed 的完整链路（第七章）。
+- 产物异步物化后的下游放行（7.4.6）。
+- E-28～E-31 的跨 Controller 收敛：按 6.5 及异常场景表断言 BuildInfo 的条件、等待边界和终态，并验证父 Build 与 RpmRepo 的结果传播；E-31 中止部分失败时仍验证整个链路。
+- 13 各崩溃点恢复；同名删除重建隔离（10.3）。
+- 图已写入但 BuildInfo 写失败时恢复同一 BuildGraph；常规结果回填不传输 nodes、不更新图版本；显式历史清理按 owner 和删除前置条件处理图。
+- 修改 Config/build-target 不影响已有 BuildInfo 的后续 Job 镜像（15.3.1）。
+
+#### 19.2.1 解析环境与沙箱验收（待实现）
+
+- 环境选择覆盖不同发行版、相同发行版不同架构、缺失映射与错误架构；验证发行版 Python ABI 和宏版本，不把 `--target` 当作仿真。
+- 同配方并发只准备一次；安装失败、校验失败和进程崩溃不发布半成品；Worker 重启和环境缓存淘汰后仍按原摘要恢复，不能静默升级。环境未就绪不生成批量包失败，也不阻塞无关 BuildInfo。
+- 用真实 `rpmspec` 验证 ABI、extras 子包和缺失宏错误；运行环境与包源不匹配时明确报错，不引入空宏或原文解析降级。
+- 恶意 shell/Lua 宏不能读取宿主文件、Controller 凭据或其他任务数据，不能访问外网及管理面；工作目录、文件描述符、符号链接及 `/proc` 均不能绕过根目录边界。
+- CPU/内存/进程/输出/磁盘超限、后台派生进程、请求取消和 Worker 崩溃均能回收；未完成清理不交付成功，孤儿沙箱在重启后被识别并清理，后续任务不观察到前次写入。
+- 缺失 Source 在沙箱外按同 commit 补取，再执行使用新沙箱；内容、项目宏或环境摘要不同不能命中旧解析结果。BuildInfo 同名重建、中止和删除时丢弃旧请求的迟到结果。
+- 分别测量冷准备、热环境解析及多 BuildInfo 并发吞吐，验证没有逐 spec 安装依赖或创建 Pod，也没有为提高吞吐复用可写沙箱。
+
+
+### 删除收敛验收
+
+Completed 对象仍入队；单独删除 BuildInfo、父 Build 未删除；父 Build 已缺失时仍可清理所属子对象；RpmRepo 未排空时图可删除但 Job 保留；图失败/删除中不阻塞 Job 分支；中止后重新读取终态；等待 Job 归档与 OldJob 清理；失败分页不作为空列表；BuildGraph owner UID 核验；两条分支都完成才移除 finalizer，并保留业务状态及其它 finalizer；重启后的完整扫描及检查点等待。
+
+## 二十、运行装配
+
+`buildinfo` initializer 已注册，默认随 `--controllers=*` 启用；装配依赖见第 2 节，配置见第十二章，验收范围见第十九章。
+
+本控制器没有独立就绪接口，沿用 Controller Manager 的启动和 Source 同步流程；进程就绪不表示所有 BuildInfo 依赖已可用。当前单活动实例，重启后由持久化对象重建缓存，不能把重启恢复能力当作多副本安全保证。升级需核对 BuildInfo/BuildGraph 字段和 Job payload、Script 契约；数据或协议改变时，回滚必须先确认旧版本能正确读取和继续已有任务。
+
+## 二十一、假设与限制
+
+- 单副本部署；并发与恢复边界见第九、十、十三章。
+- Snapshot 生命周期与条目稳定性是输入前提，见 15.7/15.11。
+- RPM 版本比较的精度边界见 B.2；rpmspec 的部署依赖与失败行为见 B.3。
+- 正常等待与停止派发后的收敛均无等待超时，分别见 5.3/6.5；依赖失败计数见 5.4。
+
+<a id="211-遗留事项"></a>
+
+### 21.1 待实现的恢复与隔离能力
+
+**BI-01：成功 Job 的产物不可用时，下游收敛策略待定。**
+
+- **触发场景**：上游 Job 为 Succeeded，但 Artifact Manager 物化时返回可定位到该 Job 的清单或产物错误。RpmRepo Controller 将其记入 `skippedJobNames` 并重新组批，不纳入 `sourceJobNames`；BuildInfo Controller 当前不消费该跳过记录。
+- **当前行为与影响**：仍按 7.4.6 发布确认门禁等待，不自动放行或判定下游失败。依赖该产物的下游可能永久无法派发，进而阻塞 BuildInfo Completed 与后续发布；当前不保证该异常场景自动收敛，需人工排查、处置。
+- **后续待定**：明确 BuildInfo Controller 对 `skippedJobNames` 的消费契约，或引入 Manifest 查询；确定下游失败或降级策略，并补充跨组件集成测试。
+- **范围**：作为后续事项跟踪，不阻塞当前版本主体开发；本版不增加 Manifest 查询、等待超时或自动降级逻辑。
+
+**BI-02：隔离 `rpmspec` 对仓库 spec 的执行。**
+
+- **触发场景**：BuildInfo Controller 固定调用本地 `rpmspec -P` 解析包仓库中的 spec；`%(...)` 可以运行 shell 命令，`%{lua:...}` 可以执行 Lua。`buildPayload.macros` 的 `--load` 文件也属于可执行输入。即使解析最终返回错误，宏仍可能已执行。
+- **当前边界**：`rpmspec` 以 controller-manager 容器内的非 root 用户身份运行；当前 Compose 未为该服务挂载宿主机目录或 Docker socket。单次调用有 30 秒超时，但没有独立的网络、文件系统或资源隔离；超时也不能作为阻止宏产生副作用或子进程继续运行的安全保证。spec 内容可读取该容器可见的文件与环境、访问其可达的内部网络，并可能消耗资源或干扰控制进程。不能将“未使用 shell 包装 `exec.Command`”或“容器非 root”视为可信输入校验。
+- **使用前提**：在隔离能力落地前，只允许解析受控可信的包仓库和宏定义；不得把允许任意用户修改的仓库内容视为安全输入。此要求是部署约束，不是代码已执行的权限检查。
+- **后续方案**：按发行版和架构复用只读解析环境，每次 `rpmspec` 调用创建轻量沙箱；具体边界与恢复约束见 21.2，未实现前仍遵循上述可信包源限制。
+
+### 21.2 按发行版和架构复用解析环境（待实现）
+
+本节为目标方案，当前仍按 B.3 在 Controller Manager 容器内直接执行 `rpmspec`。本轮不新增 API 字段、启动参数或部署组件，也不把本节的隔离、缓存和恢复能力描述为已实现。
+
+#### 21.2.1 职责与环境选择
+
+- BuildInfo Controller 保留源码读取、缺失 Source 补取、展开结果建模和依赖图计算；解析 Worker 只负责准备环境、隔离执行 `rpmspec` 和回收沙箱，不读写业务 API，不创建构建 Job。
+- 以 Project 不可变的 `spec.distro` 和当前 Build 的构建架构选择解析环境；通过现有读取路径按需取得最小字段，不为每个 spec 重读 Project。`BuildInfo.spec.image` 继续作为已固化的 Job 镜像，不根据镜像名称猜测发行版，也不重新读取 Config/build-target 改写已有 BuildInfo 的镜像。
+- 环境配方由运维控制，包含发行版、架构、可信基础 rootfs、软件源及固定的软件包版本。可以复用与构建镜像一致的基础 rootfs，但必须显式确认配方匹配；不能只替换宿主环境的宏文件而继续使用宿主解释器和库。
+- 首版采用与目标架构一致的解析 Worker；`rpmspec --target` 只指定 RPM 目标，不承担二进制仿真。没有对应架构 Worker 时保持环境不可用，不在其他架构上静默解析；跨架构仿真不在首版范围内。
+
+#### 21.2.2 环境准备与复用
+
+按 `(distro, arch, 配方版本)` 去重准备完整 rootfs，安装该发行版的 `rpm-build`、`openEuler-rpm-config`、Python 及配方明确列出的解析依赖。软件包安装仅发生在环境准备阶段，校验可信来源与包签名；不得由 spec 指定安装源或触发任意安装，也不自动安装全部 `BuildRequires`。
+
+准备在独立临时目录内完成，经解释器、RPM 宏和最小 spec 展开检查后生成包版本清单及内容摘要，再原子发布为只读环境。相同配方的并发请求合并等待；半成品、失败目录及未经检查的缓存不得供解析使用。运行期不得原地升级已发布 rootfs；配方或依赖升级生成新环境身份，按固定版本或摘要恢复，不能重新安装“最新包”冒充原环境。
+
+同一 BuildInfo 的环境身份须在首次解析前固定，并能在 Controller/Worker 重启后恢复。绑定丢失或旧版本暂不可取时暂停解析，不能自动换用新版本混合计算已有依赖图。首次绑定的持久化载体与原子确认协议需在开发前落实，不以进程内缓存代替；该要求不表示当前 BuildInfo 已有对应字段。
+
+发行版自身缺少宏时，隔离不会自动补齐。例如匹配到的 `openEuler-rpm-config` 不提供 `%python_extras_subpkg`，应明确报告不支持；需要运维修正该发行版的解析配方或包源，不静默混装其他发行版的 RPM，不用空宏绕过错误。
+
+#### 21.2.3 每次解析的轻量沙箱
+
+复用的是只读 rootfs，不是上一次解析留下的可写目录或进程。每次 `rpmspec` 调用，包括缺失 Source 补取后的再次执行，都创建新的沙箱；不为每个 spec 安装软件包、拉取镜像或创建 Kubernetes Pod。Worker 可以预热并按仓库批量接收任务，但批次内每次执行仍独立隔离。
+
+沙箱以缓存的只读 rootfs 作为根文件系统，根文件系统切换由沙箱实现负责，不限定底层机制。实施时必须同时满足以下约束（namespace 语义参见 [namespaces(7)](https://man7.org/linux/man-pages/man7/namespaces.7.html)）：
+
+- 创建独立的 user、mount、PID、network、IPC 和 UTS namespace；挂载传播设为私有，切换根后工作目录置于新根内，关闭不需要的继承文件描述符。
+- 只读挂载基础 rootfs；每次执行独享有容量限制的工作目录、`/tmp` 和必要的可写层。只提供本次 spec、宏文件和同提交的受限 Source 文件，不挂载 Controller 凭据、宿主机目录、运行时 socket 或其他任务数据；`/proc` 仅反映沙箱内进程，设备仅开放必需项。
+- 准备完成后以非 root 身份执行，清除 capabilities，启用 `no_new_privs` 及受限系统调用策略；只传入固定白名单环境变量，不继承 Token、代理凭据或管理面配置。
+- 解析阶段禁用外部网络。Git Server 下载和 B.3 的受限补源由 Controller 在沙箱外完成；补源后重新提交完整输入，不让 spec 自行联网取文件。
+- 每次执行受独立 cgroup 的 CPU、内存、进程数限制及输出、临时磁盘容量上限约束。沿用单次 `rpmspec` 30 秒执行超时；排队及环境准备另设有界等待，不挤占执行时间，也不占住 Controller worker 长时间同步等待。
+- 无论成功、失败、超时或取消，均终止并回收该沙箱的全部子进程，确认退出后卸载并清理临时空间。只杀父进程或删除目录不算回收完成；清理未确认时不交付成功结果、不复用可写层，并由后台重试回收。
+
+Controller 观察到 Build 中止或删除、BuildInfo 终态或删除，以及进程退出时，应取消仍在进行的解析请求。Worker 对断连任务使用有限租约和执行期限兜底；Controller 按 BuildInfo UID、固定环境身份与本轮输入核验返回结果，拒绝同名重建对象、已取消轮次或不同环境的迟到结果。
+
+#### 21.2.4 缓存、错误与恢复
+
+原始 spec 内容缓存继续按固定源码复用，不与环境缓存混淆。解析结果的有效性必须同时受来源仓库和 commit、spec/已补取 Source 内容、架构、项目宏及解析环境摘要约束；不能仅凭 commit 或 spec 名复用。per-BuildInfo 缓存仍按 15.11 回收，重启后的重新解析使用原环境身份；即使输入固定，时间、随机数等宏仍可能导致非确定结果，不能承诺任意 spec 都可重复。
+
+只读环境缓存设置磁盘容量与空闲回收上限；正在执行或被活动 BuildInfo 绑定的版本不参与淘汰。回收只影响缓存，不删除受控配方与恢复所需的版本信息。Worker 重启先识别并回收遗留沙箱、卸载点和环境准备半成品，不使用可写残留恢复任务；解析本身无业务写入，可以用相同输入重试。
+
+| 场景 | 目标处理 |
+| --- | --- |
+| 环境正在准备、并发槽满 | 保留当前阶段，延迟重入；不标记包失败，不长时间占用调谐 worker |
+| 环境下载、Worker 通信或沙箱基础设施暂时失败 | 重试并保留诊断，不写包级 `PrepareFailed`，不使用不完整解析结果派发 Job |
+| 环境映射缺失、版本无法恢复或隔离能力不满足 | 暂停需要解析的推进并报告环境级异常，修复后重试；不批量归罪于 spec，也不回退到本地执行 |
+| 环境已通过检查，`rpmspec` 确定报错、输出为空或触及任务执行/资源上限 | 按 B.3 记录该来源的 `PrepareFailed` 和受限诊断，不回退原文解析；批次中其他 spec 可继续 |
+| 请求取消或结果过期 | 回收沙箱、丢弃结果，不当作 spec 错误；后续按资源当前状态决定是否重新解析 |
+
+#### 21.2.5 部署与观测边界
+
+解析 Worker 是执行隔离的职责边界，不等同于 Controller 的调谐 goroutine。Controller Manager 保持非特权，不为解析挂载宿主机 Docker/containerd socket。若部署环境不能允许容器内安全创建 namespace、挂载和 cgroup，需使用独立解析 Worker/节点提供这些能力；不得通过给整个 Controller Manager 开启特权来绕过，也不得降级为未满足上述隔离约束的执行方式。解析 Worker 不持有业务 API 凭据，环境准备所需的源凭据不得进入执行沙箱。
+
+开发前需确定 Worker 的部署与受限通信方式、环境配方管理及首次绑定持久化协议，并验证宿主机 user namespace、seccomp/SELinux 和 cgroup 委派能力。CPU、内存、进程、输出、磁盘及并发限额应经压力测试确定，再形成具体配置契约；本设计不预设不存在的命令行参数，也不承诺固定性能提升。
+
+观测分别记录环境准备、排队、沙箱启动、执行和清理耗时，以及环境命中、任务超限和遗留回收数量。日志可记录发行版、架构、环境摘要和来源 key，不输出完整 spec、宏文件或凭据；诊断按长度限制保存。隔离上线前仍遵循 BI-02 的可信来源约束，完成边界测试也不等于保证任意恶意代码无法利用共享内核漏洞。
+
+
+
+<a id="四类型化客户端与-fake在-buildinfo-controller-内实现"></a>
+
+## 附录 A：类型化客户端与 Fake（在 buildinfo controller 内实现）
+
+框架不新增完整类型化 CRUD；由 buildinfo controller 包自行实现，资源 × 方法 × 路径 × 权限 × 用途的唯一清单见 15.1。业务与删除能力统一在 `client.go` 中声明于 `Client` 并由 `apiClient` 实现，对应测试集中在 `client_test.go`。
+
+<a id="41-apiserver-client-接口与路径约定"></a>
+
+### A.1 apiserver Client 接口与路径约定
+
+```go
+package buildinfo
+
+type Client interface {
+    // BuildInfo（主资源）
+    GetBuildInfo(ctx context.Context, namespace, name string) (*ebsv1.BuildInfo, error)
+    // UpdateBuildInfoStatus 走 /status：写 BuildInfo.status，不携带依赖图，
+    // apiserver 保留旧 spec；specDepends 不落库，不修改 spec；删除时仅通过主资源 PUT 移除自身 finalizer
+    UpdateBuildInfoStatus(ctx context.Context, obj *ebsv1.BuildInfo) (*ebsv1.BuildInfo, error)
+
+    // metadataOnly=true 时使用 includeFields=metadata，完整读图时不设置投影。
+    GetBuildGraph(ctx context.Context, project, name string, metadataOnly bool) (*ebsv1.BuildGraph, error)
+    CreateBuildGraph(ctx context.Context, project string, obj *ebsv1.BuildGraph) (*ebsv1.BuildGraph, error)
+    UpdateBuildGraphStatus(ctx context.Context, obj *ebsv1.BuildGraph) (*ebsv1.BuildGraph, error)
+
+    // Job（创建 + 按 label list 回读 + 创建 Unknown 按确定性名称 GET 确认）
+    CreateJob(ctx context.Context, project string, obj *ebsv1.Job) (*ebsv1.Job, error)
+    GetJob(ctx context.Context, project, name string) (*ebsv1.Job, error)
+    AbortJob(ctx context.Context, project, name string, uid types.UID, reason string) (*ebsv1.Job, error)
+    ListJobs(ctx context.Context, project string, selector labels.Selector, includeFields ...string) ([]ebsv1.Job, error)
+    ListOldJobs(ctx context.Context, project string, selector labels.Selector, includeFields ...string) ([]ebsv1.Job, error)
+
+    // 只读依赖
+    GetBuild(ctx context.Context, project, name string) (*ebsv1.Build, error)
+    GetRpmRepo(ctx context.Context, project, name string) (*ebsv1.RpmRepo, error)
+    GetSnapshot(ctx context.Context, project, name string, includeFields ...string) (*ebsv1.Snapshot, error)
+    GetProject(ctx context.Context, project string) (*ebsv1.Project, error)
+    GetScript(ctx context.Context, name string) (*ebsv1.Script, error)
+    // 读取并反序列化配置，同一 Job 创建批次共享解析结果。
+    GetBuildResourceContent(ctx context.Context) (*ebsv1.BuildResourceContent, error)
+
+    // 删除清理；CleanupTarget 保存 Resource 和 Name，Project 由调用方传入。
+    FinalizeBuildInfo(context.Context, *ebsv1.BuildInfo) error
+    DeleteCleanupChild(context.Context, string, CleanupTarget, metav1.Object) error
+}
+```
+
+资源访问路径与用途统一见 15.1。HTTP 实现复用共享 client 的 `Get` / `GetWithFields` / `ListPage` / `ListProjectPage` / `Create` / `UpdateStatus` / `PostSubresource` 等能力；写请求使用对象 `metadata.resourceVersion` 触发乐观锁。Config 的业务内容由 apiserver 在创建、更新时完整校验，类型化适配方法负责读取、响应校验和反序列化，本轮新 Job 共享已解析配置。
+
+`ListJobs` 与 `ListOldJobs` 共用分页读取和响应校验；不传字段选择时返回完整对象。`cleanup.go` 按第三章的字段投影和完整分页规则组合清理目标，保留列表对象供条件写入使用。
+
+删除清理复用 `AbortJob`，传入列表中 Job 的 Project、名称、UID 和 `reason=BuildDeleted`，沿用响应身份与终态校验；中止后下一轮重新 List，确认终态再删除。中止失败或结果未知时保留清理 finalizer，并基于下一轮列表的最新状态继续处理。
+
+清理读取复用 `GetBuildGraph(..., true)`、`ListJobs`、`ListOldJobs` 和 `GetRpmRepo`，沿用类型化客户端的响应校验、完整分页及 `ErrNotFound` 契约；不单独 GET Job/OldJob。`CleanupReady` 判断归属 `cleanup.go`，客户端只负责读取 RpmRepo。
+
+**写错误契约**：`UpdateBuildInfoStatus`、`CreateJob`、`CreateBuildGraph` 与 `UpdateBuildGraphStatus` 的失败必须返回可由 `errors.As` 识别的 `WriteError`，Controller 不解析错误文本或底层 HTTP 状态自行推断 Outcome。BuildGraph 的同名创建冲突和结果未知确认优先按 15.9 处理：
+
+```go
+var writeErr *apiserver.WriteError
+if errors.As(err, &writeErr) {
+    outcome := writeErr.Outcome // NotSent / Rejected / Unknown
+}
+```
+
+- `NotSent`（请求未发出）：按错误原因分类——本地输入/对象类型/序列化等客户端校验错误为 PermanentError；临时网络错误为可重试错误；无法证明是否发送时不得返回 NotSent，必须归为 `Unknown`；
+- `Rejected`（收到明确响应）：按 HTTP 状态码分类（7.5），无需确认；
+- `Unknown`（无法确认写入结果，如请求发出后连接中断、响应超时或无法解析）：必须先按 10.3 执行确认读取，**不允许重放旧请求**，仅基于最新对象重新计算；
+- 读取方法不返回 `WriteError`，但必须保留 `apierrors.IsNotFound` / `IsConflict` / `IsUnauthorized` / `IsForbidden` / `IsTooManyRequests` 判定能力；404 → 哨兵错误 `ErrNotFound`（调用方区分"不存在"与"查询失败"）；5xx/网络 → 普通 error（退避重试）；2xx 但响应为空、解码失败、类型错误或缺少 UID/resourceVersion → 内部临时错误；
+- `UpdateBuildInfoStatus` 必须验证成功响应非 nil、UID 与请求对象一致、resourceVersion 非空；任一成功响应异常都包装为 `Unknown`。
+
+<a id="42-git-server-客户端"></a>
+
+### A.2 git-server 客户端
+
+```go
+// 本轮从服务配置取得地址，使用固定地址的客户端。
+gitServer gitserver.GitServerClient
+```
+
+- 共享接口包含同步任务发布、同步状态检查、Commit 解析和命令执行；本控制器仅调用 `ExecCommand`，在已就绪的本地镜像上执行只读命令并获取 stdout。镜像定位由 git-server 服务端按仓库 key 完成，客户端不持有 storePath。7.2.2 spec 下载使用 `git ls-tree --name-only <commitID>` 枚举仓库根目录 spec 文件、`git show <commitID>:<path>` 读取内容。请求中的 `repo` 必须是 `Snapshot.spec.packageRepos` 对应仓库的原始 `url`，`commitID` 取自 `status.packageRepoStatuses`；`cloneURL` 只用于 Job payload 的 `clone_url`，不能传给 `/command`；
+- **不做就绪判定、不发布同步任务**：镜像同步任务发布与新鲜度等待由 Snapshot Controller 在 Snapshot 解析期完成，本控制器直接复用其同步完成的本地镜像；
+- 请求错误按性质二分：网络/超时/5xx 类瞬态失败使本轮组装不完整，保持 Pending；git 内容缺失或 spec 解析失败类确定性失败按仓库/spec 降级，记录 PrepareFailed 条目，其余可用 spec 继续处理。`incremental` 与 `specified` 采用相同规则。
+- 地址取自 `Config/services` 的 `gitServer.internalURL`；保留 `--git-server-timeout` / `--git-server-retry`（见 12.1）。同轮 Git 与 Artifact 请求共享一次配置读取，客户端固定地址和错误分类见 [服务配置消费规则](data-models~config.md#45-controller-manager-消费与更新边界)。
+
+<a id="43-稳定发布入口客户端"></a>
+
+### A.3 稳定发布入口客户端
+
+BuildInfo 的 `checkReleasePublished(ctx context.Context, baseURL string) (bool, error)` 通过独立 HTTP Client 探测发布入口，测试可替换 Transport。baseURL 已按 Config 中的 internalURL 与安全目标路径解析；成功可用返回 true,nil，仅明确 ReleaseNotPublished 返回 false,nil，其余返回分类错误，不返回 false,nil 掩盖故障。响应校验、读取上限和调用频率以 7.2.3 第 3 条为准。单元测试覆盖三种结果及 context 取消。
+
+<a id="44-fake"></a>
+
+### A.4 Fake
+
+`fake_test.go` 中的包内 fake 实现同一 `Client` 接口，不作为生产代码或独立子 package；内部用内存 map 保存对象，并模拟：
+
+- NotFound；
+- 409 Conflict（旧 resourceVersion 写返回 409）与 AlreadyExists（同名重复 CreateJob 返回 409，按 15.3.1 核验后沿用）；
+- resourceVersion 自增；
+- `/status` 保留旧 spec；
+- `WriteError` 三分类注入（NotSent / Rejected / Unknown），Unknown 后按确认读取返回当前持久化对象（`GetJob` 按名返回已持久化 Job 或 NotFound）；
+- `ListJobs` 按 `ebs.io/build-name` / `ebs.io/spec-name` label 过滤；
+- `GetBuildResourceContent` 返回注入的资源配置内容，支持读取失败等异常注入（E-27）；`GetScript` 提供 Job 创建批次使用的脚本快照。
+
+---
+
+<a id="十六核心算法细则"></a>
+
+## 附录 B：核心算法细则
 
 本章把前文"引用式"表述的四块核心算法落实为文档内定义的算法细则（规则条目 + Go 伪代码表述），Go 实现语义必须与本章一致。
 
-### 16.1 版本感知建边与依赖反查
+<a id="161-版本感知建边与依赖反查"></a>
+
+### B.1 版本感知建边与依赖反查
 
 > Go 落地点：`dcg.go` / `rpmrepo.go` / `rpmcache.go`。
 
@@ -1478,7 +1602,7 @@ for rpmName, meta := range source.RpmByName {
 4. **数据来源**：RpmMeta.requires 来自本控制器对标准仓库 XML 的解析（15.10）。
 5. **残余与收敛**：见 7.4.7 引言（残余来源、可补残余经运行期动态补边修正图、补边成环/不成环残余的两段收敛闭环）。
 
-**buildPayload 解析**：`BuildInfo.spec.buildPayload` 经 YAML 解码 → map；解析失败或非 map 按 E-31 写 `BuildPayloadInvalid` 并停止派发，不回退 `{}`（避免 prefer 静默失效导致建边偏差）；本节仅消费 `prefer` 键（`macros` 键由 16.3 spec 解析消费，见 16.3），`prefer` 非 list → `[]` 的既有宽容规则不属于本次校验范围。
+**buildPayload 解析**：`BuildInfo.spec.buildPayload` 经 YAML 解码 → map；解析失败或非 map 按 E-31 写 `BuildPayloadInvalid` 并停止派发，不回退 `{}`（避免 prefer 静默失效导致建边偏差）；本节仅消费 `prefer` 键（`macros` 键由 B.3 spec 解析消费，见 B.3），`prefer` 非 list → `[]` 的既有宽容规则不属于本次校验范围。
 
 **RPM 可用性两阶段匹配**（构建依赖统一存在性裁决复用）：
 
@@ -1502,7 +1626,9 @@ func rpmAvailable(sources []rpmMetaSource, name, constraint) bool {
 
 **buildRemoves 排除项**：key 以 `-` 开头的 buildRequires（`lstrip("-")` 后不参与匹配）；构建依赖统一校验对象 = `buildRequires` 键集 − `buildRemoves` 键集，逐项经两阶段匹配裁决可用性（7.4.1 条件 2）。
 
-### 16.2 RPM 版本比较
+<a id="162-rpm-版本比较"></a>
+
+### B.2 RPM 版本比较
 
 > Go 落地点：`rpmver.go`。
 
@@ -1525,15 +1651,21 @@ func rpmAvailable(sources []rpmMetaSource, name, constraint) bool {
 | 非空 | 空串（产物版本缺失，如 RpmRepo 脏数据 version 为空串） | `false`（判不可用：统一依赖校验落 `RpmDependsMissing`） |
 | 非空 | 非空 | `isResolvable`：逐操作符 `vrCompare` AND 校验 |
 
-### 16.3 *.spec 解析规则
+<a id="163-spec-解析规则"></a>
+
+### B.3 *.spec 解析规则
 
 > Go 落地点：`specparse.go`（解析产物为 `SpecDepend`）。
 
+本节描述当前本地解析实现。按发行版和架构复用环境、逐次沙箱执行的目标方案见 21.2；该方案落地后仍保留本节的命令参数、受限补源、结果建模及不回退原文解析规则，环境级失败与包级失败的区别按 21.2.4 处理。
+
 > **解析产物去向（15.11）**：spec 文件原始内容先写入全局 `Cache.specFileCache`（两层 key `commitID`→`specFileName`，LRU，写入与解析成败解耦），解析结果（`map[string]SpecDepend`）按 specName 合并为 BuildInfo 级全量视图后写入 per-BuildInfo 缓存 `Cache.specDependsCache`（key = `<namespace>/<buildinfo.name>`，7.2.2），不再落库至 `BuildInfo.spec`。
 
-**解析流程**：固定使用 `rpmspec --target=<arch> -P <spec路径> --load=<宏定义文件> --define "_sourcedir <隔离SOURCES目录>"` 展开，再按下述行语法建模。执行前静态扫描原始 spec 的 `SourceN` 声明，仅对 `%{load:%{SOURCEN}}` 和 Lua `io.open(rpm.expand("%SOURCEN"))` / `io.lines(...)` 中明确引用的根目录文本文件预取；文件名只允许字面量或使用字面量 `Name` 展开 `%{name}`，不解释任意宏或 Lua。普通 `SourceN` 声明不触发预取。明确报错隔离 `SOURCES` 目录内缺文件时，仍可补取同一仓库、同一 commit 的根目录文件后重试。预取与重试合计最多 3 个文件、每个不超过 1 MiB；其他路径或解析错误不补取。命令不可用、超时、最终非零退出码或 stdout 为空均视为该 spec 解析失败，不回退到原始文本解析；跳过该 spec，按来源 key 写 PrepareFailed 条目，错误仅保存在 `SpecResult.message` 中，不汇总到 `BuildInfo.status.conditions`；`No compatible architectures found for build` 同样按解析失败处理，不特殊转换为 `ArchUnsupported`，不阻断同仓库其余 spec。controller-manager 镜像必须安装提供 `rpmspec` 的 `rpm-build`。
+**解析流程**：固定使用 `rpmspec --target=<arch> -P <spec路径> --load=<宏定义文件> --define "_sourcedir <隔离SOURCES目录>"` 展开，再按下述行语法建模。执行前静态扫描原始 spec 的 `SourceN` 声明，仅对 `%{load:%{SOURCEN}}` 和 Lua `io.open(rpm.expand("%SOURCEN"))` / `io.lines(...)` 中明确引用的根目录文本文件预取；文件名只允许字面量或使用字面量 `Name` 展开 `%{name}`，不解释任意宏或 Lua。普通 `SourceN` 声明不触发预取。报错包含 `No such file or directory` 或 Lua 的 `Unable to open`，且指向隔离 `SOURCES` 目录内文件时，可补取同一仓库、同一 commit 的根目录文件后重试。预取与重试合计最多 3 个文件、每个不超过 1 MiB；其他路径或解析错误不补取。命令不可用、超时、最终非零退出码或 stdout 为空均视为该 spec 解析失败，不回退到原始文本解析；跳过该 spec，按来源 key 写 PrepareFailed 条目，错误仅保存在 `SpecResult.message` 中，不汇总到 `BuildInfo.status.conditions`；`No compatible architectures found for build` 同样按解析失败处理，不特殊转换为 `ArchUnsupported`，不阻断同仓库其余 spec。controller-manager 镜像必须安装提供 `rpmspec` 的 `rpm-build`。
 
 `rpmspec` 是本地子进程，`exec.Command` 不包装 shell，但 RPM 宏解析本身会执行 `%(...)` 和 `%{lua:...}`。包仓库中的 spec 与 `--load` 宏文件因此能以 controller-manager 身份执行代码；当前实现要求全部包源可信，尚未提供解析隔离。
+
+**Python 解析依赖**：镜像显式安装 `python3` 和 `python3-unversioned-command`，后者提供运行 Python 3 的 `/usr/bin/python`，支持 spec 在展开时计算 `python(abi)` 等依赖版本。`%{__python}`、`%{__python3}` 和 `%{python3_version}` 等宏由 `rpm-build` 依赖的 `openEuler-rpm-config` 提供，不硬编码 ABI 版本。解析使用 Controller Manager 镜像内的 Python，不等同于目标发行版的完整构建环境；不提供 Python 2，也不自动安装全部 `BuildRequires`。缺少其他解析依赖仍按上述解析失败规则处理，不忽略错误或伪造版本。
 
 **`--load` 宏定义文件行语法**：
 
@@ -1588,19 +1720,19 @@ func rpmAvailable(sources []rpmMetaSource, name, constraint) bool {
 
 **requirement 解析**（requires 与 buildRequires 共用；两阶段，由 `tokenizeRequirements` 与 `parseRequirement` 完成；输入仅为 spec 级集合）：
 
-*阶段 A：行值 → token 序列 → `{name, operator, version}`*
+*阶段 4：行值 → token 序列 → `{name, operator, version}`*
 
 1. **先宏展开、后切分**：对整行值先做宏展开，故宏展开结果中新增的空白/逗号会产生额外 token；
 2. **切分边界仅为空白与逗号**：按 `[\t\n, ]` 切分并丢弃空串（`Requires: gcc, gcc-c++` → 两个 token）；`\r`、`\f`、`\v`、全角空格**不是**分隔符，会黏附在 token 上；
 3. **操作符三元组合并**：token 为 `>=`/`!=`/`>`/`<`/`<=`/`==`/`=` 之一时，与前一 token 合成 `"<name> <op>"`，再把紧随的下一个 token 合成 `"<name> <op> <version>"`；若操作符 token 无前置 token（老实现对空列表 `pop()`）直接抛错 → 该 spec 整体 parseFailed（E-23）；
 4. **拆解正则**为 `(.*?)\s+([<>]=?|=)\s+(\S+)`（**操作符两侧须为空白**，version 为不含空白的连续串）；不匹配则整串作为 name、无 operator/version；
-5. 因此 **`=>` / `=<` 不在阶段 A 的合并集合内**（老实现集合仅 `>= != > < <= == =`），raw spec 中的 `binutils => 2.31`、`x =< 1` 会被切成三个独立 token，由阶段 B 的 flag 机制收敛；`name==version` 无空白形式也不在正则内拆解（由阶段 B 兜底）；`!=` 虽可合并但正则不含 `!`，会整体落入 name。
+5. 因此 **`=>` / `=<` 不在阶段 4 的合并集合内**（老实现集合仅 `>= != > < <= == =`），raw spec 中的 `binutils => 2.31`、`x =< 1` 会被切成三个独立 token，由阶段 15 的 flag 机制收敛；`name==version` 无空白形式也不在正则内拆解（由阶段 15 兜底）；`!=` 虽可合并但正则不含 `!`，会整体落入 name。
 
-*阶段 B：`{name, operator, version}` 序列 → `{name: {op: version}}`*
+*阶段 15：`{name, operator, version}` 序列 → `{name: {op: version}}`*
 
 - 操作符映射（唯一映射表，未列出的操作符不识别）：`>` → GT，`=`/`==` → EQ，`<` → LT，`>=`/`=>` → GE，`=<`/`<=` → LE；
 - name 恰为 `with` 的项**整项跳过**（rich dependency `(pkg with other)` 的拼接词；精确匹配，非前缀匹配）；
-- name 为裸操作符（命中上表）→ 记 flag，**下一个** token 的 name 作为版本回填到上一条已入集的 name（LIFO `pop()`）；典型来源为阶段 A 未合并的 `=>`/`=<`；
+- name 为裸操作符（命中上表）→ 记 flag，**下一个** token 的 name 作为版本回填到上一条已入集的 name（LIFO `pop()`）；典型来源为阶段 4 未合并的 `=>`/`=<`；
 - `==` 内联形式（`name==version`，无空白）拆分为 `{name: {EQ: version}}`，**整键替换**（覆盖该 name 已有结果）；
 - `(` 前缀剥离（分组语法 `(name >= ver)`，仅剥离 name 首字符）；version 尾部**单个** `)` 剥离；
 - 其余项：name 首次出现即登记空字典；无 version → 仅登记；有 version → `res[name][operatorToWord(op)] = 宏展开(version)`（同名同操作符**后者覆盖**）。
@@ -1615,106 +1747,40 @@ func rpmAvailable(sources []rpmMetaSource, name, constraint) bool {
 
 **specName**：`spec.name` 宏展开。
 
----
+<a id="十四边界情况处理"></a>
 
-## 十七、上游契约
+## 附录 C：边界情况处理
 
-### 17.1 公共 API
+每条边界情况在本表仅做索引（场景 + 一句话处理 + 权威位置），完整判定规则、失败分支与门禁语义以权威小节为准。
 
-本设计使用以下公共类型，字段定义以 [数据模型](data-models.md) 和 `api/ebs/v1` 为准：
-
-| 类型 | 用途 | 规则位置 |
-|------|------|----------|
-| SpecResults | 按仓库/文件 key 保存统一结果 | 7.4.2 / 15.2.3 |
-| BuildInfoPhase | Aborted 中止终态 | 6.1 |
-| BuildGraph / BuildGraphStatus | 以 Nodes map[string]BuildGraphNode 保存依赖图检查点；BuildInfoStatus 不再携带 Dcg | 15.9 |
-| BuildInfoStatus | 保存各 spec 的构建、安装结果及已确认派发代次 | 6.5.1 |
-
-资源查询与标签前提见 15.1、7.2.2 和 labels.md。
-
-### 17.2 协作契约
-
-| 协作方 | 应验证的契约 |
-|--------|--------------|
-| apiserver / Build Controller | 2.5 的中止与异常 condition 汇总；15.2 的创建输入固化 |
-| Build Controller | 仍只 ensure BuildInfo 等既有子资源；BuildGraph 由 BuildInfo Controller 首次建图后创建，不加入 Build Controller 的 ensure 流程 |
-| apiserver | 15.1 资源访问、7.2.2 基准查询所需选择器与排序、labels.md 标签约束 |
-| Runner | 7.4.5 phase 映射、7.4.7 install 结果消息 |
-| RpmRepo Controller | 7.4.6 产物消费凭据及 6.5 Completed 收敛语义 |
-
----
-
-## 十八、非功能指标
-
-| 编号     | 指标 | 目标值 |
-|--------|------|--------|
-| NFR-01 | 吞吐量 | 单 worker 每秒可处理 ≥ 10 个 BuildInfo reconcile |
-| NFR-02 | 并发度（worker goroutine 池） | 默认 N=6，由全局 `--workers` 配置 |
-| NFR-03 | list 周期 | 默认 10s（全局 `--poll-period`），可配置 |
-| NFR-04 | `Cache.dcgDict` 内存占用 | 单 BuildInfo < 2MB（2000 spec 场景，与 NFR-06 基准一致） |
-| NFR-05 | 可用性 | 控制器进程崩溃重启后，2 个 list 周期内恢复处理 |
-| NFR-06 | DAG 规模 | 支持单 BuildInfo 内 ≥ 2000 个 spec 的依赖图 |
-| NFR-07 | 环深度 | 支持检测和破除任意深度的环（含自环、多重环、交叉环）；SCC 分解 + 增量 Kahn 迭代剥离为多项式算法（单 SCC 总 O(V+E)，与破环点数无关），不枚举初等环、无指数风险，无需预算上限与回退分支 |
-
----
-
-## 十九、测试计划
-
-### 19.1 单元测试
-
-测试以规则章节的输入、分支和结果为断言依据，不另行定义业务语义。
-
-| 测试组 | 覆盖点与规则位置 |
-|--------|----------------|
-| 事件与状态 | 5.2 Add/Update/Delete；6.1～6.4 状态迁移、预建条目、空构建集、有效 required |
-| 构建集 | 7.2.2 各构建类型、父 Build 种子、仅选择直接下游（含新种子无既有 RPM 产物、多种子）而不选择传递下游；`unparsable_spec` 按 spec 名命中、多 spec 同仓库、缺失/无效项、重启重组装与缓存命中一致性，断言解析仍执行、buildRequires 边及门禁消失而 install 边保留；E-23/E-24 增量与指定增量共用的解析失败、空集和降级分支 |
-| single | 稳定发布确认的 Ready/尚未发布/请求失败/损坏输入、一次确认供本批共用、无 bootstrapRepos 的配置错误、仅回填无确认请求；7.2.3 的组装、派发、repo 注入与收敛 |
-| 依赖图 | 7.2.1 自环、多环、交叉环、确定性选点；7.4.2 计数及失败放宽；7.4.6 三类门禁 |
-| BuildGraph | 15.9 同名归属与版本校验、metadata 投影/完整加载、空图和 single、先图后状态再派发、AlreadyExists/Conflict/Unknown 分流、补边持久化、图缺失后的暂停与恢复 |
-| Job 回填 | 7.4.4 多代排序、7.4.5 phase 映射、7.4.7 install 三分支和动态补边 |
-| Job 构造 | 15.3.1 / 10.3：确定性名称、AlreadyExists 身份核验、确认 GET 404、迟到写入、重启恢复、payload 与标签编码、镜像跨轮复用；E-19/E-27：架构门禁及配置缺失/恢复，覆盖 single/full、重复等待的写入次数和已有 Job 回填 |
-| 停止派发 | 6.5/6.5.1、E-28～E-31：覆盖多页、旧代与构建集外 Job，Pending/Processing、零 Job/仍有运行中 Job，Conflict/Unknown、单项中止失败、分页及批次边界、重启恢复。E-31 另覆盖 YAML/顶层类型错误、脚本列表或非法名称、空 payload 默认值、诊断脱敏、Project 配置变更后的停止标记，以及 Failed 对象的轮询过滤；按对应规则断言新 Job 数量、最终状态及终态等待差异 |
-| 缓存 | 5.4 生命周期与计数边界；15.9 持久化顺序；15.10 刷新与分层；15.11 命中、LRU 淘汰、补源失败 |
-| 解析 | 16.1～16.3 版本选择、约束比较、宏、架构归一、buildRemoves 与 rpmspec 失败不回退 |
-| 写入与队列 | 7.5 所有错误分类；10.2 Conflict 及同轮连续写入的对象/resourceVersion 衔接（普通成功与 Unknown 确认成功）；10.3 Unknown 意图比较、UID 变化、确认失败及 context 取消 |
-| condition 与观测 | 9.1 生命周期、9.2 FakeClock、11.2 指标计数时机 |
-
-全部单测使用 go test -race。
-
-### 19.2 集成测试
-
-- 四种构建类型从首轮 List 到 Job 派发、回填、Completed 的完整链路（第七章）。
-- 产物异步物化后的下游放行（7.4.6）。
-- E-28～E-31 的跨 Controller 收敛：按 6.5 及异常场景表断言 BuildInfo 的条件、等待边界和终态，并验证父 Build 与 RpmRepo 的结果传播；E-31 中止部分失败时仍验证整个链路。
-- 十三章各崩溃点恢复；同名删除重建隔离（10.3）。
-- 图已写入但 BuildInfo 写失败时恢复同一 BuildGraph；常规结果回填不传输 nodes、不更新图版本；显式历史清理按 owner 和删除前置条件处理图。
-- 修改 Config/build-target 不影响已有 BuildInfo 的后续 Job 镜像（15.3.1）。
-
----
-
-## 二十、运行装配
-
-`buildinfo` initializer 已注册，默认随 `--controllers=*` 启用；装配依赖见第二章，配置见第十二章，验收范围见第十九章。
-
-## 二十一、假设与限制
-
-- 单副本部署；并发与恢复边界见第十、十三章。
-- Snapshot 生命周期与条目稳定性是输入前提，见 15.7/15.11。
-- RPM 版本比较的精度边界见 16.2；rpmspec 的部署依赖与失败行为见 16.3。
-- 正常等待与停止派发后的收敛均无等待超时，分别见 5.3/6.5；依赖失败计数见 5.4。
-
-### 21.1 遗留事项
-
-**BI-01：成功 Job 的产物不可用时，下游收敛策略待定。**
-
-- **触发场景**：上游 Job 为 Succeeded，但 Artifact Manager 物化时返回可定位到该 Job 的清单或产物错误。RpmRepo Controller 将其记入 `skippedJobNames` 并重新组批，不纳入 `sourceJobNames`；BuildInfo Controller 当前不消费该跳过记录。
-- **当前行为与影响**：仍按 7.4.6 发布确认门禁等待，不自动放行或判定下游失败。依赖该产物的下游可能永久无法派发，进而阻塞 BuildInfo Completed 与后续发布；当前不保证该异常场景自动收敛，需人工排查、处置。
-- **后续待定**：明确 BuildInfo Controller 对 `skippedJobNames` 的消费契约，或引入 Manifest 查询；确定下游失败或降级策略，并补充跨组件集成测试。
-- **范围**：作为后续事项跟踪，不阻塞当前版本主体开发；本版不增加 Manifest 查询、等待超时或自动降级逻辑。
-
-**BI-02：隔离 `rpmspec` 对仓库 spec 的执行。**
-
-- **触发场景**：BuildInfo Controller 固定调用本地 `rpmspec -P` 解析包仓库中的 spec；`%(...)` 可以运行 shell 命令，`%{lua:...}` 可以执行 Lua。`buildPayload.macros` 的 `--load` 文件也属于可执行输入。即使解析最终返回错误，宏仍可能已执行。
-- **当前边界**：`rpmspec` 以 controller-manager 容器内的非 root 用户身份运行；当前 Compose 未为该服务挂载宿主机目录或 Docker socket。单次调用有 30 秒超时，但没有独立的网络、文件系统或资源隔离；超时也不能作为阻止宏产生副作用或子进程继续运行的安全保证。spec 内容可读取该容器可见的文件与环境、访问其可达的内部网络，并可能消耗资源或干扰控制进程。不能将“未使用 shell 包装 `exec.Command`”或“容器非 root”视为可信输入校验。
-- **使用前提**：在隔离能力落地前，只允许解析受控可信的包仓库和宏定义；不得把允许任意用户修改的仓库内容视为安全输入。此要求是部署约束，不是代码已执行的权限检查。
-- **后续方案**：将每次解析移入独立的低权限沙箱，移除凭据与不必要的挂载，默认禁止网络访问，并限制 CPU、内存、进程数及执行时间；确认子进程随解析结束被清理。保留 `rpmspec` 错误显式上报、不回退原文解析的行为，并补充恶意宏、超时和资源耗尽测试。
+| 编号 | 场景 | 一句话处理 | 权威位置 |
+|------|------|-----------|----------|
+| E-01 | Processing 下 specResults 为空 | 记录错误并等待人工处理，不回退或自动完成 | 7.3 步骤 1 |
+| E-02 | 网络瞬时错误 | 调用内重试及耗尽后的返回统一按 7.5 | 7.5 / 12.1 |
+| E-03 | **父 Build 不存在（已删除）** | 视同父 Build 已中止，置 BuildInfo 为 `Aborted` 中止终态并保留对象 | 7.1 中止路径 / 6.4 |
+| E-04 | **Job list 返回空列表** | 正常情况（initBuildInfo 阶段首次执行），不报错，继续后续逻辑 | 7.2 步骤 1 |
+| E-05 | Job 缺失 spec-name 或不属于构建集 | 回填跳过并记录 OrphanJob；停止派发的完成检查仍覆盖所有关联 Job | 15.3.2 / 6.5 |
+| E-06 | **Cache.dcgDict 构建失败（specDepends 数据异常）** | 记录 condition `DcgBuildFailed`，返回 nil 等下一轮，不推进 phase | 7.2 步骤 2 / 9.1 |
+| E-07 | 环内节点达到派发次数 | 不再下发；未达到的按有效 required 推进 | 7.4.2 / 6.4 |
+| E-08 | RpmRepo GET 5xx/超时 | 写 `RpmRepoRetrying=True`（reason=`RpmRepoQueryFailed`）后整轮返回 error 并退避重试，不累计停止次数；确定性 4xx 请求拒绝按 E-29 处理 | 7.1 / 7.5 / E-29 |
+| E-09 | 同 key 重复入队 | 单键串行，状态写冲突按统一协议处理 | 10.1 / 10.2 |
+| E-10 | **BuildInfo 在 reconcile 过程中被外部删除** | 更新 status 时返回 404，捕获并静默退出本次 reconcile（返回 nil，不退避重试） | 7.5 写错误分流 / 10.2 |
+| E-11 | Job 创建结果未知 | 按创建意图确认，后续 List 回填兜底 | 10.3 |
+| E-12 | **BuildInfo.phase 为未知值（非 Pending/Processing/Completed/Failed/Aborted）** | reconcile 中跳过（返回 nil），记录 error 日志 | 9.1 瞬时事件（`UnknownPhase`） |
+| E-13 | 所有节点均在环中且未下发 | 选择破环点并执行 bootstrap 门禁 | 7.2.1 / 7.4.6 |
+| E-14 | 节点存在自环 | 按环节点参与选点及派发门禁 | 7.2.1 / 7.4.6 |
+| E-15 | 多代 Job 时间字段缺失或非法 | 按多代排序规则处理 | 7.4.4 |
+| E-32 | single 稳定发布入口确认 | 仅 404/ReleaseNotPublished 正常省略稳定仓；网络、超时、408/429/5xx、其他 404 及损坏/不完整响应均可重试，不消耗包级失败预算；401/403、非法请求、Config 缺失/实例缺失等配置错误返回 PermanentError。这些请求错误暂停新派发但不阻止已有 Job 回填；恢复后重新确认，不使用过期探测结果。确认尚未发布且 bootstrap 仓为空时，写 RpmRepoUnavailable=True（reason=BootstrapRepoRequired），按 6.5 停止派发并失败收敛，不再等待仓库恢复 | 7.2.3 / Artifact Manager 20 |
+| E-16 | **RpmRepo 资源不存在** | 非 single 写 `RpmRepoRetrying=True`（reason=`RpmRepoNotFound`）并记录日志，本轮不持有 RpmRepo；首次建图与依赖裁决等待后续轮次，已有 Job 仍可回填。资源及所需元数据就绪后清除该条件，不因 404 次数停止。single 不调用 RpmRepo GET。contentURL 为空也是正常空态；XML 下载失败继续重试，连续解析失败与确定性错误按 E-29 处理 | 7.1 / 15.4 / 15.10 / E-29 |
+| E-17 | 直接上游 Failed | 不递归传播失败；按有效 required 和依赖存在性裁决 | 7.4.2 / 7.4.1 |
+| E-18 | 构建依赖缺失或版本不满足 | 依赖不可满足与数据暂不可用分别处理 | 7.4.1 / 15.10 / E-29 |
+| E-19 | **目标架构不在 spec 的 exclusiveArch 白名单内** | `specResults[key].status=ArchUnsupported`，message 留空，不提交 Job；其下游按 E-17 自判（不传播标记）；已有进行中 Job 的 spec 不回溯标记。判定基准/空列表解析期归一（运行期不出现空列表）/父 Build 同轮持有与查询失败处理/挂载点（initBuildInfo 步骤 3、advanceDownstream 步骤 4 创建 Job 前，`single` 同样在创建前执行）见权威节；**arch 为空**（Build/标签缺失或 arch 值为空，异常数据）→ 本轮跳过 exclusiveArch 校验（视为通过，数据缺失不误杀构建）+ 告警日志，后续轮次数据恢复后恢复校验 | 7.2 步骤 1.5 / 7.2 步骤 3 / B.3 / 9.1 |
+| E-20 | **所属 Project 处于 `Terminating`** | parentAbortGuard 置 BuildInfo 为 `Aborted` 中止终态并保留对象（Project 级联回收）+ 失效 dcgDict 缓存；Project 名 = `BuildInfo.metadata.namespace`（无 project-name label，取值来源唯一） | 7.1 级联路径 |
+| E-21 | **Project 查询失败（5xx）/ 不存在（404）** | 5xx → 返回 error 退避重试；404 → 记录日志返回 nil，下一轮重评估；404 **不触发置终态**，与 E-03 的 Build 404 语义不同 | 7.1 parentAbortGuard |
+| E-23 | spec 下载/解析确定性失败 | `full`、`incremental`、`specified` 和 `single` 均按 spec 粒度跳过；仓库级读取失败跳过该仓库，记录 PrepareFailed 条目，诊断仅写入该条目的 `SpecResult.message`，不汇总到 BuildInfo conditions。`incremental`/`specified` 空集正常完成；`single` 空集按 7.2.3 失败收口。瞬态失败保持 Pending。 | 7.2.2 / 7.2.3 / 9.1 |
+| E-24 | Snapshot 的包仓库条目不可用 | 条目缺失但仓库仍在 `spec.packageRepos`，或 `retryable=true` 时保持 Pending；确定性失败或种子仓库已不在 `spec.packageRepos` 时，`incremental`/`specified` 同样降级并记录 `SpecCommitMissing`、PrepareFailed 条目。`single` 空集按 7.2.3 收口。 | 7.2.2 / 9.1 |
+| E-27 | **`Config/build-resource` 不可用** | GET 404 按 9.1 的 `ResourceConfigUnavailable` 生命周期处理。其他读取错误、响应契约错误或内容反序列化失败时不创建本轮新 Job，记录错误并按 7.5 重试，不写包级失败；内容有效时按 15.3.1 合并资源规则 | 9.1 / 15.3.1 / [Config 设计](data-models~config.md) 第 3 章 |
+| E-28 | 非 single 的 release.phase=Failed | 写 ReleaseUnavailable=True（reason=RpmRepoReleaseFailed，message 记录 RpmRepo 名），按 6.5 停止派发并等待已有 Job 收敛 | 6.5 / 2.5 |
+| E-29 | RpmRepo 确定性错误或 XML 连续解析失败 | 按 15.10 的错误分类验证暂时错误重试、连续解析失败计数及恢复清零；升级时以一次 status 写入清除 `RpmRepoRetrying` 并写入 `RpmRepoUnavailable`，按 6.5 停止派发并收敛 | 15.10 / 6.5 |
+| E-30 | 当前 Snapshot GET 404/5xx/超时连续失败达阈值（默认 3 轮，每轮至多计一次） | 持久化 SnapshotUnavailable=True（reason=SnapshotNotFound / SnapshotQueryFailed，message 记录对象名、最后错误及连续失败次数），停止派发并按 6.5 等待已有 Job 全部终态后写 Completed。未触发停止时检查整体成功清零；停止标记写成功后清除计数，重启按标记恢复、不重新计数。Completed 后父 Build 按 2.5 对应 condition 收口 | 5.4 / 6.5 / 7.1 / 9.1 |
+| E-31 | `BuildInfo.spec.buildPayload` 配置校验失败 | YAML 语法或顶层结构错误，以及 `rpmbuild_script` 类型/名称错误均在新 Job 创建前写 `BuildPayloadInvalid=True/reason=BuildPayloadParseFailed`；message 写具体错误，不回显完整 payload。复用父 Build 中止的分页扫描与每轮最多 100 次 `/abort` 尽力尝试，失败记 `JobAbortFailed`；尝试结束即写 `phase=Failed`，无需等待 Job 终态，保留现有状态快照。父 Build 和 RpmRepo 按该 phase 收口；修正 Project 配置仅影响新 Build | 2.5 / 6.5 / 7.1 / 9.1 / 15.2.2 |
