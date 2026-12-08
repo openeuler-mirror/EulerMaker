@@ -46,7 +46,7 @@ Consistency cannot depend on receiving an event once. Watch reconnection, relist
 
 Manager creates shared clients and source factories, then constructs Controllers through explicit initializers. Each Controller has its own rate-limited queue and Workers. Sources pass changes to registered mappers, which only compute and enqueue reconciliation keys.
 
-Shared `pkg/serviceconfig` supplies Git Server and Artifact Manager addresses from `Config/services` for each reconciliation round. Controllers share the provider without requiring a startup configuration read or mutating client addresses across concurrent reconciliations. See [service configuration consumption](../../zh/design/data-models~config.md#45-controller-manager-消费与更新边界) for timing, updates, and errors. References without an English edition link to Chinese documents.
+Shared `pkg/serviceconfig` supplies Git Server and Artifact Manager addresses from `Config/services` for each reconciliation round. Controllers share the provider without requiring a startup configuration read or mutating client addresses across concurrent reconciliations. See [service configuration consumption](data-models~config.md#45-controller-manager-consumption-and-updates) for timing, updates, and errors. References without an English edition link to Chinese documents.
 
 ### Reconciliation flow and responsibilities
 

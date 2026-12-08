@@ -1,5 +1,7 @@
 # Config 数据模型与使用约定
 
+中文 | [English](../../en/design/data-models~config.md)
+
 ## 1. 总体职责
 
 本文描述集群级 `Config`。它以 `spec.content` 保存 YAML 文本，由使用方按对象名称解析。BuildInfo Controller 在创建 Job 时选择配置，Scheduler 和 Runner 使用 Job 中固化的结果。构建脚本另见 [Script 数据模型与使用约定](data-models~script.md)。

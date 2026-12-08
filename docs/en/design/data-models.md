@@ -139,7 +139,7 @@ type ProjectSpec struct {
 | packageRepos | []PackageRepo | No | Repository entries require nonempty, Project-unique names on creation/update, even when URL/ref differ |
 | bootstrapRepos | []BootstrapRepo | No | Default bootstrap RPM repositories |
 
-Changing/removing distro returns 422 Invalid at spec.distro. Create another Project to switch distributions, avoiding reuse of old incremental baselines/stable repositories. Creation/buildArches changes validate distro/architecture mappings; unrelated updates do not depend on current target configuration. See [Project/Build configuration validation](../../zh/design/data-models~config.md#251-project-与-build).
+Changing/removing distro returns 422 Invalid at spec.distro. Create another Project to switch distributions, avoiding reuse of old incremental baselines/stable repositories. Creation/buildArches changes validate distro/architecture mappings; unrelated updates do not depend on current target configuration. See [Project/Build configuration validation](data-models~config.md#251-project-and-build).
 
 ```yaml
 spec:
@@ -190,7 +190,7 @@ type SnapshotSpec struct {
 | defaultRef | string | No | Build Controller copies Project.defaultRef from the same GET as packageRepos; nonempty must be a full refs/... string; Snapshot does not default it |
 | packageRepos | []PackageRepo | No | Copied from that Project: single keeps only Build.spec.packages; other types copy all. Repository ref may remain empty |
 
-Existing Snapshots do not follow Project changes. Snapshot Controller resolves using [PackageRepo](../../zh/design/data-models.md#packagerepo) precedence without rereading Project or writing spec.
+Existing Snapshots do not follow Project changes. Snapshot Controller resolves using [PackageRepo](#packagerepo) precedence without rereading Project or writing spec.
 
 ### SnapshotStatus
 
@@ -249,7 +249,7 @@ type BuildSpec struct {
 | publish | *bool | No | Non-single only; defaults true. False skips formal publication but still builds process repositories. single must omit it |
 | packages | []string | Conditional | single/specified user-selected repository names; full empty; incremental starts empty, then Build Controller writes the deduplicated changed repositories plus repositories of failed specs in the last successfully published round after current Snapshot becomes Active. These are dependency-expansion seeds, not the final spec set |
 
-Build stores architecture, not a duplicated distro. API Server validates architecture and Config/build-target image mapping from the same Project read. Build Controller reads immutable Project.distro and pins the image reference into BuildInfo.spec.image. See [configuration workflow](../../zh/design/data-models~config.md#25-构建流程) for lookup timing and tag/digest boundaries.
+Build stores architecture, not a duplicated distro. API Server validates architecture and Config/build-target image mapping from the same Project read. Build Controller reads immutable Project.distro and pins the image reference into BuildInfo.spec.image. See [configuration workflow](data-models~config.md#25-build-workflow) for lookup timing and tag/digest boundaries.
 
 After creation, only Build Controller may idempotently update incremental packages during Pending; all other spec fields are immutable. Empty packages can mean no seeds, but only Prepared establishes that seed selection is confirmed. Ordinary users cannot change controller results. Runtime state uses /status.
 
@@ -596,7 +596,7 @@ Build/BuildInfo do not persist child-creation request registries. Cleanup conver
 
 ## 6. Config
 
-**API:** `/apis/ebs/v1/configs`; **Elasticsearch:** alias ebs-configs, ID {name}. No Project-scoped API, Watch, or /status. See [configuration access and lifecycle](../../zh/design/data-models~config.md#11-config-公共资源与访问权限).
+**API:** `/apis/ebs/v1/configs`; **Elasticsearch:** alias ebs-configs, ID {name}. No Project-scoped API, Watch, or /status. See [configuration access and lifecycle](data-models~config.md#11-public-resource-and-access).
 
 ```go
 type Config struct {
@@ -635,7 +635,7 @@ type BuildTargetContentArch struct {
 }
 ```
 
-targets may be empty; each distro requires at least one architecture with a valid image reference. See [target validation](../../zh/design/data-models~config.md#22-对象).
+targets may be empty; each distro requires at least one architecture with a valid image reference. See [target validation](data-models~config.md#22-object).
 
 build-resource content uses these internal types:
 
@@ -650,11 +650,11 @@ type PackageResourceConfig struct {
 }
 ```
 
-default.requests requires both cpu and memory; packages may be empty. Only cpu/memory keys are supported. Package/architecture names follow [resource configuration](../../zh/design/data-models~config.md#3-构建资源内容). Merge table defaults → package defaults → architecture overrides per field. At each level, a request without a limit supplies that level's limit; final limits must cover requests. Reject unknown fields and duplicate YAML keys instead of silently losing rules.
+default.requests requires both cpu and memory; packages may be empty. Only cpu/memory keys are supported. Package/architecture names follow [resource configuration](data-models~config.md#3-build-resource-content). Merge table defaults → package defaults → architecture overrides per field. At each level, a request without a limit supplies that level's limit; final limits must cover requests. Reject unknown fields and duplicate YAML keys instead of silently losing rules.
 
 Build Controller pins the image from build-target into BuildInfo. BuildInfo Controller reuses it and pins build-resource quantities into Job. Existing objects do not follow configuration updates. Script is a separate resource, not Config content.
 
-services uses public ServiceConfigContent with artifactManagers and one gitServer. Both use ServiceEndpoints for control-plane internalURL, internal-Runner runnerInternalURL, and external-Runner runnerExternalURL. See [service configuration](../../zh/design/data-models~config.md#4-服务配置内容).
+services uses public ServiceConfigContent with artifactManagers and one gitServer. Both use ServiceEndpoints for control-plane internalURL, internal-Runner runnerInternalURL, and external-Runner runnerExternalURL. See [service configuration](data-models~config.md#4-service-configuration-content).
 
 ## Script
 
@@ -928,6 +928,150 @@ type RunnerInfo struct {
 
 os, kernelVersion, and arch describe the host. runtimeVersion is not currently populated by Agent. agentVersion is the full build-injected Git commit or unknown when absent.
 
-## Shared structures and appendices
+<a id="shared-structures-and-appendices"></a>
 
-PackageRepo, PackageRepoStatus, multi-source execution plans, VersionConstraint, phase summaries, and structure references remain available in the [Chinese shared-structure reference](../../zh/design/data-models.md#九公共子结构体).
+## 9. Shared structures
+
+### PackageRepo
+
+```go
+type PackageRepo struct {
+    Name          string          `json:"name,omitempty"`
+    URL           string          `json:"url,omitempty"`
+    Ref           string          `json:"ref,omitempty"`
+    CommitID      string          `json:"commitID,omitempty"`
+}
+```
+
+| Field | Go type | Meaning |
+|-------|---------|---------|
+| name | string | Spec package name |
+| url | string | Spec repository Git URL |
+| ref | string | Complete Git ref such as refs/heads/main, refs/tags/v1, refs/merge-requests/501/head; empty uses Snapshot.defaultRef |
+| commitID | string | Optional full 40-character lowercase hexadecimal SHA-1; may coexist with ref and takes precedence |
+
+Project.defaultRef, Snapshot.defaultRef, and PackageRepo.ref use full refs/... strings validated by Git ref-name rules. Reject bare branches, commit IDs, and {type,value} objects; fixed commits use commitID. Empty Project defaultRef defaults refs/heads/master; Snapshot has no default. Repository ref may be omitted/empty without automatic filling. Changing Project defaultRef does not rewrite explicit package refs. One Project GET supplies defaultRef/selected packageRepos including commitID to Build Controller; single selects named packages, others copy all.
+
+Resolution precedence is PackageRepo.commitID > PackageRepo.ref > Snapshot.defaultRef. Build override was already frozen into package ref at Snapshot creation; resolution consumes only Snapshot.spec. After Git Server sync satisfies baseline, resolve ordinary ref^{commit}; fixed commitID^{commit} must equal input SHA. Success writes status commitID/cloneURL. No configured ref/commit yields ValidationFailed; missing ref/commit yields ResolveFailed without fallback. Fixed commits must already exist in the synchronized mirror; no arbitrary-SHA upstream fetch is added.
+
+### PackageRepoStatus
+
+Main and associated-source state share this structure; see [multi-source snapshots and execution plans](#multi-source-snapshots-and-execution-plans).
+
+```go
+type PackageRepoStatus struct {
+    CloneURL       string                  `json:"cloneURL,omitempty"`
+    CommitID       string                  `json:"commitID,omitempty"`
+    Error          *PackageRepoError       `json:"error,omitempty"`
+    SourceManifest *SourceManifest         `json:"sourceManifest,omitempty"`
+    Sources        map[string]SourceStatus `json:"sources,omitempty"`
+}
+
+type PackageRepoError struct {
+    Code      PackageRepoErrorCode `json:"code,omitempty"`
+    Message   string              `json:"message,omitempty"`
+    Retryable bool                `json:"retryable,omitempty"`
+}
+```
+
+cloneURL is a logical git-server:///git/... address generated from Git Server clone_path only after this round's sync confirmation. commitID is the pinned main commit, retained if associated sources fail. error describes main/associated resolution; retryable=true continues unfinished work.
+
+Stable PackageRepoErrorCode values are ValidationFailed, SyncFailed, SyncTimeout, ResolveFailed, CommitConflict, and RetryExhausted. Missing map entry means unprocessed; SourcesReady() establishes full success; nonretryable error means skipped.
+
+### Multi-source snapshots and execution plans
+
+Public API, Snapshot admission/resolution, Job source_plan admission/delivery, incremental comparison, Runner address conversion, and default rpmbuild preparation are implemented. No separate resource or Project manifest copy is added. Input/upgrade rules follow the [Script manifest contract](../../zh/design/data-models~script.md#8-多源码清单与脚本消费).
+
+Main commitID/cloneURL remain. api/ebs/v1/source_manifest.go owns public types and JSON contracts:
+
+| Field | Meaning |
+|-------|---------|
+| sourceManifest | Normalized manifest read at the main pinned commit plus present flag. null means unread; confirmed absence stores an empty version=1/present=false manifest; a file means present=true. present is status, not YAML input |
+| sources | State by associated source name: originURL, pinned commitID, cloneURL, package-error structure. Explicit manifest commitID must match; otherwise persist resolved ref commit. Unconfirmed commit stays empty and input is recovered from sourceManifest, without duplicating declared ref in status |
+
+Snapshot persists neither readiness flags nor derived digests. SourcesReady() derives readiness from main commit/cloneURL, non-nil manifest, complete associated results, and errors. Confirmed absent-file empty manifest is ready; nil is unread. Main commit alone does not establish completion. Incremental comparison uses main originURL/commit, normalized manifest, and associated originURL/commit, excluding cloneURL, timestamps, and diagnostics. Sort sources by name, exports by output path, and excludes by path: order-only changes do not rebuild; source/commit/output-rule changes do. Execution adds no source-ready flags, digests, or cross-Job preparation cache.
+
+If main resolves but associated sources fail, retain main/successful sources alongside a top-level package error and remain unready. Messages identify source or manifest-read stage, never credentials/manifest content. Per-source errors hold specifics; the top-level error summarizes.
+
+SourcePlan/SourcePlanSource is validated by API Server, emitted by controllers, address-converted by Runner, and consumed by rpmbuild:
+
+- Retain top-level origin_url, origin_ref, clone_url, commit_id. Emit source_plan only when a manifest exists, including empty/main-only-export manifests; omit when absent. Plan contains version, manifest_present, sources, exports. Each source has name, origin_url, clone_url, commit_id; include exactly one main plus associated sources and only verified pinned commits. Main origin_url/clone_url/commit_id match top-level values.
+- Snapshot retains full declarations; Job carries only the fixed execution plan. origin_ref is context, not checkout input. User buildPayload cannot override source_plan.
+- Runner rewrites each clone_url only in local payload, keeping main/top-level consistent; never change API objects, origin_url, commit_id, or exports. In the same business container, rpmbuild fetches/checks out pinned commits and applies exports without re-resolving refs or rereading repository manifests to replace the plan.
+- Same-package multi-spec Jobs share a plan but prepare independent directories. Retries in one Snapshot reuse it. Custom-command Jobs do not automatically enable it; default RPM or explicitly participating CT paths consume it.
+
+[API Server](ebs-apiserver.md) owns validation; Snapshot Controller owns Git reads/resolution. DeepCopy and API Server OpenAPI are synchronized; the Chinese source tracks Gateway-generated OpenAPI as a separate submission. ES Snapshot status uses dynamic=false: fields persist fully in _source without search indexing or new index fields. Snapshot Controller reads complete objects; BuildInfo projections include complete package source results. No automatic compatibility with old Snapshots is added.
+
+### VersionConstraint
+
+```go
+type VersionConstraint struct {
+    GT string `json:"gt,omitempty"`
+    GE string `json:"ge,omitempty"`
+    EQ string `json:"eq,omitempty"`
+    LE string `json:"le,omitempty"`
+    LT string `json:"lt,omitempty"`
+}
+```
+
+| Field | Go type | Operator |
+|-------|---------|----------|
+| gt | string | > |
+| ge | string | >= |
+| eq | string | = |
+| le | string | <= |
+| lt | string | < |
+
+## Appendix A: Phase summary
+
+| Resource | Phases |
+|----------|--------|
+| Project | Active / Terminating |
+| Snapshot | Pending / Processing / Active |
+| Build | Pending / Prepared / Processing / Success / Failed / Aborted |
+| BuildInfo | Pending / Processing / Completed / Failed / Aborted |
+| RpmRepo | No process-repository phase; release Pending / Creating / Ready / Failed / Skipped |
+| Job | Pending → Running → Succeeded / Failed / Aborted |
+| Runner | Offline ↔ Online; Evicted pauses new assignment as described above |
+
+## Appendix B: Structure references
+
+```
+ProjectSpec
+├── PackageRepo
+└── BootstrapRepo
+
+SnapshotSpec
+└── PackageRepoStatus
+
+BuildInfoSpec
+└── BootstrapRepo
+
+BuildInfoStatus
+└── SpecResults
+    └── SpecResult
+        └── MissingDep ──▶ VersionConstraint
+
+BuildGraphStatus
+└── BuildGraphNode ──▶ VersionConstraint
+
+RpmRepoStatus
+├── RpmRepoRepositoryStatus
+│   └── RepositoryTransition ──▶ RepositoryInput
+└── RpmRepoReleaseStatus ──▶ ReleaseTransition
+
+BuildResourceContent
+├── ResourceRequirements (default)
+└── PackageResourceConfig
+    ├── ResourceRequirements (default)
+    └── ResourceRequirements (arches)
+
+JobSpec
+├── ResourceRequirements
+└── Toleration
+
+RunnerSpec ──▶ RunnerTaint
+RunnerStatus
+├── RunnerAddress
+└── RunnerInfo
+```

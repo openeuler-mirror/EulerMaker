@@ -838,7 +838,7 @@ The shared interface also supports synchronization, status, and commit resolutio
 
 Snapshot Controller owns synchronization/freshness. Transient network/timeout/5xx leaves assembly incomplete/Pending; deterministic missing Git content or parse failure degrades by repository/spec with PrepareFailed, allowing others to continue. Incremental/specified share these rules.
 
-Resolve gitServer.internalURL from Config/services; retain timeout/retry flags in 9.1.1. Git and Artifact requests share one service-config read per round; see [service consumption rules](../../zh/design/data-models~config.md#45-controller-manager-消费与更新边界).
+Resolve gitServer.internalURL from Config/services; retain timeout/retry flags in 9.1.1. Git and Artifact requests share one service-config read per round; see [service consumption rules](data-models~config.md#45-controller-manager-consumption-and-updates).
 
 ### A.3 Stable release endpoint client
 
@@ -866,7 +866,7 @@ Access ebs-apiserver through A.1's typed Client. This matrix defines paths, perm
 | RpmRepo | GetRpmRepo | `/apis/ebs/v1/projects/{project}/rpmrepos/{name}` | Read-only, non-single same-name release guard/dependencies/payload; reuse per round (B.4). Single uses stable entry |
 | Snapshot | GetSnapshot | `/apis/ebs/v1/projects/{project}/snapshots/{name}` | Read-only current same-name URL/commit/cloneURL inputs; failures count toward E-30 (B.7) |
 | Project | GetProject | `/apis/ebs/v1/projects/{project}` | Read-only metadata,status.phase once per round for guards/Artifact instance (B.6) |
-| Config/build-resource | GetBuildResourceContent | `/apis/ebs/v1/configs/build-resource` | Read-only shared batch resource rules; [Config matching](../../zh/design/data-models~config.md#32-匹配与校验), E-27 recovery |
+| Config/build-resource | GetBuildResourceContent | `/apis/ebs/v1/configs/build-resource` | Read-only shared batch resource rules; [Config matching](data-models~config.md#32-matching-and-validation), E-27 recovery |
 | Config/services | Shared provider | `GET /apis/ebs/v1/configs/services` | Read-only, shared Git/Artifact resolution per round |
 | Script | GetScript | `GET /apis/ebs/v1/scripts/{name}` (cluster-scoped) | Read-only before first new Job in round; copy observed name/UID/resourceVersion to one scriptRefs element; failure blocks creation |
 
@@ -886,7 +886,7 @@ Access ebs-apiserver through A.1's typed Client. This matrix defines paths, perm
 specDepends is an in-memory parsed view, never written to BuildInfo.spec (6.2.2/B.11).
 
 - **BootstrapRepos []BootstrapRepo:** deep-copied from Project at creation, never overwritten. Read-only here, not assembled in step 0. Supplies ordered payload repositories; upstream repository updates do not trigger project spec rebuilds.
-- **Image string:** required, immutable, resolved/frozen by Build Controller. Use directly without Config/build-target reread. [Config design](../../zh/design/data-models~config.md) defines tag/digest immutability limits.
+- **Image string:** required, immutable, resolved/frozen by Build Controller. Use directly without Config/build-target reread. [Config design](data-models~config.md) defines tag/digest immutability limits.
 - **BuildPayload string:** copied at creation and unaffected by later Project edits. YAML supplies prefer (graph/per-Job calculation), macros (parsing), unparsable_spec (dependency override), and recognized Job settings. preinstall passes unchanged for default-script processing before dnf builddep. Repository-name lists use_kmod_libs/use_git_lfs/use_root/use_xz/unuse_gcc_secure become optional per-Job booleans. Unknown keys are not forwarded; resources come from Config/build-resource, not this payload. Invalid YAML/non-map stops under E-31, never an empty-map fallback. Empty string means unconfigured.
 
 rpmbuild_script selects a global Script, defaulting to rpmbuild when absent/empty. Validate string type and DNS subdomain name in the entry guard, not at first dispatch; invalid values use E-31. Read Script only before the first new Job in each round, sharing name/UID/resourceVersion across the batch; reread next round. Existing-Job confirmation does not read Script. Transient Script GET errors retry as reads, not payload validation failures. Do not pass rpmbuild_script into payload. Observed references do not freeze the body Runner later executes.
@@ -987,7 +987,7 @@ status:                                            # apiserver forces initial Pe
 | spec.runtimeSpec | RawExtension with frozen image and networkMode=host; Runner configures Docker/containerd host networking ([Runner](runner.md)) |
 | spec.scriptRefs | One observed Script name/UID/resourceVersion; default rpmbuild or selected script. Failed GET prevents creation; reference does not freeze execution-time body |
 | spec.timeoutSeconds | 10800 (3 hours), matching server default |
-| spec.resources | Deep-copy CPU/memory requests/limits from Config/build-resource: default → packages[specName].default → packages[specName].arches[arch], fieldwise. Unavailable configuration pauses under E-27 ([matching rules](../../zh/design/data-models~config.md#32-匹配与校验)) |
+| spec.resources | Deep-copy CPU/memory requests/limits from Config/build-resource: default → packages[specName].default → packages[specName].arches[arch], fieldwise. Unavailable configuration pauses under E-27 ([matching rules](data-models~config.md#32-matching-and-validation)) |
 | spec.nodeSelector | ebs.io/runner-arch=Build.arch; gating adds ebs.io/pool=gating based on frozen Build ebs.io/build-purpose, never current Project labels |
 | spec.tolerations | Empty normally; gating adds key=ebs.io/dedicated,value=gating,operator=Equal,effect=NoSchedule and label ebs.io/build-purpose=gating ([labels](../../zh/design/labels.md#34-门禁构建用途)); same for redispatch |
 | spec.payload | Whitelisted/derived JSON string below |
@@ -1035,7 +1035,7 @@ status:                                            # apiserver forces initial Pe
 
 Parse, graph, and dispatch only package entries satisfying SourcesReady(). Source preparation failure is PrepareFailed with source diagnostics, not ArchUnsupported.
 
-Consume complete successful package Snapshots without rereading Project/manifests or resolving refs. Query `includeFields=metadata,spec.defaultRef,spec.packageRepos,status.packageRepoStatuses`, retaining sourceManifest/sources. [Data models](../../zh/design/data-models.md#多源码快照与任务计划) defines immutable source_plan and same-package multi-spec rules. Put main first, associated sources sorted by name, exports/exclude normalized, without mutating Snapshot. Confirmed no-manifest input omits source_plan and uses top-level clone_url/commit_id. A manifest, including empty/main-only manifests, emits the plan with manifest_present=true.
+Consume complete successful package Snapshots without rereading Project/manifests or resolving refs. Query `includeFields=metadata,spec.defaultRef,spec.packageRepos,status.packageRepoStatuses`, retaining sourceManifest/sources. [Data models](data-models.md#multi-source-snapshots-and-execution-plans) defines immutable source_plan and same-package multi-spec rules. Put main first, associated sources sorted by name, exports/exclude normalized, without mutating Snapshot. Confirmed no-manifest input omits source_plan and uses top-level clone_url/commit_id. A manifest, including empty/main-only manifests, emits the plan with manifest_present=true.
 
 Runner converts only access addresses in its local payload. The rpmbuild script fetches, pins commits, and exports within the same business container. Default RPM/declared CT consumers use the plan; custom-command Jobs do not automatically opt in. Runner conversion and default-script consumption are implemented; enabling requires coordinated Runner/Script upgrades, not Controller alone.
 
@@ -1439,7 +1439,7 @@ This table indexes scenarios and handling. The referenced sections are authorita
 | E-21 | Project GET 5xx/404 | 5xx returns an error/backoff; 404 logs and returns nil for reevaluation, without a terminal phase. This differs from parent Build 404 | 6.1 |
 | E-23 | Deterministic spec download/parse failure | All build types skip the failed spec; repository read failure skips that repository. Record PrepareFailed with diagnostics only in SpecResult.message. Empty incremental/specified sets complete normally; empty single follows 6.2.3. Transient failure stays Pending | 6.2.2 / 6.2.3 / 8.1.1 |
 | E-24 | Snapshot repository entry unavailable | A missing status with the repository still in spec.packageRepos, or retryable=true, stays Pending. Permanent failure or a missing seed repository degrades incremental/specified with SpecCommitMissing and PrepareFailed. Empty single follows its own closure rules | 6.2.2 / 8.1.1 |
-| E-27 | Config/build-resource unavailable | 404 follows ResourceConfigUnavailable's lifecycle. Other read/contract/decode errors prevent new Jobs and retry under 6.5, without package failure. Valid content merges resources under B.3.1 | 8.1.1 / B.3.1 / [Config](../../zh/design/data-models~config.md) section 3 |
+| E-27 | Config/build-resource unavailable | 404 follows ResourceConfigUnavailable's lifecycle. Other read/contract/decode errors prevent new Jobs and retry under 6.5, without package failure. Valid content merges resources under B.3.1 | 8.1.1 / B.3.1 / [Config](data-models~config.md) section 3 |
 | E-28 | Non-single release.phase=Failed | Set ReleaseUnavailable, reason RpmRepoReleaseFailed, with the RpmRepo name; stop dispatch and wait for existing Jobs | 5.5 / 2.5 |
 | E-29 | Deterministic repository error or consecutive XML parse failures | Apply B.10 classification/counters/recovery reset. Escalation atomically clears RpmRepoRetrying and sets RpmRepoUnavailable, then converges under 5.5 | B.10 / 5.5 |
 | E-30 | Snapshot GET repeatedly returns 404/5xx/timeout | At the threshold (default three rounds, at most one count per round), persist SnapshotUnavailable with SnapshotNotFound/ SnapshotQueryFailed and object/error/count diagnostics. Stop dispatch, wait for all Jobs, then write Completed. Successful checks reset counts before stopping; confirmed stop writes clear counts and restart recovers from the marker. Parent closure follows 2.5 | 4.4 / 5.5 / 6.1 / 8.1.1 |

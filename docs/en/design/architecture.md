@@ -118,7 +118,7 @@ References without an English edition link to the Chinese documents:
 
 | Topic | Documentation |
 | --- | --- |
-| Resource fields, labels, and configuration | [Data models](data-models.md), [labels](../../zh/design/labels.md), [Config](../../zh/design/data-models~config.md) |
+| Resource fields, labels, and configuration | [Data models](data-models.md), [labels](../../zh/design/labels.md), [Config](data-models~config.md) |
 | APIs, authentication, and authorization | [API Server](ebs-apiserver.md), [Gateway](ebs-gateway.md) |
 | Sources and dependency orchestration | [Git Server](../../zh/design/git-server.md), [Snapshot Controller](../../zh/design/controller-manager~snapshot-controller.md), [BuildInfo Controller](../../zh/design/controller-manager~buildinfo-controller.md) |
 | Scheduling and execution recovery | [Scheduler](scheduler.md), [Runner](runner.md), [Script](../../zh/design/data-models~script.md) |

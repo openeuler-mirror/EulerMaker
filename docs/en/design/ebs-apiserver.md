@@ -89,7 +89,7 @@ Version: v1
 apiVersion: ebs/v1
 ```
 
-Config contents and service addresses are defined in [Config design](../../zh/design/data-models~config.md).
+Config contents and service addresses are defined in [Config design](data-models~config.md).
 
 | Resource | Primary store | Project API | Global API | Watch | Subresources |
 | --- | --- | --- | --- | --- | --- |
@@ -372,7 +372,7 @@ Business validation is organized under `pkg/apis/ebs/validation`:
 
 - Strict decoding rejects invalid apiVersion, kind, object structure, types, and unknown fields rather than discarding them.
 - Job creation and main PUT/PATCH validate runtimeSpec through `ValidateJob`. A decoded `privileged=true` is rejected for every caller/runtime with `422 Invalid`, field `spec.runtimeSpec.privileged`, cause `FieldValueForbidden`. Omitted/null configuration and omitted/false/null privileged are allowed. Invalid JSON, non-object configuration, or wrong privileged types return 422 on runtimeSpec without echoing the body. Decode with the same Go struct semantics as Runner, including casing, escaped keys, and duplicates; an exact map-key check is insufficient. Other runtime fields remain executor-defined, not a complete allowlist. `/status` cannot change spec. This does not revoke existing container privileges or imply runtime/network/seccomp isolation; deployments must inspect existing privileged Jobs. Regression tests cover normal input, explicit false, casing/duplicates/types, and actual storage strategies.
-- Project names are DNS1123 labels other than `default`. Distro is required, follows distribution identifier syntax, and cannot change or disappear after creation; violations return 422 on spec.distro. BuildArches is a nonempty array of nonempty unique strings. Creation or a buildArches change validates distro and every arch against `Config/build-target`; a missing mapping returns 422, a configuration read/parse failure returns 503. Other updates do not repeat this lookup. See [Project and Build configuration](../../zh/design/data-models~config.md#251-project-与-build).
+- Project names are DNS1123 labels other than `default`. Distro is required, follows distribution identifier syntax, and cannot change or disappear after creation; violations return 422 on spec.distro. BuildArches is a nonempty array of nonempty unique strings. Creation or a buildArches change validates distro and every arch against `Config/build-target`; a missing mapping returns 422, a configuration read/parse failure returns 503. Other updates do not repeat this lookup. See [Project and Build configuration](data-models~config.md#251-project-and-build).
 - Build creation fills missing `ebs.io/target-arch` and `ebs.io/build-type` from defaulted spec; inconsistent explicit labels return 422. Spec is immutable except for Build Controller's Pending incremental package selection. Protected labels cannot change through main updates; status updates retain metadata.
 - A new Job carrying `ebs.io/build-name` must also have valid `ebs.io/spec-name` and `ebs.io/package-name`; absent/invalid labels return 422. BuildInfo Controller derives the package label from this round's `specDepends[specName].repoName` under the [label contract](../../zh/design/labels.md#7-job-构建归属标签). Existing ownership labels are immutable and status retains metadata. Generic Jobs without build-name are exempt. Existing build Jobs missing package-name remain updatable without implicit backfill.
 - Snapshot Controller fills status.packageRepoStatuses from spec.packageRepos: successful resolution records commitID and the `git-server:///git/...` cloneURL generated from confirmed Git Server clone_path; failures record package errors. Origin URLs remain in spec.packageRepos[].url. Creation cannot supply this status; overall errors use conditions.
@@ -388,7 +388,7 @@ Business validation is organized under `pkg/apis/ebs/validation`:
 
 #### Multi-source state and Job validation
 
-See the [shared fields](../../zh/design/data-models.md#多源码快照与任务计划) and [manifest/script contract](../../zh/design/data-models~script.md#8-多源码清单与脚本消费). Apiserver validates persisted plans and immutability; Runner's local address rewriting never updates Job.
+See the [shared fields](data-models.md#multi-source-snapshots-and-execution-plans) and [manifest/script contract](../../zh/design/data-models~script.md#8-多源码清单与脚本消费). Apiserver validates persisted plans and immutability; Runner's local address rewriting never updates Job.
 
 Validate manifest/state fields, source membership, and export boundaries. `SourcesReady()` derives readiness from the main source, non-nil manifest, complete associated-source commits/cloneURLs, and errors; no independent marker is stored. Confirmed main commits, normalized manifests, and source commits cannot change; completed plans are immutable. Controllers read repository files and resolve sources; apiserver does not query Git.
 
