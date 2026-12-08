@@ -63,7 +63,7 @@ Manager does not interpret business state machines, field ownership, or object s
 | Snapshot | Pin primary and associated source inputs | [Snapshot](../../zh/design/controller-manager~snapshot-controller.md) |
 | BuildInfo | Dependency graph, Job dispatch, and result propagation | [BuildInfo](controller-manager~buildinfo-controller.md) |
 | RpmRepo | Process repositories, publication, and repository cleanup | [RpmRepo](../../zh/design/controller-manager~rpmrepo-controller.md) |
-| Job | Lost-agent convergence, archival, and data cleanup | [Job](../../zh/design/controller-manager~job-controller.md) |
+| Job | Lost-agent convergence, archival, and data cleanup | [Job](controller-manager~job-controller.md) |
 | Runner | Heartbeat timeout confirmation and Offline transition | [Runner](../../zh/design/controller-manager~runner-controller.md) |
 
 BuildInfo spec parsing still runs in the Controller Manager container. Reusing read-only parsing environments by distribution/architecture with a separate lightweight sandbox per invocation is planned. Preparation and sandbox execution belong to parsing Workers and do not change resource ownership. See the [planned BuildInfo parsing environment](controller-manager~buildinfo-controller.md#102-reusable-parsing-environments-by-distribution-and-architecture-not-implemented); current deployments do not provide that isolation.

@@ -1,10 +1,12 @@
 # Job Controller 设计
 
-## 一、定位与范围
+中文 | [English](../../en/design/controller-manager~job-controller.md)
+
+## 1. 定位、目标与非目标 <a id="一定位与范围"></a>
 
 Job Controller 是 `controller-manager` 中负责 Job 控制面收敛和历史对象回收的控制器。Scheduler 完成 Job 与 Runner 的绑定，Runner 负责实际执行、超时、日志及产物封账；Job Controller 处理已经绑定但失去执行主体的悬挂 Job，并按策略删除或先归档后删除超过保留期的终态 Job，默认归档后继续删除 OldJob 和数据。
 
-首版职责：
+职责：
 
 - 监听 Job 和 Runner 变化；
 - 识别绑定到已删除或明确 `Offline` Runner 的非终态 Job；
@@ -21,9 +23,9 @@ Job Controller 是 `controller-manager` 中负责 Job 控制面收敛和历史�
 
 Job/OldJob finalizer 与归档责任移交统一见 [apiserver 删除与归档协议](ebs-apiserver.md#job-删除与归档-finalizer)。停止上传及输入使用者排空由上层业务保证，本控制器不增加 Runner 停止确认协议。
 
-## 二、依赖与组件边界
+## 2. 依赖与组件边界 <a id="二依赖与组件边界"></a>
 
-Job Controller 运行在现有 `controller-manager` 框架内，建议实现目录为：
+Job Controller 运行在现有 `controller-manager` 框架内，实现目录为：
 
 ```text
 backend/controller-manager/pkg/controllers/job/
@@ -52,7 +54,7 @@ Lifecycle polling --------> scoped work queue --------> archive / data cleanup /
 
 Job 和 Runner 均支持 watch，应使用 `WatchSourceFactory` 创建并共享 Source。事件处理器必须在 `Manager.Run` 之前注册；控制器启动后不得再注册 handler。Manager 完成全部 Source 的首次同步后才启动 worker，因此 `Sync` 可以依赖两个本地缓存已经完成初始 List。
 
-实时 Job 的 List/Watch 携带 `status.phase!=Succeeded,status.phase!=Failed,status.phase!=Aborted`，仅缓存非终态对象。历史到期筛选使用每日分页扫描；删除与已登记归档使用 6.4 的独立生命周期轮询，只入队候选身份，不把完整历史对象加入 informer 缓存。
+实时 Job 的 List/Watch 携带 `status.phase!=Succeeded,status.phase!=Failed,status.phase!=Aborted`，仅缓存非终态对象。历史到期筛选使用每日分页扫描；删除与已登记归档使用 5.4 的独立生命周期轮询，只入队候选身份，不把完整历史对象加入 informer 缓存。
 
 Initializer 保存 Factory 返回的两个 `source.CachedSource`：
 
@@ -69,7 +71,7 @@ type Controller struct {
 
 Job 使用 `{namespace}/{name}` 调用 `jobs.GetByKey`；Runner 是集群级资源，使用 `{runnerName}` 调用 `runners.GetByKey`。`CachedSource` 返回的对象已经是深拷贝，Controller 仍需进行类型断言并在类型不符时返回内部错误。业务代码不得通过具体类型断言取得 informer 或 Indexer。
 
-Manager 保证 worker 在 cache sync 后启动；若 `GetByKey` 仍返回 `source.ErrCacheNotSynced`，按临时错误限速重试，不能退化为直接 API List。写入前的权威 GET 与缓存读取用途不同，仍按第六节保留。
+Manager 保证 worker 在 cache sync 后启动；若 `GetByKey` 仍返回 `source.ErrCacheNotSynced`，按临时错误限速重试，不能退化为直接 API List。写入前的权威 GET 与缓存读取用途不同，仍按第 5 节保留。
 
 Job Controller 在包内声明类型化客户端，由适配器组合公共 API Client 和 Artifact Manager 客户端。接口按下列职责提供方法，不要求公共 Client 引入 Job 专用业务类型：
 
@@ -80,9 +82,9 @@ Job Controller 在包内声明类型化客户端，由适配器组合公共 API 
 
 类型化 Client 统一校验 GET 响应类型、路径身份及 UID/resourceVersion；Controller 不重复校验这些结构字段，只判断候选 UID、当前状态和业务前置条件。`UpdateJobStatus` 必须验证成功响应非 nil、UID 与请求对象一致、resourceVersion 非空；Job Controller 写 Runner 丢失终态时，还必须验证响应的 phase 为 `Failed`、runner 未变化、stage 未变化。任一成功响应异常都包装为 `WriteUnknown`。
 
-`ArchiveJob` 使用 UID/resourceVersion 前置条件，不发送 Job 正文；归档成功与未知结果确认按 6.3。源 Job 和 OldJob 的生命周期 metadata、resourceVersion 不相等，不能继续使用整对象相等判断。确认需要完整实时 GET，不使用字段投影；归档身份与冻结业务快照以 apiserver 的持久化迁移记录为准。
+`ArchiveJob` 使用 UID/resourceVersion 前置条件，不发送 Job 正文；归档成功与未知结果确认按 5.3。源 Job 和 OldJob 的生命周期 metadata、resourceVersion 不相等，不能继续使用整对象相等判断。确认需要完整实时 GET，不使用字段投影；归档身份与冻结业务快照以 apiserver 的持久化迁移记录为准。
 
-`DeleteJob` 必须同时接收 UID 和 resourceVersion，不能暴露无条件删除。Get 返回 Kubernetes 标准读取错误；apiserver 写方法返回的错误必须能通过下列方式读取 Outcome，并保留 `apierrors.IsConflict`、`IsNotFound`、`IsUnauthorized`、`IsForbidden` 和 `IsTooManyRequests` 判断能力。`DeleteJobData` 沿用 Artifact Manager 13.1 的 HTTP 成功与错误契约，不把其错误伪装为 apiserver 的 WriteError：
+`DeleteJob` 必须同时接收 UID 和 resourceVersion，不能暴露无条件删除。Get 返回 Kubernetes 标准读取错误；apiserver 写方法返回的错误必须能通过下列方式读取 Outcome，并保留 `apierrors.IsConflict`、`IsNotFound`、`IsUnauthorized`、`IsForbidden` 和 `IsTooManyRequests` 判断能力。`DeleteJobData` 沿用 [Artifact Manager Job 数据清理](artifact-manager.md#103-job-数据同步删除)的 HTTP 成功与错误契约，不把其错误伪装为 apiserver 的 WriteError：
 
 ```go
 var writeErr *apiserver.WriteError
@@ -91,7 +93,7 @@ if errors.As(err, &writeErr) {
 }
 ```
 
-## 三、字段所有权
+### 2.1 字段所有权 <a id="三字段所有权"></a>
 
 多个组件会更新 Job status，必须以字段所有权限制写冲突。更新 `/status` 时仍需携带完整最新 status，并只修改本组件拥有的字段。
 
@@ -109,11 +111,11 @@ Job Controller 不修改 runner 和 startTime。生命周期流程只移除 Job 
 Succeeded | Failed | Aborted
 ```
 
-Job Controller 把 `Succeeded`、`Failed`、`Aborted` 视为终态，不再更新其 status；历史对象按 6.2 的每日扫描规则清理。
+Job Controller 把 `Succeeded`、`Failed`、`Aborted` 视为终态，不再更新其 status；历史对象按 5.2 的每日扫描规则清理。
 
-## 四、事件与本地索引
+## 3. 事件与本地索引 <a id="四事件与本地索引"></a>
 
-### 4.1 队列键
+### 3.1 队列键 <a id="41-队列键"></a>
 
 Runner 丢失处理使用工作队列键：
 
@@ -123,17 +125,17 @@ Runner 丢失处理使用工作队列键：
 
 UID 不编码在字符串键中。`Sync` 每次从缓存取得最新对象，并在写入前通过 GET 再次确认 UID 和 `resourceVersion`，防止同名 Job 删除重建后旧周期更新新对象。
 
-### 4.2 Job 事件
+### 3.2 Job 事件 <a id="42-job-事件"></a>
 
 - 实时处理范围统一为未删除、`phase=Running` 且 `status.runner` 非空的 Job；调谐入口、实时入队和反向索引使用同一判断。
 - `Add`：范围内的 Job 加入反向索引并立即入队。
 - `Update`：按新对象维护索引，离开范围时清理索引和本地宽限期记录。UID、phase、runner、`endTime` 或删除状态变化及 Informer resync 时，重新判断是否入队；仅有无关字段变化不重复入队。
-- 删除中的 Job 改入 6.4 的生命周期队列，不参与 Runner 丢失处理。
+- 删除中的 Job 改入 5.4 的生命周期队列，不参与 Runner 丢失处理。
 - `Delete`：删除反向索引和本地宽限期记录，不需要写 API。Job 进入终态后离开 selector 也产生删除事件，不代表 API 对象已删除。
 
 事件处理器只做类型检查、索引维护和入队，不调用外部 API，不执行状态机。
 
-### 4.3 Runner 事件
+### 3.3 Runner 事件 <a id="43-runner-事件"></a>
 
 控制器维护并发安全的 `runnerName -> set(JobKey)` 反向索引。Runner 的 `phase`、UID 或删除状态发生变化时，把索引中绑定到该 Runner 的 Job 全部入队。
 
@@ -141,13 +143,13 @@ Runner 的普通心跳更新不应导致所有 Job 反复入队。只有 Runner 
 
 删除事件必须兼容 informer tombstone。索引集合只保存字符串键，不保存可变 Job 指针。
 
-### 4.4 周期性重同步
+### 3.4 周期性重同步 <a id="44-周期性重同步"></a>
 
 Watch resync 作为丢事件后的兜底，但不能替代 Runner 丢失宽限期的 `RequeueAfter`。历史清理由独立扫描循环驱动，不为每个终态 Job 保存延迟条目；重启时重新扫描。
 
-## 五、状态判定
+## 4. 状态判定 <a id="五状态判定"></a>
 
-### 5.1 可处理 Job
+### 4.1 可处理 Job <a id="51-可处理-job"></a>
 
 Job 同时满足下列条件才进入 Runner 丢失判定：
 
@@ -159,7 +161,7 @@ metadata.deletionTimestamp == nil
 
 `Pending` Job 由 Scheduler 管理；终态 Job 不处理；正在删除的 Job 不产生新的状态写入。
 
-### 5.2 Runner 可用性
+### 4.2 Runner 可用性 <a id="52-runner-可用性"></a>
 
 | Runner 情况 | Job Controller 行为 |
 |-------------|---------------------|
@@ -174,7 +176,7 @@ metadata.deletionTimestamp == nil
 
 部署和运维必须保证 Runner 名称具有稳定逻辑含义：旧 Running Job 尚未进入终态时，不得把该名称分配给无权恢复旧任务的另一执行实例。需要替换执行实例且不希望其接管旧 Job 时，应使用新的 Runner 名称。若未来需要实例级强隔离，再为 Job status 增加 `runnerUID`，并由 Scheduler 绑定、Runner 鉴权和 Job Controller 状态判断共同校验；首版不实现该能力。
 
-### 5.3 离线宽限期
+### 4.3 离线宽限期 <a id="53-离线宽限期"></a>
 
 默认 `--job-runner-lost-grace-period=5m`。首次观察到 Runner 不存在或 `Offline` 时记录：
 
@@ -191,13 +193,13 @@ type LostRunnerObservation struct {
 - Job UID 或 runner 变化时丢弃旧记录；
 - Runner 恢复可用时立即丢弃；
 - 宽限期未到时返回 `ReconcileResult{RequeueAfter: remaining}`；
-- 宽限期到期后执行第六节的权威确认。
+- 宽限期到期后执行第 5 节的权威确认。
 
 该宽限期用于吸收 Runner 正常重启和 watch 暂时不一致，不用于判断心跳超时。Runner 健康管理必须先把确认失联的 Runner 持久化为 `Offline`。
 
 Runner 对象不存在时，controller-manager 重启会丢失 `FirstSeen`，宽限期会重新开始一次。这会延迟失败收敛，但不会错误终止仍在运行的 Job，首版接受这一取舍。若将来要求跨重启保留精确截止时间，应增加 Job Condition，而不是使用进程内时间猜测。
 
-### 5.4 时间来源
+### 4.4 时间来源 <a id="54-时间来源"></a>
 
 Job Controller 的所有主动时间判断都来自构造时注入的 `clock.Clock`：
 
@@ -218,14 +220,22 @@ remaining    = deadline - now
 
 `remaining <= 0` 表示已经到期，不调用 `AddAfter`。系统时间向前跳可能提前触发，向后跳可能延迟触发；首版采用墙上时间并接受该行为，因为 GC 要与持久化的 `endTime` 比较。测试必须通过 FakeClock 推进时间，不使用真实 sleep。
 
-## 六、Reconcile 流程
+## 5. Reconcile 流程 <a id="六reconcile-流程"></a>
 
-### 6.1 Runner 丢失收敛
+三条入口分别承担不同职责，不把每日扫描做成全量历史缓存，也不在事件回调中执行清理：
+
+| 入口 | 决策 | 后续处理 |
+| --- | --- | --- |
+| Job/Runner Watch | 非终态 Job 是否失去 Runner | 宽限期后权威确认，再写 Failed |
+| 启动及每日历史扫描 | 终态 Job 是否超过保留期 | 登记删除或归档意图，不直接清理数据 |
+| 生命周期轮询 | 删除或归档意图是否未完成 | 归档移交、OldJob 数据删除及 finalizer 收敛 |
+
+### 5.1 Runner 丢失收敛 <a id="61-runner-丢失收敛"></a>
 
 单个队列键的 `Sync(ctx, key)` 按以下顺序执行：
 
 1. 从 Job cache 读取对象。不存在时清理索引和宽限期记录并成功返回。
-2. 深拷贝对象，检查是否为第五节定义的可处理 Job；否则清理宽限期记录并成功返回。
+2. 深拷贝对象，检查是否为第 4 节定义的可处理 Job；否则清理宽限期记录并成功返回。
 3. 从 Runner cache 读取 `job.status.runner`。
 4. Runner 可用时清理宽限期记录并成功返回。
 5. Runner 不存在或为 `Offline` 时建立或读取相同 Job UID、Runner 的宽限期记录。
@@ -253,7 +263,7 @@ status:
 
 `message` 是面向用户的稳定摘要，不拼接底层 HTTP 错误，也不覆盖已经终态 Job 的 Runner 诊断信息。日志中可以记录更详细原因。
 
-### 6.2 历史 Job 清理
+### 5.2 历史 Job 清理 <a id="62-历史-job-清理"></a>
 
 历史到期筛选使用独立串行循环：启动时扫描一次，每轮结束后等待 24 小时；不使用非终态 Watch 缓存。依次分页 List Succeeded、Failed、Aborted，每页 500 个，仅取 metadata/status.phase/status.endTime，完整透传 continue，逐页释放。List 失败结束本轮，单个候选失败不阻塞其它候选。
 
@@ -261,12 +271,12 @@ status:
 2. 已删除中的对象交给生命周期调谐，不重复发起新意图。所有 Job 默认带 archive finalizer，不能用它是否存在判断已开始归档。
 3. GET 最新对象，重新核对 namespace/name/UID、终态、endTime、删除状态和截止时间。
 4. delete 模式携带最新 UID/resourceVersion 发起 Job DELETE，登记 action=delete；后续先归档，再由 OldJob 清理数据。扫描循环不直接清理文件。
-5. archive 模式调用 archive 子资源登记 action=retain，按 6.3 完成源 Job 迁移；保留 OldJob 和制品，不调用普通 Job DELETE 进行迁移收尾。
+5. archive 模式调用 archive 子资源登记 action=retain，按 5.3 完成源 Job 迁移；保留 OldJob 和制品，不调用普通 Job DELETE 进行迁移收尾。
 6. 明确 404 结束旧候选；其它错误记录后继续下一候选。Unknown 保留日志和指标，本轮不额外 GET 确认、不重放旧请求。已登记意图由生命周期轮询读取最新状态恢复；未登记成功的候选等待下次每日扫描，重新 GET 核验后再构造请求。历史扫描仅返回 error，不生成队列重试结果。
 
 `--job-history-gc-enabled=false` 只停止每日到期筛选，不停止 Runner 丢失处理、已受理删除或归档。修改 history-action 只影响新候选，不改变已登记 action；后续显式 DELETE 可以按 apiserver 契约将 retain 升级为 delete。扫描使用 Manager context，退出时等待本地循环结束，不把取消请求等同于服务端未执行。
 
-### 6.3 归档调谐与恢复
+### 5.3 归档调谐与恢复 <a id="63-归档调谐与恢复"></a>
 
 archive finalizer 是源 Job 在删除前必须完成迁移的保护，不是归档已经开始或允许清理数据的标记。归档 action、冻结快照和上层停止写入前提统一见 [apiserver](ebs-apiserver.md#历史-job-归档ebs-oldjobs)。
 
@@ -275,7 +285,7 @@ archive finalizer 是源 Job 在删除前必须完成迁移的保护，不是归
 3. 调用 archive 子资源冻结或恢复同一快照；确认 ES create-only 写入和归档内容一致。源 Job 仍受 archive finalizer 保护，此分支永不调用 DeleteJobData。
 4. 读取最新 action：retain 保留 OldJob；delete 对同 UID OldJob 发起条件 DELETE。请求成功后同轮进入源收尾；若 OldJob 已删除中不重复请求。读取失败、身份不符或删除结果未确认时停止推进并保留源对象。
 5. 使用本轮读取的源 UID/resourceVersion 调用受控 finalizers 接口，移除 archive finalizer，保留其它条目；不使用 OldJob 版本替换源版本，不再发送普通 Job DELETE。若并发 DELETE 将 retain 升级为 delete，旧版本收尾必须冲突并重新处理，不能漏掉 OldJob 删除。
-6. 等待源 Job 真正消失。OldJob 删除标记已持久化时，由 6.4 继续处理；源消失后重启也不丢失清理入口。
+6. 等待源 Job 真正消失。OldJob 删除标记已持久化时，由 5.4 继续处理；源消失后重启也不丢失清理入口。
 
 | 操作结果 | 本轮处理 |
 | --- | --- |
@@ -288,35 +298,37 @@ archive finalizer 是源 Job 在删除前必须完成迁移的保护，不是归
 
 归档通过服务端冻结快照、create-only 写入和 UID/内容核对保证幂等。上层业务须在清理前保证所有归档写入及重试已经结束，不能仅以客户端超时或源 Job 不存在判断在途请求已排空；不再保留 ES 删除凭据。重启后继续原意图，不根据新的 GC 策略替换冻结快照。
 
-父 Build 删除状态检查关闭新 retain 入口，但允许 delete 意图所需的归档及已有迁移恢复；清理待删 Job 不能因父 Build 删除而被拒绝。BuildInfo Controller 等待 Job 和 OldJob 消失，不绕过本流程清理数据；Build Controller 只等待 BuildInfo 删除完成，不跨级处理 Job/OldJob。生产者停止与排空规则引用 Build Controller 7.7。
+父 Build 删除状态检查关闭新 retain 入口，但允许 delete 意图所需的归档及已有迁移恢复；清理待删 Job 不能因父 Build 删除而被拒绝。BuildInfo Controller 等待 Job 和 OldJob 消失，不绕过本流程清理数据；Build Controller 只等待 BuildInfo 删除完成，不跨级处理 Job/OldJob。生产者停止与排空规则见 [Build 删除协议](controller-manager~build-controller.md#57-build-删除与派生-api-资源清理)。
 
-### 6.4 OldJob 数据清理
+<a id="64-oldjob-数据清理"></a>
 
-本节与 6.3 共用独立生命周期队列，键为 `{resource}/{project}/{name}`，resource 仅为 jobs/oldjobs；同名 Job 和 OldJob 不合并成一个队列项。原 Runner 丢失队列仍使用 `{project}/{name}`。
+### 5.4 OldJob 数据清理
+
+本节与 5.3 共用独立生命周期队列，键为 `{resource}/{project}/{name}`，resource 仅为 jobs/oldjobs；同名 Job 和 OldJob 不合并成一个队列项。原 Runner 丢失队列仍使用 `{project}/{name}`。
 
 启动时及每轮轮询完成后 10 秒扫描一次，周期为内部常量。分别分页查询 deletionTimestamp 非空的 Job/OldJob，仅取 metadata，每页 500 个；两种迁移入口都设置源删除标记，不需要按 archive finalizer 或终态 phase 扫描全部历史对象。不常驻完整历史对象，不注册 OldJob Watch；查询失败下次从首页重试，不影响已入队对象。
 
 调谐按以下顺序执行：
 
-1. GET 当前资源，核对 UID；不存在或 UID 变化结束旧周期。删除中的 Job 只进入 6.3，不执行文件清理。
+1. GET 当前资源，核对 UID；不存在或 UID 变化结束旧周期。删除中的 Job 只进入 5.3，不执行文件清理。
 2. 仅 OldJob 的 deletionTimestamp 非空且带 cleanup finalizer 时执行本流程。没有自身 finalizer 时不接管其它清理；Job 带 cleanup 或 OldJob 带 archive 均属于契约异常，保留并告警。
 3. 上层业务须保证已停止上传/签名、排空物化等输入使用者。Job API 终态（尤其 Aborted、RunnerLost）本身不证明容器和在途上传已停止；本轮不提供独立停止确认字段，不以删除文件强制中止业务。
 4. 通过 GET archive 确认同 UID 的迁移阶段为 Transferred，即归档已确认且源 Job 不存在。清理前由上层保证归档写入及重试已结束。缺失记录、读取失败或未完成迁移都保留对象，不能只凭源 Job GET 404 开始清理。
-5. 从对象固化的 `ebs.io/artifacts` 和 Config/services 解析实例，调用 [Artifact Manager 13.1](artifact-manager.md#131-job-数据同步删除)。只接受完整 204 作为完成；Unknown 可重复该幂等 DELETE，HTTP 404 不是数据不存在的成功回执。
+5. 从对象固化的 `ebs.io/artifacts` 和 Config/services 解析实例，调用 [Artifact Manager Job 数据清理](artifact-manager.md#103-job-数据同步删除)。只接受完整 204 作为完成；Unknown 可重复该幂等 DELETE，HTTP 404 不是数据不存在的成功回执。
 6. 清理成功后以本轮已读取的 UID/resourceVersion 调用 finalizers，服务端重新核验删除状态与迁移完成。Conflict 或 Unknown 下轮重新 GET 并判定，允许重复幂等清理；不得仅替换版本重放旧对象。
 7. 保留其它 finalizer、业务状态和实例归属。不删除过程仓、发布仓及 current；数据已清理但 API 更新失败时允许短暂出现 API 仍在而文件不存在，下轮重复清理即可。
 
-归档成功后返回 `Requeue=true`，立即重新读取最新状态推进；OldJob 删除意图确认成功后按 6.3 同轮完成源收尾。等待源消失等外部条件、源仅剩其它 finalizer 或清理完成时返回空结果，由周期扫描发现后续变化，不统一设置 10 秒延迟重排。临时故障仍使用队列退避及合法 Retry-After；永久权限/契约错误记录告警并保留 finalizer，周期轮询使修复后仍可继续。一个 Job 失败不阻塞其它 Job。日志分别记录意图已受理、数据清理成功和 API 对象真正删除，不能将 DELETE 的 2xx 等同于最终清理完成。
+归档成功后返回 `Requeue=true`，立即重新读取最新状态推进；OldJob 删除意图确认成功后按 5.3 同轮完成源收尾。等待源消失等外部条件、源仅剩其它 finalizer 或清理完成时返回空结果，由周期扫描发现后续变化，不统一设置 10 秒延迟重排。临时故障仍使用队列退避及合法 Retry-After；永久权限/契约错误记录告警并保留 finalizer，周期轮询使修复后仍可继续。一个 Job 失败不阻塞其它 Job。日志分别记录意图已受理、数据清理成功和 API 对象真正删除，不能将 DELETE 的 2xx 等同于最终清理完成。
 
 停止写入仍是上层业务前提；Artifact Manager 的幂等删除不提供上传写入隔离。OldJob 文档最终物理删除，不提供迟到归档或迟到上传的隔离保证。
 
-## 七、并发与一致性
+## 6. 并发与一致性 <a id="七并发与一致性"></a>
 
-### 7.1 单键串行与共享状态
+### 6.1 单键串行与共享状态 <a id="71-单键串行与共享状态"></a>
 
 BaseController 保证同一队列键在一个时刻只由一个 worker 调和；不同 Job 可以并发。反向索引和宽限期 map 仍可能被 Source handler 与 worker 并发访问，必须由各自的 `RWMutex` 保护，锁内不得执行 API 请求或队列阻塞操作。
 
-### 7.2 乐观并发
+### 6.2 乐观并发 <a id="72-乐观并发"></a>
 
 Job、Runner 和上层 Controller 都可能更新对象。Job Controller 必须：
 
@@ -328,7 +340,7 @@ Job、Runner 和上层 Controller 都可能更新对象。Job Controller 必须�
 - 401/403 视为本次调谐的永久错误，记录错误日志和鉴权失败指标；同一对象不做限速重试，等待认证配置修复后的 resync、新事件或进程重启；单次鉴权失败不改变 Controller 健康状态；
 - 网络超时或结果未知时不得立即构造第二个不同状态请求，应先 GET 确认。若 Job 已是预期 Failed 则视为成功，否则以最新对象重新判断。
 
-### 7.3 与 Runner 的竞态
+### 6.3 与 Runner 的竞态 <a id="73-与-runner-的竞态"></a>
 
 宽限期到期时 Runner 可能同时完成 Job。resourceVersion 冲突只保证基于同一个旧版本的并发更新至多一个成功：
 
@@ -342,13 +354,13 @@ Job、Runner 和上层 Controller 都可能更新对象。Job Controller 必须�
 
 若未来必须消除此窗口，需要由 apiserver 提供能够原子校验 Runner 身份、phase 或版本的专用 Job 状态迁移接口；仅增加客户端 GET 次数无法形成事务保证。
 
-apiserver 的终态 status 保护见 [Job 主动中止](ebs-apiserver.md#job-主动中止)。Job Controller 在 RunnerLost 写 Failed 前及 Conflict/Unknown 确认时重新核验 Job；发现终态后不覆盖原原因和 endTime。删除流程不执行中止操作，终态前置要求见 6.3。
+apiserver 的终态 status 保护见 [Job 主动中止](ebs-apiserver.md#job-主动中止)。Job Controller 在 RunnerLost 写 Failed 前及 Conflict/Unknown 确认时重新核验 Job；发现终态后不覆盖原原因和 endTime。删除流程不执行中止操作，终态前置要求见 5.3。
 
-### 7.4 完整错误矩阵
+### 6.4 完整错误矩阵 <a id="74-完整错误矩阵"></a>
 
-Job Controller 不从错误字符串推断结果。所有分支最终只返回第八节定义的队列结果；业务代码不直接操作 workqueue。
+Job Controller 不从错误字符串推断结果。所有分支最终只返回第 6.5 节定义的队列结果；业务代码不直接操作 workqueue。
 
-#### 7.4.1 缓存读取和 GET
+#### 6.4.1 缓存读取和 GET <a id="741-缓存读取和-get"></a>
 
 | 调用与结果 | 处理 |
 |------------|------|
@@ -369,38 +381,26 @@ Job Controller 不从错误字符串推断结果。所有分支最终只返回�
 
 Runner GET 只有 2xx 的非 Offline 对象、2xx 的 Offline 对象和 404 能形成 Runner 可用性的权威结论。其他任何错误都不得触发 Job status 更新。
 
-#### 7.4.2 明确收到写响应
+#### 6.4.2 明确收到写响应 <a id="742-明确收到写响应"></a>
 
-下表仅描述实时 Job status 更新；非 2xx 行对应 `WriteRejected`。历史扫描统一按 6.2 返回错误并继续下一候选，已登记删除/归档按 6.3、6.4 恢复。
+下表仅描述实时 Job status 更新；非 2xx 行对应 `WriteRejected`。历史扫描统一按 5.2 返回错误并继续下一候选，已登记删除/归档按 5.3、5.4 恢复。
+
+非业务特有的拒绝响应按 [公共写错误分流](controller-manager.md#51-通用错误分流与业务确认边界) 处理；本表只保留调用点差异。
 
 | HTTP 结果 | status 更新 |
 |-----------|-------------|
 | 完整 2xx 且成功响应校验通过 | 清理宽限期记录，记录成功日志和指标，成功结束 |
-| 2xx 但响应为空、解码失败或成功对象校验失败 | WriteUnknown，进入 7.4.4 |
-| 400、405、410、422、其他未单列 4xx | PermanentError，记录请求或 API 契约错误 |
-| 401、403 | PermanentError，记录鉴权失败 |
+| 2xx 但响应为空、解码失败或成功对象校验失败 | WriteUnknown，进入 6.4.4 |
 | 404 | Job 已删除，成功结束 |
-| 408 | 临时错误，`AddRateLimited` |
 | 409、412 | `Requeue=true`，下一周期重新 GET 并重算 |
-| 429、503，且 `WriteError.RetryAfter > 0` | 原样返回 WriteError，由 BaseController 执行 `Forget + AddAfter` |
-| 429、503，但无合法 RetryAfter | 临时错误，`AddRateLimited` |
-| 其他 5xx | 临时错误，`AddRateLimited` |
-| 最终 3xx 或其他完整非 2xx 响应 | PermanentError，记录非预期协议错误 |
 
-写入 2xx 只有在 typed client 完成第二节定义的响应校验后才算成功。HTTP 1xx、截断响应以及无法确认完整 2xx 的情况不属于本表，必须归入 `WriteUnknown`。
+写入 2xx 只有在 typed client 完成第 2 节定义的响应校验后才算成功。HTTP 1xx、截断响应以及无法确认完整 2xx 的情况不属于本表，必须归入 `WriteUnknown`。
 
-#### 7.4.3 WriteNotSent
+#### 6.4.3 WriteNotSent <a id="743-writenotsent"></a>
 
-| 原因 | 处理 |
-|------|------|
-| namespace/name/GVR、UID、resourceVersion、对象类型或删除前置条件非法 | PermanentError；这是调用方或适配器编程错误 |
-| 序列化或请求构造因对象内容确定性失败 | PermanentError，记录 client contract 指标 |
-| transport 能证明请求未发送的临时 DNS、连接建立、TLS 或连接池错误 | 临时错误，`AddRateLimited` |
-| 无法证明是否发送 | Client 不得返回 NotSent，必须归为 WriteUnknown |
+按 [公共写错误分流](controller-manager.md#51-通用错误分流与业务确认边界) 区分确定性本地错误与可证明未发送的临时错误；不得解析错误字符串判断。没有发送证明时进入 6.4.4，不因 context 取消改报 NotSent。
 
-判断永久或临时时使用可由 `errors.As` 穿透的具体底层错误类型，不匹配已知临时类型的本地构造错误默认视为永久错误。
-
-#### 7.4.4 WriteUnknown 与确认读取
+#### 6.4.4 WriteUnknown 与确认读取 <a id="744-writeunknown-与确认读取"></a>
 
 `WriteUnknown` 包括请求可能已发送但响应超时、EOF、连接重置、响应截断、异常 2xx，以及不能证明 NotSent/Rejected 的其他错误。Controller 必须先确认，不能原样重放请求对象。
 
@@ -415,19 +415,19 @@ status 更新结果未知后执行 Job GET：
 | UID 不同 | 原 Job 已消失且同名对象已重建，成功结束，不更新新对象 |
 | 同一 UID，但已终态、不再为 Running、runner 已变化或正在删除 | 按最新对象成功结束，不覆盖新状态 |
 | 同一 UID，仍满足 Runner 丢失处理条件 | 返回 `Requeue=true`；下一周期重新执行 Job GET、强制 Runner GET，并基于新 resourceVersion 构造新请求 |
-| GET 失败 | 严格按 7.4.1 的 GET 矩阵处理 |
+| GET 失败 | 严格按 6.4.1 的 GET 矩阵处理 |
 
-历史删除的 Unknown 由 6.2 的扫描与生命周期轮询恢复，不复用 status 的即时确认流程。
+历史删除的 Unknown 由 5.2 的扫描与生命周期轮询恢复，不复用 status 的即时确认流程。
 
 确认 GET 自身超时或失败时只返回该读取错误，保留原始 WriteUnknown 作为日志上下文，不得因为无法确认而推断写入失败。
 
-#### 7.4.5 Client 契约违例
+#### 6.4.5 Client 契约违例 <a id="745-client-契约违例"></a>
 
-apiserver 写方法应返回可由 `errors.As` 取得的 `*apiserver.WriteError`。普通 error 保守地视为结果未知：status 更新进入 7.4.4 的确认流程，历史扫描记录并交给后续扫描恢复，生命周期下轮重读原对象与迁移状态。写方法返回 `(nil, nil)` 或异常成功对象时，由 typed client 包装成 WriteUnknown，Controller 不再重复响应校验。
+apiserver 写方法应返回可由 `errors.As` 取得的 `*apiserver.WriteError`。普通 error 保守地视为结果未知：status 更新进入 6.4.4 的确认流程，历史扫描记录并交给后续扫描恢复，生命周期下轮重读原对象与迁移状态。写方法返回 `(nil, nil)` 或异常成功对象时，由 typed client 包装成 WriteUnknown，Controller 不再重复响应校验。
 
-## 八、错误与重试
+### 6.5 错误与重试 <a id="八错误与重试"></a>
 
-下表仅描述实时 Job 调谐；历史扫描的失败和重试行为统一见 6.2，不进入 BaseController 队列。
+下表仅描述实时 Job 调谐；历史扫描的失败和重试行为统一见 5.2，不进入 BaseController 队列。
 
 | 结果 | 队列行为 |
 |------|----------|
@@ -437,7 +437,7 @@ apiserver 写方法应返回可由 `errors.As` 取得的 `*apiserver.WriteError`
 | resourceVersion Conflict | `ReconcileResult{Requeue: true}, nil`，清除旧退避后立即重读 |
 | 429/503 且 WriteError 带合法 RetryAfter | 零值 Result 和原始错误，由 BaseController Forget 后 AddAfter |
 | 读取或写入临时错误 | 零值 Result 和临时错误，由 BaseController AddRateLimited |
-| WriteUnknown | 先按 7.4.4 确认；确认后成功结束、立即重入或按确认 GET 错误处理 |
+| WriteUnknown | 先按 6.4.4 确认；确认后成功结束、立即重入或按确认 GET 错误处理 |
 | 永久 HTTP、输入或客户端错误 | 零值 Result 和 PermanentError，记录分类指标，不改变 Controller 健康状态 |
 | 无法解析对象或违反内部不变量 | 零值 Result 和错误，记录并限速重试；持续失败必须可观测 |
 
@@ -445,9 +445,9 @@ apiserver 写方法应返回可由 `errors.As` 取得的 `*apiserver.WriteError`
 
 客户端地址、TLS 和认证等静态配置必须在 initializer 阶段完成校验；配置非法时 Controller Manager 启动失败，不得延迟到单个 Job 的 Reconcile 中处理，也不通过 HealthChecker 表达。
 
-## 九、配置与权限
+## 7. 配置与权限 <a id="九配置与权限"></a>
 
-新增配置：
+专有配置：
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
@@ -473,7 +473,7 @@ runners:     get, list, watch
 
 Controller 不创建 Job、不更新 Runner；归档写入通过专用子资源完成。Job DELETE 仅用于登记删除意图，源迁移收尾使用 finalizers 子资源；OldJob DELETE 用于移交 delete 意图，数据清理仅在 OldJob 分支执行。
 
-## 十、可观测性
+## 8. 可观测性 <a id="十可观测性"></a>
 
 日志至少包含 controller、Job key、Job UID、Runner、原 phase、resourceVersion、宽限期截止时间和 reconcile 结果，不记录 payload、凭据或完整 runtimeSpec。
 
@@ -511,9 +511,17 @@ job_controller_history_archive_error_total
 
 相同 reason 的日志必须限速或聚合，避免 Runner 离线时产生日志风暴。Event 作为后续独立能力设计；未来增加时需要同时定义 Recorder 接口、事件存储、RBAC、聚合策略和写入失败语义，不能改变当前调谐结果。
 
-## 十一、测试要求
+## 9. 运行边界、升级与回滚
 
-### 11.1 单元测试
+归档迁移的存储原子性、身份和 Search 可见性保证由 [API Server](ebs-apiserver.md#job-删除与归档-finalizer) 定义；本 Controller 负责重读持久化意图并推进，不直连 ES，也不以源 Job 消失推断数据已经清理。
+
+Job API 终态不能证明 Runner 已停止上传。停止写入、停止使用过程仓等前置条件由上层业务保证，本 Controller 不新增执行停止确认。权限错误、Artifact Manager 不可用或未知删除结果均保留恢复入口，不强制释放 finalizer。
+
+重启后非终态 Job/Runner 由初始 List 恢复，历史对象由分页扫描和生命周期轮询重新发现；宽限期内存状态不能替代权威 GET。升级需核对 archive/finalizers 子资源、迁移记录和 Job 数据删除契约；回滚须保证旧版本仍能处理已登记的归档与清理。当前只支持单活动实例，公共边界见 [Controller Manager](controller-manager.md#9-运行边界升级与回滚)。
+
+## 10. 测试要求 <a id="十一测试要求"></a>
+
+### 10.1 单元测试 <a id="111-单元测试"></a>
 
 - Runner 丢失分支跳过 Pending、终态、未绑定和删除中的 Job；生命周期分支仍处理终态删除和已登记归档；
 - Runner 可用时清除旧宽限期；
@@ -526,9 +534,9 @@ job_controller_history_archive_error_total
 - Job UID、runner 或 phase 变化后旧观察失效；
 - Job/Runner 删除 tombstone 能正确清理索引；
 - Runner 同名重建且 UID 变化时仍按名称视为恢复，不产生 UID 相关分支；
-- Job/Runner GET 的 2xx、404、401/403、408/429、全部 5xx、其他 4xx、网络错误和异常 2xx 分别进入 7.4.1 的分支；
-- status 更新的 HTTP 错误按 7.4.2 分流；历史删除失败仅返回错误，继续其它候选，不产生无效队列结果；
-- WriteNotSent 的永久本地错误、可证明未发送的临时错误及错误分类违例分别进入 7.4.3 的分支；
+- Job/Runner GET 的 2xx、404、401/403、408/429、全部 5xx、其他 4xx、网络错误和异常 2xx 分别进入 6.4.1 的分支；
+- status 更新的 HTTP 错误按 6.4.2 分流；历史删除失败仅返回错误，继续其它候选，不产生无效队列结果；
+- WriteNotSent 的永久本地错误、可证明未发送的临时错误及错误分类违例分别进入 6.4.3 的分支；
 - status 更新成功响应字段异常时按结果未知处理；
 - status WriteUnknown 确认得到 404、预期 Failed、不同 UID、不可处理最新状态和仍可处理状态时分别正确收敛；
 - 非终态、终态但 `endTime` 为空、尚未到期以及已经到期的 GC 判断正确；
@@ -542,7 +550,7 @@ job_controller_history_archive_error_total
 - Job 默认 archive、OldJob 默认 cleanup，不存在类型切换；两种策略遇到持续 ES 故障均保留源对象，不阻塞其它候选；
 - 多 worker 并发和 `go test -race` 下索引、观察 map 无竞态。
 
-### 11.2 集成测试
+### 10.2 集成测试 <a id="112-集成测试"></a>
 
 - 初始 List 中已有 Running Job 与 Offline Runner 时可以收敛；
 - Runner 在宽限期内恢复时 Job 保持 Running；
@@ -559,7 +567,9 @@ job_controller_history_archive_error_total
 - controller-manager 重启后能够从初始 List 重建索引并重新开始安全宽限期；
 - 认证失败不产生紧密重试，也不由单个对象错误改变 Controller 健康状态；临时网络错误能够恢复。
 
-### 11.3 删除与归档协议验收
+<a id="113-删除与归档协议验收"></a>
+
+### 10.3 删除与归档协议验收
 
 | 场景 | 验收要求 | 验证层级 |
 | --- | --- | --- |
