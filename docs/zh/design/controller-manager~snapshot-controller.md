@@ -1,5 +1,7 @@
 # Snapshot Controller 设计
 
+中文 | [English](../../en/design/controller-manager~snapshot-controller.md)
+
 ## 一、定位与范围
 
 源码清单解析与分阶段持久化见本文[多源码解析](#十二多源码解析)。完整成功由公共 SourcesReady() 方法从已保存的解析结果推导，主包 commit 固定后继续处理清单及关联源。
@@ -68,121 +70,6 @@ type Controller struct {
 需要解析仓库时，由服务配置提供者读取本轮配置，使用 `gitServer.internalURL` 取得固定地址的 `GitServerClient`，供本轮所有包任务共享。配置读取不属于包级同步尝试；失败分类和客户端缓存边界见 [服务配置消费规则](data-models~config.md#45-controller-manager-消费与更新边界)。提供者使用公共 API 客户端读取 Config，不扩充下面的 Snapshot 专用接口。
 
 `clock.Clock` 使用 `k8s.io/utils/clock`。生产 initializer 注入 `clock.RealClock{}`，单元测试注入 `clocktesting.FakeClock`；业务代码不得直接调用 `time.Now()`、`time.Since()` 或 `time.Until()`。
-
-Snapshot Controller 在包内声明最小客户端接口，共享 API Client 通过适配器实现它：
-
-```go
-type Client interface {
-    GetSnapshot(ctx context.Context, namespace, name string) (*ebsv1.Snapshot, error)
-    GetBuild(ctx context.Context, namespace, name string) (*ebsv1.Build, error)
-    UpdateSnapshotStatus(ctx context.Context, snapshot *ebsv1.Snapshot) (*ebsv1.Snapshot, error)
-}
-
-type SyncCheckResult struct {
-    Synced   bool
-    CloneURL string
-}
-
-// GitServerClient 定义在 pkg/clients/gitserver/client.go，供多个 Controller 复用。
-// HTTP 请求/响应结构和缓存均封装在实现内部。
-type GitServerClient interface {
-    // PublishSyncTask 调用 POST /api/v1/repo/sync，注册仓库同步任务
-    PublishSyncTask(ctx context.Context, originURL string) error
-
-    // CheckSynced 调用 POST /api/v1/repo/status，并在客户端内部判断
-    // sync_time != nil && sync_time >= baseline。
-    // 仓库尚无本地副本、尚未首次同步或同步时间早于 baseline 时返回
-    // SyncCheckResult{Synced:false}, nil。
-    // 确认同步完成时将响应 clone_path 转为 git-server:/// 逻辑地址并返回 CloneURL。
-    CheckSynced(ctx context.Context, originURL string, baseline time.Time) (SyncCheckResult, error)
-
-    // ResolveFullRef 通过 POST /command 从已就绪的镜像解析完整 refs/... 引用。
-    // 使用 <ref>^{commit} 剥离到 commit，返回经过校验的完整 40 字符小写 SHA。
-    ResolveFullRef(ctx context.Context, originURL, ref string) (string, error)
-
-    // ResolveCommitID 验证完整 40 位 SHA 对应的 commit 已存在于已同步镜像中。
-    ResolveCommitID(ctx context.Context, originURL, commitID string) (string, error)
-
-    // ExecCommand 供 BuildInfo Controller 读取已就绪镜像中的 spec。
-    ExecCommand(ctx context.Context, originURL, command string) (string, error)
-}
-```
-
-Snapshot Controller 调用同步、状态查询和完整引用解析方法；`ExecCommand` 由 BuildInfo Controller 使用。
-
-`GitServerClient` 的失败必须返回可由 `errors.As` 识别的分类错误，Controller 不解析错误文本或底层 HTTP 状态：
-
-```go
-type GitServerErrorKind string
-
-const (
-    GitServerErrorValidation GitServerErrorKind = "Validation"
-    GitServerErrorNotFound   GitServerErrorKind = "NotFound"
-    GitServerErrorTemporary  GitServerErrorKind = "Temporary"
-    GitServerErrorPermanent  GitServerErrorKind = "Permanent"
-)
-
-type GitServerError struct {
-    Operation string
-    Kind      GitServerErrorKind
-    Err       error
-}
-```
-
-各方法的 error 契约如下：
-
-| error | 含义与 Controller 行为 |
-|-------|-------------------------|
-| `nil` | 调用成功；`CheckSynced` 的正常未就绪也返回 `Synced=false, nil` |
-| `GitServerError{Kind: Validation}` | Controller 提供的 URL 或 ref 不符合约束，确定性包级 `ValidationFailed`，当轮进入 Skipped |
-| `GitServerError{Kind: NotFound}` | `ResolveFullRef` 确认引用不存在，确定性包级 `ResolveFailed`，当轮进入 Skipped，不回退其他引用 |
-| `GitServerError{Kind: Temporary}` | 408、429、5xx、临时网络错误、异常/不完整响应等；`PublishSyncTask`/`CheckSynced` 映射为 `SyncFailed`，`ResolveFullRef` 映射为 `ResolveFailed`，均设置 `retryable=true` 并计入跨轮失败预算 |
-| `GitServerError{Kind: Permanent}` | 401、403 或无法通过重试修复的协议错误；Controller 返回 `PermanentError`，不得把基础设施配置错误固化成包级 Skipped |
-| `context.Canceled` | 原样返回；Manager context 取消时停止本周期，不生成业务错误 |
-| `context.DeadlineExceeded` | 单请求自身超时归入 `SyncTimeout` 并计失败；单轮 `budgetCtx` 到期导致的中断归入 Deferred，不计失败；Manager context 已取消时仍原样结束。客户端保留错误链，Controller 根据 context 取消原因区分，不能只检查错误字符串 |
-
-客户端内部固定重试耗尽后只返回一次最终分类错误，并保留 `errors.Is(err, context.Canceled)`、`errors.Is(err, context.DeadlineExceeded)`，以及通过 `var gitErr *GitServerError; errors.As(err, &gitErr)` 读取分类的能力。Controller 对未知且无法分类的 error 按 `Temporary` 处理并记录 `unexpected-git-server-error` 指标，避免误把暂时故障永久固化到 Snapshot。
-
-HTTP 及协议结果必须在客户端内按以下规则归一化：400/422 且明确表示输入 URL/ref 非法时为 `Validation`；`CheckSynced` 的仓库 404 为正常未就绪；`ResolveFullRef` 明确确认 ref 不存在时为 `NotFound`；401/403、接口不存在导致的 404/405 和其他不可恢复协议错误为 `Permanent`；408、429、5xx、网络错误及无法解析或字段不完整的成功响应为 `Temporary`。不得将服务端异常响应归为输入 `Validation`，避免把基础设施故障永久写入包状态。
-
-接口边界约定：
-
-- Snapshot Controller 只调用上述三个方法，不直接构造 `/status`、`/command` 请求，不解析 `RepositoryResponse` 或 `CommandResponse`。
-- `PublishSyncTask` 只负责幂等发布同步任务，不等待同步完成。
-- `CheckSynced` 返回 `SyncCheckResult{Synced:false}, nil` 是正常的“尚未就绪”结果，不计为一次 git-server 请求失败；HTTP 404、响应无 `sync_time` 或 `sync_time < baseline` 均归一化为该结果，此时 `CloneURL` 必须为空。
-- `CheckSynced` 仅在 `sync_time >= baseline` 且响应包含合法 `clone_path` 时返回 `SyncCheckResult{Synced:true, CloneURL:...}, nil`；路径以 `/git/` 开头，无域名、查询参数、片段和路径穿越。客户端保留路径转义并加 `git-server://` 前缀；同步时间达标但路径缺失或非法时返回临时错误。
-- `ResolveFullRef` 校验完整 `refs/...` 后解析 `<ref>^{commit}`，不补 heads/tags 前缀。通过参数数组调用只读 `/command` 并校验输出，不执行 shell；Controller 不自行拼接命令数组。
-- `ResolveCommitID` 校验完整 40 位小写 SHA 后验证 `<commitID>^{commit}`，结果必须等于输入。错误分类与 ResolveFullRef 相同，不存在时记录 ResolveFailed，不回退 ref。固定提交同样先等待同步，沿用同步状态返回的 cloneURL。
-- 相同仓库已经排队或正在执行同步时，git-server 合并重复发布；Controller 不依赖某次请求的操作 ID。
-- `PackageRepo.url` 和完整 Git ref 均是不可信输入，客户端必须执行防御性校验；违反约束返回 `GitServerError{Kind: Validation}`。该复核不替代 apiserver 的权威准入校验。
-- 所有方法都必须遵守传入 context；context 取消或超时后及时返回。
-- L1 TTL 缓存属于客户端实现。同步状态缓存以规范化仓库 URL 为 key，同时缓存原始 `sync_time` 和 `clone_path`，每次调用仍使用本次 baseline 比较；不得仅缓存某次 `CheckSynced` 的布尔结果。`ResolveFullRef` 不跨调用缓存引用解析结果，避免仓库完成新一轮同步后仍返回旧引用结果。
-- 客户端实现可以提供 `PublishSyncTask`、`GetSyncStatus`、`ExecuteCommand` 等底层私有方法，但这些方法不属于 Controller 接口。
-
-`UpdateSnapshotStatus` 必须验证成功响应非 nil、UID 与请求对象一致、resourceVersion 非空。任一成功响应异常都包装为 `WriteUnknown`。
-
-`advancePhase` 接收 API GET 得到的 Snapshot，构造 `Pending → Processing` 写入，并返回可供后续处理的服务端 Snapshot：
-
-```go
-func (c *Controller) advancePhase(
-    ctx context.Context,
-    snapshot *ebsv1.Snapshot,
-) (*ebsv1.Snapshot, error)
-```
-
-- `/status` 返回完整成功响应时，`advancePhase` 校验响应后返回该响应对象；后续父 Build 读取、包解析、合并和最终状态写入都以该对象及其新 `resourceVersion` 为基础。
-- `/status` 返回 Conflict 时，`advancePhase` 返回可被 `apierrors.IsConflict` 识别的错误；调用方立即结束本周期并返回 `ReconcileResult{Requeue: true}`，不得在当前周期继续解析，也不得在方法内部 GET、合并或重放。
-- 写入结果为 `WriteUnknown` 时，按 7.4.4 GET 确认。若写入意图已实现，返回确认 GET 得到的最新 Snapshot；若未实现，结束本周期并重新入队。不得继续使用调用 `advancePhase` 前的对象。
-- Snapshot 已是 `Processing` 时不调用 `advancePhase`，直接使用本周期 API GET 得到的对象。
-
-`UpdateSnapshotStatus` 的写入失败必须能通过下列方式读取 Outcome，并保留 `apierrors.IsConflict`、`IsNotFound`、`IsUnauthorized`、`IsForbidden` 和 `IsTooManyRequests` 判断能力。`GetSnapshot`、`GetBuild` 不返回 `WriteError`，但必须保留对应的 `apierrors.Is*` 判断能力；git-server 方法遵循前述 `GitServerError` 契约：
-
-```go
-var writeErr *apiserver.WriteError
-if errors.As(err, &writeErr) {
-    outcome := writeErr.Outcome
-}
-```
 
 ## 三、字段所有权
 
@@ -718,3 +605,120 @@ Git 对象保留边界见 [Git Server](git-server.md#12-多源码读取与保留
 
 - Snapshot：主包固定后分支变化不改变清单；指定 commitID 始终不变，ref 成功持久化后漂移不重解析；覆盖分支、标签解引用、PR ref、commitID 优先及失败不回退；SOURCE 存在、缺失或内容变化均不参与版本选择；拒绝短 SHA、非法 ref 及间接引用字段；指定提交不可获取、部分成功、并发冲突、写结果未知、重启恢复和删除守卫。
 - 复用清单格式的边界测试，确认非法清单不可当作不存在、部分成功状态可以恢复，只有完整结果才判定就绪。
+
+## 附录 A：客户端契约与写入衔接
+
+Snapshot Controller 在包内声明最小客户端接口，共享 API Client 通过适配器实现它：
+
+```go
+type Client interface {
+    GetSnapshot(ctx context.Context, namespace, name string) (*ebsv1.Snapshot, error)
+    GetBuild(ctx context.Context, namespace, name string) (*ebsv1.Build, error)
+    UpdateSnapshotStatus(ctx context.Context, snapshot *ebsv1.Snapshot) (*ebsv1.Snapshot, error)
+}
+
+type SyncCheckResult struct {
+    Synced   bool
+    CloneURL string
+}
+
+// GitServerClient 定义在 pkg/clients/gitserver/client.go，供多个 Controller 复用。
+// HTTP 请求/响应结构和缓存均封装在实现内部。
+type GitServerClient interface {
+    // PublishSyncTask 调用 POST /api/v1/repo/sync，注册仓库同步任务
+    PublishSyncTask(ctx context.Context, originURL string) error
+
+    // CheckSynced 调用 POST /api/v1/repo/status，并在客户端内部判断
+    // sync_time != nil && sync_time >= baseline。
+    // 仓库尚无本地副本、尚未首次同步或同步时间早于 baseline 时返回
+    // SyncCheckResult{Synced:false}, nil。
+    // 确认同步完成时将响应 clone_path 转为 git-server:/// 逻辑地址并返回 CloneURL。
+    CheckSynced(ctx context.Context, originURL string, baseline time.Time) (SyncCheckResult, error)
+
+    // ResolveFullRef 通过 POST /command 从已就绪的镜像解析完整 refs/... 引用。
+    // 使用 <ref>^{commit} 剥离到 commit，返回经过校验的完整 40 字符小写 SHA。
+    ResolveFullRef(ctx context.Context, originURL, ref string) (string, error)
+
+    // ResolveCommitID 验证完整 40 位 SHA 对应的 commit 已存在于已同步镜像中。
+    ResolveCommitID(ctx context.Context, originURL, commitID string) (string, error)
+
+    // ExecCommand 供 BuildInfo Controller 读取已就绪镜像中的 spec。
+    ExecCommand(ctx context.Context, originURL, command string) (string, error)
+}
+```
+
+Snapshot Controller 调用同步、状态查询和完整引用解析方法；`ExecCommand` 由 BuildInfo Controller 使用。
+
+`GitServerClient` 的失败必须返回可由 `errors.As` 识别的分类错误，Controller 不解析错误文本或底层 HTTP 状态：
+
+```go
+type GitServerErrorKind string
+
+const (
+    GitServerErrorValidation GitServerErrorKind = "Validation"
+    GitServerErrorNotFound   GitServerErrorKind = "NotFound"
+    GitServerErrorTemporary  GitServerErrorKind = "Temporary"
+    GitServerErrorPermanent  GitServerErrorKind = "Permanent"
+)
+
+type GitServerError struct {
+    Operation string
+    Kind      GitServerErrorKind
+    Err       error
+}
+```
+
+各方法的 error 契约如下：
+
+| error | 含义与 Controller 行为 |
+|-------|-------------------------|
+| `nil` | 调用成功；`CheckSynced` 的正常未就绪也返回 `Synced=false, nil` |
+| `GitServerError{Kind: Validation}` | Controller 提供的 URL 或 ref 不符合约束，确定性包级 `ValidationFailed`，当轮进入 Skipped |
+| `GitServerError{Kind: NotFound}` | `ResolveFullRef` 确认引用不存在，确定性包级 `ResolveFailed`，当轮进入 Skipped，不回退其他引用 |
+| `GitServerError{Kind: Temporary}` | 408、429、5xx、临时网络错误、异常/不完整响应等；`PublishSyncTask`/`CheckSynced` 映射为 `SyncFailed`，`ResolveFullRef` 映射为 `ResolveFailed`，均设置 `retryable=true` 并计入跨轮失败预算 |
+| `GitServerError{Kind: Permanent}` | 401、403 或无法通过重试修复的协议错误；Controller 返回 `PermanentError`，不得把基础设施配置错误固化成包级 Skipped |
+| `context.Canceled` | 原样返回；Manager context 取消时停止本周期，不生成业务错误 |
+| `context.DeadlineExceeded` | 单请求自身超时归入 `SyncTimeout` 并计失败；单轮 `budgetCtx` 到期导致的中断归入 Deferred，不计失败；Manager context 已取消时仍原样结束。客户端保留错误链，Controller 根据 context 取消原因区分，不能只检查错误字符串 |
+
+客户端内部固定重试耗尽后只返回一次最终分类错误，并保留 `errors.Is(err, context.Canceled)`、`errors.Is(err, context.DeadlineExceeded)`，以及通过 `var gitErr *GitServerError; errors.As(err, &gitErr)` 读取分类的能力。Controller 对未知且无法分类的 error 按 `Temporary` 处理并记录 `unexpected-git-server-error` 指标，避免误把暂时故障永久固化到 Snapshot。
+
+HTTP 及协议结果必须在客户端内按以下规则归一化：400/422 且明确表示输入 URL/ref 非法时为 `Validation`；`CheckSynced` 的仓库 404 为正常未就绪；`ResolveFullRef` 明确确认 ref 不存在时为 `NotFound`；401/403、接口不存在导致的 404/405 和其他不可恢复协议错误为 `Permanent`；408、429、5xx、网络错误及无法解析或字段不完整的成功响应为 `Temporary`。不得将服务端异常响应归为输入 `Validation`，避免把基础设施故障永久写入包状态。
+
+接口边界约定：
+
+- Snapshot Controller 只调用上述三个方法，不直接构造 `/status`、`/command` 请求，不解析 `RepositoryResponse` 或 `CommandResponse`。
+- `PublishSyncTask` 只负责幂等发布同步任务，不等待同步完成。
+- `CheckSynced` 返回 `SyncCheckResult{Synced:false}, nil` 是正常的“尚未就绪”结果，不计为一次 git-server 请求失败；HTTP 404、响应无 `sync_time` 或 `sync_time < baseline` 均归一化为该结果，此时 `CloneURL` 必须为空。
+- `CheckSynced` 仅在 `sync_time >= baseline` 且响应包含合法 `clone_path` 时返回 `SyncCheckResult{Synced:true, CloneURL:...}, nil`；路径以 `/git/` 开头，无域名、查询参数、片段和路径穿越。客户端保留路径转义并加 `git-server://` 前缀；同步时间达标但路径缺失或非法时返回临时错误。
+- `ResolveFullRef` 校验完整 `refs/...` 后解析 `<ref>^{commit}`，不补 heads/tags 前缀。通过参数数组调用只读 `/command` 并校验输出，不执行 shell；Controller 不自行拼接命令数组。
+- `ResolveCommitID` 校验完整 40 位小写 SHA 后验证 `<commitID>^{commit}`，结果必须等于输入。错误分类与 ResolveFullRef 相同，不存在时记录 ResolveFailed，不回退 ref。固定提交同样先等待同步，沿用同步状态返回的 cloneURL。
+- 相同仓库已经排队或正在执行同步时，git-server 合并重复发布；Controller 不依赖某次请求的操作 ID。
+- `PackageRepo.url` 和完整 Git ref 均是不可信输入，客户端必须执行防御性校验；违反约束返回 `GitServerError{Kind: Validation}`。该复核不替代 apiserver 的权威准入校验。
+- 所有方法都必须遵守传入 context；context 取消或超时后及时返回。
+- L1 TTL 缓存属于客户端实现。同步状态缓存以规范化仓库 URL 为 key，同时缓存原始 `sync_time` 和 `clone_path`，每次调用仍使用本次 baseline 比较；不得仅缓存某次 `CheckSynced` 的布尔结果。`ResolveFullRef` 不跨调用缓存引用解析结果，避免仓库完成新一轮同步后仍返回旧引用结果。
+- 客户端实现可以提供 `PublishSyncTask`、`GetSyncStatus`、`ExecuteCommand` 等底层私有方法，但这些方法不属于 Controller 接口。
+
+`UpdateSnapshotStatus` 必须验证成功响应非 nil、UID 与请求对象一致、resourceVersion 非空。任一成功响应异常都包装为 `WriteUnknown`。
+
+`advancePhase` 接收 API GET 得到的 Snapshot，构造 `Pending → Processing` 写入，并返回可供后续处理的服务端 Snapshot：
+
+```go
+func (c *Controller) advancePhase(
+    ctx context.Context,
+    snapshot *ebsv1.Snapshot,
+) (*ebsv1.Snapshot, error)
+```
+
+- `/status` 返回完整成功响应时，`advancePhase` 校验响应后返回该响应对象；后续父 Build 读取、包解析、合并和最终状态写入都以该对象及其新 `resourceVersion` 为基础。
+- `/status` 返回 Conflict 时，`advancePhase` 返回可被 `apierrors.IsConflict` 识别的错误；调用方立即结束本周期并返回 `ReconcileResult{Requeue: true}`，不得在当前周期继续解析，也不得在方法内部 GET、合并或重放。
+- 写入结果为 `WriteUnknown` 时，按 7.4.4 GET 确认。若写入意图已实现，返回确认 GET 得到的最新 Snapshot；若未实现，结束本周期并重新入队。不得继续使用调用 `advancePhase` 前的对象。
+- Snapshot 已是 `Processing` 时不调用 `advancePhase`，直接使用本周期 API GET 得到的对象。
+
+`UpdateSnapshotStatus` 的写入失败必须能通过下列方式读取 Outcome，并保留 `apierrors.IsConflict`、`IsNotFound`、`IsUnauthorized`、`IsForbidden` 和 `IsTooManyRequests` 判断能力。`GetSnapshot`、`GetBuild` 不返回 `WriteError`，但必须保留对应的 `apierrors.Is*` 判断能力；git-server 方法遵循前述 `GitServerError` 契约：
+
+```go
+var writeErr *apiserver.WriteError
+if errors.As(err, &writeErr) {
+    outcome := writeErr.Outcome
+}
+```
