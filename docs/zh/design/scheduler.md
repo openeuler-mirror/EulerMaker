@@ -1,5 +1,7 @@
 # Scheduler 设计
 
+中文 | [English](../../en/design/scheduler.md)
+
 ## 一、定位与范围
 
 Scheduler 负责监听 `ebs/v1` Job 和 Runner，将尚未绑定的 Pending Job 分配到合适的 Runner：
