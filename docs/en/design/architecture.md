@@ -50,7 +50,7 @@ Project defines a distribution build environment and its ownership boundary. Bui
 
 BuildInfo Controller maintains BuildGraph; there is no separate BuildGraph controller. Artifact Manager's manifest is the source of truth for the log and artifact collection, while Job is the source of truth for execution progress. Neither replaces the other. Artifact Manager does not write business API objects, and controllers do not scan its internal directories.
 
-The frontend and ebsctl are clients of Gateway and the artifact APIs. The optional [Release Management](../../zh/design/release-management.md) component synchronizes project package lists through Gateway, keeping external distribution manifest formats out of the core build workflow.
+The frontend and ebsctl are clients of Gateway and the artifact APIs. The optional [Release Management](release-management.md) component synchronizes project package lists through Gateway, keeping external distribution manifest formats out of the core build workflow.
 
 ## 4. Complete build lifecycle
 
