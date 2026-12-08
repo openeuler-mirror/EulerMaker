@@ -1,5 +1,7 @@
 # RpmRepo Controller 设计
 
+中文 | [English](../../en/design/controller-manager~rpmrepo-controller.md)
+
 ## 一、定位与范围
 
 RpmRepo Controller 是 controller-manager 中负责把构建产物物化为 RPM 仓库并驱动仓库正式发布的控制器。

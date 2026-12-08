@@ -62,7 +62,7 @@ Manager does not interpret business state machines, field ownership, or object s
 | Build | Direct-child orchestration and build terminal state | [Build](controller-manager~build-controller.md) |
 | Snapshot | Pin primary and associated source inputs | [Snapshot](../../zh/design/controller-manager~snapshot-controller.md) |
 | BuildInfo | Dependency graph, Job dispatch, and result propagation | [BuildInfo](controller-manager~buildinfo-controller.md) |
-| RpmRepo | Process repositories, publication, and repository cleanup | [RpmRepo](../../zh/design/controller-manager~rpmrepo-controller.md) |
+| RpmRepo | Process repositories, publication, and repository cleanup | [RpmRepo](controller-manager~rpmrepo-controller.md) |
 | Job | Lost-agent convergence, archival, and data cleanup | [Job](controller-manager~job-controller.md) |
 | Runner | Heartbeat timeout confirmation and Offline transition | [Runner](../../zh/design/controller-manager~runner-controller.md) |
 
