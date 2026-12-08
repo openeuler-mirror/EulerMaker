@@ -167,7 +167,7 @@ The following sections retain their reference numbers. Their full input, error, 
 
 BuildGraph fields/lifecycle are in the [data model](data-models.md#buildgraph). Cluster Config is Ops/Admin-only regardless of Project membership; see [Config](data-models~config.md#11-public-resource-and-access).
 
-Cluster Script uses `/apis/ebs/v1/scripts`: authenticated Users (including Ops/Admin) and Runners can get/list; Service receives 403, anonymous/invalid tokens 401. Reads/writes use authenticated limits; only Ops/Admin can create, PUT/PATCH, or delete. No Watch, status, or Project-scoped routes. Apiserver validates supplied delete UID/resourceVersion preconditions, contents, and update conflicts; Gateway has no name-based delete restriction and does not validate script bodies. See [Script](../../zh/design/data-models~script.md).
+Cluster Script uses `/apis/ebs/v1/scripts`: authenticated Users (including Ops/Admin) and Runners can get/list; Service receives 403, anonymous/invalid tokens 401. Reads/writes use authenticated limits; only Ops/Admin can create, PUT/PATCH, or delete. No Watch, status, or Project-scoped routes. Apiserver validates supplied delete UID/resourceVersion preconditions, contents, and update conflicts; Gateway has no name-based delete restriction and does not validate script bodies. See [Script](data-models~script.md).
 
 Gateway exposes no Build or Build `/status` PUT/PATCH for any identity. Build Controller directly fixes incremental packages through apiserver. Existing create/abort permissions remain. Project classification labels and PATCH protection follow [label conventions](../../zh/design/labels.md#33-工程分类) and do not alter access permissions.
 

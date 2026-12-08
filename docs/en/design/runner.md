@@ -64,7 +64,7 @@ Persist the business execution result before log/artifact post-processing. Uploa
 | Log spool and upload receipts | Recover confirmed progress after lost responses |
 | Artifact Manager Manifest | Final artifact list and completion; not duplicated in Job |
 
-The full chain completes only after required post-processing and final status persistence. InstallFailed does not block upload; after successful finalization, phase may still be Succeeded. Upload errors do not overwrite script result. See [Script contract](../../zh/design/data-models~script.md).
+The full chain completes only after required post-processing and final status persistence. InstallFailed does not block upload; after successful finalization, phase may still be Succeeded. Upload errors do not overwrite script result. See [Script contract](data-models~script.md).
 
 Job UID distinguishes recreation; resourceVersion protects updates. Local Runner instance ID supports registration recovery, not authorization. See [resource models](#4-runner-resource-model) and sections 5–7.
 
@@ -278,7 +278,7 @@ For clone_url:
 - internal resolves git-server:///git/... against gitServer.runnerInternalURL, retaining proxy prefixes/path escaping without adding another /git. Ordinary clone URLs remain unchanged. Missing/invalid endpoints fail without mode/management-address fallback.
 - external replaces any clone_url with origin_url and does not use gitServer.runnerExternalURL. Missing, non-string, or blank origin_url fails before startup. Custom Jobs without clone_url are unaffected.
 
-Keep origin_url, origin_ref, and commit_id unchanged and never modify server Job. Scripts checkout the pinned commit. Unreachable/auth-failing upstreams or unavailable commits fail without Git Server/default-branch/other-commit fallback. use_git_lfs may coexist with multiple sources: after checkout, scripts fetch LFS per source using origin_url and .lfsconfig, not mirror LFS. Without a manifest, no source_plan is supplied; use_git_lfs uses the fixed src-openeuler package URL after commit_id checkout. Build images own Git access/HTTPS trust, not Runner's Artifact CA. See [Script contract](../../zh/design/data-models~script.md#8-多源码清单与脚本消费).
+Keep origin_url, origin_ref, and commit_id unchanged and never modify server Job. Scripts checkout the pinned commit. Unreachable/auth-failing upstreams or unavailable commits fail without Git Server/default-branch/other-commit fallback. use_git_lfs may coexist with multiple sources: after checkout, scripts fetch LFS per source using origin_url and .lfsconfig, not mirror LFS. Without a manifest, no source_plan is supplied; use_git_lfs uses the fixed src-openeuler package URL after commit_id checkout. Build images own Git access/HTTPS trust, not Runner's Artifact CA. See [Script contract](data-models~script.md#8-multiple-source-manifests-and-script-consumption).
 
 ## 4. Runner Resource Model
 
@@ -463,13 +463,13 @@ type JobStatus struct {
 
 Locate results at ${rootDir}/results/{project}/{jobName}; never write local paths into Job status. phase/stage describes progress; Manifest owns artifact state, counts, and digest, which are not duplicated in Job.
 
-Scripts may write /workspace/job-result.json as {"status":"Succeeded"}, {"status":"BuildFailed"}, or {"status":"InstallFailed","missingDeps":{...}}. Before PostRun, copy this into Job.status.result unchanged; only InstallFailed permits missingDeps. Absence leaves result empty, never inferring installation success from exit code. Invalid format/status is an execution error. BuildFailed fails the Job; InstallFailed still uploads and may finish phase=Succeeded after delivery. Upload failure preserves result; message is for execution/upload errors. See [Script contract](../../zh/design/data-models~script.md).
+Scripts may write /workspace/job-result.json as {"status":"Succeeded"}, {"status":"BuildFailed"}, or {"status":"InstallFailed","missingDeps":{...}}. Before PostRun, copy this into Job.status.result unchanged; only InstallFailed permits missingDeps. Absence leaves result empty, never inferring installation success from exit code. Invalid format/status is an execution error. BuildFailed fails the Job; InstallFailed still uploads and may finish phase=Succeeded after delivery. Upload failure preserves result; message is for execution/upload errors. See [Script contract](data-models~script.md).
 
 Scheduler assigns status.runner/phase; Runner never claims Pending Jobs itself.
 
 ### 7.1 Multiple-source Address Resolution
 
-BuildInfo supplies a pinned plan; see [model](data-models.md#multi-source-snapshots-and-execution-plans) and [Script contract](../../zh/design/data-models~script.md#8-多源码清单与脚本消费). Runner only converts logical addresses. It does not clone, verify checkout, apply exports, or read manifests. Default rpmbuild inside the business container handles source retrieval/checkout/export; no preparation container, Agent preparation program, or source-ready checkpoint is added.
+BuildInfo supplies a pinned plan; see [model](data-models.md#multi-source-snapshots-and-execution-plans) and [Script contract](data-models~script.md#8-multiple-source-manifests-and-script-consumption). Runner only converts logical addresses. It does not clone, verify checkout, apply exports, or read manifests. Default rpmbuild inside the business container handles source retrieval/checkout/export; no preparation container, Agent preparation program, or source-ready checkpoint is added.
 
 1. Use the Job's pinned endpoint snapshot/mode independently for main and every source_plan.sources[] entry. internal resolves git-server:///git/... through the internal Git endpoint; external uses each source's own origin_url, not main's or Git Server's external endpoint.
 2. Modify only local /workspace/payload.json. Preserve origin_url, commit_id, manifest_present, exports, and source order. Convert top-level clone_url consistently with main. Missing endpoints/invalid protocols follow existing retry/failure behavior, without unresolved logical URLs or automatic mode switching.
@@ -481,7 +481,7 @@ Source preparation is part of the same script, with no new Job phase/container-s
 
 Preparation/build output shares one Job log. Preparation failure must report/exit without continuing rpmbuild. PostRun retries never repeat scripts or source fetch. Temporary source files remain in Job work directories, covered by script cleanup and Runner reclamation, without cross-Job cache.
 
-Verify per-source mode conversion, main consistency, unchanged commits/exports/server Job, explicit invalid-input failures, credential isolation, no extra preparation container, and existing abort/restart/cleanup behavior. Script tests own fetch/commit/export behavior; see [Script validation](../../zh/design/data-models~script.md#85-验证要求与参考).
+Verify per-source mode conversion, main consistency, unchanged commits/exports/server Job, explicit invalid-input failures, credential isolation, no extra preparation container, and existing abort/restart/cleanup behavior. Script tests own fetch/commit/export behavior; see [Script validation](data-models~script.md#85-validation-requirements-and-references).
 
 ## 8. Executors and Container Lifecycle
 
@@ -852,7 +852,7 @@ pkg/signing owns proxy/client; pkg/service supplies pinned target; Agent injects
 | Containers/cleanup | Docker/containerd, root/non-root, read-only/shadowing checks, start/signing/connection/shutdown/restart failures leave no active streams or reused sockets |
 | Integration | EFI/KO/IMA consumed before RPM packaging; RPM finalization signing remains separate; ordinary nonsigning builds unaffected |
 
-Automated coverage includes local proxy, Python client, executor lifecycle, and both backends' mount settings. Real root/non-root runtime calls and EFI/KO/IMA usability still require deployment acceptance. See [Script signing](../../zh/design/data-models~script.md#构建阶段文件签名). Deploy Runner/Script/Artifact Manager compatibly and update existing Script/rpmbuild contents; Runner-only upgrade does not change old scripts.
+Automated coverage includes local proxy, Python client, executor lifecycle, and both backends' mount settings. Real root/non-root runtime calls and EFI/KO/IMA usability still require deployment acceptance. See [Script signing](data-models~script.md#build-stage-file-signing). Deploy Runner/Script/Artifact Manager compatibly and update existing Script/rpmbuild contents; Runner-only upgrade does not change old scripts.
 
 ## 9. Failure Handling
 

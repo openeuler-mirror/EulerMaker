@@ -255,7 +255,7 @@ After creation, only Build Controller may idempotently update incremental packag
 
 ### Single-package Git ref override
 
-Build Controller freezes the override into Snapshot's package ref; Snapshot Controller resolves and pins the commit. See [Build Controller](controller-manager~build-controller.md) section 4.2 and the [Script contract](../../zh/design/data-models~script.md).
+Build Controller freezes the override into Snapshot's package ref; Snapshot Controller resolves and pins the commit. See [Build Controller](controller-manager~build-controller.md) section 4.2 and the [Script contract](data-models~script.md).
 
 Build.metadata.annotations["ebs.io/git-ref"] overrides the complete ref for this build:
 
@@ -678,7 +678,7 @@ type ScriptList struct {
 }
 ```
 
-content is nonempty UTF-8 without NUL. No separate content-size limit exists beyond request-body limits. The first-line shebang selects the in-container interpreter. Names are cluster-unique DNS subdomains; generateName is unsupported. See [Script design](../../zh/design/data-models~script.md). Resource API, BuildInfo-generated observed scriptRefs, and Runner retrieval/execution are implemented.
+content is nonempty UTF-8 without NUL. No separate content-size limit exists beyond request-body limits. The first-line shebang selects the in-container interpreter. Names are cluster-unique DNS subdomains; generateName is unsupported. See [Script design](data-models~script.md). Resource API, BuildInfo-generated observed scriptRefs, and Runner retrieval/execution are implemented.
 
 ## 7. Job
 
@@ -980,7 +980,7 @@ Stable PackageRepoErrorCode values are ValidationFailed, SyncFailed, SyncTimeout
 
 ### Multi-source snapshots and execution plans
 
-Public API, Snapshot admission/resolution, Job source_plan admission/delivery, incremental comparison, Runner address conversion, and default rpmbuild preparation are implemented. No separate resource or Project manifest copy is added. Input/upgrade rules follow the [Script manifest contract](../../zh/design/data-models~script.md#8-多源码清单与脚本消费).
+Public API, Snapshot admission/resolution, Job source_plan admission/delivery, incremental comparison, Runner address conversion, and default rpmbuild preparation are implemented. No separate resource or Project manifest copy is added. Input/upgrade rules follow the [Script manifest contract](data-models~script.md#8-multiple-source-manifests-and-script-consumption).
 
 Main commitID/cloneURL remain. api/ebs/v1/source_manifest.go owns public types and JSON contracts:
 

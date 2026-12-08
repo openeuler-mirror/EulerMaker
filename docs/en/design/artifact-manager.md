@@ -1078,7 +1078,7 @@ Job DELETE (10.3) blocks new signing requests for the Job, cancels active signin
 
 Runner implements the [build-file signing proxy](runner.md#88-build-stage-file-signing-proxy): build-side code handles files; a per-Job Unix socket accepts multipart and forwards only to that Job's signing endpoint with Token injection. It accepts no host path/arbitrary URL and exposes no Runner Token, Signatrust credentials or server keys to containers.
 
-Select instances using Job ebs.io/artifacts, service endpoints and internal/external modes; fix one instance for the execution attempt and retries. Artifact Manager adds no instance-ID validation. Temporary brp-ebs-sign adaptation is in the [Script contract](../../zh/design/data-models~script.md#构建阶段文件签名); types/keys follow 7.2. Runner owns local protocol, refresh, concurrency and cancellation, not this document. File-signing acceptance is in 12.4.1; observability is centralized above.
+Select instances using Job ebs.io/artifacts, service endpoints and internal/external modes; fix one instance for the execution attempt and retries. Artifact Manager adds no instance-ID validation. Temporary brp-ebs-sign adaptation is in the [Script contract](data-models~script.md#build-stage-file-signing); types/keys follow 7.2. Runner owns local protocol, refresh, concurrency and cancellation, not this document. File-signing acceptance is in 12.4.1; observability is centralized above.
 
 ### 8. RPM repository materialization
 

@@ -4,7 +4,7 @@
 
 ## 1. Responsibilities
 
-Cluster-scoped Config stores YAML text in spec.content, parsed by consumers according to object name. BuildInfo Controller selects configuration when creating Jobs; Scheduler and Runner consume the values frozen into Job. Build scripts are covered by the [Script contract](../../zh/design/data-models~script.md).
+Cluster-scoped Config stores YAML text in spec.content, parsed by consumers according to object name. BuildInfo Controller selects configuration when creating Jobs; Scheduler and Runner consume the values frozen into Job. Build scripts are covered by the [Script contract](data-models~script.md).
 
 | Object | Content | Scope | Result carried by Job |
 |--------|---------|-------|-----------------------|

@@ -1,10 +1,12 @@
 # Script 数据模型与使用约定
 
+中文 | [English](../../en/design/data-models~script.md)
+
 ## 1. 职责与更新模型
 
 Script 管理可执行脚本；`Config/build-target` 管理镜像，`Config/build-resource` 管理资源需求。`Project.spec.buildPayload` 和 `BuildInfo.spec.buildPayload` 中的 `rpmbuild_script` 选择全局脚本；Job 通过 `spec.scriptRefs` 记录创建时观察到的 Script 元数据。对于 CT 构建，Runner 将 JSON 格式的 Job payload 写成 `/workspace/payload.json`，由脚本读取。
 
-Script 的 spec 只包含 `content`，支持原地修改，通过 `resourceVersion` 防止并发覆盖，不另设 revision 对象或历史内容存储。Job 记录创建时观察到的名称、UID 和 resourceVersion，但不固定内容版本。Runner 缓存匹配该观测值时复用内容；不匹配时 GET 当前 Script。
+Script 的 spec 只包含 `content`，支持原地修改，通过 `resourceVersion` 防止并发覆盖，不另设 revision 对象或历史内容存储。Job 记录创建时观察到的名称、UID 和 resourceVersion，但不固定内容版本。引用与执行的关系见第 3、4 节。
 
 BuildInfo Controller 从空对象组装 Job payload，只下发已识别的配置和派生字段；`buildPayload` 中的其他自定义字段不会自动提供给 Script。
 
@@ -62,13 +64,21 @@ Kata 的内核、Source0 和 Source1 归档全部生成并放入 SOURCES 后，�
 
 缓存未命中时，尚未拉取脚本的 Job 可以使用更新后的内容；缓存命中时复用先前拉取的内容。已经启动的执行尝试使用本地副本，不热更新。同一 Build 的不同 Job，以及同一 Job 的不同执行尝试，可能使用不同内容，不承诺历史脚本可重放。
 
+### 构建目录、环境与产物结果
+
+默认构建目录为 `/workspace/rpmbuild`。`dnf builddep`、`rpmspec -P` 和 `rpmbuild` 均显式传入 `--define "_topdir $topdir"`，保证依赖解析、Source/Patch 展开与实际构建使用同一目录，不依赖构建用户的 `$HOME/rpmbuild`。执行构建前设置 `TERM=xterm-256color`。
+
+`rpmbuild` 成功退出后，脚本收集 `RPMS` 和 `SRPMS` 下的 RPM，不要求必须生成二进制 RPM，也不要求至少生成一个 RPM。没有二进制 RPM 时跳过 DNF 安装检查，并写入 `{"status":"Succeeded"}`；这不表示实际执行过安装验证。存在二进制 RPM 时执行安装检查，仅将 `nothing provides ... needed by ...` 解析为 `InstallFailed` 和 `missingDeps`，其他 DNF 检查错误记录日志并写入 `Succeeded`。实际构建命令失败仍按失败处理。
+
+脚本成功不保证后续过程仓物化成功，RPM 数量、格式及完整性要求见 [Artifact Manager](artifact-manager.md)。Runner 的结果文件与最终 Job 状态契约见 [Runner](runner.md)。
+
 ### 构建阶段文件签名
 
-文件签名在 spec 的构建步骤或 `brp-ebs-sign` 中触发，必须在 RPM 打包前完成；不是 PostRun 的 RPM 封账签名。采用 [Runner 第十三章](runner.md#十三构建阶段文件签名代理) 的薄代理契约：构建侧客户端读写文件、重试及校验结果，Runner 只经当前 Job 的 Unix Socket 添加身份并流式转发。
+文件签名在 spec 的构建步骤或 `brp-ebs-sign` 中触发，必须在 RPM 打包前完成；不是 PostRun 的 RPM 封账签名。采用 [Runner 文件签名代理](runner.md#十三构建阶段文件签名代理)契约：构建侧客户端读写文件、重试及校验结果，Runner 只经当前 Job 的 Unix Socket 添加身份并流式转发。
 
 Runner 将客户端挂载到 `/run/ebs-signing/client.py`。默认 Script 在 `dnf builddep` 完成后、执行 `rpmbuild` 前安装适配的 `brp-ebs-sign`，保留文件选择和调用参数语义，将文件提交改为调用该客户端；不要求修改 kernel spec 的正常调用位置。客户端使用 Python 3 标准库，root 与 `runuser` 启动的非 root 构建均使用固定路径，不依赖敏感环境变量。自定义 Script/构建镜像也需使用同一调用契约。
 
-类型与密钥名只在 `brp-ebs-sign` 中维护，映射见 [Artifact Manager 19.2](artifact-manager.md#192-授权与策略配置)，Runner 不重复定义。客户端只在完整核验响应后交付 `<原文件>.sig`，脚本确认本次调用成功后才消费并按约定替换原文件；任何失败退出非零，使当前构建步骤失败，不把权限拒绝、服务未启用或重试耗尽当作成功。保留实际文件权限，不发送空文件探测权限，不伪造旧的 `/lkp/scheduled/job.yaml`，也不在构建容器注入 Runner Token 或 Signatrust 配置。
+类型与密钥名只在 `brp-ebs-sign` 中维护，映射见 [Artifact Manager 文件签名授权](artifact-manager.md#72-授权与策略配置)，Runner 不重复定义。客户端只在完整核验响应后交付 `<原文件>.sig`，脚本确认本次调用成功后才消费并按约定替换原文件；任何失败退出非零，使当前构建步骤失败，不把权限拒绝、服务未启用或重试耗尽当作成功。保留实际文件权限，不发送空文件探测权限，不伪造旧的 `/lkp/scheduled/job.yaml`，也不在构建容器注入 Runner Token 或 Signatrust 配置。
 
 默认 `rpmbuild` 的临时兼容代码由 `BEGIN/END temporary signing compatibility` 注释隔开，直接安装 `/usr/lib/rpm/brp-ebs-sign`，不修改上游源码仓库。保留 `--efi`、`--kernel`、`--module`、`--ima-digestlist` 参数与 `.sig` 输出约定，EFI 解压和重新压缩、模块筛选及替换仍由原 spec 和源码脚本负责；模块输入必须为未压缩的 `.ko`。
 
@@ -124,7 +134,9 @@ apiserver 校验：
 
 Project 可在 `spec.buildPayload` 中配置 `rpmbuild_script: custom-script`，只表示全局脚本名称，不定义 Project 私有脚本。Build Controller 创建 BuildInfo 时原样复制 `buildPayload`；Project 后续修改不影响已创建 BuildInfo。
 
-BuildInfo Controller 在每轮新 Job 派发前校验已固化的 `BuildInfo.spec.buildPayload`：YAML 无法解析、顶层不是 map、`rpmbuild_script` 非字符串或不是合法 DNS subdomain 名称，均先持久化 `BuildPayloadInvalid=True/reason=BuildPayloadParseFailed` 以停止派发；message 写具体字段与错误，不回显完整 payload。然后按父 Build 中止路径的分页与批次规则，对已有非终态 Job 尽力发送 `/abort`；所有可见 Job 已尝试后写 `phase=Failed`，不等待 Job 终态、不以中止成功为前提，也不确认未决 Job 创建。已启动的 Job 仍可能继续运行，其最终结果不再回填。父 Build 随之进入 `Failed/build`，未终态的 RpmRepo 进入 `release.phase=Failed` 并停止后续过程仓和发布动作。同一 BuildInfo 即使输入后来被修改也不恢复派发，Project 配置修复仅作用于新创建的 BuildInfo。空 buildPayload 或未配置/配置空字符串的 `rpmbuild_script` 仍固定使用全局 `rpmbuild` 脚本。校验通过后，同一轮 reconcile 首次需要创建 Job 时 GET 对应 Script，并将响应的 name、UID、resourceVersion 复用于本轮后续新 Job 的 `spec.scriptRefs`（当前写入一个元素）；下一轮重新读取。Script GET 暂时失败不视为配置错误，确认已存在 Job 时不需要读取 Script。`rpmbuild_script` 由控制器解析为 Job 的 `spec.scriptRefs`。已创建 Job 的名称不因 Project 配置变化而改变；脚本内容乃至同名对象本身可以在执行前变化。
+BuildInfo Controller 校验已固化的 `BuildInfo.spec.buildPayload`，空 payload 或未配置/配置空字符串的 `rpmbuild_script` 使用全局 `rpmbuild`。非法 YAML、非 map 顶层、非字符串或非法 DNS subdomain 脚本名使派发停止；Project 配置修复只作用于新创建的 BuildInfo。失败后的中止和跨资源收敛由 [BuildInfo Controller](controller-manager~buildinfo-controller.md) 定义。
+
+同一轮 reconcile 首次创建 Job 前 GET 所选 Script，将响应的 name、UID、resourceVersion 复用于本轮后续新 Job 的单元素 `spec.scriptRefs`；下一轮重新读取。GET 暂时失败可重试，确认已存在的 Job 不需要读取 Script，已创建 Job 的名称不因 Project 配置变化而改变。
 
 ```yaml
 spec:
@@ -139,28 +151,9 @@ spec:
 
 ## 4. Runner 拉取与执行
 
-首版支持 CT executor。Scheduler 不读取脚本，调度规则不变；其他 executor 收到要求执行脚本的 Job 时明确返回不支持，不将正文当作宿主机命令执行。
+Script 当前用于 CT executor；Scheduler 不读取脚本。Runner 在业务容器启动前完成全部脚本的拉取和校验，不在宿主机执行正文。其他 executor 收到脚本执行请求时明确返回不支持。
 
-Runner 接受已绑定给自己的 Job 后、启动业务容器前：
-
-1. `scriptRefs` 为空时不拉取脚本，沿用镜像入口；非空时依次以每个引用的 name、UID、resourceVersion 检查 Runner 进程内缓存。同名缓存条目的 UID 和 resourceVersion 均匹配时复用，未命中时经 Gateway GET `/apis/ebs/v1/scripts/{name}` 获取当前内容。
-2. 校验响应 GVK、name、namespace 为空、UID、resourceVersion 和内容限制（包括 shebang）。任一不符均禁止执行；响应的 UID/resourceVersion 可以与 Job 中的观测值不同。缓存使用实际响应元数据，下次遇到旧观测值会再次 GET。
-3. 在该 Job 的工作目录下，将每个脚本写入 `scripts/{name}`，使用临时文件后原子替换；与 payload 分开保存，并设置 `0555` 权限。工作目录挂载于 `/workspace`，脚本路径为 `/workspace/scripts/{name}`，拒绝覆盖该目录的额外挂载。所有脚本成功拉取后才启动容器。
-4. 容器入口明确设置为 `/workspace/scripts/{scriptRefs[0].name}`，清空镜像默认 CMD 参数，执行时按 shebang 启动容器内的解释器；不通过宿主机解释或执行脚本。需要覆盖镜像 ENTRYPOINT，而不只是向镜像追加 CMD。非空脚本数组与 `runtimeSpec.command/args` 同时设置时视为配置错误，不静默选择其中一个。
-5. 脚本读取 `/workspace/payload.json`，按现有约定输出产物、日志和退出码；沿用 Job 超时、中止、产物上传及清理流程。
-
-拉取和重试消耗 Job 既有执行期限，不重新计算超时；等待期间响应中止。启动容器前仍检查取消及 Job 绑定状态。拉取本身不新增 Job phase/stage。
-
-缓存仅存在于 Runner 进程内，不持久化到磁盘；重启后重新 GET。相同 Script 名称但 Job 指定的 UID 或 resourceVersion 改变时重新 GET。成功拉取后本次执行不再刷新内容。
-
-| 场景 | Runner 行为 |
-|------|-------------|
-| 网络失败、超时、429、5xx | 在 Job 剩余期限内指数退避重试，初始 1 秒、上限 30 秒，加抖动；超时后按现有 Job 超时规则结束 |
-| 404、401/403、响应格式错误 | 明确失败并记录错误，不回退到镜像入口或其他脚本 |
-| shebang 指定的解释器缺失、脚本无法执行或退出非零 | 按现有执行失败规则处理，不自动回退到其他解释器 |
-| 中止或执行 context 取消 | 停止拉取/执行，沿用现有中止流程，不继续重试 |
-
-拉取或校验失败时通过现有 Job 执行错误记录原因，不打印脚本正文。缓存不提供历史内容恢复能力。BuildInfo Controller 创建的构建 Job 写入一个脚本引用；其他 Job 可以使用空数组并沿用镜像入口。
+缓存、校验、文件落盘和入口覆盖统一见 [Runner CT 运行时](runner.md#81-ct-容器运行时)，拉取失败与重试见 [Runner 故障处理](runner.md#九故障处理)。脚本读取 `/workspace/payload.json`，输出产物及结果文件；执行不新增 Job phase/stage，沿用 Job 的超时和中止规则。
 
 ## 5. 权限
 
