@@ -66,7 +66,7 @@ Manager does not interpret business state machines, field ownership, or object s
 | Job | Lost-agent convergence, archival, and data cleanup | [Job](../../zh/design/controller-manager~job-controller.md) |
 | Runner | Heartbeat timeout confirmation and Offline transition | [Runner](../../zh/design/controller-manager~runner-controller.md) |
 
-BuildInfo spec parsing still runs in the Controller Manager container. Reusing read-only parsing environments by distribution/architecture with a separate lightweight sandbox per invocation is planned. Preparation and sandbox execution belong to parsing Workers and do not change resource ownership. See the [planned BuildInfo parsing environment](controller-manager~buildinfo-controller.md#102-reusable-parsing-environments-by-distribution-and-architecture-not-implemented); current deployments do not provide that isolation.
+BuildInfo spec parsing runs in the Controller Manager container without independent network, filesystem, or resource isolation. Parse only controlled, trusted repositories and macro definitions.
 
 ### Key choices and costs
 
@@ -116,7 +116,7 @@ Controller Manager accesses API Server using its own client certificate, not end
 
 Events and caches are notification/read views, not substitutes for identity, version, and response-type checks. API Server owns full business validation; Controllers retain read, response-type, deserialization, and business-success checks. Consume service addresses and business inputs under their contracts without inferring additional privileges from object contents.
 
-Health/metrics endpoints serve internal probes and observation; deployment should restrict access. Never log full objects, payloads, authentication data, or keys. BuildInfo currently parses spec inside Manager's container; planned sandbox isolation is not an existing security boundary.
+Health/metrics endpoints serve internal probes and observation; deployment should restrict access. Never log full objects, payloads, authentication data, or keys. BuildInfo currently parses spec inside Manager's container; there is no per-invocation isolation.
 
 ### Readiness, shutdown, and observation
 
@@ -647,7 +647,7 @@ go vet ./...
 
 ### Capabilities not implemented
 
-Leader election/multi-active coordination and API Server authorization by Controller responsibility are unfinished. BuildInfo's reusable distribution/architecture parsing environments and independent sandboxes remain planned, as described in its design. Each requires implementation and acceptance; replica counts, component certificates, and in-process Worker separation do not substitute for them.
+Leader election/multi-active coordination and API Server authorization by Controller responsibility are unfinished. Each requires implementation and acceptance; replica counts, component certificates, and in-process Worker separation do not substitute for them.
 
 ### Scenarios awaiting verification
 
