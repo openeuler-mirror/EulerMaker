@@ -319,7 +319,7 @@ Pin at most one intermediate step per package per cycle and immediately requeue 
 
 A crash before primary-commit persistence may resolve the primary ref again; afterward, always read the manifest from that commit. Explicit associated commitIDs remain fixed through retries. For ref-only sources, a crash before result persistence may re-resolve the ref, but saved results never follow later ref movement. Cross-repository resolution is not an atomic upstream snapshot: explicitly specify every commitID when coordinated versions are required. Package maintainers own compatibility between source versions; the controller does not infer combinations.
 
-See [Git Server retention boundaries](../../zh/design/git-server.md#12-多源码读取与保留边界). API Server validates structure and immutability. This controller owns manifest-specific reads and external-file parsing without repeating complete resource validation. The shared client supplies generic ErrCommandOutput classification; the controller maps command rejection/truncation to package manifest errors, without treating authentication failures as input errors.
+See [Git Server retention boundaries](git-server.md#12-multiple-source-reads-and-retention-boundaries). API Server validates structure and immutability. This controller owns manifest-specific reads and external-file parsing without repeating complete resource validation. The shared client supplies generic ErrCommandOutput classification; the controller maps command rejection/truncation to package manifest errors, without treating authentication failures as input errors.
 
 ## 6. Concurrency and Consistency
 
