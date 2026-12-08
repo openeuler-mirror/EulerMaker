@@ -21,7 +21,6 @@ The normal path is fixed inputs → spec parsing and build-set selection → per
 | How are children stopped and cleaned? | [Deletion coordination](#71-buildinfo-deletion-and-build-coordination), stopped-dispatch convergence in 5.5 |
 | Where are reads, algorithms, and configuration defined? | Appendix B for fields/caches, Appendix C for algorithms, 9.1 for configuration |
 | Which guarantees remain incomplete? | [Limitations](#10-assumptions-and-limitations), unverified targets in 9.4 |
-| How will parsing environments be reused and isolated? | [Planned parsing environments and sandboxes](#102-reusable-parsing-environments-by-distribution-and-architecture-not-implemented) |
 
 Persisted dependency graphs enable restart recovery. Parsing and graph caches accelerate processing without becoming a second source of truth. Job outcomes and repository-consumption confirmation are separate: asynchronous waiting is expected, and a successful build process does not prove its artifacts are available downstream. See 6.4.5.
 
@@ -726,65 +725,7 @@ Worker count and polling are configuration, not performance achievements. The fo
 
 **BI-02: isolate rpmspec execution of repository specs.** Local `rpmspec -P` can execute shell `%(...)`, Lua `%{lua:...}`, and executable buildPayload.macros --load input—even if parsing eventually fails. It currently runs as a non-root user inside controller-manager; Compose mounts neither host directories nor Docker socket for this service. The 30s call timeout is not network/filesystem/resource isolation and cannot guarantee no side effects or surviving child processes. Specs can access visible container files/environment and reachable internal networks, consume resources, or disrupt the controller. Direct exec without a shell wrapper and non-root container execution are not input trust validation.
 
-Until isolation is implemented, parse only controlled, trusted repositories and Project macros; do not expose this controller to untrusted multi-tenant input. The planned solution reuses readonly distribution/architecture environments and creates a fresh lightweight sandbox for every invocation (10.2); trusted-source restrictions remain until then.
-
-### 10.2 Reusable parsing environments by distribution and architecture (not implemented)
-
-This is a target design. Current execution remains local rpmspec inside Controller Manager (C.3). This documentation adds no API fields, startup flags, or deployment components and claims no implemented isolation/cache/recovery capability.
-
-#### 10.2.1 Responsibilities and environment selection
-
-- Controller retains source reads, missing-Source fetches, expanded-output modeling, and dependency graphs. A parsing Worker only prepares environments, isolates rpmspec, and cleans sandboxes; it neither accesses business APIs nor creates Jobs.
-- Select by immutable Project.spec.distro and current Build architecture, reading minimal fields through existing paths without rereading Project per spec. BuildInfo.spec.image remains the frozen Job image; do not infer distro from its name or reread Config/build-target to rewrite it.
-- Operations controls recipes: distro, arch, trusted base rootfs, repositories, pinned package versions. A build-image rootfs may be reused only with explicit recipe compatibility; replacing host macro files while retaining host interpreters/libraries is insufficient.
-- Initially use Workers matching target architecture. rpmspec --target selects an RPM target, not binary emulation. No matching Worker means unavailable, not silent parsing on another architecture; cross-architecture emulation is out of initial scope.
-
-#### 10.2.2 Environment preparation and reuse
-
-Deduplicate preparation by `(distro, arch, recipe version)`. Install that distribution's rpm-build, openEuler-rpm-config, Python, and explicitly listed parsing dependencies only during preparation, checking trusted origins/signatures. Specs cannot choose package sources or trigger arbitrary installation; do not automatically install all BuildRequires.
-
-Prepare in a separate temporary directory; validate interpreters, RPM macros, and minimal spec expansion, generate a package-version manifest/content digest, then atomically publish readonly. Concurrent requests share preparation; never parse using partial, failed, or unchecked directories. Do not upgrade a published rootfs in place: changed recipes/dependencies produce a new identity, restorable by version/digest, not by reinstalling “latest.”
-
-Bind environment identity before a BuildInfo's first parse and recover it after Controller/Worker restart. If binding is lost or the old version unavailable, pause; never silently mix new-environment results into an existing graph. The durable binding carrier and atomic confirmation protocol must be designed before implementation; no corresponding BuildInfo field is currently implied.
-
-Isolation does not supply missing distro macros. If matching openEuler-rpm-config lacks `%python_extras_subpkg`, report unsupported and require recipe/repository repair. Do not silently mix another distro's RPMs or replace missing macros with empty definitions.
-
-#### 10.2.3 A fresh lightweight sandbox per invocation
-
-Reuse readonly rootfs, never a prior writable directory/process. Every invocation, including retry after missing-Source fetch, uses a fresh sandbox. Do not install packages, pull images, or create a Kubernetes Pod per spec. Workers may prewarm/batch by repository, but each execution remains isolated.
-
-The sandbox implementation controls root switching; no particular mechanism is prescribed. Required constraints (see [namespaces(7)](https://man7.org/linux/man-pages/man7/namespaces.7.html)):
-
-- Separate user/mount/PID/network/IPC/UTS namespaces, private mount propagation, cwd inside the new root, and no unnecessary inherited file descriptors.
-- Readonly base rootfs; per-execution capacity-limited workdir, /tmp, and writable layers. Supply only this spec, macros, and bounded same-commit Source files. No Controller credentials, host paths, runtime sockets, or other tasks' data. /proc shows only sandbox processes; expose only necessary devices.
-- Execute non-root after preparation, clear capabilities, set no_new_privs, restrict syscalls, and pass only a fixed environment allowlist without tokens/proxy credentials/management configuration.
-- No external network during parsing. Controller performs Git downloads and C.3 bounded Source fetches outside the sandbox, then resubmits complete inputs; specs cannot fetch their own files.
-- Per-execution cgroup CPU/memory/process limits plus output/temp-disk caps. Retain 30s execution timeout; separately bound queue/preparation waits without consuming execution time or blocking reconciliation workers indefinitely.
-- On success/failure/timeout/cancellation, stop and reap every child, confirm exit, unmount, and clean temporary space. Killing only the parent or removing directories is insufficient. Unconfirmed cleanup withholds success, never reuses writable layers, and retries cleanup in background.
-
-Cancel parsing on Build abort/deletion, BuildInfo terminal/deletion, or process shutdown. Workers use bounded leases/deadlines for disconnected tasks. Controller validates returned BuildInfo UID, bound environment, and round inputs, rejecting replaced objects, canceled rounds, and mismatched/late results.
-
-#### 10.2.4 Caches, errors, and recovery
-
-Keep raw-source and environment caches separate. Parsed-result validity depends on source repository/commit, spec/fetched Source contents, architecture, Project macros, and environment digest—not just commit/spec name. Per-BuildInfo eviction follows B.11; restart reparses using the original environment. Time/random macros can remain nondeterministic even with fixed inputs; arbitrary reproducibility is not guaranteed.
-
-Bound environment cache disk/idle use. Do not evict versions executing or bound to active BuildInfos. Eviction removes cache only, not controlled recipes/version data needed for restoration. Worker restart identifies and cleans orphan sandboxes, mounts, and partial environments; writable remnants are not recovery state. Parsing makes no business writes and may retry identical inputs.
-
-| Scenario | Target behavior |
-| --- | --- |
-| Environment preparing / no concurrency slot | Keep phase, delay reentry; no package failure or long-held reconcile worker |
-| Transient download/Worker communication/sandbox infrastructure failure | Retry with diagnostics; no PrepareFailed or dispatch from partial results |
-| Missing mapping / unrecoverable version / insufficient isolation | Pause parsing-dependent work and report environment error; no mass spec blame or local-execution fallback |
-| Valid environment but rpmspec deterministically fails, returns empty output, or exceeds execution/resource limit | Per-source PrepareFailed with bounded diagnostics (C.3), no raw-text fallback; other specs continue |
-| Canceled/stale request | Clean sandbox, discard result, not a spec error; current resource state decides future parsing |
-
-#### 10.2.5 Deployment and observability boundaries
-
-Parsing Worker is an execution-isolation boundary, not a reconciliation goroutine. Keep Controller Manager unprivileged and do not mount Docker/containerd sockets for parsing. If safe nested namespaces/mounts/cgroups are unavailable, use a separate parsing Worker/node; never make the entire controller privileged or silently weaken isolation. Workers hold no business API credentials; environment-source credentials never enter execution sandboxes.
-
-Before implementation, define Worker deployment/restricted communication, recipe management, durable first binding, and host user-namespace/seccomp/SELinux/cgroup delegation support. Derive CPU/memory/process/output/disk/concurrency limits from stress tests before publishing configuration contracts. This design invents no CLI flags or fixed performance gains.
-
-Measure preparation, queue, sandbox startup, execution, cleanup, environment hits, limit violations, and orphan cleanup. Logs may include distro/arch/environment digest/source key, never full specs/macros/credentials; bound diagnostics. BI-02 trust restrictions remain until rollout; passing boundary tests does not guarantee arbitrary malicious input cannot exploit a shared-kernel vulnerability.
+Until isolation is implemented, parse only controlled, trusted repositories and Project macros; do not expose this controller to untrusted multi-tenant input.
 
 ## 11. Test plan
 
@@ -817,16 +758,6 @@ Run unit tests with `go test -race`.
 - Every 8.3 crash point and same-name replacement isolation (8.2.3).
 - Recover the same graph after graph persistence succeeds but BuildInfo write fails. Ordinary backfill transfers no nodes and does not update graph version. Explicit historical cleanup checks owner/preconditions.
 - Config/build-target changes never alter existing BuildInfo's later Job image (B.3.1).
-
-#### 11.2.1 Parsing environment and sandbox acceptance (not implemented)
-
-- Distro/architecture selection, missing mappings, wrong architecture, Python ABI/macros; --target is not emulation.
-- One preparation per concurrent recipe; no partial publication after install/validation/crash failure. Restore original digest after Worker restart/cache eviction, never silently upgrade. Unready environments cause no mass package failures or unrelated BuildInfo blockage.
-- Real rpmspec ABI/extras/missing-macro cases; mismatched source/environment must error, without empty macros/raw-text fallback.
-- Malicious shell/Lua cannot read host/Controller/other-task data or reach external/management networks. cwd, file descriptors, symlinks, and /proc cannot bypass the root boundary.
-- CPU/memory/process/output/disk limits, background children, cancellation, and Worker crash all clean up. No success before cleanup; detect orphan sandboxes after restart; later tasks observe no prior writes.
-- Fetch missing Sources outside the sandbox at the same commit, then run in a fresh sandbox. Different contents/macros/environment invalidate parsed results. Drop late results after replacement/abort/deletion.
-- Measure cold preparation, warm parsing, and concurrent BuildInfo throughput; verify no per-spec install/Pod or writable-sandbox reuse for throughput.
 
 ### Deletion convergence acceptance
 
@@ -1278,7 +1209,7 @@ Parsed specDepends is cached per BuildInfo; raw spec contents use a global LRU. 
 // value = the complete BuildInfo specDepends view; inner key = specName
 ```
 
-The lifecycle matches dcgDict/rpmMetaSources, including terminal/re-get-404 invalidation and `--build-info-dcg-prune-grace` tombstone cleanup (4.4/B.9). There is no TTL. Pending/initBuildInfo step 0 reassembles and overwrites it every round, allowing transient repository failures to recover; Pending never skips assembly on a cache hit. Processing reuses a hit directly. After restart, rebuild from Snapshot URLs and fixed commits, subject to parsing-environment constraints below and in 10.2.4. buildinfo.name is BuildInfo.metadata.name, matching the parent Build.
+The lifecycle matches dcgDict/rpmMetaSources, including terminal/re-get-404 invalidation and `--build-info-dcg-prune-grace` tombstone cleanup (4.4/B.9). There is no TTL. Pending/initBuildInfo step 0 reassembles and overwrites it every round, allowing transient repository failures to recover; Pending never skips assembly on a cache hit. Processing reuses a hit directly. After restart, rebuild from Snapshot URLs and fixed commits, subject to parsing-environment constraints below. buildinfo.name is BuildInfo.metadata.name, matching the parent Build.
 
 #### B.11.2 Cache.specFileCache (global LRU)
 
@@ -1302,7 +1233,7 @@ Run every Pending round and only on Processing cache misses:
 4. Once the whole round has no transient failures, apply `unparsable_spec` BuildRequires overrides (6.2.2), then Lock and replace the complete specDepends view. Incomplete Pending assembly retries; deterministic exclusions are not transient gaps.
 5. Use that view for build-set/graph decisions and payload assembly.
 
-Fixed URL/commit inputs alone do not guarantee identical macro results: architecture, macros, environment, time, and randomness also matter (10.2.4). Losing parsed cache does not authorize changing an already confirmed graph. Transient Git failures leave Pending incomplete; a Processing miss returns an error with backoff and no new dispatch. A deterministic bad file records a warning and message-only PrepareFailed entry and skips that file, not the whole repository.
+Fixed URL/commit inputs alone do not guarantee identical macro results: architecture, macros, environment, time, and randomness also matter. Losing parsed cache does not authorize changing an already confirmed graph. Transient Git failures leave Pending incomplete; a Processing miss returns an error with backoff and no new dispatch. A deterministic bad file records a warning and message-only PrepareFailed entry and skips that file, not the whole repository.
 
 | Cache | Purpose |
 | --- | --- |
@@ -1397,7 +1328,7 @@ This is not full rpmvercmp: it does not split alternating digit/letter runs, so 
 
 Implementation: `specparse.go`, producing SpecDepend.
 
-This describes the current local parser. Distribution/architecture environment reuse and per-call sandboxing are planned in 10.2. That plan retains the command arguments, bounded supplementary source retrieval, result model, and prohibition on raw-text fallback below; environment-level versus package-level failures follow 10.2.4.
+This describes the current local parser: command arguments, bounded supplementary source retrieval, result modeling, and the prohibition on raw-text fallback.
 
 Raw contents enter global specFileCache before parsing. Results merge by specName into the full per-BuildInfo specDependsCache view (B.11), never BuildInfo.spec.
 

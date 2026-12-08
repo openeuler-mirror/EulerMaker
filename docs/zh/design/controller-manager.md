@@ -81,7 +81,7 @@ Git Server 和 Artifact Manager 地址由公共 `pkg/serviceconfig` 从 `Config/
 | Job | 失联收敛、归档及数据清理 | [Job](controller-manager~job-controller.md) |
 | Runner | 心跳超时确认与 Offline 迁移 | [Runner](controller-manager~runner-controller.md) |
 
-BuildInfo 的 spec 解析目前仍在 Controller Manager 容器内执行。计划按发行版和架构复用只读解析环境，每次调用使用独立轻量沙箱；环境准备与沙箱执行属于解析 Worker，不改变上述业务 Controller 的资源职责。方案、隔离边界及待实现事项见 [BuildInfo 解析环境设计](controller-manager~buildinfo-controller.md)，当前部署尚不具备该隔离能力。
+BuildInfo 的 spec 解析在 Controller Manager 容器内执行，当前没有独立的网络、文件系统或资源隔离，只允许解析受控可信的包仓库和宏定义。
 
 ### 关键选择及代价
 
@@ -750,7 +750,7 @@ go vet ./...
 
 ### 待实现的能力
 
-当前没有 leader election 与多活动实例协调，API Server 按控制器职责细分授权也尚未完成。BuildInfo 按发行版和架构复用只读解析环境并使用独立沙箱的能力仍在设计中，见前述业务文档。上述能力需要各自实现及验收，不能用现有副本数、组件证书或进程内 Worker 隔离替代。
+当前没有 leader election 与多活动实例协调，API Server 按控制器职责细分授权也尚未完成。上述能力需要各自实现及验收，不能用现有副本数、组件证书或进程内 Worker 隔离替代。
 
 ### 待验证的场景
 

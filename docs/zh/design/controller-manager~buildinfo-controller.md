@@ -21,7 +21,6 @@ BuildInfo Controller 负责组装 spec 依赖、构建和持久化依赖图、�
 | 如何停止并清理子资源 | [删除协作](#71-buildinfo-删除与-build-删除协作)、5.5 的停止派发收敛 |
 | 具体读取、算法和配置 | 附录 B 字段与缓存、附录 C 算法、第 9.1 节配置 |
 | 还有哪些边界未保证 | [当前限制](#10-假设与限制)、第 9.4 节待验证目标 |
-| 发行版解析环境如何复用和隔离 | [解析环境与轻量沙箱（待实现）](#102-按发行版和架构复用解析环境待实现) |
 
 设计取舍：依赖图持久化用于重启恢复，解析和图计算缓存仅作加速，不成为第二份事实来源；Job 结果和过程仓确认分开，接受异步等待，不能把“构建进程成功”视为产物已可供下游使用。具体确认门禁见 6.4.5。
 
@@ -901,65 +900,6 @@ Worker 数和轮询周期属于运行配置，统一见 9.1，不作为性能达
 - **触发场景**：BuildInfo Controller 固定调用本地 `rpmspec -P` 解析包仓库中的 spec；`%(...)` 可以运行 shell 命令，`%{lua:...}` 可以执行 Lua。`buildPayload.macros` 的 `--load` 文件也属于可执行输入。即使解析最终返回错误，宏仍可能已执行。
 - **当前边界**：`rpmspec` 以 controller-manager 容器内的非 root 用户身份运行；当前 Compose 未为该服务挂载宿主机目录或 Docker socket。单次调用有 30 秒超时，但没有独立的网络、文件系统或资源隔离；超时也不能作为阻止宏产生副作用或子进程继续运行的安全保证。spec 内容可读取该容器可见的文件与环境、访问其可达的内部网络，并可能消耗资源或干扰控制进程。不能将“未使用 shell 包装 `exec.Command`”或“容器非 root”视为可信输入校验。
 - **使用前提**：在隔离能力落地前，只允许解析受控可信的包仓库和宏定义；不得把允许任意用户修改的仓库内容视为安全输入。此要求是部署约束，不是代码已执行的权限检查。
-- **后续方案**：按发行版和架构复用只读解析环境，每次 `rpmspec` 调用创建轻量沙箱；具体边界与恢复约束见 10.2，未实现前仍遵循上述可信包源限制。
-
-### 10.2 按发行版和架构复用解析环境（待实现） <a id="212-按发行版和架构复用解析环境待实现"></a>
-
-本节为目标方案，当前仍按 C.3 在 Controller Manager 容器内直接执行 `rpmspec`。本轮不新增 API 字段、启动参数或部署组件，也不把本节的隔离、缓存和恢复能力描述为已实现。
-
-#### 10.2.1 职责与环境选择 <a id="2121-职责与环境选择"></a>
-
-- BuildInfo Controller 保留源码读取、缺失 Source 补取、展开结果建模和依赖图计算；解析 Worker 只负责准备环境、隔离执行 `rpmspec` 和回收沙箱，不读写业务 API，不创建构建 Job。
-- 以 Project 不可变的 `spec.distro` 和当前 Build 的构建架构选择解析环境；通过现有读取路径按需取得最小字段，不为每个 spec 重读 Project。`BuildInfo.spec.image` 继续作为已固化的 Job 镜像，不根据镜像名称猜测发行版，也不重新读取 Config/build-target 改写已有 BuildInfo 的镜像。
-- 环境配方由运维控制，包含发行版、架构、可信基础 rootfs、软件源及固定的软件包版本。可以复用与构建镜像一致的基础 rootfs，但必须显式确认配方匹配；不能只替换宿主环境的宏文件而继续使用宿主解释器和库。
-- 首版采用与目标架构一致的解析 Worker；`rpmspec --target` 只指定 RPM 目标，不承担二进制仿真。没有对应架构 Worker 时保持环境不可用，不在其他架构上静默解析；跨架构仿真不在首版范围内。
-
-#### 10.2.2 环境准备与复用 <a id="2122-环境准备与复用"></a>
-
-按 `(distro, arch, 配方版本)` 去重准备完整 rootfs，安装该发行版的 `rpm-build`、`openEuler-rpm-config`、Python 及配方明确列出的解析依赖。软件包安装仅发生在环境准备阶段，校验可信来源与包签名；不得由 spec 指定安装源或触发任意安装，也不自动安装全部 `BuildRequires`。
-
-准备在独立临时目录内完成，经解释器、RPM 宏和最小 spec 展开检查后生成包版本清单及内容摘要，再原子发布为只读环境。相同配方的并发请求合并等待；半成品、失败目录及未经检查的缓存不得供解析使用。运行期不得原地升级已发布 rootfs；配方或依赖升级生成新环境身份，按固定版本或摘要恢复，不能重新安装“最新包”冒充原环境。
-
-同一 BuildInfo 的环境身份须在首次解析前固定，并能在 Controller/Worker 重启后恢复。绑定丢失或旧版本暂不可取时暂停解析，不能自动换用新版本混合计算已有依赖图。首次绑定的持久化载体与原子确认协议需在开发前落实，不以进程内缓存代替；该要求不表示当前 BuildInfo 已有对应字段。
-
-发行版自身缺少宏时，隔离不会自动补齐。例如匹配到的 `openEuler-rpm-config` 不提供 `%python_extras_subpkg`，应明确报告不支持；需要运维修正该发行版的解析配方或包源，不静默混装其他发行版的 RPM，不用空宏绕过错误。
-
-#### 10.2.3 每次解析的轻量沙箱 <a id="2123-每次解析的轻量沙箱"></a>
-
-复用的是只读 rootfs，不是上一次解析留下的可写目录或进程。每次 `rpmspec` 调用，包括缺失 Source 补取后的再次执行，都创建新的沙箱；不为每个 spec 安装软件包、拉取镜像或创建 Kubernetes Pod。Worker 可以预热并按仓库批量接收任务，但批次内每次执行仍独立隔离。
-
-沙箱以缓存的只读 rootfs 作为根文件系统，根文件系统切换由沙箱实现负责，不限定底层机制。实施时必须同时满足以下约束（namespace 语义参见 [namespaces(7)](https://man7.org/linux/man-pages/man7/namespaces.7.html)）：
-
-- 创建独立的 user、mount、PID、network、IPC 和 UTS namespace；挂载传播设为私有，切换根后工作目录置于新根内，关闭不需要的继承文件描述符。
-- 只读挂载基础 rootfs；每次执行独享有容量限制的工作目录、`/tmp` 和必要的可写层。只提供本次 spec、宏文件和同提交的受限 Source 文件，不挂载 Controller 凭据、宿主机目录、运行时 socket 或其他任务数据；`/proc` 仅反映沙箱内进程，设备仅开放必需项。
-- 准备完成后以非 root 身份执行，清除 capabilities，启用 `no_new_privs` 及受限系统调用策略；只传入固定白名单环境变量，不继承 Token、代理凭据或管理面配置。
-- 解析阶段禁用外部网络。Git Server 下载和 C.3 的受限补源由 Controller 在沙箱外完成；补源后重新提交完整输入，不让 spec 自行联网取文件。
-- 每次执行受独立 cgroup 的 CPU、内存、进程数限制及输出、临时磁盘容量上限约束。沿用单次 `rpmspec` 30 秒执行超时；排队及环境准备另设有界等待，不挤占执行时间，也不占住 Controller worker 长时间同步等待。
-- 无论成功、失败、超时或取消，均终止并回收该沙箱的全部子进程，确认退出后卸载并清理临时空间。只杀父进程或删除目录不算回收完成；清理未确认时不交付成功结果、不复用可写层，并由后台重试回收。
-
-Controller 观察到 Build 中止或删除、BuildInfo 终态或删除，以及进程退出时，应取消仍在进行的解析请求。Worker 对断连任务使用有限租约和执行期限兜底；Controller 按 BuildInfo UID、固定环境身份与本轮输入核验返回结果，拒绝同名重建对象、已取消轮次或不同环境的迟到结果。
-
-#### 10.2.4 缓存、错误与恢复 <a id="2124-缓存错误与恢复"></a>
-
-原始 spec 内容缓存继续按固定源码复用，不与环境缓存混淆。解析结果的有效性必须同时受来源仓库和 commit、spec/已补取 Source 内容、架构、项目宏及解析环境摘要约束；不能仅凭 commit 或 spec 名复用。per-BuildInfo 缓存仍按 B.11 回收，重启后的重新解析使用原环境身份；即使输入固定，时间、随机数等宏仍可能导致非确定结果，不能承诺任意 spec 都可重复。
-
-只读环境缓存设置磁盘容量与空闲回收上限；正在执行或被活动 BuildInfo 绑定的版本不参与淘汰。回收只影响缓存，不删除受控配方与恢复所需的版本信息。Worker 重启先识别并回收遗留沙箱、卸载点和环境准备半成品，不使用可写残留恢复任务；解析本身无业务写入，可以用相同输入重试。
-
-| 场景 | 目标处理 |
-| --- | --- |
-| 环境正在准备、并发槽满 | 保留当前阶段，延迟重入；不标记包失败，不长时间占用调谐 worker |
-| 环境下载、Worker 通信或沙箱基础设施暂时失败 | 重试并保留诊断，不写包级 `PrepareFailed`，不使用不完整解析结果派发 Job |
-| 环境映射缺失、版本无法恢复或隔离能力不满足 | 暂停需要解析的推进并报告环境级异常，修复后重试；不批量归罪于 spec，也不回退到本地执行 |
-| 环境已通过检查，`rpmspec` 确定报错、输出为空或触及任务执行/资源上限 | 按 C.3 记录该来源的 `PrepareFailed` 和受限诊断，不回退原文解析；批次中其他 spec 可继续 |
-| 请求取消或结果过期 | 回收沙箱、丢弃结果，不当作 spec 错误；后续按资源当前状态决定是否重新解析 |
-
-#### 10.2.5 部署与观测边界 <a id="2125-部署与观测边界"></a>
-
-解析 Worker 是执行隔离的职责边界，不等同于 Controller 的调谐 goroutine。Controller Manager 保持非特权，不为解析挂载宿主机 Docker/containerd socket。若部署环境不能允许容器内安全创建 namespace、挂载和 cgroup，需使用独立解析 Worker/节点提供这些能力；不得通过给整个 Controller Manager 开启特权来绕过，也不得降级为未满足上述隔离约束的执行方式。解析 Worker 不持有业务 API 凭据，环境准备所需的源凭据不得进入执行沙箱。
-
-开发前需确定 Worker 的部署与受限通信方式、环境配方管理及首次绑定持久化协议，并验证宿主机 user namespace、seccomp/SELinux 和 cgroup 委派能力。CPU、内存、进程、输出、磁盘及并发限额应经压力测试确定，再形成具体配置契约；本设计不预设不存在的命令行参数，也不承诺固定性能提升。
-
-观测分别记录环境准备、排队、沙箱启动、执行和清理耗时，以及环境命中、任务超限和遗留回收数量。日志可记录发行版、架构、环境摘要和来源 key，不输出完整 spec、宏文件或凭据；诊断按长度限制保存。隔离上线前仍遵循 BI-02 的可信来源约束，完成边界测试也不等于保证任意恶意代码无法利用共享内核漏洞。
 
 ## 11. 测试计划 <a id="十九测试计划"></a>
 
@@ -992,17 +932,6 @@ Controller 观察到 Build 中止或删除、BuildInfo 终态或删除，以及�
 - 8.3 各崩溃点恢复；同名删除重建隔离（8.2.3）。
 - 图已写入但 BuildInfo 写失败时恢复同一 BuildGraph；常规结果回填不传输 nodes、不更新图版本；显式历史清理按 owner 和删除前置条件处理图。
 - 修改 Config/build-target 不影响已有 BuildInfo 的后续 Job 镜像（B.3.1）。
-
-#### 11.2.1 解析环境与沙箱验收（待实现） <a id="1921-解析环境与沙箱验收待实现"></a>
-
-- 环境选择覆盖不同发行版、相同发行版不同架构、缺失映射与错误架构；验证发行版 Python ABI 和宏版本，不把 `--target` 当作仿真。
-- 同配方并发只准备一次；安装失败、校验失败和进程崩溃不发布半成品；Worker 重启和环境缓存淘汰后仍按原摘要恢复，不能静默升级。环境未就绪不生成批量包失败，也不阻塞无关 BuildInfo。
-- 用真实 `rpmspec` 验证 ABI、extras 子包和缺失宏错误；运行环境与包源不匹配时明确报错，不引入空宏或原文解析降级。
-- 恶意 shell/Lua 宏不能读取宿主文件、Controller 凭据或其他任务数据，不能访问外网及管理面；工作目录、文件描述符、符号链接及 `/proc` 均不能绕过根目录边界。
-- CPU/内存/进程/输出/磁盘超限、后台派生进程、请求取消和 Worker 崩溃均能回收；未完成清理不交付成功，孤儿沙箱在重启后被识别并清理，后续任务不观察到前次写入。
-- 缺失 Source 在沙箱外按同 commit 补取，再执行使用新沙箱；内容、项目宏或环境摘要不同不能命中旧解析结果。BuildInfo 同名重建、中止和删除时丢弃旧请求的迟到结果。
-- 分别测量冷准备、热环境解析及多 BuildInfo 并发吞吐，验证没有逐 spec 安装依赖或创建 Pod，也没有为提高吞吐复用可写沙箱。
-
 
 ### 删除收敛验收
 
@@ -1487,7 +1416,7 @@ specDepends 使用 per-BuildInfo 解析结果缓存和全局 spec 文件内容 L
 // value = 该 BuildInfo 的全部 specDepends（BuildInfo 级全量视图），内层 key = specName
 ```
 
-**生命周期**：与 dcgDict/rpmMetaSources **完全同构**——per-BuildInfo 生命周期（key 为 `<namespace>/<buildinfo.name>`，buildinfo.name 即 `BuildInfo.metadata.name`，与父 Build 同名）：Pending/initBuildInfo 步骤 0 **每轮重新组装并覆盖写回**（Pending 重入不消费缓存命中——瞬态失败仓库下轮重试，6.2.2），进入 Processing 后命中**直接复用**；进程重启后缓存丢失，首个到达轮按 Snapshot 各仓库 `url+commit` 重新组装回填；恢复时的解析环境与输入约束见下文及 10.2.4。失效（BuildInfo 终态/re-get 404）与 tombstone 宽限清扫规则**完整复用** dcgDict 机制（4.4/B.9，含 `--build-info-dcg-prune-grace` 宽限期），**无 TTL、无过期时间**。
+**生命周期**：与 dcgDict/rpmMetaSources **完全同构**——per-BuildInfo 生命周期（key 为 `<namespace>/<buildinfo.name>`，buildinfo.name 即 `BuildInfo.metadata.name`，与父 Build 同名）：Pending/initBuildInfo 步骤 0 **每轮重新组装并覆盖写回**（Pending 重入不消费缓存命中——瞬态失败仓库下轮重试，6.2.2），进入 Processing 后命中**直接复用**；进程重启后缓存丢失，首个到达轮按 Snapshot 各仓库 `url+commit` 重新组装回填；恢复时的解析环境与输入约束见下文。失效（BuildInfo 终态/re-get 404）与 tombstone 宽限清扫规则**完整复用** dcgDict 机制（4.4/B.9，含 `--build-info-dcg-prune-grace` 宽限期），**无 TTL、无过期时间**。
 
 #### B.11.2 Cache.specFileCache（全局 LRU） <a id="15112-cachespecfilecache全局-lru"></a>
 
@@ -1511,7 +1440,7 @@ specDepends 使用 per-BuildInfo 解析结果缓存和全局 spec 文件内容 L
 4. **统一刷新回缓存**：一轮补源**全部完成后**（无瞬态失败），按 6.2.2 的 `unparsable_spec` 规则覆盖合并视图中的 `BuildRequires`，再加 Lock 将结果统一写回 specDependsCache（key = `<namespace>/<buildinfo.name>`，value = 各仓 `map[string]SpecDepend` 按 specName 合并的 BuildInfo 级全量视图）；存在瞬态失败仓库 → 本轮不判组装完成、保持 Pending（写回与否不影响正确性：Pending 下轮重新组装覆盖；进入 Processing 的前提是最近一轮组装无瞬态失败缺口——确定性失败降级仓库为有意排除，不算缺口）；
 5. **组装完成**：写回后的缓存条目即本轮 specDepends 视图，供本轮构建集判定、建图、统一校验与 Job payload 注入消费（B.3.1）；Processing 后续轮次回到步骤 1 直接命中（Pending 轮重入则每轮重新组装，6.2.2）。
 
-Snapshot 固定 url/commit 只保证源码输入不变，不保证任意宏展开结果确定。重组装还依赖相同架构、项目宏及解析环境，且不能消除 spec 对时间、随机数等外部因素的依赖；目标方案中的环境绑定和结果缓存边界见 10.2.4。已持久化的 BuildGraph.status.nodes 仍是依赖图的事实来源（G-02），缓存失效不能改写已经确认的图决策。
+Snapshot 固定 url/commit 只保证源码输入不变，不保证任意宏展开结果确定。重组装还依赖相同架构、项目宏及解析环境，且不能消除 spec 对时间、随机数等外部因素的依赖。已持久化的 BuildGraph.status.nodes 仍是依赖图的事实来源（G-02），缓存失效不能改写已经确认的图决策。
 
 
 **错误语义**：
@@ -1621,7 +1550,7 @@ func rpmAvailable(sources []rpmMetaSource, name, constraint) bool {
 
 > Go 落地点：`specparse.go`（解析产物为 `SpecDepend`）。
 
-本节描述当前本地解析实现。按发行版和架构复用环境、逐次沙箱执行的目标方案见 10.2；该方案落地后仍保留本节的命令参数、受限补源、结果建模及不回退原文解析规则，环境级失败与包级失败的区别按 10.2.4 处理。
+本节描述当前本地解析实现，包括命令参数、受限补源、结果建模及不回退原文解析规则。
 
 > **解析产物去向（B.11）**：spec 文件原始内容先写入全局 `Cache.specFileCache`（两层 key `commitID`→`specFileName`，LRU，写入与解析成败解耦），解析结果（`map[string]SpecDepend`）按 specName 合并为 BuildInfo 级全量视图后写入 per-BuildInfo 缓存 `Cache.specDependsCache`（key = `<namespace>/<buildinfo.name>`，6.2.2），不再落库至 `BuildInfo.spec`。
 
