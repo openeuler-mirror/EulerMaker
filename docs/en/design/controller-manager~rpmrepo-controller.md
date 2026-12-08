@@ -131,7 +131,7 @@ Success clears release.transition; failure/abort retains it. Business terminal s
 
 ### 3.2 Conditions and time
 
-Condition types distinguish process materialization from formal publication, following the [RpmRepoStatus model](../../zh/design/data-models.md#rpmrepostatus).
+Condition types distinguish process materialization from formal publication, following the [RpmRepoStatus model](data-models.md#rpmrepostatus).
 
 | Type | Meaning | True | False |
 | --- | --- | --- | --- |

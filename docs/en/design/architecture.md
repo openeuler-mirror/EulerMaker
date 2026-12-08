@@ -4,7 +4,7 @@
 
 EulerMaker organizes package builds around resource objects and asynchronous control loops. The API stores build intent and state, controllers orchestrate the workflow, Scheduler allocates execution resources, and Runners execute jobs. Source and artifact services supply the data needed for builds.
 
-This document describes system-level boundaries and the complete build lifecycle. Resource definitions are covered in the [data model](../../zh/design/data-models.md); component references are listed at the end. Component documents without English editions link to the Chinese originals.
+This document describes system-level boundaries and the complete build lifecycle. Resource definitions are covered in the [data model](data-models.md); component references are listed at the end. Component documents without English editions link to the Chinese originals.
 
 ## 1. Goals and principles
 
@@ -46,7 +46,7 @@ etcd and Elasticsearch are primary stores with different responsibilities, not a
 | Git Server | Git repository caching, reference resolution, and source queries |
 | Artifact Manager | Log/file ingestion, manifest sealing, optional signing, repository materialization, and release activation |
 
-Project defines a distribution build environment and its ownership boundary. Build, Snapshot, BuildInfo, BuildGraph, RpmRepo, and Job are project-scoped; Runner, Config, and Script are cluster-scoped. IAM uses a separate API group. See the [data model](../../zh/design/data-models.md) for complete field and scope definitions.
+Project defines a distribution build environment and its ownership boundary. Build, Snapshot, BuildInfo, BuildGraph, RpmRepo, and Job are project-scoped; Runner, Config, and Script are cluster-scoped. IAM uses a separate API group. See the [data model](data-models.md) for complete field and scope definitions.
 
 BuildInfo Controller maintains BuildGraph; there is no separate BuildGraph controller. Artifact Manager's manifest is the source of truth for the log and artifact collection, while Job is the source of truth for execution progress. Neither replaces the other. Artifact Manager does not write business API objects, and controllers do not scan its internal directories.
 
@@ -118,7 +118,7 @@ References without an English edition link to the Chinese documents:
 
 | Topic | Documentation |
 | --- | --- |
-| Resource fields, labels, and configuration | [Data models](../../zh/design/data-models.md), [labels](../../zh/design/labels.md), [Config](../../zh/design/data-models~config.md) |
+| Resource fields, labels, and configuration | [Data models](data-models.md), [labels](../../zh/design/labels.md), [Config](../../zh/design/data-models~config.md) |
 | APIs, authentication, and authorization | [API Server](ebs-apiserver.md), [Gateway](ebs-gateway.md) |
 | Sources and dependency orchestration | [Git Server](../../zh/design/git-server.md), [Snapshot Controller](../../zh/design/controller-manager~snapshot-controller.md), [BuildInfo Controller](../../zh/design/controller-manager~buildinfo-controller.md) |
 | Scheduling and execution recovery | [Scheduler](scheduler.md), [Runner](runner.md), [Script](../../zh/design/data-models~script.md) |

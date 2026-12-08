@@ -1180,7 +1180,7 @@ Ready directories are immutable. New versions require new repositoryUID and expl
 
 #### 8.5 Data model
 
-Control-plane types are in [data models](../../zh/design/data-models.md), advancement/recovery in [RpmRepo Controller](../../zh/design/controller-manager~rpmrepo-controller.md). These local/request/response states are not control-plane RpmRepo states.
+Control-plane types are in [data models](data-models.md), advancement/recovery in [RpmRepo Controller](../../zh/design/controller-manager~rpmrepo-controller.md). These local/request/response states are not control-plane RpmRepo states.
 
 ```go
 type RepositoryState string
