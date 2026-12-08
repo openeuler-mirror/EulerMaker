@@ -1,5 +1,7 @@
 # BuildInfo Controller 设计
 
+中文 | [English](../../en/design/controller-manager~buildinfo-controller.md)
+
 ## 一、定位与范围
 
 BuildInfo Controller 负责组装 spec 依赖、构建和持久化依赖图、破环派发 Job，以及汇总构建结果。运行框架沿用 [controller-manager.md](controller-manager.md)，公共数据模型见 [data-models.md](data-models.md)，上游协作契约见第 2.5 节。
