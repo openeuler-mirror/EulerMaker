@@ -1,4 +1,6 @@
-# EulerMaker 对象结构体字段说明
+# EulerMaker 数据模型与 API 约定
+
+中文 | [English](../../en/design/data-models.md)
 
 ## 概述
 

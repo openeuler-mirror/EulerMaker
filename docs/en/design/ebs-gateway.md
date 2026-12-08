@@ -165,7 +165,7 @@ The following sections retain their reference numbers. Their full input, error, 
 
 ## Resource ownership contracts
 
-BuildGraph fields/lifecycle are in the [data model](../../zh/design/data-models.md#buildgraph构建依赖图). Cluster Config is Ops/Admin-only regardless of Project membership; see [Config](../../zh/design/data-models~config.md#11-config-公共资源与访问权限).
+BuildGraph fields/lifecycle are in the [data model](data-models.md#buildgraph). Cluster Config is Ops/Admin-only regardless of Project membership; see [Config](../../zh/design/data-models~config.md#11-config-公共资源与访问权限).
 
 Cluster Script uses `/apis/ebs/v1/scripts`: authenticated Users (including Ops/Admin) and Runners can get/list; Service receives 403, anonymous/invalid tokens 401. Reads/writes use authenticated limits; only Ops/Admin can create, PUT/PATCH, or delete. No Watch, status, or Project-scoped routes. Apiserver validates supplied delete UID/resourceVersion preconditions, contents, and update conflicts; Gateway has no name-based delete restriction and does not validate script bodies. See [Script](../../zh/design/data-models~script.md).
 

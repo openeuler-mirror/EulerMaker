@@ -4,7 +4,7 @@
 
 ## 1. Role, goals, and non-goals
 
-BuildInfo Controller assembles spec dependencies, constructs and persists dependency graphs, dispatches Jobs with cycle breaking, and aggregates build results. It uses the [Controller Manager framework](controller-manager.md) and public [data models](../../zh/design/data-models.md); Section 2.5 defines upstream contracts.
+BuildInfo Controller assembles spec dependencies, constructs and persists dependency graphs, dispatches Jobs with cycle breaking, and aggregates build results. It uses the [Controller Manager framework](controller-manager.md) and public [data models](data-models.md); Section 2.5 defines upstream contracts.
 
 Responsibility boundaries:
 
@@ -80,7 +80,7 @@ BuildInfo and Build share Project and name; B.2 defines creation inputs.
 - Persist BuildPayloadInvalid=True before stopping new dispatch. Reuse the parent-abort Job scan and best-effort `/abort`; once every visible nonterminal Job has been attempted, write BuildInfo Failed without waiting for terminal Jobs or requiring abort success. Build then writes Failed/build without aggregation/publication. RpmRepo stops later staging/publication actions after observing Failed and closes its own failure path. Detailed configuration errors remain only in BuildInfo condition messages.
 - Build `/abort` synchronously sets Build.status.phase=Aborted. Each reconciliation's guard stops new dispatch and lists Jobs by Project and ebs.io/build-name, with full pagination. Attempt at most 100 aborts per round (a fixed code constant), carrying observed UID; preserve terminal Jobs and treat 404 as absent. Log individual failures/unknown outcomes and continue. Between batches keep BuildInfo nonterminal and requeue after 1s, relisting each round. Track attempted names/UIDs and failure summaries in memory by BuildInfo UID, so failed Jobs do not monopolize later batches. Restart rescans and may repeat attempts, relying on idempotent abort. Deletion, terminal state, or cache expiry clears progress. After all batches, record failure count and at most three examples in JobAbortFailed=True/reason=JobAbortFailed when failures exist; List failure also records that condition. Do not write BuildInfo state during batches; finally write Aborted without waiting for failed Jobs or Runner to stop, and do not continue reconciliation because of those failures. Retry terminal writes through normal write-error handling. Context cancellation ends the attempt for later recovery. Jobs may remain running and require operational `/abort`; terminal BuildInfo provides no background compensation. A physically absent parent Build or Terminating Project follows direct-terminal rules. A deleting parent instead stops production and waits for reliable Build-driven cleanup. Already terminal BuildInfo keeps its business result but remains subject to Build deletion.
 
-Public fields are defined by [data models](../../zh/design/data-models.md) and api/ebs/v1. Appendix B defines access and field consumption; Section 11 defines cross-component acceptance.
+Public fields are defined by [data models](data-models.md) and api/ebs/v1. Appendix B defines access and field consumption; Section 11 defines cross-component acceptance.
 
 ## 3. Invariants
 
@@ -164,7 +164,7 @@ Pending → Processing → Completed is one-way. E-31 may reach Failed from Pend
 
 ### 5.2 Unified result state machine
 
-status.specResults keys are `repository/spec-file`; repository preparation failure or stopping before discovering specs uses `repository/`. See [BuildInfoStatus](../../zh/design/data-models.md#buildinfostatus). Successful parsing requires specName; failed parsing or stopping before parsing may leave it empty. Keys never migrate.
+status.specResults keys are `repository/spec-file`; repository preparation failure or stopping before discovering specs uses `repository/`. See [BuildInfoStatus](data-models.md#buildinfostatus). Successful parsing requires specName; failed parsing or stopping before parsing may leave it empty. Keys never migrate.
 
 Normal results progress Prepared → Running → Succeeded / InstallFailed / BuildFailed. Preparation failure writes PrepareFailed; unsupported architecture writes ArchUnsupported; pre-dispatch missing dependencies write RpmDependsMissing; explicit creation rejection writes BuildFailed. Retryable input errors do not write PrepareFailed. A rebuild entering Running clears prior-generation diagnostics and missingDeps.
 
@@ -850,7 +850,7 @@ The package-local Fake implements identity/version conflicts, malformed success 
 
 ## Appendix B: Data contracts
 
-[Data models](../../zh/design/data-models.md) and api/ebs/v1 are authoritative; JSON wire fields use camelCase.
+[Data models](data-models.md) and api/ebs/v1 are authoritative; JSON wire fields use camelCase.
 
 ### B.1 Resource access matrix
 
@@ -912,7 +912,7 @@ SpecDepend is a controller-internal specparse/cache type, not public API:
 | --- | --- |
 | status.phase | Pending → Processing → Completed; configuration failure Failed; abort Aborted |
 | status.conditions | Object diagnostics and stop markers (8.1.1) |
-| status.specResults | [Source keys/unified fields](../../zh/design/data-models.md#buildinfostatus); persist the complete parsed build set and preparation failures before Job creation |
+| status.specResults | [Source keys/unified fields](data-models.md#buildinfostatus); persist the complete parsed build set and preparation failures before Job creation |
 
 Backfill forms source keys from immutable payload package_name/spec_file_name and verifies result specName against validated Job identity. Missing/mismatched fields only log; never guess keys or overwrite PrepareFailed. A temporary specName→key index supports dependency calculations and is rebuilt from results after restart, not persisted.
 
@@ -1095,7 +1095,7 @@ metav1.Condition comes from k8s.io/apimachinery/pkg/apis/meta/v1; 8.1.1 defines 
 
 ### B.9 BuildGraph persistence and DCG cache (G-02)
 
-BuildGraph has the same Project and name as BuildInfo and is persisted separately by this controller. Its structure and lifecycle follow the [data model](../../zh/design/data-models.md#buildgraph构建依赖图). single neither creates nor queries BuildGraph. No separate controller or polling source is introduced.
+BuildGraph has the same Project and name as BuildInfo and is persisted separately by this controller. Its structure and lifecycle follow the [data model](data-models.md#buildgraph). single neither creates nor queries BuildGraph. No separate controller or polling source is introduced.
 
 #### Acquisition and caching
 

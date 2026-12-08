@@ -23,7 +23,7 @@ Job and Runner use etcd for scheduling, heartbeats, and execution-state List/Wat
 - Emulate Watch for every resource or provide a general transaction across objects or etcd/ES.
 - Automatically migrate historical business data or guarantee arbitrary mixed-version operation and downgrades.
 
-This document covers request, data, and recovery boundaries before detailed protocols. See the [data model](../../zh/design/data-models.md) for public fields and the appendix for implementation locations, flags, and examples. Links to component documents without an English version point to their Chinese editions. API paths here are internal apiserver contracts, not a promise that Gateway exposes the same methods.
+This document covers request, data, and recovery boundaries before detailed protocols. See the [data model](data-models.md) for public fields and the appendix for implementation locations, flags, and examples. Links to component documents without an English version point to their Chinese editions. API paths here are internal apiserver contracts, not a promise that Gateway exposes the same methods.
 
 ## 2. Architecture and core request flows
 
@@ -353,7 +353,7 @@ Resource strategies preserve old status on ordinary updates and old spec on `/st
 | BuildGraph | Preserve complete status.nodes; do not default phase/stage |
 | RpmRepo | Retain only the paired repositoryUID/contentURL baseline and explicit release.phase=Skipped; clear other repository/release fields and conditions. An omitted repository remains nil |
 
-BuildGraph has no spec; nodes must be an object, including `{}`. Creation requires a controller ownerReference to the same-project, same-name BuildInfo, verifies its UID, and makes ownership immutable. Edges must reference graph nodes with outDep matching build/install incoming edges; cycles and self-loops are allowed. Status updates use the graph's own resourceVersion and retain metadata, node set, Version, initial InDep, and existing BootstrapBreak. Recorded install edges cannot be removed; runtime additions, corresponding outDep changes, and new break points are allowed. Main updates cannot modify status. Generic request-size limits still apply to full graph creation/updates. See the [BuildGraph data model](../../zh/design/data-models.md#buildgraph构建依赖图).
+BuildGraph has no spec; nodes must be an object, including `{}`. Creation requires a controller ownerReference to the same-project, same-name BuildInfo, verifies its UID, and makes ownership immutable. Edges must reference graph nodes with outDep matching build/install incoming edges; cycles and self-loops are allowed. Status updates use the graph's own resourceVersion and retain metadata, node set, Version, initial InDep, and existing BootstrapBreak. Recorded install edges cannot be removed; runtime additions, corresponding outDep changes, and new break points are allowed. Main updates cannot modify status. Generic request-size limits still apply to full graph creation/updates. See the [BuildGraph data model](data-models.md#buildgraph).
 
 RpmRepo creation rejects an unpaired repositoryUID/contentURL with 422. It also requires nonempty `ebs.io/target-arch`, set by Build Controller from the corresponding Build spec.arch. This label-presence check applies at creation, not ordinary/status updates. Repository state has no phase; RpmRepo Controller maintains subsequent status.
 
@@ -361,7 +361,7 @@ Runner `/status` retains spec and protected metadata through `ResetObjectMetaFor
 
 Additional defaults and field rules:
 
-- Project displayName defaults to its requested name. Empty Project defaultRef becomes `refs/heads/master`. Project/Snapshot defaultRef and PackageRepo ref require complete `refs/...` strings, not bare branches, commit IDs, or legacy objects. Snapshot defaultRef is not defaulted; empty repository ref remains empty. Optional PackageRepo.commitID must be a full 40-character lowercase hexadecimal SHA. Both commitID and ref may be set and are validated on Project/Snapshot creation and updates; resolution follows the [data model](../../zh/design/data-models.md).
+- Project displayName defaults to its requested name. Empty Project defaultRef becomes `refs/heads/master`. Project/Snapshot defaultRef and PackageRepo ref require complete `refs/...` strings, not bare branches, commit IDs, or legacy objects. Snapshot defaultRef is not defaulted; empty repository ref remains empty. Optional PackageRepo.commitID must be a full 40-character lowercase hexadecimal SHA. Both commitID and ref may be set and are validated on Project/Snapshot creation and updates; resolution follows the [data model](data-models.md).
 - Build buildType is mandatory with no default. Missing values return 422. Only non-single Builds may set publish; omission defaults to true and explicit false is retained. A single Build carrying publish returns 422. Publish follows spec immutability; Project does not store publication policy.
 - Omitted Build priority is persisted from the same Project read used during admission: community defaults to 5, personal to 0. Explicit values, including zero, are retained. Dry-run returns the same default without persisting it. Priority is immutable and not recalculated after project-type changes.
 - Job runtime defaults to `ct`, timeoutSeconds to `10800`; Runner type defaults to `ct`.
