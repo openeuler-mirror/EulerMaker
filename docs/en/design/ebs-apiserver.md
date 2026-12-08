@@ -512,7 +512,7 @@ Once Job phase is Succeeded/Failed/Aborted, no status change is allowed; semanti
 
 Scheduler, Runner, and Job Controller must supply resourceVersion for status writes. On conflict they reread and decide again, stopping at terminal state rather than replaying old status with a new version. Abort itself requires UID, not a frontend-fetched resourceVersion. Ordinary updates cannot replace abort authorization.
 
-Aborted/endTime denotes logical cancellation, not process termination. Runner reacts asynchronously through Watch and may continue while offline. No physical-stop deadline or cascading abort of parent Build/BuildInfo/other Jobs is promised; see [Runner abort](../../zh/design/runner.md#87-job-主动中止).
+Aborted/endTime denotes logical cancellation, not process termination. Runner reacts asynchronously through Watch and may continue while offline. No physical-stop deadline or cascading abort of parent Build/BuildInfo/other Jobs is promised; see [Runner abort](runner.md#87-active-job-abort).
 
 #### Abort verification
 
