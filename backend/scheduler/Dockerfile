@@ -11,7 +11,7 @@ COPY api /build/api
 COPY backend/scheduler .
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /scheduler ./cmd/scheduler
 
-FROM openeuler/openeuler:24.03-lts
+FROM openeuler/openeuler:24.03-lts-sp4
 RUN dnf install -y ca-certificates shadow-utils && dnf clean all && groupadd scheduler && useradd -g scheduler -s /sbin/nologin scheduler
 COPY --from=builder /scheduler /usr/local/bin/ebs-scheduler
 USER scheduler

@@ -10,7 +10,7 @@ RUN go mod download
 COPY . .
 RUN go build -ldflags="-s -w" -o git-server ./cmd/git-server
 
-FROM openeuler/openeuler:24.03-lts
+FROM openeuler/openeuler:24.03-lts-sp4
 
 RUN dnf update -y && \
     dnf install -y ca-certificates curl git openssh-clients shadow-utils && \

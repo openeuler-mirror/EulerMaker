@@ -13,7 +13,7 @@ COPY . .
 ARG GIT_COMMIT=unknown
 RUN go build -ldflags="-s -w -X ebs-runner/pkg/runner.agentVersion=${GIT_COMMIT}" -o ebs-runner ./cmd/runner/
 
-FROM openeuler/openeuler:24.03-lts
+FROM openeuler/openeuler:24.03-lts-sp4
 
 RUN dnf update -y && \
     dnf install -y ca-certificates shadow-utils bash && \

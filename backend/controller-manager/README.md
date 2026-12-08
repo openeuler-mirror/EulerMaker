@@ -40,7 +40,7 @@ docker build -f backend/controller-manager/Dockerfile -t eulermaker/controller-m
 
 生产环境应通过 `--apiserver-ca` 校验 ebs-apiserver 服务端证书。启用 apiserver 内部证书认证时，还需设置 `--apiserver-client-cert` 和 `--apiserver-client-key`，证书的 URI SAN 为 `spiffe://eulermaker/internal/controller-manager`。进程默认在 `:8080` 提供 `/healthz`、`/readyz` 和 `/metrics`。
 
-BuildInfo Controller 固定使用 `rpmspec -P` 展开 spec，解析失败不会回退到文本解析。镜像安装 `rpm-build`、`python3` 和 `python3-unversioned-command`，支持通过 Python 3 及 `/usr/bin/python` 计算 ABI；Python RPM 宏由 `rpm-build` 依赖的 `openEuler-rpm-config` 提供。本地运行时也需准备这些解析依赖。该环境不是目标发行版的完整构建环境，不提供 Python 2，也不会自动安装 spec 的全部 `BuildRequires`。RPM 宏可执行 shell/Lua 代码，当前解析未隔离，包仓库来源必须可信。
+BuildInfo Controller 固定使用 `rpmspec -P` 展开 spec，解析失败不会回退到文本解析。运行镜像基于 openEuler 24.03 LTS SP4，显式安装 `rpm-build`、`openEuler-rpm-config`、`python3` 和 `python3-unversioned-command`，支持通过 Python 3 及 `/usr/bin/python` 计算 ABI；`openEuler-rpm-config` 提供 Python RPM 宏以及 `macros.semver` 中的版本拆分和 `installed_version_of` 宏。本地运行时也需准备这些解析依赖。`installed_version_of` 查询解析环境中已安装包的版本；该环境不是目标发行版的完整构建环境，不提供 Python 2，也不会自动安装 spec 的全部 `BuildRequires`。RPM 宏可执行 shell/Lua 代码，当前解析未隔离，包仓库来源必须可信。
 
 默认 `--controllers=*` 会选择全部六个 Controller；可用 `--controllers=-<名称>` 单独关闭。
 
