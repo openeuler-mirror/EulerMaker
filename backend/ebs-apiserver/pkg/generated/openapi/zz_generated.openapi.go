@@ -79,6 +79,7 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		"ebs-api/ebs/v1.SourceManifest":          schema_ebs_api_ebs_v1_SourceManifest(ref),
 		"ebs-api/ebs/v1.SourcePlan":              schema_ebs_api_ebs_v1_SourcePlan(ref),
 		"ebs-api/ebs/v1.SourcePlanSource":        schema_ebs_api_ebs_v1_SourcePlanSource(ref),
+		"ebs-api/ebs/v1.SourceRefFrom":           schema_ebs_api_ebs_v1_SourceRefFrom(ref),
 		"ebs-api/ebs/v1.SourceRepository":        schema_ebs_api_ebs_v1_SourceRepository(ref),
 		"ebs-api/ebs/v1.SourceStatus":            schema_ebs_api_ebs_v1_SourceStatus(ref),
 		"ebs-api/ebs/v1.SpecResult":              schema_ebs_api_ebs_v1_SpecResult(ref),
@@ -2902,6 +2903,34 @@ func schema_ebs_api_ebs_v1_SourcePlanSource(ref common.ReferenceCallback) common
 	}
 }
 
+func schema_ebs_api_ebs_v1_SourceRefFrom(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "SourceRefFrom selects a direct source declaration from a manifest at a fixed source commit.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"source": {
+						SchemaProps: spec.SchemaProps{
+							Default: "",
+							Type:    []string{"string"},
+							Format:  "",
+						},
+					},
+					"manifestSource": {
+						SchemaProps: spec.SchemaProps{
+							Default: "",
+							Type:    []string{"string"},
+							Format:  "",
+						},
+					},
+				},
+				Required: []string{"source", "manifestSource"},
+			},
+		},
+	}
+}
+
 func schema_ebs_api_ebs_v1_SourceRepository(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
@@ -2934,10 +2963,17 @@ func schema_ebs_api_ebs_v1_SourceRepository(ref common.ReferenceCallback) common
 							Format: "",
 						},
 					},
+					"refFrom": {
+						SchemaProps: spec.SchemaProps{
+							Ref: ref("ebs-api/ebs/v1.SourceRefFrom"),
+						},
+					},
 				},
 				Required: []string{"name", "url"},
 			},
 		},
+		Dependencies: []string{
+			"ebs-api/ebs/v1.SourceRefFrom"},
 	}
 }
 
@@ -2947,6 +2983,13 @@ func schema_ebs_api_ebs_v1_SourceStatus(ref common.ReferenceCallback) common.Ope
 			SchemaProps: spec.SchemaProps{
 				Type: []string{"object"},
 				Properties: map[string]spec.Schema{
+					"refValue": {
+						SchemaProps: spec.SchemaProps{
+							Description: "RefValue is the frozen selected ref/commit (or legacy SOURCE value), persisted before resolution.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
 					"originURL": {
 						SchemaProps: spec.SchemaProps{
 							Default: "",

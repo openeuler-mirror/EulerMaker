@@ -7,8 +7,6 @@ import (
 	"sort"
 	"strings"
 	"unicode"
-
-	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 const (
@@ -17,6 +15,7 @@ const (
 	SourceMaxCount         = 16
 	SourceExportMaxCount   = 32
 	SourcePathMaxBytes     = 512
+	SourceRefMaxBytes      = 4096
 )
 
 // SourceManifest is frozen from the main repository commit. Present is state, not YAML input.
@@ -27,11 +26,18 @@ type SourceManifest struct {
 	Exports []SourceExport     `json:"exports,omitempty" yaml:"exports,omitempty"`
 }
 
+// SourceRefFrom selects a direct source declaration from a manifest at a fixed source commit.
+type SourceRefFrom struct {
+	Source         string `json:"source" yaml:"source"`
+	ManifestSource string `json:"manifestSource" yaml:"manifestSource"`
+}
+
 type SourceRepository struct {
-	Name     string `json:"name" yaml:"name"`
-	URL      string `json:"url" yaml:"url"`
-	Ref      string `json:"ref,omitempty" yaml:"ref,omitempty"`
-	CommitID string `json:"commitID,omitempty" yaml:"commitID,omitempty"`
+	Name     string         `json:"name" yaml:"name"`
+	URL      string         `json:"url" yaml:"url"`
+	Ref      string         `json:"ref,omitempty" yaml:"ref,omitempty"`
+	CommitID string         `json:"commitID,omitempty" yaml:"commitID,omitempty"`
+	RefFrom  *SourceRefFrom `json:"refFrom,omitempty" yaml:"refFrom,omitempty"`
 }
 
 type SourceExport struct {
@@ -48,6 +54,8 @@ type SourceArchive struct {
 }
 
 type SourceStatus struct {
+	// RefValue is the frozen selected ref/commit (or legacy SOURCE value), persisted before resolution.
+	RefValue  string            `json:"refValue,omitempty"`
 	OriginURL string            `json:"originURL"`
 	CommitID  string            `json:"commitID,omitempty"`
 	CloneURL  string            `json:"cloneURL,omitempty"`
@@ -62,12 +70,23 @@ func (s PackageRepoStatus) SourcesReady() bool {
 	}
 	for _, input := range s.SourceManifest.Sources {
 		source, exists := s.Sources[input.Name]
+		if !ValidSourceRefState(input, source) {
+			return false
+		}
+		if input.RefFrom != nil && (!ValidSourceRefValue(source.RefValue) || input.RefFrom.Source != "main" && !ValidSourceCommit(s.Sources[input.RefFrom.Source].CommitID)) {
+			return false
+		}
 		if !exists || source.OriginURL != input.URL || !ValidSourceCommit(source.CommitID) || source.CloneURL == "" || source.Error != nil || input.CommitID != "" && input.CommitID != source.CommitID {
 			return false
 		}
 	}
 	return true
 }
+
+// Source identifiers allow repository-style underscores while remaining safe directory names.
+var sourceNamePattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?$`)
+
+var shortSourceCommitPattern = regexp.MustCompile(`^[0-9a-fA-F]{4,40}$`)
 
 var sourceCommitPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
@@ -104,15 +123,37 @@ func (m *SourceManifest) Validate() error {
 	}
 	names := map[string]bool{"main": true}
 	for i, s := range m.Sources {
-		if len(validation.IsDNS1123Label(s.Name)) != 0 || names[s.Name] {
+		if !sourceNamePattern.MatchString(s.Name) || names[s.Name] {
 			return fmt.Errorf("sources[%d]: invalid or duplicate name", i)
 		}
 		names[s.Name] = true
 		if !validSourceURL(s.URL) {
 			return fmt.Errorf("sources[%d]: invalid repository URL", i)
 		}
-		if s.Ref == "" && s.CommitID == "" || s.Ref != "" && !ValidSourceRef(s.Ref) || s.CommitID != "" && !ValidSourceCommit(s.CommitID) {
-			return fmt.Errorf("sources[%d]: full commitID or ref required", i)
+		if s.RefFrom != nil {
+			if s.Ref != "" || s.CommitID != "" || !sourceNamePattern.MatchString(s.RefFrom.ManifestSource) || s.RefFrom.ManifestSource == "main" {
+				return fmt.Errorf("sources[%d]: refFrom requires a valid manifestSource and excludes ref/commitID", i)
+			}
+		} else if s.Ref != "" && !ValidSourceRef(s.Ref) || s.CommitID != "" && !ValidSourceCommit(s.CommitID) {
+			return fmt.Errorf("sources[%d]: invalid commitID or ref", i)
+		}
+	}
+	dependencies := make(map[string]string)
+	for _, source := range m.Sources {
+		if source.RefFrom != nil {
+			if !names[source.RefFrom.Source] {
+				return fmt.Errorf("source %s: unknown refFrom source", source.Name)
+			}
+			dependencies[source.Name] = source.RefFrom.Source
+		}
+	}
+	for name := range dependencies {
+		seen := make(map[string]bool)
+		for current := name; current != "" && current != "main"; current = dependencies[current] {
+			if seen[current] {
+				return fmt.Errorf("source %s: cyclic refFrom dependency", name)
+			}
+			seen[current] = true
 		}
 	}
 	var outputs []string
@@ -218,4 +259,36 @@ func sourceOutput(e SourceExport) string {
 		return e.Archive.Path
 	}
 	return e.Directory
+}
+
+// ValidSourceRefValue accepts full commits, full refs and unambiguous branch/tag names.
+// Short hexadecimal object names are deliberately unsupported.
+func ValidSourceRefValue(value string) bool {
+	if value == "" || len(value) > SourceRefMaxBytes || strings.IndexFunc(value, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return false
+	}
+	if ValidSourceCommit(value) {
+		return true
+	}
+	if strings.HasPrefix(value, "refs/") {
+		return ValidSourceRef(value)
+	}
+	if strings.HasPrefix(value, "-") || value == "HEAD" || value == "@" {
+		return false
+	}
+	if shortSourceCommitPattern.MatchString(value) {
+		return false
+	}
+	return ValidSourceRef("refs/heads/" + value)
+}
+
+// ValidSourceRefState checks the persisted selector before and after commit resolution.
+func ValidSourceRefState(input SourceRepository, status SourceStatus) bool {
+	if input.RefFrom == nil {
+		return status.RefValue == ""
+	}
+	if status.RefValue == "" {
+		return status.CommitID == ""
+	}
+	return ValidSourceRefValue(status.RefValue) && (status.CommitID == "" || !ValidSourceCommit(status.RefValue) || status.CommitID == status.RefValue)
 }

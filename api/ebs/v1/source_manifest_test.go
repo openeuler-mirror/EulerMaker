@@ -84,7 +84,6 @@ func TestSourceManifestValidation(t *testing.T) {
 		{"export limit", func(m *SourceManifest) { m.Exports = make([]SourceExport, SourceExportMaxCount+1) }},
 		{"reserved source", func(m *SourceManifest) { m.Sources[0].Name = "main" }},
 		{"duplicate source", func(m *SourceManifest) { m.Sources = append(m.Sources, m.Sources[0]) }},
-		{"missing selector", func(m *SourceManifest) { m.Sources[0].Ref = "" }},
 		{"short commit", func(m *SourceManifest) { m.Sources[0].CommitID = "abc1234" }},
 		{"bad ref with valid commit", func(m *SourceManifest) { m.Sources[0].CommitID = strings.Repeat("a", 40); m.Sources[0].Ref = "main" }},
 		{"password", func(m *SourceManifest) { m.Sources[0].URL = "ssh://git:secret@example.com/repo" }},
@@ -99,8 +98,8 @@ func TestSourceManifestValidation(t *testing.T) {
 		{"ancestor output", func(m *SourceManifest) {
 			m.Exports = append(m.Exports, SourceExport{Source: "main", Directory: "kernel.tar.gz/child"})
 		}},
-		{"traversal", func(m *SourceManifest) { m.Exports[0].Subdir = "a/../b" }},
-		{"absolute", func(m *SourceManifest) { m.Exports[0].Archive.Prefix = "/etc" }},
+		{"subdir traversal", func(m *SourceManifest) { m.Exports[0].Subdir = "a/../b" }},
+		{"absolute archive prefix", func(m *SourceManifest) { m.Exports[0].Archive.Prefix = "/etc" }},
 		{"git metadata", func(m *SourceManifest) { m.Exports[0].Archive.Prefix = ".git/config" }},
 		{"internal path", func(m *SourceManifest) { m.Exports[0].Archive.Prefix = ".ebs-ready" }},
 		{"glob exclusion", func(m *SourceManifest) { m.Exports[0].Exclude = []string{"*.spec"} }},
@@ -181,5 +180,98 @@ func TestSourceNormalizationAndDeepCopy(t *testing.T) {
 	var decoded PackageRepoStatus
 	if err := json.Unmarshal(encoded, &decoded); err != nil || !reflect.DeepEqual(state, &decoded) {
 		t.Fatalf("round trip: %v", err)
+	}
+}
+
+func TestSourceManifestAllowsInheritedBranch(t *testing.T) {
+	m := sourceFixture()
+	m.Sources[0].Ref = ""
+	if err := m.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSourceNames(t *testing.T) {
+	for _, name := range []string{"a", "kata_integration", "kernel-package", "a_-b", strings.Repeat("a", 63)} {
+		m := sourceFixture()
+		m.Sources[0].Name = name
+		m.Exports[0].Source = name
+		m.Sources = append(m.Sources, SourceRepository{Name: "consumer", URL: "https://example.com/repo", RefFrom: &SourceRefFrom{Source: name, ManifestSource: name}})
+		if err := m.Validate(); err != nil {
+			t.Fatalf("valid source %q: %v", name, err)
+		}
+	}
+	for _, name := range []string{"", "_kata", "kata_", "-kata", "kata-", "Kata", "kata.integration", "../kata", "kata/integration", "kata integration", "kata\n", strings.Repeat("a", 64)} {
+		for _, selector := range []bool{false, true} {
+			m := sourceFixture()
+			if selector {
+				m.Sources[0].Ref = ""
+				m.Sources[0].RefFrom = &SourceRefFrom{Source: "main", ManifestSource: name}
+			} else {
+				m.Sources[0].Name = name
+				m.Exports[0].Source = name
+			}
+			if err := m.Validate(); err == nil {
+				t.Fatalf("invalid name %q accepted (manifestSource=%v)", name, selector)
+			}
+		}
+	}
+}
+
+func TestRefFromValidation(t *testing.T) {
+	m := sourceFixture()
+	m.Sources[0].Ref = ""
+	m.Sources[0].RefFrom = &SourceRefFrom{Source: "package", ManifestSource: "kernel"}
+	m.Sources = append(m.Sources, SourceRepository{Name: "package", URL: "https://example.com/package", Ref: "refs/heads/main"})
+	if err := m.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*SourceManifest)
+	}{
+		{"missing manifest source", func(m *SourceManifest) { m.Sources[0].RefFrom.ManifestSource = "" }},
+		{"reserved manifest source", func(m *SourceManifest) { m.Sources[0].RefFrom.ManifestSource = "main" }},
+		{"unknown", func(m *SourceManifest) { m.Sources[0].RefFrom.Source = "missing" }},
+		{"self", func(m *SourceManifest) { m.Sources[0].RefFrom.Source = "kernel" }},
+		{"cycle", func(m *SourceManifest) {
+			m.Sources[1].Ref = ""
+			m.Sources[1].RefFrom = &SourceRefFrom{Source: "kernel", ManifestSource: "kernel"}
+		}},
+		{"ref conflict", func(m *SourceManifest) { m.Sources[0].Ref = "refs/heads/main" }},
+		{"commit conflict", func(m *SourceManifest) { m.Sources[0].CommitID = strings.Repeat("a", 40) }},
+		{"invalid source name", func(m *SourceManifest) { m.Sources[0].RefFrom.ManifestSource = "../SOURCE" }},
+		{"space", func(m *SourceManifest) { m.Sources[0].RefFrom.ManifestSource = "file --option" }},
+		{"control", func(m *SourceManifest) { m.Sources[0].RefFrom.ManifestSource = "file\x00" }},
+		{"slash in source name", func(m *SourceManifest) { m.Sources[0].RefFrom.ManifestSource = "/SOURCE" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			copy := m.DeepCopy()
+			tc.change(copy)
+			if copy.Validate() == nil {
+				t.Fatal("accepted invalid refFrom")
+			}
+		})
+	}
+	copy := m.DeepCopy()
+	copy.Sources[0].RefFrom.Source = "main"
+	if err := copy.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if m.Sources[0].RefFrom.Source != "package" {
+		t.Fatal("DeepCopy shares refFrom")
+	}
+}
+
+func TestSourceRefValue(t *testing.T) {
+	for _, value := range []string{strings.Repeat("a", 40), "refs/tags/v7.3", "v7.3", "openEuler-24.03-LTS-Next", "release/next"} {
+		if !ValidSourceRefValue(value) {
+			t.Errorf("rejected %q", value)
+		}
+	}
+	for _, value := range []string{"", "abc1234", "HEAD", "-option", "main\nnext", "main next", "main~1", "refs/heads/../main", "$(command arg)", strings.Repeat("a", 4097)} {
+		if ValidSourceRefValue(value) {
+			t.Errorf("accepted %q", value)
+		}
 	}
 }

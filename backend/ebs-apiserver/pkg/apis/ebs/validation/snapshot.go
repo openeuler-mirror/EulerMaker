@@ -60,6 +60,15 @@ func ValidateSnapshotStatusUpdate(obj, old *ebsv1.Snapshot) field.ErrorList {
 						errs = append(errs, field.Forbidden(q, "source must match manifest"))
 						continue
 					}
+					if !ebsv1.ValidSourceRefState(input, source) {
+						errs = append(errs, field.Forbidden(q, "refValue must match the source selector"))
+					}
+					if input.RefFrom != nil && source.RefValue != "" && input.RefFrom.Source != "main" {
+						dependency := status.Sources[input.RefFrom.Source]
+						if !ebsv1.ValidSourceCommit(dependency.CommitID) || dependency.CloneURL == "" || dependency.Error != nil {
+							errs = append(errs, field.Forbidden(q, "refFrom dependency must be fixed first"))
+						}
+					}
 					if source.CommitID != "" && (!ebsv1.ValidSourceCommit(source.CommitID) || source.CloneURL == "" || source.Error != nil || input.CommitID != "" && source.CommitID != input.CommitID) {
 						errs = append(errs, field.Forbidden(q, "resolved source requires matching commit, cloneURL and no error"))
 					}
@@ -80,6 +89,9 @@ func ValidateSnapshotStatusUpdate(obj, old *ebsv1.Snapshot) field.ErrorList {
 			errs = append(errs, field.Forbidden(p.Child("sourceManifest"), "frozen manifest is immutable"))
 		}
 		for key, source := range previous.Sources {
+			if source.RefValue != "" && source.RefValue != next.Sources[key].RefValue {
+				errs = append(errs, field.Forbidden(p.Child("sources").Key(key), "fixed refFrom value is immutable"))
+			}
 			if source.CommitID != "" && !reflect.DeepEqual(source, next.Sources[key]) {
 				errs = append(errs, field.Forbidden(p.Child("sources").Key(key), "fixed source is immutable"))
 			}

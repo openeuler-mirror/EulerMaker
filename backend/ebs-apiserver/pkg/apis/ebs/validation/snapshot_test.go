@@ -194,3 +194,66 @@ func validSnapshot() *ebsv1.Snapshot {
 		},
 	}
 }
+
+func TestSnapshotRefFromCheckpoints(t *testing.T) {
+	base := &ebsv1.Snapshot{Spec: ebsv1.SnapshotSpec{PackageRepos: []ebsv1.PackageRepo{{Name: "pkg", URL: "https://example.com/main"}}}}
+	partial := base.DeepCopy()
+	partial.Status = ebsv1.SnapshotStatus{Phase: ebsv1.SnapshotProcessing, PackageRepoStatuses: map[string]ebsv1.PackageRepoStatus{"pkg": {
+		CommitID: strings.Repeat("a", 40), CloneURL: "git-server:///main",
+		SourceManifest: &ebsv1.SourceManifest{Version: 1, Present: true, Sources: []ebsv1.SourceRepository{
+			{Name: "kernel", URL: "https://example.com/kernel", RefFrom: &ebsv1.SourceRefFrom{Source: "package", ManifestSource: "kernel"}},
+			{Name: "package", URL: "https://example.com/package", Ref: "refs/heads/next"},
+		}},
+		Sources: map[string]ebsv1.SourceStatus{
+			"package": {OriginURL: "https://example.com/package", CommitID: strings.Repeat("b", 40), CloneURL: "git-server:///package"},
+			"kernel":  {OriginURL: "https://example.com/kernel", RefValue: strings.Repeat("c", 40)},
+		},
+	}}}
+	if errs := ValidateSnapshotStatusUpdate(partial, base); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	ready := partial.DeepCopy()
+	entry := ready.Status.PackageRepoStatuses["pkg"].Sources["kernel"]
+	entry.CommitID = entry.RefValue
+	entry.CloneURL = "git-server:///kernel"
+	ready.Status.PackageRepoStatuses["pkg"].Sources["kernel"] = entry
+	ready.Status.Phase = ebsv1.SnapshotActive
+	if errs := ValidateSnapshotStatusUpdate(ready, partial); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*ebsv1.Snapshot)
+	}{
+		{"missing dependency", func(s *ebsv1.Snapshot) { delete(s.Status.PackageRepoStatuses["pkg"].Sources, "package") }},
+		{"change frozen value", func(s *ebsv1.Snapshot) {
+			v := s.Status.PackageRepoStatuses["pkg"].Sources["kernel"]
+			v.RefValue = "v8"
+			s.Status.PackageRepoStatuses["pkg"].Sources["kernel"] = v
+		}},
+		{"remove frozen value", func(s *ebsv1.Snapshot) {
+			v := s.Status.PackageRepoStatuses["pkg"].Sources["kernel"]
+			v.RefValue = ""
+			s.Status.PackageRepoStatuses["pkg"].Sources["kernel"] = v
+		}},
+		{"mismatched SHA", func(s *ebsv1.Snapshot) {
+			v := s.Status.PackageRepoStatuses["pkg"].Sources["kernel"]
+			v.CommitID = strings.Repeat("d", 40)
+			v.CloneURL = "git-server:///kernel"
+			s.Status.PackageRepoStatuses["pkg"].Sources["kernel"] = v
+		}},
+		{"direct source value", func(s *ebsv1.Snapshot) {
+			v := s.Status.PackageRepoStatuses["pkg"].Sources["package"]
+			v.RefValue = "v8"
+			s.Status.PackageRepoStatuses["pkg"].Sources["package"] = v
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := partial.DeepCopy()
+			tc.change(obj)
+			if errs := ValidateSnapshotStatusUpdate(obj, partial); len(errs) == 0 {
+				t.Fatal("invalid checkpoint accepted")
+			}
+		})
+	}
+}
