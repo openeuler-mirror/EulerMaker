@@ -50,7 +50,38 @@ exports:
 `archive.path` 必须与 spec 期望的实际文件名一致，清单不会展开 `%{version}` 等 RPM 宏。
 导出文件不能覆盖主包中已经存在的同名文件。
 
-关联源必须显式指定 commitID 或完整 ref，至少提供一个；两者同时提供时以 commitID 为准，不继承主包分支。维护分支变化时，需要同步检查清单中每个关联来源。
+当 ref、commitID、refFrom 全部省略时，继承 Snapshot 主包的有效分支引用（packageRepos.ref 优先，否则使用已冻结的 Snapshot.defaultRef），只接受合法的 refs/heads/...。主包为标签、PR 引用或没有分支上下文时，须显式配置关联来源。显式引用或继承分支不存在均报错，不回退；解析出的 commit 持久化后不再跟随分支变化。
+
+## 从清单选择关联源码版本
+
+`refFrom` 与 `ref`、`commitID` 互斥，清单仍使用 `version: 1`。跟随 kernel 打包分支的示例：
+
+```yaml
+version: 1
+sources:
+  - name: kernel-package
+    url: https://atomgit.com/src-openeuler/kernel.git
+  - name: kernel
+    url: https://atomgit.com/openeuler/kernel.git
+    refFrom:
+      source: kernel-package
+      manifestSource: kernel
+exports:
+  - source: kernel
+    archive:
+      path: kernel.tar.gz
+      prefix: kernel
+```
+
+`refFrom.source` 必须是 `main` 或已声明的来源；`manifestSource` 是该来源根目录 `.ebs-sources.yaml` 中要选择的来源名称，采用与来源名相同的规则（1–63 个小写字母、数字、连字符或下划线，首尾为字母或数字），不能为 `main`。声明顺序不限，同一清单内允许依赖链，拒绝未知来源、自引用及循环依赖。没有 exports 的 kernel-package 仅提供版本信息，不会导出到 RPM SOURCES。
+
+先固定提供版本的来源提交，再读取该提交的清单（最多 64 KiB）。清单存在时必须通过完整校验，并包含指定来源。所选来源必须直接声明 `ref` 或 `commitID`，两者都有时优先 commitID，不能再使用 refFrom。所选来源与消费方的 URL 经 Git 客户端规范化后必须指向同一仓库；不同托管站点不会自动视为同一仓库。不导入提供方的其他来源或 exports，也不递归解析所选来源。
+
+只有确认 `.ebs-sources.yaml` 不存在，才回退读取固定的根目录 `SOURCE`。清单非法、找不到指定来源、URL 不匹配或读取失败都直接报错，不回退。SOURCE 必须是不超过 4096 字节的普通 Git blob，不能为符号链接或目录。去除首尾空白后支持完整 40 位小写 SHA、完整 `refs/...` 引用、分支或标签简写。简写同时匹配分支和标签时失败；不支持 4–40 位纯十六进制简写、HEAD、revision 表达式或变量展开。
+
+Snapshot 将选出的版本持久化为不可变的 `sources[name].refValue`，再固定目标提交。清单记录 source/manifestSource，来源状态记录提供方提交；重试及重启复用这些检查点，Runner 只消费最终固定计划。新 Snapshot 可取得新版本，本功能不监听变化，也不自动触发重建。
+
+部署时更新 API Server、Controller Manager 及 Gateway 的接口定义。已移除 `refFrom.path`，现有声明需改为 `manifestSource`；不增加清单版本，Runner 的执行计划格式不变。当前 kernel 仓尚无清单时继续从 SOURCE 读取；以后添加包含对应直接来源的清单后即可删除 SOURCE。
 
 ## 清单与执行计划
 

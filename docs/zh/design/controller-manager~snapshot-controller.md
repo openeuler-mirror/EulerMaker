@@ -329,14 +329,16 @@ Build Controller 在 Pending 阶段创建 Snapshot
 
 ### 5.5 多源码解析
 
-主包固定后读取包根目录的清单，同步各关联仓库，优先核验清单指定的 commitID，否则将完整 ref 解析为 commit，持久化完整源码计划；不读取 SOURCE 推导版本，不递归加载关联仓库清单，spec 发现仍只发生在主包。清单输入、来源状态及就绪判定使用[公共源码清单契约](../../../api/ebs/v1/source_manifest.go)。
+主包固定后读取包根目录的清单，同步各关联仓库，优先核验清单指定的 commitID，否则将完整 ref 解析为 commit，持久化完整源码计划；仅声明 refFrom 时读取指定清单来源选择版本（仅清单不存在时回退 SOURCE），不递归解析 refFrom，spec 发现仍只发生在主包。清单输入、来源状态及就绪判定使用[公共源码清单契约](../../../api/ebs/v1/source_manifest.go)。
 
 1. 按现有规则解析主包 commit，确认写入 Snapshot 后，再读取该 commit 的清单；写入结果未知时先 GET 确认，不能重新跟随主分支。
 2. 由本 Controller 的 sources.go 实现 readSourceManifest：调用共享客户端 ExecCommand，先用 git-ls-tree -l -z 核对固定 commit 下的清单路径、普通 blob 类型及大小，再用 git-show 读取正文并核对字节数。只有树查询成功且结果为空才保存空清单；符号链接、gitlink、目录、网络/权限错误、超限或截断不能当作没有清单。文件名及 64 KiB 限制均由 Controller 使用公共契约校验，Git Server 与共享客户端不感知清单语义。
-3. 确认规范化清单持久化，再同步关联仓库：有 commitID 时核验该提交，否则解析完整 ref（标签须解引用到 commit）。将结果 commitID、cloneURL 或错误按来源保存，后续只恢复未完成项。各来源相互独立，不需要拓扑排序；写入结果未知时先 GET 确认，不直接重新解析动态 ref。
+3. 确认规范化清单持久化，再同步关联仓库：有 commitID 时核验该提交，否则解析完整 ref（标签须解引用到 commit）。将结果 commitID、cloneURL 或错误按来源保存，后续只恢复未完成项。refFrom 来源先等待依赖提交固定，读取并持久化 refValue 后再解析目标提交；按依赖顺序推进，不依赖清单声明顺序；写入结果未知时先 GET 确认，不直接重新解析动态 ref。
 4. 主包或任一关联源出现不可重试错误时，该包整体不可构建，不下发部分源码计划；其他包可继续。确定性清单错误、指定 commit/ref 不存在不回退默认分支或其他提交；commitID 和 ref 同时设置时，commitID 失败也不回退 ref。临时网络错误复用现有重试预算。
 5. 最后一个解析步骤保存后，即可由现有结果判断完整就绪，不再额外写就绪标记。各包完整成功或最终跳过后，Snapshot 才按现有规则进入 Active；Active 仍允许包含失败包。
 6. Snapshot 或父 Build 删除守卫沿用现有生命周期规则，不因父 Build 的 Aborted 状态停止解析；不增加后台解析 goroutine。重启通过状态恢复，所有 Git 任务共享有上限的 worker pool，不能按包再无界放大并发。
+
+当 ref、commitID、refFrom 全部省略时，继承 Snapshot 主包的有效分支引用（packageRepos.ref 优先，否则使用已冻结的 Snapshot.defaultRef），只接受合法的 refs/heads/...。主包为标签、PR 引用或没有分支上下文时，须显式配置关联来源。显式引用或继承分支不存在均报错，不回退；解析出的 commit 持久化后不再跟随分支变化。
 
 每包每轮最多固定一个中间步骤，成功进展确认后立即重入。关联源复用包级连续失败预算，进展或正常等待确认后清零；重启后计数重新开始，已持久化结果不变。执行侧由 Runner 转换计划地址、默认 rpmbuild 拉取固定提交并处理 exports；启用时须同步升级 Runner 和 Script，见 [Script 部署约束](data-models~script.md#84-实现顺序与部署约束)。
 
@@ -591,7 +593,7 @@ Resolved、Waiting、Deferred、Failed 分别统计本轮解析结果；Deferred
 
 ### 多源码恢复验收
 
-- Snapshot：主包固定后分支变化不改变清单；指定 commitID 始终不变，ref 成功持久化后漂移不重解析；覆盖分支、标签解引用、PR ref、commitID 优先及失败不回退；SOURCE 存在、缺失或内容变化均不参与版本选择；拒绝短 SHA、非法 ref 及间接引用字段；指定提交不可获取、部分成功、并发冲突、写结果未知、重启恢复和删除守卫。
+- Snapshot：主包固定后分支变化不改变清单；指定 commitID 始终不变，ref 成功持久化后漂移不重解析；覆盖分支、标签解引用、PR ref、commitID 优先及失败不回退；refFrom 清单优先，只有清单缺失才回退 SOURCE；覆盖来源缺失、URL 不匹配、嵌套引用拒绝；覆盖缺失、非法、超大文件、符号链接、歧义名称、依赖链、循环、固定 refValue 恢复；拒绝短 SHA 和非法 ref；指定提交不可获取、部分成功、并发冲突、写结果未知、重启恢复和删除守卫。
 - 复用清单格式的边界测试，确认非法清单不可当作不存在、部分成功状态可以恢复，只有完整结果才判定就绪。
 
 ## 附录 A：客户端契约与写入衔接

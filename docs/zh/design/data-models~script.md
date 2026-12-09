@@ -205,7 +205,7 @@ apiserver 内置 `rpmbuild` Script 模板，在服务就绪前初始化同名全
 首版范围：
 
 - 主包仓库仍由 Project 的 PackageRepo 配置选择，spec 发现仍限于主包仓库，不从关联源码导入其他 spec 或构建节点。
-- 关联 Git 来源直接声明 commitID 或完整 ref，由 Snapshot 固化最终提交；不读取 `SOURCE` 等文件推导版本，不支持递归加载关联仓库的清单、任意命令或模板表达式。
+- 关联 Git 来源声明 commitID、完整 ref，或 refFrom 清单引用，由 Snapshot 固化最终提交；仅按 manifestSource 读取指定清单来源，不递归解析 refFrom，不执行任意命令或模板表达式。
 - 不新增独立 API 资源。扩展 Snapshot 的包级状态及 Job JSON payload，Project 不复制源码清单。
 - Git 源码准备作为默认脚本中的前置步骤，与 RPM 构建在同一个业务容器内串行执行，不新增准备容器；不承诺整个构建离线。DNF 安装依赖、spec 中未纳入清单的 HTTP Source/Patch 下载仍按现有流程执行。
 - 本文固定源码输入，不固定当前可更新的 Script 内容、构建镜像 digest、构建依赖及工具链，因此不宣称产物字节级可复现。
@@ -224,7 +224,7 @@ sources:
   - name: kernel
     url: https://gitcode.com/openeuler/kernel.git
     commitID: "0123456789abcdef0123456789abcdef01234567"
-  - name: integration
+  - name: kata_integration
     url: https://atomgit.com/src-openeuler/kata_integration.git
     ref: refs/heads/openEuler-24.03-LTS-Next
 exports:
@@ -232,7 +232,7 @@ exports:
     archive:
       path: kernel.tar.gz
       prefix: kernel
-  - source: integration
+  - source: kata_integration
     archive:
       path: kata-integration-1.2.tar.gz
   - source: main
@@ -243,10 +243,10 @@ exports:
 #### 来源与引用
 
 - `version` 首版仅接受整数 `1`；拒绝未知字段、重复 YAML key、多文档及别名展开，解析失败报告包级错误。
-- `main` 为保留来源，指 Snapshot 已固定的主包仓库，不得在 `sources` 重复声明。关联来源 `name` 必须唯一，采用 DNS1123 label 格式，最多 63 字符。
-- 每个关联来源必须提供 `url`，`commitID` 与 `ref` 至少一个非空；沿用 PackageRepo 语义，允许同时配置，两者都配置时优先使用 commitID，ref 仅作上下文。指定 commit 不可获取时不能回退 ref；两个字段只要填写就必须通过格式校验。
-- `commitID` 为完整 40 位小写十六进制 SHA-1，不接受短 SHA；`ref` 必须为合法完整 `refs/...`，可使用分支、标签或 PR 引用，不接受短名称、refspec、通配符、revision 表达式或前后空白。不继承 Project.defaultRef、主包 origin_ref 或 Build 的 git-ref annotation。
-- 清单不支持 `refFrom`，按未知字段拒绝；来源之间不存在版本解析依赖，不需要拓扑排序或读取额外引用文件。
+- `main` 为保留来源，指 Snapshot 已固定的主包仓库，不得在 `sources` 重复声明。关联来源 `name` 必须唯一，允许 1–63 个小写字母、数字、连字符和下划线，首尾必须为字母或数字（例如 `kata_integration`）。
+- 每个关联来源必须提供 `url`，可配置 refFrom、`commitID` 或 `ref`，也可全部省略以继承主包分支；refFrom 与二者互斥；沿用 PackageRepo 语义，允许同时配置，两者都配置时优先使用 commitID，ref 仅作上下文。指定 commit 不可获取时不能回退 ref；两个字段只要填写就必须通过格式校验。
+- `commitID` 为完整 40 位小写十六进制 SHA-1，不接受短 SHA；`ref` 必须为合法完整 `refs/...`，可使用分支、标签或 PR 引用，不接受短名称、refspec、通配符、revision 表达式或前后空白。当 ref、commitID、refFrom 全部省略时，继承 Snapshot 主包的有效分支引用（packageRepos.ref 优先，否则使用已冻结的 Snapshot.defaultRef），只接受合法的 refs/heads/...。主包为标签、PR 引用或没有分支上下文时，须显式配置关联来源。显式引用或继承分支不存在均报错，不回退；解析出的 commit 持久化后不再跟随分支变化。
+- `refFrom: {source: kernel-package, manifestSource: kernel}` 从已固定来源的清单选择版本，仅清单不存在时读取固定 SOURCE，可引用 main，支持依赖链并拒绝循环。仍使用 version=1；格式、4096 字节限制及部署要求见[从清单选择版本](../concepts/sources.md#从清单选择关联源码版本)。
 - URL 沿用 Git Server 支持的受控仓库协议和凭据机制，不允许内嵌密码、Token、任意 Git remote helper 或本地路径。不在清单、Snapshot 或 Job 保存私钥。
 - 同 URL 的不同来源可固定不同 commit；身份为“包名 + 来源名”，不能仅按 URL 合并或沿用主仓库跨包 commit 冲突规则。脚本在各 Job 私有工作目录中按来源隔离 checkout，首版不增加跨 Job 源码缓存。
 
@@ -296,11 +296,13 @@ Git 拉取和检出阶段禁用 LFS 自动 smudge，先核验 HEAD，再下载 L
 
 | 包 | 清单中的表达 |
 | --- | --- |
-| kernel | 直接声明 kernel 源码仓库的 commitID 或 ref，导出 `kernel.tar.gz`；main 的 patches 子目录导出 `patches.tar.bz2`。不需要适配的仓库不声明相应导出，不靠 URL 字符串识别 |
-| kata-containers / kata-containers-go | 使用本节清单示例，直接声明 kernel、integration 的 commitID 或 ref；main 自身导出包的 Source1 文件，不再为选版本额外同步 kernel-packaging |
-| kuasar | 直接声明 kernel 源码仓库的 commitID 或 ref；main 导出 `kuasar-openeuler.tar.gz`，prefix 为 kuasar-openeuler，显式排除不需要的 spec 文件 |
+| kernel | 直接声明 kernel 源码仓库的 commitID 或完整 ref，导出 `kernel.tar.gz`；main 的 patches 子目录导出 `patches.tar.bz2`。不需要适配的仓库不声明相应导出，不靠 URL 字符串识别 |
+| kata-containers / kata-containers-go | 使用本节清单示例，直接声明 kernel、integration 的 commitID 或 ref；main 自身导出包的 Source1 文件，也可声明 kernel-package 并通过 refFrom 选择其清单来源（清单不存在时读取 SOURCE） |
+| kuasar | 直接声明 kernel 源码仓库的 commitID、ref 或选择 kernel-package 清单中 kernel 来源的 refFrom；main 导出 `kuasar-openeuler.tar.gz`，prefix 为 kuasar-openeuler，显式排除不需要的 spec 文件 |
 
-使用 commitID 时，更新关联版本须修改清单并随主包提交评审；仅使用 ref 时，新 Snapshot 可取得该引用的新提交，不要求主包清单变化。归档版本名由清单和 spec 同步维护，不把 spec 宏执行搬进管理面。清单流程不再使用 `SOURCE` 选版本；仓库中的该文件只有在 spec 和其他脚本也不再依赖时才能删除。
+使用 commitID 时，更新关联版本须修改清单并随主包提交评审；仅使用 ref 时，新 Snapshot 可取得该引用的新提交，不要求主包清单变化。归档版本名由清单和 spec 同步维护，不把 spec 宏执行搬进管理面。使用 refFrom 时，新 Snapshot 从已固定来源的清单选择版本（仅清单不存在时回退 SOURCE）；读取结果持久化为 refValue 后再解析目标提交，不自动触发重建。
+
+来源名下划线已由 API 接受；执行侧仍需同步更新 Script/rpmbuild 的名称校验后再使用。
 
 ### 8.4 实现顺序与部署约束
 
@@ -315,7 +317,7 @@ Git 拉取和检出阶段禁用 LFS 自动 smudge，先核验 HEAD，再下载 L
 
 ### 8.5 验证要求与参考
 
-- 清单：不存在、非法 YAML、重复字段、未知版本、尺寸超限、重复来源、无效 URL/commit/ref、两种输入均缺失、commitID 优先且失败不回退 ref、拒绝间接引用字段、输出冲突、越界路径及符号链接。
+- 清单：不存在、非法 YAML、重复字段、未知版本、尺寸超限、重复来源、无效 URL/commit/ref、分支继承及非分支上下文拒绝、commitID 优先且失败不回退 ref、refFrom 依赖链、循环、文件限制、引用歧义及检查点恢复、输出冲突、越界路径及符号链接。
 - 脚本：固定提交与实际 HEAD 一致；同 URL 不同提交隔离；来源缺失、检出失败或任一导出失败均不执行 rpmbuild；拒绝越界链接和 gitlink；清单与 use_git_lfs 可并存，LFS 下载使用各来源原站和固定提交中的 .lfsconfig，先下载再导出，工具缺失、下载失败或指针残留不得进入构建；未启用开关不调用 LFS。导出目录、各压缩后缀、prefix、exclude 和主包文件冲突按契约处理。清单输入不得执行任意命令。
 - 恢复与清理：部分目录、半成品归档不能视为准备成功；重新执行从固定计划重新准备；取消与超时终止子进程，普通失败保留原错误结果；Runner 重启不重复执行运行中的脚本，上传重试不重新拉取源码。
 - RPM：本地 Git fixture 验证四类包无需读取 SOURCE 即可准备源码；真实镜像端到端验证固定提交获取、归档名称、spec 消费、SRPM 内容以及普通包、无清单和多源码 Git LFS 流程。单元测试通过不等同于实际 RPM 构建成功。

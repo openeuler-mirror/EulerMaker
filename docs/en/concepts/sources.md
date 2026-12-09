@@ -50,7 +50,38 @@ The example archives the associated source under a top-level directory and expor
 `archive.path` must match the filename expected by the spec; manifests do not expand RPM macros such as `%{version}`.
 Exports cannot overwrite existing same-named files in the primary package.
 
-Associated sources must explicitly supply commitID or a full ref, with at least one present. commitID takes precedence when both exist; sources do not inherit the primary branch. When maintenance branches change, check every associated source declaration.
+When ref, commitID and refFrom are all omitted, inherit the Snapshot primary package’s effective branch (packageRepos.ref, otherwise frozen Snapshot.defaultRef), requiring a valid refs/heads/... reference. A primary tag, PR ref or missing branch context requires an explicit associated selector. Missing explicit or inherited refs fail without fallback; persisted commits never follow later branch movement.
+
+## Selecting associated source versions from a manifest
+
+`refFrom` excludes `ref` and `commitID`; the manifest remains `version: 1`. To follow a kernel packaging branch:
+
+```yaml
+version: 1
+sources:
+  - name: kernel-package
+    url: https://atomgit.com/src-openeuler/kernel.git
+  - name: kernel
+    url: https://atomgit.com/openeuler/kernel.git
+    refFrom:
+      source: kernel-package
+      manifestSource: kernel
+exports:
+  - source: kernel
+    archive:
+      path: kernel.tar.gz
+      prefix: kernel
+```
+
+`refFrom.source` names `main` or a declared source. `manifestSource` selects a source name in that repository's root `.ebs-sources.yaml`; it follows the source-name rules (1–63 lowercase letters, digits, hyphens or underscores, starting and ending with a letter or digit), and cannot be `main`. Declaration order does not matter. Dependencies within the consuming manifest may form chains, but unknown sources, self references and cycles are rejected. Without exports, kernel-package supplies version information only.
+
+Pin the supplying source commit before reading its manifest (at most 64 KiB). A present manifest must pass full validation and contain the selected source. That source must directly declare ref or commitID; commitID wins when both exist. A selected refFrom is unsupported. The selected and consuming URLs must identify the same repository after Git-client normalization; different hosting sites are not automatically equivalent. Do not import other sources or exports or recursively resolve the selected source.
+
+Only confirmed absence of `.ebs-sources.yaml` enables fallback to the fixed root `SOURCE` file. Invalid manifests, missing selections, URL mismatches and read failures never fall back. SOURCE must be a regular Git blob of at most 4096 bytes, not a symlink or directory. Trim surrounding whitespace and accept a full lowercase 40-character SHA, full `refs/...` reference, or branch/tag short name. A name matching both namespaces is ambiguous. Hexadecimal short names of 4–40 characters, HEAD, revision expressions and variable expansion are unsupported.
+
+Snapshot persists the selected value as immutable `sources[name].refValue` before pinning the target commit. The manifest records source/manifestSource; source status records the supplying commit. Retries and restarts reuse checkpoints, and Runner consumes only the fixed plan. New Snapshots may select new versions; this feature does not watch changes or trigger rebuilds.
+
+Deploy updated API Server, Controller Manager and Gateway API definitions. `refFrom.path` has been removed: migrate existing declarations to manifestSource. The manifest version and Runner execution-plan format are unchanged. Kernel repositories without manifests continue reading SOURCE; once a manifest supplies the selected direct source, SOURCE can be deleted.
 
 ## Manifests and execution plans
 
