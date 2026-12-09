@@ -164,8 +164,16 @@ func (c *Controller) resolveOne(ctx context.Context, gitClient gitserver.GitServ
 	if task.status.CommitID != "" {
 		return c.resolveSources(ctx, gitClient, task, baseline)
 	}
+	return c.resolveRepository(ctx, gitClient, task, baseline, "")
+}
+
+// refValue is the persisted file selector for an associated source, empty for direct inputs.
+func (c *Controller) resolveRepository(ctx context.Context, gitClient gitserver.GitServerClient, task resolveTask, baseline time.Time, refValue string) resolveResult {
+	if err := ctx.Err(); err != nil {
+		return c.requestFailure(ctx, task, "sync", err)
+	}
 	repo := task.repo
-	if repo.Ref == "" && repo.CommitID == "" {
+	if repo.Ref == "" && repo.CommitID == "" && refValue == "" {
 		return skippedResult(task.index, repo, ebsv1.PackageRepoValidationFailed, "repository commitID, ref and snapshot defaultRef are empty")
 	}
 	check, err := gitClient.CheckSynced(ctx, repo.URL, baseline)
@@ -182,7 +190,9 @@ func (c *Controller) resolveOne(ctx context.Context, gitClient gitserver.GitServ
 		return resolveResult{index: task.index, repo: repo, state: stateWaiting}
 	}
 	var commit string
-	if repo.CommitID != "" {
+	if refValue != "" {
+		commit, err = resolveSourceValue(ctx, gitClient, repo.URL, refValue)
+	} else if repo.CommitID != "" {
 		commit, err = gitClient.ResolveCommitID(ctx, repo.URL, repo.CommitID)
 	} else {
 		commit, err = gitClient.ResolveFullRef(ctx, repo.URL, repo.Ref)

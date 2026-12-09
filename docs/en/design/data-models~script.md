@@ -202,7 +202,7 @@ An RPM package may combine a primary package repository with several associated 
 Initial scope:
 
 - Project PackageRepo still selects the primary repository. Spec discovery stays there; associated sources do not introduce specs or build nodes.
-- Associated sources directly declare commitID or full ref; Snapshot pins the resulting commit. Do not infer versions from SOURCE, recursively load manifests, or support arbitrary commands/template expressions.
+- Associated sources declare commitID, full ref or a refFrom manifest selector; Snapshot pins the result. No recursive refFrom resolution, arbitrary commands or template expressions.
 - Add no separate API resource. Extend package-level Snapshot status and Job JSON payload; do not copy manifests into Project.
 - Source preparation runs serially before RPM building in the same business container, without a preparation container. Builds are not guaranteed offline: DNF dependencies and HTTP Source/Patch downloads outside the manifest retain their existing flow.
 - This pins source inputs, not mutable Script content, image digests, dependencies, or toolchains, and does not claim byte-for-byte reproducible artifacts.
@@ -221,7 +221,7 @@ sources:
   - name: kernel
     url: https://gitcode.com/openeuler/kernel.git
     commitID: "0123456789abcdef0123456789abcdef01234567"
-  - name: integration
+  - name: kata_integration
     url: https://atomgit.com/src-openeuler/kata_integration.git
     ref: refs/heads/openEuler-24.03-LTS-Next
 exports:
@@ -229,7 +229,7 @@ exports:
     archive:
       path: kernel.tar.gz
       prefix: kernel
-  - source: integration
+  - source: kata_integration
     archive:
       path: kata-integration-1.2.tar.gz
   - source: main
@@ -240,10 +240,10 @@ exports:
 #### Sources and references
 
 - Initial `version` accepts only integer `1`. Reject unknown fields, duplicate YAML keys, multiple documents, and alias expansion. Parsing errors are package-level failures.
-- Reserved `main` denotes Snapshot's pinned primary repository and cannot be redeclared in sources. Associated names are unique DNS1123 labels of at most 63 characters.
-- Each source requires url and at least one nonempty commitID/ref. As with PackageRepo, both may be supplied; commitID takes precedence and ref is context only. Never fall back to ref if the commit is unavailable. Both supplied fields must pass format validation.
-- commitID is a full 40-character lowercase hexadecimal SHA-1, not a short SHA. ref is a valid full `refs/...` branch/tag/PR reference. Reject short names, refspecs, wildcards, revision expressions, and surrounding whitespace. Do not inherit Project.defaultRef, primary origin_ref, or Build's git-ref annotation.
-- `refFrom` is unsupported and rejected as unknown. Sources have no version-resolution dependencies and require no topological sorting or additional reference files.
+- Reserved `main` denotes Snapshot's pinned primary repository and cannot be redeclared in sources. Associated names are unique, with 1–63 lowercase letters, digits, hyphens or underscores, starting and ending with a letter or digit (for example, `kata_integration`).
+- Each source requires url; refFrom, commitID and ref may all be omitted to inherit the primary branch; refFrom excludes both direct fields. As with PackageRepo, both may be supplied; commitID takes precedence and ref is context only. Never fall back to ref if the commit is unavailable. Both supplied fields must pass format validation.
+- commitID is a full 40-character lowercase hexadecimal SHA-1, not a short SHA. ref is a valid full `refs/...` branch/tag/PR reference. Reject short names, refspecs, wildcards, revision expressions, and surrounding whitespace. When ref, commitID and refFrom are all omitted, inherit the Snapshot primary package’s effective branch (packageRepos.ref, otherwise frozen Snapshot.defaultRef), requiring a valid refs/heads/... reference. A primary tag, PR ref or missing branch context requires an explicit associated selector. Missing explicit or inherited refs fail without fallback; persisted commits never follow later branch movement.
+- `refFrom: {source: kernel-package, manifestSource: kernel}` selects a version from the manifest at a pinned source commit, falling back to fixed SOURCE only when the manifest is absent, including main. Dependency chains are supported; cycles are rejected. Version remains 1; see [manifest selection](../concepts/sources.md#selecting-associated-source-versions-from-a-manifest) for format, 4096-byte limit and deployment requirements.
 - URLs use Git Server's supported controlled protocols and credential mechanisms. Reject embedded passwords/Tokens, arbitrary Git remote helpers, and local paths. Never store private keys in manifests, Snapshot, or Job.
 - Different sources using the same URL may pin different commits. Identity is package name plus source name; do not merge by URL or apply the primary repository's cross-package commit conflict rule. Scripts isolate checkouts per source in private Job workspaces; no cross-Job source cache is added.
 
@@ -293,11 +293,13 @@ Later `archive_source_directories` must not overwrite generated archives. Manife
 
 | Package | Manifest expression |
 |---------|---------------------|
-| kernel | Directly declare the kernel source repository's commitID/ref and export kernel.tar.gz; export main's patches subdirectory as patches.tar.bz2. Repositories needing no adaptation omit those exports instead of relying on URL substring detection |
-| kata-containers / kata-containers-go | Use this section's example, directly declaring kernel/integration commitID or ref; export main as Source1 without synchronizing kernel-packaging merely to select versions |
-| kuasar | Directly declare kernel source commitID/ref; export main as kuasar-openeuler.tar.gz with prefix kuasar-openeuler, explicitly excluding unneeded spec files |
+| kernel | Directly declare the kernel source repository's commitID or full ref and export kernel.tar.gz; export main's patches subdirectory as patches.tar.bz2. Repositories needing no adaptation omit those exports instead of relying on URL substring detection |
+| kata-containers / kata-containers-go | Use this section's example, directly declaring kernel/integration commitID or ref; export main as Source1 or declare kernel-package and select its manifest source through refFrom (SOURCE only when the manifest is absent) |
+| kuasar | Directly declare kernel source commitID/ref or refFrom selecting kernel in the kernel-package manifest; export main as kuasar-openeuler.tar.gz with prefix kuasar-openeuler, explicitly excluding unneeded spec files |
 
-With commitID, associated-version updates require manifest changes reviewed with the primary package commit. With ref only, a new Snapshot may resolve a newer commit without a manifest change. Maintain archive version names alongside the spec; do not move spec macro execution into the management plane. Manifest flow no longer selects versions from SOURCE, but remove that file only when specs and other scripts no longer depend on it.
+With commitID, associated-version updates require manifest changes reviewed with the primary package commit. With ref only, a new Snapshot may resolve a newer commit without a manifest change. Maintain archive version names alongside the spec; do not move spec macro execution into the management plane. With refFrom, new Snapshots read the manifest selection at the supplying source’s pinned commit (SOURCE only if the manifest is absent) and persist refValue before resolving the target commit. This does not automatically trigger rebuilds.
+
+The API accepts underscores in source names; update Script/rpmbuild name validation before using them at execution time.
 
 ### 8.4 Implementation sequence and deployment constraints
 
@@ -312,7 +314,7 @@ Jobs without plans retain [existing package-name adaptations](#package-source-ad
 
 ### 8.5 Validation requirements and references
 
-- Manifests: absence, invalid YAML, duplicate fields, unknown versions, size limits, duplicate sources, invalid URLs/commits/refs, both inputs missing, commitID precedence without ref fallback, indirect-reference rejection, output collisions, path escape, and symlinks.
+- Manifests: absence, invalid YAML, duplicate fields, unknown versions, size limits, duplicate sources, invalid URLs/commits/refs, branch inheritance and rejection of non-branch contexts, commitID precedence without ref fallback, refFrom chains/cycles, file limits, ambiguous references and checkpoint recovery, output collisions, path escape, and symlinks.
 - Scripts: pinned commit matches HEAD; isolate different commits at the same URL; missing sources or checkout/export failure prevent rpmbuild; reject escaping links and gitlinks. Manifests and use_git_lfs coexist; LFS uses each origin and pinned `.lfsconfig`, downloads before exports, and prevents builds on missing tools, download failure, or remaining pointers. Without the flag, never call LFS. Validate directory exports, all archive suffixes, prefix, exclude, and primary-file conflicts. Manifest input must not execute arbitrary commands.
 - Recovery/cleanup: partial directories or archives never prove preparation success; reexecution prepares from the pinned plan. Cancellation/timeouts terminate subprocesses; ordinary failures preserve original results. Runner restart does not rerun active scripts, and upload retries do not refetch sources.
 - RPM: local Git fixtures verify preparation for all four package variants without reading SOURCE. Real-image end-to-end checks verify pinned retrieval, archive names, spec consumption, SRPM contents, ordinary packages, and Git LFS with/without manifests. Passing unit tests does not prove successful real RPM builds.

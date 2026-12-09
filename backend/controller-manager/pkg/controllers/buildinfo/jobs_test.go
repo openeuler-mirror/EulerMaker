@@ -664,13 +664,13 @@ func readyJobSnapshot() *ebsv1.Snapshot {
 
 func TestJobPayloadSourcePlan(t *testing.T) {
 	for _, buildType := range ebsv1.BuildTypeValues() {
-		for _, mode := range []string{"absent", "empty", "main export", "sources"} {
+		for _, mode := range []string{"absent", "empty", "main export", "sources", "refFrom"} {
 			t.Run(buildType+"/"+mode, func(t *testing.T) {
 				c, _, _, _ := newTestController(t)
 				snapshot := readyJobSnapshot()
 				entry := snapshot.Status.PackageRepoStatuses["repo1"]
 				entry.SourceManifest.Present = mode != "absent"
-				if mode == "sources" {
+				if mode == "sources" || mode == "refFrom" {
 					entry.SourceManifest.Sources = []ebsv1.SourceRepository{
 						{Name: "z", URL: "https://example.test/z.git", Ref: "refs/heads/main"},
 						{Name: "a", URL: "https://example.test/a.git", Ref: "refs/tags/v1"},
@@ -685,6 +685,16 @@ func TestJobPayloadSourcePlan(t *testing.T) {
 							OriginURL: source.URL, CloneURL: "git-server:///git/" + source.Name,
 							CommitID: "2222222222222222222222222222222222222222",
 						}
+					}
+				}
+				if mode == "refFrom" {
+					entry.SourceManifest.Sources[0].Ref = ""
+					entry.SourceManifest.Sources[0].RefFrom = &ebsv1.SourceRefFrom{Source: "a", ManifestSource: "kernel"}
+					selected := entry.Sources["z"]
+					selected.RefValue = selected.CommitID
+					entry.Sources["z"] = selected
+					if !entry.SourcesReady() {
+						t.Fatal("indirect source plan is not ready")
 					}
 				}
 				if mode == "main export" {
@@ -706,6 +716,9 @@ func TestJobPayloadSourcePlan(t *testing.T) {
 						OriginURL string           `json:"origin_url"`
 						CloneURL  string           `json:"clone_url"`
 						CommitID  string           `json:"commit_id"`
+					}
+					if mode == "refFrom" && (strings.Contains(job.Spec.Payload, "refFrom") || strings.Contains(job.Spec.Payload, "refValue")) {
+						t.Fatal("runtime plan contains dynamic selector")
 					}
 					if err := json.Unmarshal([]byte(job.Spec.Payload), &payload); err != nil {
 						t.Fatal(err)
