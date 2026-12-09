@@ -1,5 +1,7 @@
 # 概念
 
+中文 | [English](../../en/concepts/README.md)
+
 本节介绍 EulerMaker 的核心对象、它们之间的关系，以及影响构建行为的规则。
 建议先阅读[组件架构](architecture.md)，了解各组件的职责与协作方式。
 

@@ -1,5 +1,7 @@
 # 产物与仓库
 
+中文 | [English](../../en/concepts/artifacts.md)
+
 EulerMaker 将构建文件与资源状态分开保存。Job 和 BuildInfo 记录执行结果，Artifact Manager 保存日志、RPM 和仓库内容。
 一次执行生成文件、完成上传、形成可安装仓库及正式发布，是不同的步骤。
 
