@@ -1,5 +1,7 @@
 # 调度与执行
 
+中文 | [English](../../en/concepts/scheduling.md)
+
 Scheduler 决定 Job 在哪里执行，Runner 负责实际执行。一个任务能够运行，需要同时满足运行类型、架构、资源和调度约束。
 
 ## Runner

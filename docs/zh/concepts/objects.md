@@ -1,5 +1,7 @@
 # 资源与对象
 
+中文 | [English](../../en/concepts/objects.md)
+
 EulerMaker 用资源表示工程、构建请求、源码快照和执行任务。一个对象是某种资源的具体实例，例如工程 `demo` 下的一次 Build。
 
 ## 对象结构
