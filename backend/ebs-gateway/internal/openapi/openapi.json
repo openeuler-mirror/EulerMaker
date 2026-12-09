@@ -3165,6 +3165,24 @@
         ],
         "type": "object"
       },
+      "ebs-api.ebs.v1.SourceRefFrom": {
+        "description": "SourceRefFrom selects a direct source declaration from a manifest at a fixed source commit.",
+        "properties": {
+          "manifestSource": {
+            "default": "",
+            "type": "string"
+          },
+          "source": {
+            "default": "",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "manifestSource"
+        ],
+        "type": "object"
+      },
       "ebs-api.ebs.v1.SourceRepository": {
         "properties": {
           "commitID": {
@@ -3176,6 +3194,9 @@
           },
           "ref": {
             "type": "string"
+          },
+          "refFrom": {
+            "$ref": "#/components/schemas/ebs-api.ebs.v1.SourceRefFrom"
           },
           "url": {
             "default": "",
@@ -3201,6 +3222,10 @@
           },
           "originURL": {
             "default": "",
+            "type": "string"
+          },
+          "refValue": {
+            "description": "RefValue is the frozen selected ref/commit (or legacy SOURCE value), persisted before resolution.",
             "type": "string"
           }
         },

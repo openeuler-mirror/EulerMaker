@@ -1094,7 +1094,7 @@ type PackageRepoError struct {
 | 字段 | 含义 |
 | --- | --- |
 | `sourceManifest` | 从主包固定 commit 读出的规范化清单及 `present` 标记；未读取为 null，确认无文件则保存 present=false、version=1 的空清单；有文件时 present=true。present 是状态字段，不是 YAML 输入字段 |
-| `sources` | 按关联来源名索引的状态，包含 originURL、固化的 commitID、cloneURL、包级错误结构；清单指定 commitID 时结果必须与之相同，否则保存 ref 解析出的提交。未确认时 commitID 留空并从 sourceManifest 恢复输入，状态不重复保存声明的 ref |
+| `sources` | 按关联来源名索引的状态，包含 originURL、固化的 commitID、cloneURL、包级错误结构；清单指定 commitID 时结果必须与之相同，否则保存 ref 解析出的提交。未确认时 commitID 留空并从 sourceManifest 恢复输入，状态不重复保存声明的 ref。refFrom 的选出的 ref/commit（或去除首尾空白的 SOURCE 内容）保存为不可变的 refValue，先于目标 commitID 持久化；来源名和 manifestSource 由 sourceManifest 记录，提供方的提交由对应来源状态记录 |
 
 Snapshot 不持久化就绪标记或派生摘要。公共方法 PackageRepoStatus.SourcesReady() 从主包 commit/cloneURL、非 nil 清单、完整关联来源结果及错误状态推导就绪；确认不存在清单的非 nil 空清单可正常就绪，nil 清单仍表示尚未读取。不以主包 commit 非空代替整包完成判断。增量比较按主包 originURL/commit、规范化清单及各关联来源的 originURL/commit 判断，不比较 cloneURL、时间戳或错误诊断。清单 sources 按 name、exports 按输出路径、exclude 按路径排序；顺序调整不视为变化，来源、固定提交或输出规则变化须触发构建。执行侧不新增源码 ready 标记、摘要字段或跨 Job 准备缓存。
 

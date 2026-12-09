@@ -470,7 +470,7 @@ User 角色统一由 `spec.scopes` 表达，不使用 `spec.admin`。存量对�
 
 API Server 校验清单/状态字段、来源集合和输出边界；整包就绪由 SourcesReady() 方法根据主包、非 nil 清单、完整关联来源 commit/cloneURL 及错误状态推导，不保存独立标记。已确认的主包 commit、规范化清单、各来源 commit 不可改写；完成后的源码计划不可变。Controller 负责仓库文件的读取、清单语义和解析结果，不能让 API Server 发起外部 Git 请求。
 
-关联来源必须声明 commitID 或完整 ref，至少一个非空，同时填写时 commitID 优先且两者均须格式合法。清单指定 commitID 时状态结果必须与其相同，仅指定 ref 时允许写入解析出的完整 commit；已固化结果不可改写，不接受 refFrom 等间接引用字段。Snapshot 创建时清空调用方 status；普通更新禁止修改 spec，状态更新验证来源归属、完整性和分阶段不可变性。主包固定后发生关联源失败允许保留主包 commit 与 error；Active 中的包结果必须完整就绪或不可重试失败。
+关联来源可配置 refFrom、commitID 或完整 ref；三者均省略时由 Controller 从 Snapshot 主包继承分支；refFrom 与二者互斥，同时填写时 commitID 优先且两者均须格式合法。清单指定 commitID 时状态结果必须与其相同，仅指定 ref 时允许写入解析出的完整 commit；已固化结果不可改写。refFrom 校验来源存在、依赖无环和 manifestSource 名称；refValue 只能属于 refFrom 来源，读取前须固定依赖提交，写入后不可改写；若值为完整 SHA，目标提交必须与之相同。Snapshot 创建时清空调用方 status；普通更新禁止修改 spec，状态更新验证来源归属、完整性和分阶段不可变性。主包固定后发生关联源失败允许保留主包 commit 与 error；Active 中的包结果必须完整就绪或不可重试失败。
 
 Job 创建/更新时，`spec.payload` 中的 `source_plan` 使用公共 `SourcePlan` 类型，校验如下：
 
