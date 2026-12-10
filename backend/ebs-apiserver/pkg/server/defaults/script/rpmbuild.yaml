@@ -261,7 +261,7 @@ spec:
             shutil.rmtree(path)
 
     def relative(value):
-        if not isinstance(value, str) or not value or '\\' in value or '\x00' in value:
+        if not isinstance(value, str) or not value or '\\' in value or any(ord(c) < 32 or ord(c) == 127 for c in value):
             raise PreparationError('invalid relative path')
         if any(p in ('', '.', '..', '.git') or p.startswith('.ebs-') for p in value.split('/')):
             raise PreparationError('unsafe relative path')
@@ -340,13 +340,10 @@ spec:
         plan = payload['source_plan']
         if not isinstance(plan, dict) or type(plan.get('version')) is not int or plan['version'] != 1:
             raise PreparationError('unsupported source plan version')
-        present = plan.get('manifest_present')
-        sources = plan.get('sources')
+        # Admission validates names, counts and export declarations; execution checks local safety.
+        present = plan['manifest_present']
+        sources = plan['sources']
         exports = plan.get('exports', [])
-        if type(present) is not bool or not isinstance(sources, list) or not 1 <= len(sources) <= 17:
-            raise PreparationError('invalid source plan')
-        if not isinstance(exports, list) or len(exports) > 32 or (not present and (exports or len(sources) != 1)):
-            raise PreparationError('invalid source exports')
         if top_path.is_symlink() or top_path.parent.resolve() != source_path.parent.resolve():
             raise PreparationError('unsafe build directory')
         print(f'Source plan: sources={len(sources)}, exports={len(exports)}, LFS={bool(payload.get("use_git_lfs", False))}', flush=True)
@@ -357,14 +354,16 @@ spec:
         trees = {}
         for source in sources:
             source_name = source['name']
-            if not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', source_name) or source_name in trees:
-                raise PreparationError('invalid or duplicate source name')
+            source_component = relative(source_name)
+            if len(source_component.parts) != 1 or source_name in trees:
+                raise PreparationError('unsafe or duplicate source directory')
             source_label = source_name
             commit = source['commit_id']
-            if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-f]{40}', commit):
-                raise PreparationError('missing fixed source commit')
+            if (not isinstance(commit, str) or not commit or commit.startswith('-')
+                    or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in commit)):
+                raise PreparationError('missing or unsafe source commit')
             clone = address(source['clone_url'])
-            tree = source_path if source_name == 'main' else work / 'checkouts' / source_name
+            tree = source_path if source_name == 'main' else work / 'checkouts' / source_component
             stage = 'fetch fixed commit'
             source_started = step_started = time.monotonic()
             print(f'Preparing source {source_name}: fetch fixed commit {commit}', flush=True)
@@ -398,18 +397,16 @@ spec:
             check_tree(tree, present or fetch_lfs)
             trees[source_name] = tree
             print(f'Source {source_name}: ready in {time.monotonic() - source_started:.1f}s', flush=True)
-        if 'main' not in trees:
-            raise PreparationError('missing main source')
         stage = 'stage main files'
         step_started = time.monotonic()
         print('Staging main source files into SPECS/SOURCES', flush=True)
         sources_dir, specs_dir = work / 'SOURCES', work / 'SPECS'
         sources_dir.mkdir()
         specs_dir.mkdir()
-        spec_name = payload['spec_file_name']
-        if not isinstance(spec_name, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.+-]*\.spec', spec_name):
-            raise PreparationError('invalid spec filename')
-        shutil.copyfile(source_path / spec_name, specs_dir / spec_name)
+        spec_name = relative(payload['spec_file_name'])
+        if len(spec_name.parts) != 1:
+            raise PreparationError('unsafe spec filename')
+        shutil.copyfile(trees['main'] / spec_name, specs_dir / spec_name)
         for item in source_path.iterdir():
             if item.name == '.git' or item.name.endswith('.spec'):
                 continue
@@ -432,8 +429,6 @@ spec:
                 raise PreparationError('invalid source subdirectory')
             check_tree(selected, True)
             directory, spec_archive = export.get('directory'), export.get('archive')
-            if bool(directory) == bool(spec_archive):
-                raise PreparationError('expected one export destination')
             output = relative(directory or spec_archive['path'])
             if any(output == other or output in other.parents or other in output.parents for other in outputs):
                 raise PreparationError('overlapping export destinations')
