@@ -21,7 +21,6 @@ const (
 	maxYAMLBytes  = 8 << 20
 	maxTotalBytes = 32 << 20
 	maxFiles      = 1000
-	maxPackages   = 10000
 	roundTimeout  = 5 * time.Minute
 )
 
@@ -33,7 +32,6 @@ type Config struct {
 	Listen                string `json:"listen"`
 	PollInterval          string `json:"pollInterval"`
 	Workers               int    `json:"workers"`
-	MaxProjectBytes       int64  `json:"maxProjectBytes"`
 	Webhook               struct {
 		Enabled bool `json:"enabled"`
 	} `json:"webhook"`
@@ -63,11 +61,10 @@ type SourcePath struct {
 
 func DefaultConfig() Config {
 	return Config{
-		DataDir:         "/var/lib/release-management",
-		Listen:          ":8080",
-		PollInterval:    "10m",
-		Workers:         2,
-		MaxProjectBytes: 1 << 20,
+		DataDir:      "/var/lib/release-management",
+		Listen:       ":8080",
+		PollInterval: "10m",
+		Workers:      2,
 	}
 }
 
@@ -114,8 +111,8 @@ func (c Config) Validate() error {
 	if !filepath.IsAbs(c.MachineCredentialFile) {
 		return fmt.Errorf("machineCredentialFile must be an absolute path")
 	}
-	if !filepath.IsAbs(c.DataDir) || c.Listen == "" || c.Workers <= 0 || c.MaxProjectBytes <= 0 {
-		return fmt.Errorf("absolute dataDir, listen, positive workers and maxProjectBytes are required")
+	if !filepath.IsAbs(c.DataDir) || c.Listen == "" || c.Workers <= 0 {
+		return fmt.Errorf("absolute dataDir, listen, positive workers are required")
 	}
 	if _, _, err := net.SplitHostPort(c.Listen); err != nil {
 		return fmt.Errorf("listen must be a host:port address")

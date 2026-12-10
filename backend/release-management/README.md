@@ -58,7 +58,7 @@ plan 与同步都会重新获取来源 ref，并从同一固定 commit 读取所
 - 来源只支持无 URL 凭据的 HTTP(S)，禁止重定向；解析并固定 DNS 地址，默认拒绝私网、回环、链路本地地址。
   受信任内网清单源需显式配置 source.allowPrivateNetwork=true。该选项不影响 Gateway 内网访问。
 - 运行环境需要支持 http.curloptResolve 的 Git/libcurl；Git 子进程不继承全局 Git 配置、代理或凭据环境。
-- 每个 YAML 上限 8 MiB，每轮总量 32 MiB、1000 个文件、10000 个不同软件包；拒绝 YAML 别名和重复键。
+- 每个 YAML 上限 8 MiB，每轮总量 32 MiB、1000 个文件；原始包条目最多 100000 条；拒绝 YAML 别名和重复键。
 - 来源、权限、空列表或容量异常时保留原列表，通过 status 和限频日志定位；恢复后周期或手动触发继续收敛。
 
 从仓库根目录构建镜像：
@@ -71,3 +71,7 @@ docker build -f backend/release-management/Dockerfile -t release-management:loca
 [Kubernetes](../../deploy/kubernetes/README.md#12-可选部署-release-management)。
 
 测试：`go test -race ./...`。设计契约见 [release-management 设计](../../docs/zh/design/release-management.md)。
+
+升级时删除配置中的 `maxProjectBytes`；插件不再限制 Project 或 PATCH 字节数，Gateway 和 API Server 的容量限制仍然有效。
+
+同步将绑定的 `packageURLTemplate` 和省略 URL 的包列表原子写入 Project。绑定是这两个字段的管理来源，手工修改会在下次同步时覆盖。

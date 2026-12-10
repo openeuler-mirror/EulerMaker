@@ -27,6 +27,11 @@ func projectBytes(version string, repos []ebsv1.PackageRepo) []byte {
 
 func TestGatewayClientAnonymousGetAndAuthenticatedPATCH(t *testing.T) {
 	c := testConfig(t)
+	// Exercise GET and PATCH above the former 1 MiB client limit.
+	repos := make([]ebsv1.PackageRepo, 15000)
+	for i := range repos {
+		repos[i] = ebsv1.PackageRepo{Name: fmt.Sprintf("package-%05d", i), URL: fmt.Sprintf("https://git.example.com/src-openeuler/package-%05d.git", i), Ref: "refs/heads/main"}
+	}
 	tokens := []string{}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/auth/machine-token" {
@@ -41,17 +46,30 @@ func TestGatewayClientAnonymousGetAndAuthenticatedPATCH(t *testing.T) {
 		if r.Method == http.MethodPatch && r.Header.Get("Content-Type") != "application/merge-patch+json" {
 			t.Error("wrong patch type")
 		}
-		_, _ = w.Write(projectBytes("2", nil))
+		if r.Method == http.MethodPatch {
+			var received struct {
+				Spec struct {
+					PackageRepos []ebsv1.PackageRepo `json:"packageRepos"`
+				} `json:"spec"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&received); err != nil || len(received.Spec.PackageRepos) != len(repos) {
+				t.Error("large PATCH was not received intact", err)
+			}
+		}
+		_, _ = w.Write(projectBytes("2", repos))
 	}))
 	defer server.Close()
-	client := &GatewayClient{credentialFile: c.MachineCredentialFile, base: server.URL, maxBytes: c.MaxProjectBytes, http: server.Client()}
+	client := &GatewayClient{credentialFile: c.MachineCredentialFile, base: server.URL, http: server.Client()}
 	p, err := client.Get(context.Background(), c.Bindings[0])
 	if err != nil {
 		t.Fatal(err)
 	}
-	patch, err := preflight(p, []ebsv1.PackageRepo{{Name: "gcc", URL: "https://example.com/gcc"}}, c.MaxProjectBytes)
+	patch, err := buildPatch(p, repos, c.Bindings[0].PackageURLTemplate)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(p.Spec.PackageRepos) != len(repos) || len(patch) <= 1<<20 {
+		t.Fatal("large Project or PATCH was not preserved")
 	}
 	var body map[string]json.RawMessage
 	_ = json.Unmarshal(patch, &body)
@@ -65,7 +83,7 @@ func TestGatewayClientAnonymousGetAndAuthenticatedPATCH(t *testing.T) {
 		t.Fatal(tokens)
 	}
 	if string(p.Object["status"]) != `{"retained":true}` {
-		t.Fatal("preflight changed original object")
+		t.Fatal("building patch changed original object")
 	}
 }
 
@@ -99,7 +117,7 @@ func TestGatewayClientTrustedHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, err := preflight(p, []ebsv1.PackageRepo{{Name: "gcc", URL: "https://example.com/gcc"}}, c.MaxProjectBytes)
+	body, err := buildPatch(p, []ebsv1.PackageRepo{{Name: "gcc", URL: "https://example.com/gcc"}}, c.Bindings[0].PackageURLTemplate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +150,7 @@ func TestGatewayFailureClassification(t *testing.T) {
 				_, _ = w.Write([]byte(test.body))
 			}))
 			defer server.Close()
-			client := &GatewayClient{credentialFile: c.MachineCredentialFile, base: server.URL, maxBytes: c.MaxProjectBytes, http: server.Client()}
+			client := &GatewayClient{credentialFile: c.MachineCredentialFile, base: server.URL, http: server.Client()}
 			_, err := client.Get(context.Background(), c.Bindings[0])
 			failure := failureOf(err)
 			if err == nil || failure.Blocked != test.blocked || failure.Status != test.status {
@@ -186,7 +204,7 @@ func TestGatewayPATCHAuthenticationRecovery(t *testing.T) {
 				_, _ = w.Write(projectBytes("2", nil))
 			}))
 			defer server.Close()
-			client := &GatewayClient{credentialFile: c.MachineCredentialFile, base: server.URL, maxBytes: c.MaxProjectBytes, http: server.Client()}
+			client := &GatewayClient{credentialFile: c.MachineCredentialFile, base: server.URL, http: server.Client()}
 			_, err := client.Patch(context.Background(), c.Bindings[0], []byte(`{"metadata":{"resourceVersion":"1"},"spec":{"packageRepos":[]}}`))
 			success := test.patches == 2 && test.second == 200
 			if (err == nil) != success || exchanges.Load() != test.exchanges || patches.Load() != test.patches {
@@ -209,25 +227,13 @@ func TestAnonymousGetDoesNotReadCredentials(t *testing.T) {
 		_, _ = w.Write(projectBytes("1", nil))
 	}))
 	defer server.Close()
-	client := &GatewayClient{credentialFile: c.MachineCredentialFile, base: server.URL, maxBytes: c.MaxProjectBytes, http: server.Client()}
+	client := &GatewayClient{credentialFile: c.MachineCredentialFile, base: server.URL, http: server.Client()}
 	if _, err := client.Get(context.Background(), c.Bindings[0]); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func TestProjectSizeLimitsAndRetryAfter(t *testing.T) {
-	p, err := decodeProject(projectBytes("1", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
-	p.Object["status"] = json.RawMessage(`{"large":"` + strings.Repeat("x", 2000) + `"}`)
-	if _, err := preflight(p, nil, 1024); err == nil || !failureOf(err).Blocked {
-		t.Fatal("complete object limit not enforced")
-	}
-	p, _ = decodeProject(projectBytes("1", nil))
-	if _, err := preflight(p, []ebsv1.PackageRepo{{Name: "gcc", URL: "https://example.com/" + strings.Repeat("x", 900)}}, 1024); err == nil {
-		t.Fatal("merged candidate limit not enforced")
-	}
+func TestRetryAfter(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	if retryAfter(now.Add(time.Minute).Format(http.TimeFormat), now) != time.Minute || retryAfter("invalid", now) != 0 {
 		t.Fatal("Retry-After parsing")
@@ -252,7 +258,7 @@ func TestValidationDiagnosticOmitsMessagesAndValues(t *testing.T) {
 		_, _ = w.Write([]byte(`{"message":"private value","details":{"causes":[{"field":"spec.packageRepos[0].ref","message":"secret value"}]}}`))
 	}))
 	defer server.Close()
-	client := &GatewayClient{credentialFile: c.MachineCredentialFile, base: server.URL, maxBytes: c.MaxProjectBytes, http: server.Client()}
+	client := &GatewayClient{credentialFile: c.MachineCredentialFile, base: server.URL, http: server.Client()}
 	_, err := client.Get(context.Background(), c.Bindings[0])
 	if err == nil || !strings.Contains(err.Error(), "spec.packageRepos[0].ref") || strings.Contains(err.Error(), "value") {
 		t.Fatal(err)

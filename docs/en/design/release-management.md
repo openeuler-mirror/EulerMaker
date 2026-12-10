@@ -95,7 +95,6 @@ dataDir: /var/lib/release-management
 listen: :8080
 pollInterval: 10m
 workers: 2
-maxProjectBytes: 1048576
 webhook:
   enabled: false
 
@@ -123,7 +122,6 @@ bindings:
 - `packageURLTemplate` is an operator-configured HTTP(S) repository URL template permitting only `{name}`. Encode each package name as one path segment.
 - A path may set `packageRef: refs/heads/...` to explicitly override build refs for its packages. Otherwise leave PackageRepo.ref empty to use Project.defaultRef. If both are absent, stop rather than guess a default branch.
 - workers must be positive. Different bindings may run concurrently; each binding remains serial.
-- `maxProjectBytes` is positive and defaults to 1 MiB. Set it no higher than deployed Gateway/apiserver limits. It applies to the complete Project, not only packageRepos. The plugin neither discovers server limits nor bypasses them by increasing this value.
 - `webhook.enabled` defaults to false. Notification integration is unimplemented; true fails startup validation rather than being silently ignored. Keys, listener, and authentication settings are deferred until integration and are not prerequisites for periodic synchronization.
 - `listen` defaults to `:8080` for internal probes and metrics. Source `allowPrivateNetwork` defaults to false; trusted internal manifest sources require explicit opt-in. This does not affect internal Gateway access. Operators configure source addresses, CAs, and machine credential files.
 
@@ -144,11 +142,13 @@ Transformation order:
 
 The candidate list comes entirely from configured manifest directories. There is no per-package exclusion, addition, or override entry point. URLs come from the template; refs come from path.packageRef or remain empty; no commitID is generated. Change package scope through upstream manifests or selected directories.
 
-The digest covers normalized PackageRepo contents, excluding time, synchronization count, or Webhook delivery ID. If the source commit changes but the list does not, update only the plugin record without writing Project.
+Synchronization omits package-level URLs and atomically writes the binding's `packageURLTemplate` with the package list. Build Controller expands URLs when creating Snapshot. Plan reports the previous and desired templates; digests and success confirmation include the template, and template-only changes trigger a write.
+
+The digest covers the desired packageURLTemplate and normalized PackageRepo contents, excluding time, synchronization count, or Webhook delivery ID. If the source commit changes but neither template nor list changes, update only the plugin record without writing Project.
 
 ### 4.2 Authoritative Synchronization Scope
 
-Once enabled, the plugin owns `spec.packageRepos` and replaces the entire array, including removal of packages deleted upstream. It neither merges manually added Project packages nor preserves manual URL/ref/commitID edits.
+Once enabled, the plugin owns `spec.packageRepos` and `spec.packageURLTemplate` and replaces the entire array, including removal of packages deleted upstream. It neither merges manually added Project packages nor preserves manual URL/ref/commitID edits.
 
 Before first enablement, preview differences and confirm acceptance of manual configuration replacement. Projects requiring per-package customization should not enable a binding. This is a deployment prerequisite: run plan, obtain human confirmation, then start the service. The implementation stores no preview approval and has no runtime approval gate.
 
@@ -211,14 +211,14 @@ These phases are plugin records, not Project.status. Enqueue coalesces wake sign
 1. Acquire the binding's exclusive execution right; fetch the configured source ref, resolve commit C, and record the cycle's configuration digest.
 2. GET Project by configured name. Validate matching name, nonempty UID/resourceVersion, and no deletion. Pin UID U and version V for this cycle and read defaultRef. NotFound never creates a Project.
 3. Read C, generate complete list L, and compare normalized current packageRepos. Any failure prevents writing.
-4. Stop for an empty candidate. If lists match, record verified C and digest; otherwise compute differences and preflight complete-object size.
-5. PATCH with U, V, and L. Record success only if the response matches U and its list is semantically equal to L.
-6. For unknown outcomes such as timeout/disconnection, confirm with GET. Name and UID must match this cycle, the object must not be deleting, and its list must equal L. Changed UID cannot confirm the old write even if lists match; reread/recalculate next cycle.
+4. Stop for an empty candidate. If both template and list match, record verified C and digest; otherwise compute differences and build the PATCH.
+5. PATCH with U, V, the desired template, and L. Record success only if the response matches U and its template matches the binding and its list is semantically equal to L.
+6. For unknown outcomes such as timeout/disconnection, confirm with GET. Name and UID must match this cycle, the object must not be deleting, and both template and list must match the desired values. Changed UID cannot confirm the old write even if lists match; reread/recalculate next cycle.
 7. After a version conflict, GET, regenerate/compare, and repeat safeguards. Never substitute a new resourceVersion into an old request. Re-resolve the source ref next cycle; retain no indefinitely replayable PATCH.
 
 Except for one authentication recovery after an explicit 401, attempt at most one write per cycle; later retries requeue. Restart also rereads source and Project before deciding whether to update. One binding has one writer and cannot submit two desired lists concurrently. Source changes during a cycle converge in the next one.
 
-UID constrains only this cycle's write/confirmation, not configuration or earlier checkpoints. Recreated same-name Projects undergo fresh differences, empty-list protection, and size checks. If another system owns packageRepos too, convergence is not guaranteed; disable one writer.
+UID constrains only this cycle's write/confirmation, not configuration or earlier checkpoints. Recreated same-name Projects undergo fresh differences and empty-list protection. If another system owns packageRepos too, convergence is not guaranteed; disable one writer.
 
 Existing Snapshots remain unchanged. A Build whose Snapshot has not yet been created may read the updated Project. The plugin does not pin the manifest version at Build creation; that requires a separate build-input protocol extension.
 
@@ -239,7 +239,7 @@ spec:
     - projects:update
 ```
 
-The plugin writes only bound packageRepos and calls no Build API. However, `projects:update` permits updates to the Project main resource, not only the package list. Local bindings and the plugin's restricted payload are not a server-side field security boundary. Give credentials only to trusted internal services. Gateway retains owner, server-metadata, version, and gate-label protections; no packageRepos-specific permission is introduced.
+The plugin writes only bound packageRepos and packageURLTemplate and calls no Build API. However, `projects:update` permits updates to the Project main resource, not only the package list. Local bindings and the plugin's restricted payload are not a server-side field security boundary. Give credentials only to trusted internal services. Gateway retains owner, server-metadata, version, and gate-label protections; no packageRepos-specific permission is introduced.
 
 Global `machineCredentialFile` points to a read-only Secret. All bindings share one account, with no binding-level override. Different identities require separate instances managing different Projects. Credential contents:
 
@@ -261,7 +261,7 @@ An explicit PATCH 401 means Gateway has not forwarded the write. Force at most o
 
 GET does not exchange Tokens; 401/403 are access failures. Network errors/5xx do not directly replay PATCH: confirm outcomes and recalculate next cycle. Respect Retry-After for 429 and jittered backoff for network/retryable 5xx; periodic triggers cannot bypass backoff.
 
-Unreadable/malformed credentials block writes until periodic/manual rechecks; never downgrade PATCH to anonymous. Anonymous plan/GET does not read credentials, and unchanged-list sync needs no Token. Reject ownerTokenFile. Credential files are strict JSON containing only clientID/clientSecret: reject duplicate/unknown fields, oversized content, invalid account names, or invalid secrets without echoing file contents. Token renewal does not grant update rights; Gateway always checks current authorization.
+Unreadable/malformed credentials block writes until periodic/manual rechecks; never downgrade PATCH to anonymous. Anonymous plan/GET does not read credentials, and sync with unchanged template and list needs no Token. Reject ownerTokenFile. Credential files are strict JSON containing only clientID/clientSecret: reject duplicate/unknown fields, oversized content, invalid account names, or invalid secrets without echoing file contents. Token renewal does not grant update rights; Gateway always checks current authorization.
 
 ### 6.2 Resource Calls
 
@@ -269,8 +269,8 @@ Other than `POST /auth/machine-token`, call only these resource routes, never Pr
 
 | Method and path | Purpose |
 | --- | --- |
-| `GET /apis/ebs/v1/projects/{project}` | Anonymous full-object read for identity, differences, and complete-candidate size checks |
-| `PATCH /apis/ebs/v1/projects/{project}` | Replace packageRepos through JSON Merge Patch |
+| `GET /apis/ebs/v1/projects/{project}` | Anonymous full-object read for identity and differences |
+| `PATCH /apis/ebs/v1/projects/{project}` | Atomically update packageURLTemplate and packageRepos through JSON Merge Patch |
 
 Example:
 
@@ -285,8 +285,9 @@ Content-Type: application/merge-patch+json
     "resourceVersion": "<version read in this cycle>"
   },
   "spec": {
+    "packageURLTemplate": "https://atomgit.com/src-openeuler/{name}.git",
     "packageRepos": [
-      {"name": "gcc_secure", "url": "https://atomgit.com/src-openeuler/gcc_secure.git"}
+      {"name": "gcc_secure"}
     ]
   }
 }
@@ -304,9 +305,9 @@ Apiserver version conflicts return 409. Gateway candidate-version validation may
 
 A changed version allows another check, not proof of authorization. Gateway authorizes every write. 409 also rereads/recalculates; 401 follows 6.1 rather than conflict confirmation. Conflict retries must respect backoff.
 
-Preflight uses the raw full GET response, PATCH body, and complete merged Project, not only the package list. Current default request limits are 1 MiB for Gateway and 5 MiB for apiserver; Gateway also checks the old object response and merged candidate. Stop if any of these JSON byte counts exceeds maxProjectBytes.
+The plugin imposes no local byte limit on Projects or PATCH bodies. Gateway and apiserver deployment limits still apply. Remove `maxProjectBytes` from existing plugin configuration when upgrading; unknown fields prevent startup.
 
-An oversized existing Project may remain unacceptable even if the new list is smaller; deployment limits must be adjusted first. Server 413 or Gateway 502 explicitly reporting `current object exceeds body limit` is capacity blocking, not a transient network retry. Other 502 responses are transient. Local preflight never replaces final server validation.
+An oversized existing Project may remain unacceptable even if the new list is smaller; deployment limits must be adjusted first. Server 413 or Gateway 502 explicitly reporting `current object exceeds body limit` is capacity blocking, not a transient network retry. Other 502 responses are transient. Final validation is performed by the server.
 
 ## 7. Errors and Recovery
 
@@ -320,7 +321,7 @@ An oversized existing Project may remain unacceptable even if the new list is sm
 | UID changes during write/confirmation | End cycle and delay; next cycle may use the same-name new UID after recalculation |
 | Missing source ref/directory, invalid YAML, conflicting entries | Blocked; preserve old list and recheck after source/configuration changes |
 | Empty result | Blocked with difference summary; no empty-list write |
-| Local size failure, 413, explicit oversized-old-object 502 | Blocked; check full Project size and deployment limits; recheck periodically/manually |
+| 413, explicit oversized-old-object 502 | Blocked; check full Project size and deployment limits; recheck periodically/manually |
 | Apiserver field validation error | Blocked; record field path and sanitized error; never truncate the list and resubmit |
 | Abnormal success or unknown outcome | Read to confirm; never assume success or blindly repeat writes |
 | Local record write failure | Do not mark success; recover from actual Project contents without undoing an effective update |
@@ -355,7 +356,7 @@ Different bindings may run concurrently. Coordinate Git fetch and object reads f
 - Access only operator-configured source URLs. Webhooks cannot change addresses, credentials, or target Projects. Git and Gateway HTTP(S) redirects are rejected.
 - Invoke Git through argument arrays, never shell construction. Execute no repository scripts/hooks/submodules or LFS downloads. Parse YAML safely.
 - Restrict source hosts/ports, validate resolved DNS addresses, and pin the address for Git within the cycle. Disable environment proxies and global Git configuration. Reject private, loopback, link-local, shared-address, and non-global-unicast ranges by default; explicitly allow trusted internal sources through allowPrivateNetwork.
-- Limit each YAML to 8 MiB, total cycle manifests to 32 MiB, files to 1000, distinct packages to 10000, raw package entries to 100000, document nodes to 200000, and nesting to 64. YAML aliases are rejected.
+- Limit each YAML to 8 MiB, total cycle manifests to 32 MiB, files to 1000, raw package entries to 100000, document nodes to 200000, and nesting to 64. YAML aliases are rejected.
 - Apply complete-object and server-limit handling from 6.2; never split array writes to evade limits.
 - Git network timeout defaults to 2 minutes and a cycle to 5 minutes. Bound subprocess output, cancel unstarted work, and terminate subprocesses on shutdown.
 - Mount Secrets read-only and replace credentials atomically. Logs must not contain Authorization, Webhook secrets, request bodies, or credential-bearing URLs.
@@ -408,16 +409,16 @@ Distinguish plugin-version rollback from package-list rollback. The former requi
 1. Merge two directories from one commit; allow unrelated valid YAML fields; deduplicate identical entries and reject conflicts.
 2. Validate defaultRef/packageRef selection, complete upstream output, URL templates, deterministic ordering/digests.
 3. Missing directories/YAML, malformed files, duplicate keys, traversal, symlinks, or oversized input never update Project.
-4. Unchanged lists cause no writes; empty results are blocked; nonempty candidates may remove many packages without count/percentage limits. First plan shows manual deletions and URL/ref/commitID replacement, writes no Project/checkpoint, and is never replayed directly at startup.
+4. Unchanged templates and lists cause no writes; empty results are blocked; nonempty candidates may remove many packages without count/percentage limits. First plan shows manual deletions and URL/ref/commitID replacement, writes no Project/checkpoint, and is never replayed directly at startup.
 5. Configuration needs only Project name; PATCH carries this cycle's UID/resourceVersion and preserves other fields. Cover recreation, restart with old checkpoints, UID changes during confirmation, and safeguards on recreated Projects.
 6. Token exchange, early refresh, shared concurrent refresh, one 401 recovery, no 403 refresh, Secret rotation, and account recreation. No downgraded writes with missing credentials/permissions; anonymous reads remain independent. Webhook defaults off with 404 route and explicit-enable validation failure.
 7. Repeated periodic/manual triggers, triggers during work, and newer source versions replacing old retry tasks. Never order Git SHAs lexicographically.
 8. Write conflicts; PATCH 403 with changed/unchanged versions or failed confirmation; timeouts after effective/ineffective writes; abnormal responses; local checkpoint failure; restart recovery.
 9. One failed binding does not block others. Periodic detection works without Webhooks. Same binding is serial and triggers cannot bypass limits/backoff.
 10. Updates create no Builds and preserve existing Snapshots. Credentials, bodies, and package lists do not leak into ordinary logs.
-11. Small PATCH with oversized full candidate, oversized old object, 413, explicit capacity 502, and other 502 classification.
+11. Project GET and PATCH larger than 1 MiB, 413, explicit capacity 502, and other 502 classification.
 12. Live plan/sync/status use one local channel; standalone plan takes the process lock and does not race fetch. Inaccessible socket plus held lock cannot permit independent cache access; offline sync/status fail explicitly.
-13. GET omits Authorization and does not read credentials. PATCH uses Service Token and preserves UID/version protections through confirmation/retry. The plugin submits only packageRepos; Gateway retains owner, server metadata, and gate-label protections.
+13. GET omits Authorization and does not read credentials. PATCH uses Service Token and preserves UID/version protections through confirmation/retry. The plugin submits only packageRepos and packageURLTemplate; Gateway retains owner, server metadata, and gate-label protections.
 
 Webhook integration must separately test authentication failures, repository/ref filtering, event types, duplicate/out-of-order delivery, body/rate limits, and compensation for missed notifications.
 

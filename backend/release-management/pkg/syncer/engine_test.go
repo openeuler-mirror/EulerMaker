@@ -51,7 +51,10 @@ func TestEngineGitHTTPIntegration(t *testing.T) {
 					UID             string
 					ResourceVersion string
 				}
-				Spec struct{ PackageRepos []ebsv1.PackageRepo }
+				Spec struct {
+					PackageRepos       []ebsv1.PackageRepo
+					PackageURLTemplate string
+				}
 			}
 			if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
 				t.Error(err)
@@ -64,7 +67,7 @@ func TestEngineGitHTTPIntegration(t *testing.T) {
 				return
 			}
 			patches++
-			project = projectBytes("2", patch.Spec.PackageRepos)
+			project = projectWithTemplate(projectBytes("2", patch.Spec.PackageRepos), patch.Spec.PackageURLTemplate)
 		} else if r.Method != http.MethodGet {
 			t.Error("unexpected write method")
 			w.WriteHeader(405)
@@ -74,7 +77,7 @@ func TestEngineGitHTTPIntegration(t *testing.T) {
 		_, _ = w.Write(project)
 	}))
 	defer gateway.Close()
-	client := &GatewayClient{credentialFile: c.MachineCredentialFile, base: gateway.URL, maxBytes: c.MaxProjectBytes, http: gateway.Client()}
+	client := &GatewayClient{credentialFile: c.MachineCredentialFile, base: gateway.URL, http: gateway.Client()}
 	e := NewEngine(c, reader, client)
 	for range 2 {
 		if err := e.sync(context.Background(), e.bindings["demo"]); err != nil {
@@ -129,6 +132,7 @@ func (r *fakeReader) Read(ctx context.Context, _ Source, _ []SourcePath) (string
 }
 
 type fakeClient struct {
+	ignoreTemplate  bool
 	mu              sync.Mutex
 	data            []byte
 	gets            int
@@ -158,7 +162,10 @@ func (c *fakeClient) Patch(ctx context.Context, b Binding, body []byte) (*Projec
 	c.lastPatch = append([]byte(nil), body...)
 	var patch struct {
 		Metadata struct{ UID, ResourceVersion string }
-		Spec     struct{ PackageRepos []ebsv1.PackageRepo }
+		Spec     struct {
+			PackageRepos       []ebsv1.PackageRepo
+			PackageURLTemplate string
+		}
 	}
 	if err := json.Unmarshal(body, &patch); err != nil {
 		return nil, err
@@ -170,8 +177,11 @@ func (c *fakeClient) Patch(ctx context.Context, b Binding, body []byte) (*Projec
 	if patch.Metadata.UID != current.Metadata.UID || patch.Metadata.ResourceVersion != current.Metadata.ResourceVersion {
 		return nil, &Failure{Status: 409, Message: "update preconditions do not match"}
 	}
+	if c.ignoreTemplate {
+		patch.Spec.PackageURLTemplate = current.Spec.PackageURLTemplate
+	}
 	if c.patchErr == nil || c.commitOnError {
-		c.data = projectWithUID("2", current.Metadata.UID, patch.Spec.PackageRepos)
+		c.data = projectWithTemplate(projectWithUID("2", current.Metadata.UID, patch.Spec.PackageRepos), patch.Spec.PackageURLTemplate)
 	} else if c.changeVersion {
 		c.data = projectWithUID("2", current.Metadata.UID, nil)
 	}
@@ -502,5 +512,63 @@ func TestSyncLogsOnlySummary(t *testing.T) {
 	}
 	if output.String() != text {
 		t.Fatal("unchanged success logged at default level")
+	}
+}
+
+func projectWithTemplate(data []byte, template string) []byte {
+	var obj map[string]any
+	_ = json.Unmarshal(data, &obj)
+	obj["spec"].(map[string]any)["packageURLTemplate"] = template
+	result, _ := json.Marshal(obj)
+	return result
+}
+
+func TestSyncPackageURLTemplate(t *testing.T) {
+	e, _, client := testEngine(t)
+	client.data = projectWithTemplate(projectBytes("1", []ebsv1.PackageRepo{{Name: "gcc"}}), "https://old.example.com/{name}.git")
+	plan, err := e.Plan(context.Background(), "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Difference.Changes) != 0 || plan.PackageURLTemplate == plan.PreviousPackageURLTemplate {
+		t.Fatal("template-only change missing", plan)
+	}
+	beforeDigest := plan.ContentDigest
+	if err := e.apply(context.Background(), e.bindings["demo"].binding, plan); err != nil {
+		t.Fatal(err)
+	}
+	p, err := decodeProject(client.data)
+	if err != nil || p.Spec.PackageURLTemplate != e.bindings["demo"].binding.PackageURLTemplate || p.Spec.PackageRepos[0].URL != "" {
+		t.Fatal(p, err)
+	}
+	if err := e.sync(context.Background(), e.bindings["demo"]); err != nil {
+		t.Fatal(err)
+	}
+	if client.patches != 1 {
+		t.Fatal("sync is not idempotent", client.patches)
+	}
+	e.bindings["demo"].binding.PackageURLTemplate = "https://new.example.com/{name}.git"
+	next, err := e.Plan(context.Background(), "demo")
+	if err != nil || next.ContentDigest == beforeDigest {
+		t.Fatal("template excluded from digest", err)
+	}
+	// Replaying a plan must still honor its original resourceVersion.
+	if err := e.apply(context.Background(), e.bindings["demo"].binding, plan); err == nil {
+		t.Fatal("stale CAS accepted")
+	}
+}
+
+func TestSyncRequiresTemplateConfirmation(t *testing.T) {
+	e, _, client := testEngine(t)
+	client.ignoreTemplate = true
+	plan, err := e.Plan(context.Background(), "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.apply(context.Background(), e.bindings["demo"].binding, plan); err == nil {
+		t.Fatal("matching packages with missing template confirmed")
+	}
+	if client.patches != 1 || client.gets != 2 {
+		t.Fatalf("patches=%d gets=%d", client.patches, client.gets)
 	}
 }

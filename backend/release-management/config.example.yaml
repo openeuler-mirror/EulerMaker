@@ -5,7 +5,6 @@ dataDir: /var/lib/release-management
 listen: :8080
 pollInterval: 10m
 workers: 2
-maxProjectBytes: 1048576
 webhook:
   enabled: false
 sources:

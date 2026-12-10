@@ -70,7 +70,7 @@ Gateway 不新增专用回调路由，插件回调正文也不能直接指定 Pr
 | 来源 URL/ref、目录与生成规则 | 部署配置 | 重启加载；外部触发不能覆盖 |
 | 清单文件 | 本轮解析的来源 commit | 同轮固定读取，不执行文件中的指令 |
 | Project 当前身份与配置 | Gateway GET 返回的现有 Project | UID 和 resourceVersion 只约束本轮；其他字段保留 |
-| 期望 packageRepos | 清单和绑定规则归一化的完整结果 | 插件唯一业务写入字段，空结果拒绝应用 |
+| 期望 packageRepos | 清单和绑定规则归一化的完整结果 | 与 packageURLTemplate 一起原子写入，空结果拒绝应用 |
 | 最近同步记录 | dataDir 中的绑定记录 | 审计与恢复线索，不覆盖服务端事实 |
 | MachineAccount 授权 | Gateway/API Server 当前账号状态 | 本地绑定不能扩大账号权限；Token 仅内存缓存 |
 
@@ -100,7 +100,6 @@ dataDir: /var/lib/release-management
 listen: :8080
 pollInterval: 10m
 workers: 2
-maxProjectBytes: 1048576
 webhook:
   enabled: false
 
@@ -130,8 +129,6 @@ bindings:
 - 每个 path 可选设置 `packageRef: refs/heads/...`，用于显式覆盖该来源包的构建引用；未设置时 PackageRepo.ref 留空，
   使用 Project.defaultRef。缺少显式 ref 且 Project.defaultRef 为空时停止同步，不猜测默认分支。
 - workers 为正整数，只允许不同绑定并发，同一绑定始终串行。
-- `maxProjectBytes` 为正整数，默认 1 MiB；部署方须设置为不超过 Gateway 与 apiserver 实际请求上限的值，
-  不是仅针对 packageRepos 的限制。插件不自动发现服务端上限，也不能通过调大该值绕过服务端限制。
 - `webhook.enabled` 缺省为 false；首版不实现通知接入，显式设置 true 时启动校验失败，不静默忽略。
   Webhook 密钥、监听及认证配置在后续接入阶段确定，不要求周期同步部署预先提供。
 - `listen` 默认 `:8080`，仅对内部网络提供探针和指标。source 的 `allowPrivateNetwork` 默认为 false，
@@ -160,12 +157,14 @@ bindings:
 候选列表完全来自配置目录中的清单，不提供包级排除、补充或覆盖入口。生成的 URL 由模板决定，ref 由
 path.packageRef 决定，未设置时留空；不生成 commitID。调整包范围需修改上游清单或绑定选择的目录。
 
-摘要基于规范化 PackageRepo 列表，不包含时间、同步次数或 Webhook delivery ID。列表一致但源 commit 改变时，
+写入时省略包级 URL，将绑定的 `packageURLTemplate` 与包列表原子写入 Project；Build Controller 在创建 Snapshot 时补全 URL。plan 展示新旧模板，摘要和成功确认均包含模板，仅模板变化也会触发更新。
+
+摘要基于目标 packageURLTemplate 和规范化 PackageRepo 列表，不包含时间、同步次数或 Webhook delivery ID。模板和列表均一致但源 commit 改变时，
 仅更新插件同步记录，不产生 Project 写入。
 
 ### 4.2 同步权威范围
 
-绑定启用后，插件是 `spec.packageRepos` 的权威维护方，更新时替换整个数组，包括移除上游已删除的软件包。
+绑定启用后，插件是 `spec.packageRepos` 和 `spec.packageURLTemplate` 的权威维护方，更新时替换整个数组，包括移除上游已删除的软件包。
 不合并 Project 中临时手工增加的包，也不保留手工修改的 URL/ref/commitID；同步后统一使用清单生成结果。
 首次启用前必须预览差异，确认接受人工配置被覆盖；需要保留逐包定制的工程不应启用该绑定。
 这是部署操作前提：先执行 plan、人工确认，再启动服务；首版不持久化预览批准记录，也不设置运行时审批门禁。
@@ -237,16 +236,16 @@ sync 返回成功不表示工程已经更新，须通过 status 确认最终结�
 2. 按配置名称 GET Project，核验返回名称一致、UID 和 resourceVersion 非空且未删除；
    将本轮 UID 固定为 U、版本固定为 V，并读取 defaultRef。NotFound 不自动创建工程。
 3. 从 C 读取并生成完整列表 L，与当前 packageRepos 归一比较；任一步失败都不写入。
-4. 候选列表为空时停止同步；若列表一致，记录已核对 C 与内容摘要；否则计算差异并执行完整对象容量预检。
-5. PATCH 携带 U、V 和 L。成功响应须匹配本轮 U，且返回列表与 L 语义一致，才记录成功。
-6. 写入超时或连接中断等结果未知时，GET 确认：名称及 UID 匹配本轮目标、未删除且列表等于 L 才视为成功；
+4. 候选列表为空时停止同步；若模板和列表均一致，记录已核对 C 与内容摘要；否则计算差异并生成 PATCH。
+5. PATCH 携带 U、V、目标模板和 L。成功响应须匹配本轮 U、目标模板，且返回列表与 L 语义一致，才记录成功。
+6. 写入超时或连接中断等结果未知时，GET 确认：名称及 UID 匹配本轮目标、未删除、模板匹配且列表等于 L 才视为成功；
    UID 已变化时，即使列表相同也不能确认旧请求成功，下一轮重新读取并计算。
 7. 版本冲突后重新 GET、重新生成/比较并重新执行保护，不直接把新 resourceVersion 填入旧请求。
    下一轮重新解析来源 ref；不保留可无限重放的旧 PATCH 请求。
 
 除明确 401 后的单次认证恢复外，每轮最多尝试一次写入；后续重试重新入队。进程恢复后同样先读取来源与 Project，再决定是否需要更新。
 同一个绑定只允许一个写入者，不会同时提交两个不同的期望列表；来源在本轮执行中发生变化时，下一轮继续收敛。
-UID 只用于本轮更新及结果确认，不与配置或上轮检查点绑定；同名工程重建后重新执行差异计算、空列表保护和容量预检。
+UID 只用于本轮更新及结果确认，不与配置或上轮检查点绑定；同名工程重建后重新执行差异计算、空列表保护。
 若外部系统也维护 packageRepos，不保证双方最终一致，应停用其中一个写入者。
 
 已创建 Snapshot 的内容保持不变；尚未完成 Snapshot 创建的 Build 可能读取更新后的 Project。
@@ -270,7 +269,7 @@ spec:
     - projects:update
 ```
 
-插件自身只修改绑定工程的 packageRepos，不调用 Build 接口。`projects:update` 允许更新工程主资源，并非仅软件包列表；本地 bindings 和插件只提交 packageRepos 的行为不构成服务端字段级安全边界。机器凭据应交给可信内部服务，Gateway 保留现有 owner、服务器元数据、版本及门禁标签保护。不增加 packageRepos 专用权限。
+插件自身只修改绑定工程的 packageRepos 和 packageURLTemplate，不调用 Build 接口。`projects:update` 允许更新工程主资源，并非仅软件包列表；本地 bindings 和插件只提交 packageRepos 和 packageURLTemplate 的行为不构成服务端字段级安全边界。机器凭据应交给可信内部服务，Gateway 保留现有 owner、服务器元数据、版本及门禁标签保护。不增加 packageRepos 专用权限。
 
 全局 `machineCredentialFile` 指向只读 Secret 文件，所有绑定共用同一个机器账号，不支持绑定级覆盖。
 需要不同身份时部署独立实例，并确保它们管理不同的工程。凭据内容为：
@@ -310,8 +309,8 @@ Token 过期续期不等于有权更新工程，最终权限始终由 Gateway �
 
 | 方法与路径 | 用途 |
 |------------|------|
-| `GET /apis/ebs/v1/projects/{project}` | 匿名读取完整 Project，用于对象身份核验、差异计算和完整候选对象大小预检 |
-| `PATCH /apis/ebs/v1/projects/{project}` | 使用 JSON Merge Patch 替换 packageRepos |
+| `GET /apis/ebs/v1/projects/{project}` | 匿名读取完整 Project，用于对象身份核验和差异计算 |
+| `PATCH /apis/ebs/v1/projects/{project}` | 使用 JSON Merge Patch 原子更新 packageURLTemplate 和 packageRepos |
 
 示例：
 
@@ -326,8 +325,9 @@ Content-Type: application/merge-patch+json
     "resourceVersion": "<本轮读取的版本>"
   },
   "spec": {
+    "packageURLTemplate": "https://atomgit.com/src-openeuler/{name}.git",
     "packageRepos": [
-      {"name": "gcc_secure", "url": "https://atomgit.com/src-openeuler/gcc_secure.git"}
+      {"name": "gcc_secure"}
     ]
   }
 }
@@ -348,12 +348,10 @@ apiserver 写入版本冲突返回 409；Gateway 候选对象版本校验也可�
 版本变化只表示允许重新核验，不证明调用者具有更新权限；每次写入仍由 Gateway 授权。
 409 同样重新读取计算，401 按 6.1 处理，不进入上述冲突确认流程。业务冲突重试不得绕过退避。
 
-容量预检使用完整 GET 响应和本轮合并后的完整 Project，而非仅估算软件包列表。
-当前 Gateway 默认请求上限为 1 MiB，apiserver 为 5 MiB；Gateway 还会检查旧对象响应和合并候选的大小。
-插件检查 GET 原始 JSON、PATCH 正文及合并后候选的 JSON 字节数，任一超过 maxProjectBytes 就停止写入。
-已有对象过大时，即使候选列表缩小也不能假定 Gateway 会接受；需先调整部署上限。
+插件不设置 Project 或 PATCH 的本地字节数上限，实际容量由 Gateway 和 apiserver 的部署配置控制。
 服务端 413，或 Gateway 明确返回 `current object exceeds body limit` 的 502，归为容量阻塞，
-不作为临时网络故障连续重试。其他 502 按暂时性错误处理；本地预检通过不替代服务端最终校验。
+不作为临时网络故障连续重试；其他 502 按暂时性错误处理。
+升级时需从现有插件配置中删除 `maxProjectBytes`，否则未知字段校验会阻止启动。
 
 ## 7. 错误与恢复
 
@@ -367,7 +365,7 @@ apiserver 写入版本冲突返回 409；Gateway 候选对象版本校验也可�
 | 本轮写入或确认期间 Project UID 变化 | 终止本轮并延迟重入；下一轮允许使用同名新工程的 UID，重新计算后再写入 |
 | 来源 ref/目录不存在、YAML 非法、同名配置冲突 | Blocked；保留旧列表，后续来源或配置更新后重新核验 |
 | 空结果 | Blocked；输出差异摘要，不写入空列表 |
-| 本地容量预检失败、服务端 413、明确的旧对象超限 502 | Blocked；提示核对完整 Project 大小及部署上限，周期或人工触发重新核验 |
+| 服务端 413、明确的旧对象超限 502 | Blocked；提示核对完整 Project 大小及部署上限，周期或人工触发重新核验 |
 | apiserver 返回字段校验错误 | Blocked；记录字段路径及脱敏错误，不截断列表后重新提交 |
 | 成功响应异常或请求结果未知 | 读取确认，不假定成功、不盲目重复写入 |
 | 本地状态记录写入失败 | 不标记成功；恢复后根据 Project 实际内容确认，不回滚已生效更新 |
@@ -385,7 +383,7 @@ apiserver 写入版本冲突返回 409；Gateway 候选对象版本校验也可�
 └── control.sock                 # 运行期间的本地命令通道，不是持久化记录
 ```
 
-绑定记录包含配置摘要、最近确认成功的 Project UID、source commit、列表摘要、同步时间、变更计数及脱敏错误。
+绑定记录包含配置摘要、最近确认成功的 Project UID、source commit、模板与列表的内容摘要、同步时间、变更计数及脱敏错误。
 该 UID 仅供追溯成功结果，不是跨轮次身份约束；成功确认同名新工程后更新记录，未确认结果不推进成功记录。
 记录采用临时文件、同步落盘、原子替换；只是恢复与审计检查点，不替代 Project 当前事实。
 不保存可自动回滚的完整工程对象；回滚通过修正源清单/配置后重新同步，仍经过差异计算、空列表保护及其他校验。
@@ -404,9 +402,9 @@ apiserver 写入版本冲突返回 409；Gateway 候选对象版本校验也可�
 - Git 通过参数数组执行，不拼接 shell，不执行仓库脚本、hook、submodule 或 LFS 下载；YAML 使用安全解析。
 - 来源 URL 限定可访问的主机与端口，DNS 解析后校验并为 Git 固定本轮地址；禁用环境代理与全局 Git 配置。
   默认拒绝私网、回环、链路本地、共享地址段及非全局单播地址，内网源通过 allowPrivateNetwork 显式放行。
-- 单个 YAML 上限 8 MiB、每轮清单总量 32 MiB、最多 1000 个文件、10000 个不同软件包；
+- 单个 YAML 上限 8 MiB、每轮清单总量 32 MiB、最多 1000 个文件；
   原始包条目最多 100000 条，单文档节点最多 200000 个、深度最多 64 层，首版拒绝 YAML 别名。
-- 完整对象容量预检与服务端超限处理遵循 6.2；不拆分数组分批写入以规避限制。
+- 服务端超限处理遵循 6.2；不拆分数组分批写入以规避限制。
 - Git 网络操作默认超时 2 分钟、单轮 5 分钟；子进程输出限长，退出时取消未开始任务并终止子进程。
 - 部署 Secret 只读挂载，凭据文件更新通过原子替换；日志不打印 Authorization、Webhook 密钥、请求正文或带凭据 URL。
 - 首版不需要来自 Git 平台的入站访问，仅对集群探针提供 healthz/readyz；本地命令使用 Unix socket。
@@ -467,7 +465,7 @@ apiserver 写入版本冲突返回 409；Gateway 候选对象版本校验也可�
 1. 两个目录从同一 commit 合并；合法未知 YAML 字段不影响输出；重复同值去重、重复冲突报错。
 2. defaultRef 与显式 packageRef 的选择、所有上游包合并后的完整输出、URL 模板生成、输出顺序及摘要稳定。
 3. 缺目录、无 YAML、坏文件、重复 YAML key、路径穿越、符号链接、过大输入时不更新工程。
-4. 列表不变不写；空结果禁止写入；非空候选允许大量移除现有包，不受数量或比例限制。
+4. 模板和列表均不变时不写；空结果禁止写入；非空候选允许大量移除现有包，不受数量或比例限制。
    首次 plan 完整展示人工内容被删除或 URL/ref/commitID 被覆盖的差异，
    不写 Project、不推进成功检查点；启动仍重新读取，不把预览结果作为可重放写入请求。
 5. 配置只需 Project 名称；PATCH 携带本轮 GET 的 UID/resourceVersion，其他 Project 字段不变。
@@ -478,11 +476,11 @@ apiserver 写入版本冲突返回 409；Gateway 候选对象版本校验也可�
 8. 写入冲突、PATCH 403 后版本变化/未变化/确认失败、超时后已成功/未成功、响应对象异常、本地检查点失败和重启恢复。
 9. 单绑定失败不阻塞其他绑定；无 Webhook 时周期发现来源变化；同绑定不并发；限流与退避不被重复触发绕过。
 10. 更新不触发 Build，已有 Snapshot 不变；凭据、请求正文及包清单不泄漏到普通日志。
-11. PATCH 较小但完整候选超限、旧对象超限、服务端 413、明确的容量 502 与其他 502 的分类。
+11. 大于 1 MiB 的 Project 读取和 PATCH 写入、服务端 413、明确的容量 502 与其他 502 的分类。
 12. 服务运行时 plan/sync/status 走同一本地通道；独立 plan 获取进程锁；plan 与 fetch 不竞争；
     socket 不可连接但进程锁被占用时禁止独立访问缓存；服务未运行时 sync/status 明确失败。
 13. GET 不携带 Authorization，也不读取机器凭据；PATCH 使用 Service Token，确认与重试保留 UID/版本保护。
-    插件仅提交 packageRepos，Gateway 仍保留 owner、服务器元数据和门禁标签保护。
+    插件仅提交 packageRepos 和 packageURLTemplate，Gateway 仍保留 owner、服务器元数据和门禁标签保护。
 
 Webhook 接入阶段另补认证失败、仓库/ref 过滤、事件类型、重复/乱序投递、请求体与频率限制及漏通知补偿测试。
 
