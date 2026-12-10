@@ -1,0 +1,242 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { parse } from "@vue/compiler-sfc";
+import { compile } from "@vue/compiler-dom";
+import { renderToString } from "@vue/server-renderer";
+import * as Vue from "vue";
+import { computed, ref } from "vue";
+import ts from "typescript";
+
+const component = readFileSync(new URL("../src/views/ProjectView.vue", import.meta.url), "utf8");
+const { descriptor } = parse(component);
+const source = ts.createSourceFile("ProjectView.ts", descriptor.scriptSetup.content, ts.ScriptTarget.Latest, true);
+const functions = ["loadProject", "loadPackageRepos", "confirmDeletePackage", "packageDisplayURL", "packageDisplayRef", "openPackageEdit", "savePackage"];
+const variables = ["projectSummaryFields", "projectLoadSequence", "packageLoadPromise", "packageLoadSequence", "filteredPackageRepos"];
+const statements = source.statements.filter(statement =>
+  ts.isFunctionDeclaration(statement) && functions.includes(statement.name?.text)
+  || ts.isVariableStatement(statement) && statement.declarationList.declarations.some(item => variables.includes(item.name.getText(source))));
+assert.equal(statements.length, functions.length + variables.length);
+const { outputText } = ts.transpileModule(statements.map(statement => statement.getText(source)).join("\n"), {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+});
+const template = "https://atomgit.com/src-openeuler/{name}.git";
+const clone = value => JSON.parse(JSON.stringify(value));
+const gitRefSource = readFileSync(new URL("../src/utils/gitRef.ts", import.meta.url), "utf8");
+const gitRefJS = ts.transpileModule(gitRefSource, { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText;
+const gitRef = await import("data:text/javascript;base64," + Buffer.from(gitRefJS).toString("base64"));
+
+function setup() {
+  const current = {
+    metadata: { name: "demo", uid: "project-uid", resourceVersion: "1" },
+    spec: {
+      distro: "openEuler", buildArches: ["aarch64"], defaultRef: "refs/heads/master",
+      packageURLTemplate: template, packageRepos: [{ name: "gcc" }, { name: "rpm" }],
+    },
+  };
+  const calls = [];
+  const options = { omitPackageTemplate: false, summaryVersion: "1", failRead: false, failWrite: false };
+  const state = {
+    computed, ...gitRef,
+    project: ref(null), projectIsFull: ref(false), name: ref("demo"), activeTab: ref("history"),
+    packageEditorProject: ref(null), editingPackageName: ref(""), packageDraft: ref({}),
+    savingPackage: ref(false), packageErrorKey: ref(""), packageSaveSuccess: ref(false),
+    packageEditorOpen: ref(false), packageSearch: ref(""),
+    loadingProject: ref(false), projectErrorKey: ref(""), packageReposLoading: ref(false), packageReposErrorKey: ref(""),
+    deletingPackage: ref(false), packageDeleteName: ref("gcc"), packageDeleteErrorKey: ref(""),
+    selectedPackageName: ref(""), deletedPackageName: ref(""), packageCurrentPage: ref(2), packageTotalPages: ref(1),
+    closePackageDetails: () => {}, errorTranslationKey: (_error, fallback) => fallback,
+    request: async (path, init) => {
+      calls.push({ path, init });
+      if (init?.method === "PUT") {
+        if (options.failWrite) throw new Error("conflict");
+        return JSON.parse(init.body);
+      }
+      if (options.failRead) throw new Error("unavailable");
+      const fields = new URL(path, "https://example.com").searchParams.get("includeFields")?.split(",");
+      if (!fields) return clone(current);
+      const result = { metadata: clone(current.metadata), spec: {} };
+      for (const field of fields) {
+        if (field.startsWith("spec.") && field.slice(5) in current.spec) result.spec[field.slice(5)] = clone(current.spec[field.slice(5)]);
+      }
+      if (!fields.includes("spec.packageRepos")) result.metadata.resourceVersion = options.summaryVersion;
+      else if (options.omitPackageTemplate) delete result.spec.packageURLTemplate;
+      return result;
+    },
+  };
+  state.canEditProject = computed(() => state.projectIsFull.value);
+  const actions = new Function(...Object.keys(state), outputText + `\nreturn { ${functions.join(", ")}, filteredPackageRepos };`)(...Object.values(state));
+  const load = async () => { assert.equal(await actions.loadProject(true), true); };
+  return { state, actions, current, calls, options, load };
+}
+
+test("Project detail reads the URL template in both projections and preserves it on package deletion", async () => {
+  const view = setup();
+  await view.load();
+  assert.equal(view.calls.length, 2);
+  for (const call of view.calls) {
+    assert.ok(new URL(call.path, "https://example.com").searchParams.get("includeFields").split(",").includes("spec.packageURLTemplate"));
+  }
+  assert.equal(view.state.project.value.spec.packageURLTemplate, template);
+  await view.actions.confirmDeletePackage();
+  const write = view.calls.at(-1);
+  assert.equal(write.init.method, "PUT");
+  const expected = clone(view.current);
+  expected.spec.packageRepos = [{ name: "rpm" }];
+  assert.deepEqual(JSON.parse(write.init.body), expected);
+  assert.equal(view.state.deletedPackageName.value, "gcc");
+  assert.equal(view.state.packageCurrentPage.value, 1);
+});
+
+test("same-version package projection does not erase a template already read from the summary", async () => {
+  const view = setup();
+  view.options.omitPackageTemplate = true;
+  await view.load();
+  await view.actions.confirmDeletePackage();
+  assert.equal(JSON.parse(view.calls.at(-1).init.body).spec.packageURLTemplate, template);
+});
+
+test("a changed Project version reloads the full object before deleting a package", async () => {
+  for (const nextTemplate of ["https://example.com/{name}.git", undefined]) {
+    const view = setup();
+    await view.actions.loadProject();
+    view.current.metadata.resourceVersion = "2";
+    view.current.spec.packageRepos.push({ name: "concurrent" });
+    if (nextTemplate) view.current.spec.packageURLTemplate = nextTemplate;
+    else {
+      delete view.current.spec.packageURLTemplate;
+      view.current.spec.packageRepos.forEach(repo => { repo.url = `https://example.com/${repo.name}.git`; });
+    }
+    assert.equal(await view.actions.loadPackageRepos(), true);
+    assert.equal(view.calls.at(-1).path, "/apis/ebs/v1/projects/demo");
+    await view.actions.confirmDeletePackage();
+    const submitted = JSON.parse(view.calls.at(-1).init.body);
+    assert.equal(submitted.metadata.resourceVersion, "2");
+    assert.equal(submitted.spec.packageURLTemplate, nextTemplate);
+    assert.deepEqual(submitted.spec.packageRepos, view.current.spec.packageRepos.filter(repo => repo.name !== "gcc"));
+  }
+});
+
+test("Projects with explicit repository URLs remain deletable without a template", async () => {
+  const view = setup();
+  delete view.current.spec.packageURLTemplate;
+  view.current.spec.packageRepos.forEach(repo => { repo.url = `https://example.com/${repo.name}.git`; });
+  await view.load();
+  await view.actions.confirmDeletePackage();
+  const submitted = JSON.parse(view.calls.at(-1).init.body);
+  assert.equal("packageURLTemplate" in submitted.spec, false);
+  assert.deepEqual(submitted.spec.packageRepos, [{ name: "rpm", url: "https://example.com/rpm.git" }]);
+});
+
+test("failed package loading blocks deletion; failed writes retain the template and package list", async () => {
+  const view = setup();
+  await view.actions.loadProject();
+  view.options.failRead = true;
+  assert.equal(await view.actions.loadPackageRepos(), false);
+  await view.actions.confirmDeletePackage();
+  assert.equal(view.calls.some(call => call.init?.method === "PUT"), false);
+  view.options.failRead = false;
+  await view.load();
+  view.options.failWrite = true;
+  await view.actions.confirmDeletePackage();
+  assert.equal(view.state.packageDeleteErrorKey.value, "project.packageDeleteFailed");
+  assert.deepEqual(clone(view.state.project.value.spec), view.current.spec);
+  assert.equal(view.state.packageDeleteName.value, "gcc");
+  assert.equal(view.state.deletingPackage.value, false);
+});
+
+test("package URL display and tooltip resolve the template without changing stored values", async () => {
+  const view = setup();
+  await view.load();
+  const before = clone(view.state.project.value);
+  const cell = component.match(/<code :title="packageDisplayURL\(repo\)[\s\S]*?<\/code>/)?.[0];
+  assert.ok(cell);
+  const render = new Function("Vue", compile(cell, { mode: "function", prefixIdentifiers: true }).code)(Vue);
+  const repo = view.state.project.value.spec.packageRepos[0];
+  const html = await renderToString(Vue.createSSRApp({ render, setup: () => ({
+    repo, packageDisplayURL: view.actions.packageDisplayURL, t: () => "—",
+  }) }));
+  assert.equal(html, '<code title="https://atomgit.com/src-openeuler/gcc.git">https://atomgit.com/src-openeuler/gcc.git</code>');
+  assert.deepEqual(clone(view.state.project.value), before);
+  assert.equal(view.actions.packageDisplayURL({ name: "gcc", url: "https://other.example/gcc.git" }), "https://other.example/gcc.git");
+  assert.equal(view.actions.packageDisplayURL({ name: "包 #?%" }), "https://atomgit.com/src-openeuler/%E5%8C%85%20%23%3F%25.git");
+  view.state.packageSearch.value = "atomgit.com/src-openeuler/gcc.git";
+  assert.deepEqual(view.actions.filteredPackageRepos.value.map(repo => repo.name), ["gcc"]);
+  view.state.project.value.spec.packageURLTemplate = "https://new.example/{name}.git";
+  assert.equal(view.actions.packageDisplayURL(repo), "https://new.example/gcc.git");
+  delete view.state.project.value.spec.packageURLTemplate;
+  assert.equal(view.actions.packageDisplayURL(repo), "");
+  const emptyHTML = await renderToString(Vue.createSSRApp({ render, setup: () => ({
+    repo, packageDisplayURL: view.actions.packageDisplayURL, t: () => "—",
+  }) }));
+  assert.equal(emptyHTML, "<code>—</code>");
+});
+
+test("editing and saving a package keeps its raw URL rather than its displayed URL", async () => {
+  for (const url of [undefined, "", "https://other.example/gcc.git"]) {
+    const view = setup();
+    if (url !== undefined) view.current.spec.packageRepos[0].url = url;
+    await view.load();
+    const repo = view.state.project.value.spec.packageRepos[0];
+    assert.equal(view.actions.packageDisplayURL(repo), url || "https://atomgit.com/src-openeuler/gcc.git");
+    view.actions.openPackageEdit(repo);
+    assert.equal(view.state.packageDraft.value.url, url || "");
+    assert.deepEqual(clone(view.state.packageEditorProject.value), clone(view.state.project.value));
+    await view.actions.savePackage();
+    const submitted = JSON.parse(view.calls.at(-1).init.body);
+    assert.equal(submitted.spec.packageRepos[0].url, url || "");
+    assert.deepEqual(submitted.spec.packageRepos[1], { name: "rpm" });
+    assert.equal(submitted.spec.packageURLTemplate, template);
+    assert.equal(view.state.packageSaveSuccess.value, true);
+  }
+});
+
+test("package Git ref shows raw values with commit, repository and project precedence", async () => {
+  const view = setup();
+  await view.load();
+  const before = clone(view.state.project.value);
+  const cell = component.match(/<span class="package-git-ref"[\s\S]*?<\/span>/)?.[0];
+  assert.ok(cell);
+  const render = new Function("Vue", compile(cell, { mode: "function", prefixIdentifiers: true }).code)(Vue);
+  const commitID = "a".repeat(40);
+  for (const [repo, expected] of [
+    [{ name: "gcc" }, "refs/heads/master"],
+    [{ name: "gcc", ref: "" }, "refs/heads/master"],
+    [{ name: "gcc", ref: "refs/heads/stable" }, "refs/heads/stable"],
+    [{ name: "gcc", ref: "refs/tags/v1" }, "refs/tags/v1"],
+    [{ name: "gcc", ref: "refs/merge-requests/1/head" }, "refs/merge-requests/1/head"],
+    [{ name: "gcc", ref: "refs/heads/stable", commitID }, commitID],
+  ]) {
+    assert.equal(view.actions.packageDisplayRef(repo), expected);
+    const html = await renderToString(Vue.createSSRApp({ render, setup: () => ({
+      repo, packageDisplayRef: view.actions.packageDisplayRef, t: () => "—",
+    }) }));
+    assert.equal(html, `<span class="package-git-ref" title="${expected}">${expected}</span>`);
+  }
+  assert.deepEqual(clone(view.state.project.value), before);
+  view.state.packageSearch.value = "refs/heads/master";
+  assert.equal(view.actions.filteredPackageRepos.value.length, 2);
+  view.state.project.value.spec.defaultRef = "refs/tags/v2";
+  assert.equal(view.actions.packageDisplayRef({ name: "gcc" }), "refs/tags/v2");
+  assert.equal(view.actions.filteredPackageRepos.value.length, 0);
+  delete view.state.project.value.spec.defaultRef;
+  assert.equal(view.actions.packageDisplayRef({ name: "gcc" }), "");
+});
+
+test("editing and saving Git refs never writes the inherited project default", async () => {
+  for (const fields of [{}, { ref: "" }, { ref: "refs/heads/stable" }, { ref: "refs/tags/v1" }, { commitID: "a".repeat(40) }]) {
+    const view = setup();
+    Object.assign(view.current.spec.packageRepos[0], fields);
+    await view.load();
+    const repo = view.state.project.value.spec.packageRepos[0];
+    view.actions.packageDisplayRef(repo);
+    view.actions.openPackageEdit(repo);
+    assert.deepEqual(view.state.packageDraft.value.ref, gitRef.toPackageRefInput(fields));
+    await view.actions.savePackage();
+    const submitted = JSON.parse(view.calls.at(-1).init.body);
+    assert.equal(submitted.spec.packageRepos[0].ref, fields.ref || undefined);
+    assert.equal(submitted.spec.packageRepos[0].commitID, fields.commitID);
+    assert.deepEqual(submitted.spec.packageRepos[1], { name: "rpm" });
+    assert.equal(submitted.spec.defaultRef, "refs/heads/master");
+  }
+});

@@ -66,8 +66,8 @@
             <tbody>
               <tr v-for="(repo, index) in paginatedPackageRepos" :key="`${repo.name}-${index}`" :class="{ 'selected-package-row': selectedPackageName === repo.name }">
                 <td><button class="package-name-button" type="button" :aria-pressed="selectedPackageName === repo.name" :disabled="!repo.name" @click="selectPackage(repo.name || '')">{{ repo.name || t("common.emptyValue") }}</button></td>
-                <td><code :title="repo.url || undefined">{{ repo.url || t("common.emptyValue") }}</code></td>
-                <td><span class="package-git-ref" :title="repo.commitID || gitRefLabel(repo.ref)">{{ repo.commitID || gitRefLabel(repo.ref) }}</span></td>
+                <td><code :title="packageDisplayURL(repo) || undefined">{{ packageDisplayURL(repo) || t("common.emptyValue") }}</code></td>
+                <td><span class="package-git-ref" :title="packageDisplayRef(repo) || undefined">{{ packageDisplayRef(repo) || t("common.emptyValue") }}</span></td>
                 <td v-if="canEditProject || canStartBuild" class="package-actions-column">
                   <button v-if="canStartBuild" class="text-button" type="button"
                     :disabled="!repo.name || buildConfigurationMissing || creatingBuild"
@@ -330,6 +330,8 @@
           <div class="field required-field"><span>{{ t("project.refType") }}</span><AppSelect :model-value="basicDraft.defaultRef.type" :options="[{ value: 'Branch', label: t('project.refBranch') }, { value: 'Tag', label: t('project.refTag') }]" :label="t('project.refType')" :disabled="savingBasic" @update:model-value="basicDraft.defaultRef.type = $event as 'Branch' | 'Tag'" /></div>
           <label class="field required-field"><span>{{ t("project.defaultRef") }}</span><input v-model.trim="basicDraft.defaultRef.value" required :disabled="savingBasic" autocomplete="off" /></label>
         </div>
+        <label class="field"><span>{{ t("project.packageURLTemplate") }}</span><input v-model.trim="basicDraft.packageURLTemplate" :disabled="savingBasic" autocomplete="off" placeholder="https://atomgit.com/src-openeuler/{name}.git" /></label>
+        <p class="form-hint">{{ t("project.packageURLTemplateHint") }}</p>
         <div v-if="basicErrorKey" class="form-error" role="alert"><WarningFilled />{{ t(basicErrorKey) }}</div>
         <div class="modal-actions"><button class="secondary-button" type="button" :disabled="savingBasic" @click="closeBasicEditor">{{ t("common.cancel") }}</button><button class="primary-button" type="submit" :disabled="savingBasic">{{ savingBasic ? t("common.saving") : t("common.save") }}</button></div>
       </form>
@@ -340,7 +342,7 @@
       <form class="project-form" @submit.prevent="savePackage">
         <p class="form-hint">{{ t(editingPackageName ? "project.editPackageHint" : "project.addPackageHint") }}</p>
         <label class="field required-field"><span>{{ t("project.repositoryName") }}</span><input v-model.trim="packageDraft.name" required :disabled="savingPackage || Boolean(editingPackageName)" autocomplete="off" placeholder="gcc" /></label>
-        <label class="field required-field"><span>{{ t("project.repositoryAddress") }}</span><input v-model.trim="packageDraft.url" required :disabled="savingPackage" autocomplete="off" placeholder="https://atomgit.com/src-openeuler/gcc.git" /></label>
+        <label class="field" :class="{ 'required-field': !packageEditorProject?.spec?.packageURLTemplate }"><span>{{ t("project.repositoryAddress") }}</span><input v-model.trim="packageDraft.url" :required="!packageEditorProject?.spec?.packageURLTemplate" :disabled="savingPackage" autocomplete="off" placeholder="https://atomgit.com/src-openeuler/gcc.git" /></label>
         <div class="form-grid package-ref-fields">
           <div class="field"><span>{{ t("project.refType") }}</span><AppSelect :model-value="packageDraft.ref.type" :options="[{ value: 'Branch', label: t('project.refBranch') }, { value: 'Tag', label: t('project.refTag') }, { value: 'Commit', label: t('project.refCommit') }]" :label="t('project.refType')" :disabled="savingPackage" @update:model-value="packageDraft.ref.type = $event as PackageRefInput['type']" /></div>
           <label class="field"><span>{{ t(packageDraft.ref.type === 'Commit' ? 'project.refCommit' : 'project.refValue') }}</span><input v-model.trim="packageDraft.ref.value" :disabled="savingPackage" :required="packageDraft.ref.type === 'Commit'" :placeholder="packageDraft.ref.type === 'Commit' ? t('project.commitIDHint') : undefined" autocomplete="off" /></label>
@@ -457,7 +459,7 @@ const { t, te } = useI18n();
 const name = computed(() => String(route.params.name || ""));
 const project = ref<Project | null>(null);
 const projectIsFull = ref(false);
-const projectSummaryFields = "metadata,spec.displayName,spec.description,spec.defaultRef,spec.distro,spec.buildArches,spec.bootstrapRepos,spec.buildPayload";
+const projectSummaryFields = "metadata,spec.displayName,spec.description,spec.defaultRef,spec.packageURLTemplate,spec.distro,spec.buildArches,spec.bootstrapRepos,spec.buildPayload";
 let projectLoadSequence = 0;
 let packageLoadPromise: Promise<boolean> | null = null;
 let packageLoadSequence = -1;
@@ -574,7 +576,7 @@ const basicEditorOpen = ref(false);
 const savingBasic = ref(false);
 const basicErrorKey = ref("");
 const basicSaveSuccess = ref(false);
-const basicDraft = ref({ displayName: "", description: "", defaultRef: { type: "Branch" as "Branch" | "Tag", value: "" } });
+const basicDraft = ref({ displayName: "", description: "", packageURLTemplate: "", defaultRef: { type: "Branch" as "Branch" | "Tag", value: "" } });
 const memberEditorOpen = ref(false);
 const editingMembers = ref<string[]>([]);
 const memberDraft = ref("");
@@ -607,7 +609,7 @@ const packageDraft = ref<{ name: string; url: string; ref: PackageRefInput }>({ 
 const filteredPackageRepos = computed(() => {
   const repos = project.value?.spec?.packageRepos || [];
   const query = packageSearch.value.trim().toLowerCase();
-  return query ? repos.filter((repo) => [repo.name, repo.url, repo.ref, repo.commitID]
+  return query ? repos.filter((repo) => [repo.name, packageDisplayURL(repo), packageDisplayRef(repo), repo.ref]
     .some((value) => value?.toLowerCase().includes(query))) : repos;
 });
 const packageTotalPages = computed(() => Math.max(1, Math.ceil(filteredPackageRepos.value.length / packagePageSize.value)));
@@ -862,14 +864,22 @@ function loadPackageRepos(): Promise<boolean> {
   const path = `/apis/ebs/v1/projects/${encodeURIComponent(name.value)}`;
   const pending = (async (): Promise<boolean> => {
     try {
-      const loaded = await request<Project>(`${path}?includeFields=metadata,spec.packageRepos`);
+      const loaded = await request<Project>(`${path}?includeFields=metadata,spec.packageRepos,spec.packageURLTemplate`);
       if (sequence !== projectLoadSequence || !project.value) return false;
       if (loaded.metadata?.resourceVersion !== project.value.metadata?.resourceVersion) {
         const refreshed = await request<Project>(path);
         if (sequence !== projectLoadSequence) return false;
         project.value = refreshed;
       } else {
-        project.value = { ...project.value, metadata: loaded.metadata, spec: { ...project.value.spec, packageRepos: loaded.spec?.packageRepos || [] } };
+        project.value = {
+          ...project.value,
+          metadata: loaded.metadata,
+          spec: {
+            ...project.value.spec,
+            ...loaded.spec,
+            packageRepos: loaded.spec?.packageRepos || [],
+          },
+        };
       }
       if (sequence !== projectLoadSequence) return false;
       projectIsFull.value = true;
@@ -1175,6 +1185,17 @@ function openPackageEditor(): void {
   packageEditorOpen.value = true;
 }
 
+function packageDisplayURL(repo: PackageRepo): string {
+  if (repo.url) return repo.url;
+  const template = project.value?.spec?.packageURLTemplate;
+  const repoName = repo.name;
+  return template && repoName ? template.replace("{name}", () => encodeURIComponent(repoName)) : "";
+}
+
+function packageDisplayRef(repo: PackageRepo): string {
+  return repo.commitID || repo.ref || project.value?.spec?.defaultRef || "";
+}
+
 function openPackageEdit(repo: PackageRepo): void {
   if (!project.value || !canEditProject.value || !repo.name || savingPackage.value) return;
   packageEditorProject.value = JSON.parse(JSON.stringify(project.value)) as Project;
@@ -1200,7 +1221,7 @@ async function savePackage(): Promise<void> {
     url: draft.url.trim(),
     ...toPackageRefFields(draft.ref),
   };
-  if (!repo.name || !repo.url) {
+  if (!repo.name || (!repo.url && !packageEditorProject.value?.spec?.packageURLTemplate)) {
     packageErrorKey.value = "project.packageRequired";
     return;
   }
@@ -1494,6 +1515,7 @@ function openBasicEditor(): void {
   basicDraft.value = {
     displayName: project.value.spec?.displayName || "",
     description: project.value.spec?.description || "",
+    packageURLTemplate: project.value.spec?.packageURLTemplate || "",
     defaultRef: toGitRefInput(project.value.spec?.defaultRef || "refs/heads/master"),
   };
   basicErrorKey.value = "";
@@ -1526,6 +1548,7 @@ async function saveBasicConfig(): Promise<void> {
       ...updated.spec,
       displayName: basicDraft.value.displayName.trim(),
       description: basicDraft.value.description.trim(),
+      packageURLTemplate: basicDraft.value.packageURLTemplate.trim(),
       defaultRef: refValue,
     };
     project.value = await request<Project>(`/apis/ebs/v1/projects/${encodeURIComponent(name.value)}`, {

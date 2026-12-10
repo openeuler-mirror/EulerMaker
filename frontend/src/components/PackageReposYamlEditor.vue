@@ -49,7 +49,7 @@ async function save(): Promise<void> {
   error.value = '';
   let packageRepos;
   try {
-    packageRepos = validatePackageRepos(parse(source.value, { uniqueKeys: true }));
+    packageRepos = validatePackageRepos(parse(source.value, { uniqueKeys: true }), loadedProject.value?.spec?.packageURLTemplate);
   } catch (reason) {
     error.value = reason instanceof Error && reason.message.startsWith('project.') ? reason.message : 'project.packageYamlInvalid';
     return;

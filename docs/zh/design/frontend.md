@@ -178,6 +178,12 @@ ebs.io/member-user.<username>: "true"
 
 工程页面依次使用四个一级 Tab：“工程详情”展示软件包仓库及其 Job 历史；“构建历史”展示 Build、运行中任务统计和构建详情；“依赖图谱”展示构建的 BuildGraph；“工程配置”维护基础配置、Build targets、Bootstrap repositories、成员及 buildPayload。默认 ref 和创建时间显示在顶部工程容器。页签状态写入 `tab` 查询参数，可刷新和分享。
 
+工程摘要及软件包列表的字段投影均包含 `spec.packageURLTemplate`。同一 resourceVersion 的分段响应合并时保留已读取的字段；版本不一致时重新读取完整 Project。删除软件包仅移除对应的 `packageRepos` 条目，提交时保留模板和 UID/resourceVersion，避免省略 URL 的其他软件包失去仓库地址来源。
+
+软件包列表及 URL 悬浮提示优先展示显式 `url`，省略时使用 `packageURLTemplate` 将 `{name}` 替换为路径段编码后的包名，两者都没有时显示“—”；搜索匹配补全后的地址。补全仅用于展示，编辑框和提交数据保留原始 URL，不把模板生成的地址回写 Project，也不应用于 Bootstrap 仓库。
+
+软件包 Git ref 列及悬浮提示按 `commitID`、包级 `ref`、工程 `defaultRef` 的优先级展示原始完整值，不转换为 Branch/Tag 简写；全部缺失时显示“—”。搜索支持继承的默认引用，编辑和保存仍使用包级原始值，不回写继承的引用。
+
 软件包列表操作列提供“构建”按钮，沿用工程的构建权限，不要求工程编辑权限。点击后复用构建目标选择弹窗，固定 `buildType=single`、`packages=[当前仓库名]`，不提供其他软件包选择；每个选中的目标分别创建 Build，成功后切换到构建历史。顶部单包构建入口仍支持选择多个仓库。
 
 仅从软件包列表打开的固定仓库构建弹窗提供默认留空的 Git ref 输入框，顶部支持多仓库选择的单包构建弹窗不提供该选项。留空时不发送 annotation；非空时将完整 `refs/...` 引用原样写入每个新 Build 的 `metadata.annotations["ebs.io/git-ref"]`，例如 `refs/merge-requests/501/head`。该输入只覆盖本次构建，不修改 Project；每次打开弹窗均重置为空，引用合法性由 apiserver 最终校验。
