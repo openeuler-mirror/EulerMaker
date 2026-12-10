@@ -70,9 +70,6 @@ func buildList(b Binding, files []Manifest, defaultRef string) ([]ebsv1.PackageR
 	if err != nil {
 		return nil, err
 	}
-	if len(repos) > maxPackages {
-		return nil, fmt.Errorf("package count limit exceeded")
-	}
 	for _, repo := range repos {
 		if repo.Ref == "" && !validRef(defaultRef) {
 			return nil, fmt.Errorf("Project defaultRef is required for packages without an explicit reference")
@@ -87,7 +84,7 @@ func normalize(repos []ebsv1.PackageRepo) ([]ebsv1.PackageRepo, error) {
 		if !safeName.MatchString(r.Name) {
 			return nil, fmt.Errorf("invalid package name")
 		}
-		if _, err := httpURL(r.URL); err != nil {
+		if _, err := httpURL(r.URL); r.URL != "" && err != nil {
 			return nil, fmt.Errorf("package %s requires an HTTP(S) URL", r.Name)
 		}
 		if r.Ref != "" && !validRef(r.Ref) || r.CommitID != "" && !commitID.MatchString(r.CommitID) {

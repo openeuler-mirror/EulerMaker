@@ -42,8 +42,9 @@ type Project struct {
 		DeletionTimestamp *string `json:"deletionTimestamp"`
 	}
 	Spec struct {
-		DefaultRef   string              `json:"defaultRef"`
-		PackageRepos []ebsv1.PackageRepo `json:"packageRepos"`
+		PackageURLTemplate string              `json:"packageURLTemplate"`
+		DefaultRef         string              `json:"defaultRef"`
+		PackageRepos       []ebsv1.PackageRepo `json:"packageRepos"`
 	}
 }
 
@@ -54,7 +55,6 @@ type ProjectClient interface {
 
 type GatewayClient struct {
 	base           string
-	maxBytes       int64
 	http           *http.Client
 	credentialFile string
 	token          tokenState
@@ -80,8 +80,8 @@ func NewGatewayClient(c Config) (*GatewayClient, error) {
 	}
 	return &GatewayClient{
 		credentialFile: c.MachineCredentialFile,
-		base:           strings.TrimRight(c.GatewayURL, "/"), maxBytes: c.MaxProjectBytes,
-		http: &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		base:           strings.TrimRight(c.GatewayURL, "/"),
+		http:           &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}, nil
 }
 
@@ -94,9 +94,6 @@ func (c *GatewayClient) Patch(ctx context.Context, b Binding, body []byte) (*Pro
 }
 
 func (c *GatewayClient) request(ctx context.Context, b Binding, method string, body []byte) (*Project, error) {
-	if int64(len(body)) > c.maxBytes {
-		return nil, blocked("PATCH body exceeds maxProjectBytes")
-	}
 	response, err := c.send(ctx, b, method, body)
 	if err != nil {
 		return nil, err
@@ -146,11 +143,11 @@ func (c *GatewayClient) send(ctx context.Context, b Binding, method string, body
 }
 
 func (c *GatewayClient) projectResponse(response *http.Response) (*Project, error) {
-	limit := c.maxBytes
+	var reader io.Reader = response.Body
 	if response.StatusCode != http.StatusOK {
-		limit = 64 << 10
+		reader = io.LimitReader(response.Body, (64<<10)+1)
 	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	data, err := io.ReadAll(reader)
 	if err != nil {
 		return nil, retry("Gateway response read failed")
 	}
@@ -189,9 +186,6 @@ func (c *GatewayClient) projectResponse(response *http.Response) (*Project, erro
 		}
 		return nil, failure
 	}
-	if int64(len(data)) > c.maxBytes {
-		return nil, blocked("complete Project exceeds maxProjectBytes")
-	}
 	return decodeProject(data)
 }
 
@@ -216,28 +210,12 @@ func retryAfter(value string, now time.Time) time.Duration {
 	return 0
 }
 
-func preflight(p *Project, list []ebsv1.PackageRepo, maxBytes int64) ([]byte, error) {
+func buildPatch(p *Project, list []ebsv1.PackageRepo, template string) ([]byte, error) {
 	patch := map[string]any{
 		"metadata": map[string]string{"uid": p.Metadata.UID, "resourceVersion": p.Metadata.ResourceVersion},
-		"spec":     map[string]any{"packageRepos": list},
+		"spec":     map[string]any{"packageURLTemplate": template, "packageRepos": list},
 	}
-	body, _ := json.Marshal(patch)
-	var spec map[string]json.RawMessage
-	if json.Unmarshal(p.Object["spec"], &spec) != nil || spec == nil {
-		return nil, retry("invalid Project spec")
-	}
-	spec["packageRepos"], _ = json.Marshal(list)
-	merged := make(map[string]json.RawMessage, len(p.Object))
-	for key, value := range p.Object {
-		merged[key] = value
-	}
-	merged["spec"], _ = json.Marshal(spec)
-	complete, _ := json.Marshal(merged)
-	old, _ := json.Marshal(p.Object)
-	if int64(len(body)) > maxBytes || int64(len(complete)) > maxBytes || int64(len(old)) > maxBytes {
-		return nil, blocked("complete Project or PATCH exceeds maxProjectBytes")
-	}
-	return body, nil
+	return json.Marshal(patch)
 }
 
 func failureOf(err error) *Failure {

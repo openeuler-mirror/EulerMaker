@@ -16,15 +16,17 @@ import (
 )
 
 type Plan struct {
-	Binding         string     `json:"binding"`
-	ProjectUID      string     `json:"projectUID"`
-	ResourceVersion string     `json:"resourceVersion"`
-	SourceCommit    string     `json:"sourceCommit"`
-	ContentDigest   string     `json:"contentDigest"`
-	Difference      Difference `json:"difference"`
-	Blocked         string     `json:"blocked,omitempty"`
-	list            []ebsv1.PackageRepo
-	patch           []byte
+	PackageURLTemplate         string     `json:"packageURLTemplate"`
+	PreviousPackageURLTemplate string     `json:"previousPackageURLTemplate"`
+	Binding                    string     `json:"binding"`
+	ProjectUID                 string     `json:"projectUID"`
+	ResourceVersion            string     `json:"resourceVersion"`
+	SourceCommit               string     `json:"sourceCommit"`
+	ContentDigest              string     `json:"contentDigest"`
+	Difference                 Difference `json:"difference"`
+	Blocked                    string     `json:"blocked,omitempty"`
+	list                       []ebsv1.PackageRepo
+	patch                      []byte
 }
 
 type Status struct {
@@ -137,19 +139,29 @@ func (e *Engine) prepare(ctx context.Context, b Binding) (*Plan, error) {
 	if err != nil {
 		return nil, blocked(err.Error())
 	}
+	for i := range list {
+		list[i].URL = ""
+	}
 	old, err := normalize(project.Spec.PackageRepos)
 	if err != nil {
 		return nil, blocked("existing Project package list is invalid")
 	}
 	plan := &Plan{
-		Binding: b.Name, ProjectUID: project.Metadata.UID, ResourceVersion: project.Metadata.ResourceVersion,
-		SourceCommit: commit, ContentDigest: digest(list), Difference: difference(old, list), list: list,
+		Binding:                    b.Name,
+		ProjectUID:                 project.Metadata.UID,
+		ResourceVersion:            project.Metadata.ResourceVersion,
+		SourceCommit:               commit,
+		ContentDigest:              digest(map[string]any{"packageURLTemplate": b.PackageURLTemplate, "packageRepos": list}),
+		PackageURLTemplate:         b.PackageURLTemplate,
+		PreviousPackageURLTemplate: project.Spec.PackageURLTemplate,
+		Difference:                 difference(old, list),
+		list:                       list,
 	}
 	if len(list) == 0 {
 		plan.Blocked = "empty candidate list is blocked"
 		return plan, blocked(plan.Blocked)
 	}
-	plan.patch, err = preflight(project, list, e.config.MaxProjectBytes)
+	plan.patch, err = buildPatch(project, list, b.PackageURLTemplate)
 	if err != nil {
 		plan.Blocked = err.Error()
 		return plan, err
@@ -171,11 +183,11 @@ func checkProject(b Binding, p *Project, expectedUID string) error {
 }
 
 func (e *Engine) apply(ctx context.Context, b Binding, p *Plan) error {
-	if len(p.Difference.Changes) == 0 {
+	if len(p.Difference.Changes) == 0 && p.PackageURLTemplate == p.PreviousPackageURLTemplate {
 		return nil
 	}
 	result, err := e.client.Patch(ctx, b, p.patch)
-	if err == nil && checkProject(b, result, p.ProjectUID) == nil && equalList(result.Spec.PackageRepos, p.list) {
+	if err == nil && checkProject(b, result, p.ProjectUID) == nil && result.Spec.PackageURLTemplate == p.PackageURLTemplate && equalList(result.Spec.PackageRepos, p.list) {
 		return nil
 	}
 	if err != nil {
@@ -205,7 +217,7 @@ func (e *Engine) apply(ctx context.Context, b Binding, p *Plan) error {
 	if checkErr := checkProject(b, current, p.ProjectUID); checkErr != nil {
 		return checkErr
 	}
-	if equalList(current.Spec.PackageRepos, p.list) {
+	if current.Spec.PackageURLTemplate == p.PackageURLTemplate && equalList(current.Spec.PackageRepos, p.list) {
 		return nil
 	}
 	if err != nil {
@@ -372,7 +384,7 @@ func (e *Engine) sync(ctx context.Context, state *bindingState) error {
 		if previous.Error != next.Error || next.Attempts%10 == 0 {
 			slog.Warn("synchronization failed", append(attributes, "cause", next.Error)...)
 		}
-	} else if len(plan.Difference.Changes) > 0 {
+	} else if len(plan.Difference.Changes) > 0 || plan.PackageURLTemplate != plan.PreviousPackageURLTemplate {
 		slog.Info("Project synchronized", attributes...)
 	} else {
 		slog.Debug("Project unchanged", attributes...)

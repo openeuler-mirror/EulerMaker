@@ -1,6 +1,7 @@
 package syncer
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -85,5 +86,22 @@ func TestMalformedManifest(t *testing.T) {
 		if _, err := buildList(b, []Manifest{{Path: "test.yaml", Data: []byte(data)}}, "refs/heads/main"); err == nil {
 			t.Fatal("accepted", data)
 		}
+	}
+}
+
+func TestBuildListLargePackageSet(t *testing.T) {
+	const count = 10001
+	var data strings.Builder
+	data.WriteString("packages:\n")
+	for i := 0; i < count; i++ {
+		fmt.Fprintf(&data, "  - name: package-%05d\n", i)
+	}
+	files := []Manifest{{Path: "packages.yaml", Data: []byte(data.String())}}
+	list, err := buildList(testConfig(t).Bindings[0], files, "refs/heads/main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != count {
+		t.Fatalf("package count = %d, want %d", len(list), count)
 	}
 }
