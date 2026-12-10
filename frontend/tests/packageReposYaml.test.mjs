@@ -21,3 +21,10 @@ test('Git refs and commit pins use the same rules as the form', () => {
   for (const extra of [{ ref: 'master' }, { ref: 123 }, { ref: 'refs/heads/a..b' }, { commitID: 'abc' }, { commitID: 123 }, { commitID: 'A'.repeat(40) }]) assert.throws(() => validatePackageRepos([{ name: 'gcc', url: 'x', ...extra }]));
   assert.equal(validatePackageRepos([{ name: 'gcc', url: 'x', ref: '', commitID: '' }]).length, 1);
 });
+
+test('omitted URL is retained only with a project template', () => {
+ const repos = [{ name: 'gcc' }];
+ assert.deepEqual(validatePackageRepos(repos, 'https://example.com/{name}.git'), repos);
+ assert.throws(() => validatePackageRepos(repos));
+ assert.deepEqual(validatePackageRepos([{ name: 'gcc', url: 'https://other.example.com/gcc.git' }], 'https://example.com/{name}.git'), [{ name: 'gcc', url: 'https://other.example.com/gcc.git' }]);
+});

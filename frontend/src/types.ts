@@ -62,6 +62,7 @@ export interface Project {
     displayName?: string;
     description?: string;
     defaultRef?: string;
+    packageURLTemplate?: string;
     buildPayload?: string;
     distro?: string;
     buildArches?: string[];
