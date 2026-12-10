@@ -2457,6 +2457,10 @@
               "$ref": "#/components/schemas/ebs-api.ebs.v1.PackageRepo"
             },
             "type": "array"
+          },
+          "packageURLTemplate": {
+            "description": "PackageURLTemplate supplies omitted package repository URLs when a Snapshot is created. It is an HTTP(S) URL with exactly one {name} placeholder in its path.",
+            "type": "string"
           }
         },
         "type": "object"

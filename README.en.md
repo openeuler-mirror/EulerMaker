@@ -157,3 +157,5 @@ When opening an issue, choose the [bug report](.atomgit/ISSUE_TEMPLATE/bug_repor
 2. Keep changes focused and update related tests and documentation.
 3. Run tests for affected modules; run type checks and builds for frontend changes.
 4. Open a Pull Request describing the purpose, verification results, and any API or existing-data implications.
+
+Projects support `spec.packageURLTemplate`, for example `https://atomgit.com/src-openeuler/{name}.git`. Build Controller expands omitted repository URLs when creating a Snapshot. Explicit URLs take precedence, and template changes do not affect existing Snapshots.

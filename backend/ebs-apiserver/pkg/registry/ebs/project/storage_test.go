@@ -34,7 +34,7 @@ func TestPackageRefPreservedBeforeValidation(t *testing.T) {
 				obj := &ebsv1.Project{ObjectMeta: metav1.ObjectMeta{Name: "project-a"}, Spec: ebsv1.ProjectSpec{
 					DefaultRef: tc.branch,
 					Distro:     "openEuler", BuildArches: []string{"x86_64"},
-					PackageRepos: []ebsv1.PackageRepo{{Name: "gcc", Ref: tc.ref}},
+					PackageRepos: []ebsv1.PackageRepo{{Name: "gcc", URL: "https://example.com/gcc.git", Ref: tc.ref}},
 				}}
 				ctx := context.Background()
 				store := NewStorage().Resource.(*genericregistry.Store)

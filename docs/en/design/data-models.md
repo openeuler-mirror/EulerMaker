@@ -117,6 +117,7 @@ One Project represents one distribution build environment. distro is a distribut
 
 ```go
 type ProjectSpec struct {
+    PackageURLTemplate string `json:"packageURLTemplate,omitempty"`
     DisplayName      string                     `json:"displayName,omitempty"`
     Description      string                     `json:"description,omitempty"`
     DefaultRef       string                     `json:"defaultRef,omitempty"`
@@ -136,6 +137,7 @@ type ProjectSpec struct {
 | buildPayload | string | No | YAML environment parameters. use_git_lfs, use_root, use_xz, and unuse_gcc_secure are repository-name lists that emit corresponding Job payload Booleans on a match. unparsable_spec is a spec-name list used only by BuildInfo dependency assembly |
 | distro | string | Yes | Exact Config/build-target.spec.content.targets key; not an image; immutable after creation |
 | buildArches | []string | Yes | Nonempty, unique, nonempty architecture names; on creation/change, all must exist under the distro in Config/build-target |
+| packageURLTemplate | string | No | HTTP(S) repository URL with exactly one `{name}` in its path. Explicit URLs take precedence; omitted URLs require this template. API Server validates without expanding. Build Controller fills URLs with path-escaped package names when creating Snapshot, preserving Project and existing Snapshots. |
 | packageRepos | []PackageRepo | No | Repository entries require nonempty, Project-unique names on creation/update, even when URL/ref differ |
 | bootstrapRepos | []BootstrapRepo | No | Default bootstrap RPM repositories |
 
@@ -188,7 +190,7 @@ type SnapshotSpec struct {
 | Field | Go type | Required | Meaning |
 |-------|---------|----------|---------|
 | defaultRef | string | No | Build Controller copies Project.defaultRef from the same GET as packageRepos; nonempty must be a full refs/... string; Snapshot does not default it |
-| packageRepos | []PackageRepo | No | Copied from that Project: single keeps only Build.spec.packages; other types copy all. Repository ref may remain empty |
+| packageRepos | []PackageRepo | No | Copied from that Project: single keeps only Build.spec.packages; other types copy all. Omitted URLs are expanded from the Project template and frozen. Repository ref may remain empty |
 
 Existing Snapshots do not follow Project changes. Snapshot Controller resolves using [PackageRepo](#packagerepo) precedence without rereading Project or writing spec.
 
