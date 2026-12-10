@@ -273,7 +273,7 @@ Build 的 PR annotation 只影响 `main`。若要同时测试关联仓库的 PR�
 
 默认 rpmbuild 脚本直接读取 `/workspace/payload.json` 中的 source_plan，按以下顺序执行，不请求服务配置、不持有 Runner 机器凭据，也不重新读取仓库清单来覆盖计划：
 
-1. 读取 version、manifest_present、sources 和 exports；携带计划时，未知版本、缺失固定提交或尚未转换的逻辑 clone_url 必须明确失败，不能忽略计划后回退旧包名适配。API Server 负责完整输入校验，脚本保留执行所需的格式检查与文件系统安全检查，不通过 eval 或拼接 shell 执行清单值。
+1. 读取 version、manifest_present、sources 和 exports。API Server 负责完整业务校验，脚本不重复校验来源名称的字符规则和长度、来源/导出数量以及清单与导出的声明关系。脚本保留协议版本检查、执行地址与 Git 参数安全检查、固定提交检出确认，以及实际文件系统的路径边界、符号链接和目录/输出冲突检查；来源名和 spec 文件名只能作为安全的单个路径组件使用。未知版本、缺失固定提交或尚未转换的逻辑 clone_url 必须明确失败，不能忽略计划后回退旧包名适配，不通过 eval 或拼接 shell 执行清单值。
 2. 使用各来源的 clone_url 拉取固定 commit_id，detached checkout 后核验实际 HEAD 与计划完全一致。main 放在 `/workspace/source`，关联源及中间输出放在本 Job 的 `/workspace/.ebs-sources` 下并按来源名隔离。不得按 origin_ref、远端默认分支或 SOURCE 重新选版本；指定提交无法获取时失败，不切换到另一个提交。
 3. 校验源码树的符号链接和文件类型；声明清单时拒绝 submodule。Job 设置 use_git_lfs=true 时，对 main 和所有关联来源下载该固定提交的 LFS 内容；清单本身不隐式开启 LFS。下载完成后再次检查源码完整性、subdir、符号链接及输出冲突，不能仅依赖准入时对路径字符串的校验。声明清单但未启用 LFS 时，若仍有指针文件则明确失败并提示启用开关。
 4. 将主包 spec/普通文件分别复制到本 Job 的 SPECS/SOURCES 暂存目录，按 exports 生成目录或归档，检查与主包已有文件的冲突后再发布准备结果。归档过滤 Git 元数据，按相对路径排序，uid/gid/mtime 设为 0，uname/gname 置空；gzip 不记录原文件名或当前时间，保留源码文件模式和树内相对符号链接。压缩工具版本仍属于构建环境约束。全部来源与导出完成后，才进入依赖安装、Source/Patch 下载及 rpmbuild 等后续流程。
@@ -297,8 +297,6 @@ Git 拉取和检出阶段禁用 LFS 自动 smudge，先核验 HEAD，再下载 L
 | kuasar | 直接声明 kernel 源码仓库的 commitID、ref 或选择 kernel-package 清单中 kernel 来源的 refFrom；main 导出 `kuasar-openeuler.tar.gz`，prefix 为 kuasar-openeuler，显式排除不需要的 spec 文件 |
 
 使用 commitID 时，更新关联版本须修改清单并随主包提交评审；仅使用 ref 时，新 Snapshot 可取得该引用的新提交，不要求主包清单变化。归档版本名由清单和 spec 同步维护，不把 spec 宏执行搬进管理面。使用 refFrom 时，新 Snapshot 从已固定来源的清单选择版本（仅清单不存在时回退 SOURCE）；读取结果持久化为 refValue 后再解析目标提交，不自动触发重建。
-
-来源名下划线已由 API 接受；执行侧仍需同步更新 Script/rpmbuild 的名称校验后再使用。
 
 ### 8.4 实现顺序与部署约束
 

@@ -87,6 +87,8 @@ func TestDefaultRpmbuildSourcePlan(t *testing.T) {
 	git("-C", origin, "update-index", "--add", "--cacheinfo", "160000,"+fixed+",module")
 	git("-C", origin, "commit", "-m", "gitlink")
 	gitlink := git("-C", origin, "rev-parse", "HEAD")
+	git("-C", origin, "tag", "-a", "pinned", "-m", "fixture", fixed)
+	tagObject := git("-C", origin, "rev-parse", "refs/tags/pinned")
 	server := httptest.NewServer(&cgi.Handler{
 		Path: filepath.Join(git("--exec-path"), "git-http-backend"),
 		Env:  []string{"GIT_PROJECT_ROOT=" + root, "GIT_HTTP_EXPORT_ALL=1"},
@@ -122,6 +124,51 @@ use_xz=false
 prepare_source_plan
 ` + tail)
 		return cmd.CombinedOutput()
+	}
+	t.Run("repository name with underscore", func(t *testing.T) {
+		payload := makePayload()
+		plan := payload["source_plan"].(map[string]any)
+		plan["sources"].([]map[string]any)[1]["name"] = "kata_integration"
+		plan["exports"] = []map[string]any{{"source": "kata_integration", "subdir": "src", "directory": "integration"}}
+		dir := t.TempDir()
+		out, err := run(t, dir, payload, "")
+		if err != nil {
+			t.Fatalf("prepare underscore source: %v\n%s", err, out)
+		}
+		if data, err := os.ReadFile(filepath.Join(dir, "rpmbuild/SOURCES/integration/code")); err != nil || string(data) != "changed branch\n" {
+			t.Fatalf("underscore source export: %q, %v", data, err)
+		}
+	})
+	// Naming conventions belong to API admission, not the filesystem consumer.
+	for _, name := range []string{"_kata", "kata_", "Kata", "kata.integration", "kata integration", strings.Repeat("a", 64)} {
+		t.Run("safe source directory "+name, func(t *testing.T) {
+			payload := makePayload()
+			plan := payload["source_plan"].(map[string]any)
+			plan["sources"].([]map[string]any)[1]["name"] = name
+			plan["exports"] = []map[string]any{{"source": name, "subdir": "src", "directory": "extra-src"}}
+			dir := t.TempDir()
+			out, err := run(t, dir, payload, "")
+			if err != nil {
+				t.Fatalf("safe directory rejected: %v\n%s", err, out)
+			}
+			if data, err := os.ReadFile(filepath.Join(dir, "rpmbuild/SOURCES/extra-src/code")); err != nil || string(data) != "changed branch\n" {
+				t.Fatalf("source export: %q, %v", data, err)
+			}
+		})
+	}
+	for _, name := range []string{"", ".", "..", ".git", ".ebs-sources", "/kata", "../kata", "kata/integration", `kata\integration`, "kata\n", "kata\x00", "main"} {
+		t.Run("unsafe source directory "+name, func(t *testing.T) {
+			payload := makePayload()
+			payload["source_plan"].(map[string]any)["sources"].([]map[string]any)[1]["name"] = name
+			dir := t.TempDir()
+			out, err := run(t, dir, payload, `touch "$TEST_DIR/build-started"`)
+			if err == nil || !strings.Contains(string(out), "preparation failed") {
+				t.Fatalf("unsafe name accepted: %v\n%s", err, out)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "build-started")); !os.IsNotExist(err) {
+				t.Fatalf("build started after unsafe source: %v", err)
+			}
+		})
 	}
 	t.Run("exports and fixed commits", func(t *testing.T) {
 		dir := t.TempDir()
@@ -204,6 +251,12 @@ PY
 		"unsafe symlink":  func(p map[string]any) { p["sources"].([]map[string]any)[0]["commit_id"] = unsafe },
 		"gitlink":         func(p map[string]any) { p["sources"].([]map[string]any)[0]["commit_id"] = gitlink },
 		"collision":       func(p map[string]any) { p["exports"] = []map[string]any{{"source": "extra", "directory": "src"}} },
+		"duplicate source": func(p map[string]any) {
+			p["sources"] = append(p["sources"].([]map[string]any), p["sources"].([]map[string]any)[1])
+		},
+		"overlapping exports": func(p map[string]any) {
+			p["exports"] = []map[string]any{{"source": "extra", "directory": "out"}, {"source": "extra", "directory": "out/nested"}}
+		},
 		"path escape": func(p map[string]any) {
 			p["exports"] = []map[string]any{{"source": "extra", "directory": "../outside"}}
 		},
@@ -226,6 +279,33 @@ PY
 				if _, err := os.Lstat(filepath.Join(dir, path)); !os.IsNotExist(err) {
 					t.Fatalf("failure left %s: %v", path, err)
 				}
+			}
+		})
+	}
+	for _, commitInput := range []string{"", "--upload-pack=invalid", fixed[:12], "refs/heads/main", tagObject} {
+		t.Run("reject unconfirmed commit "+commitInput, func(t *testing.T) {
+			payload := makePayload()
+			payload["source_plan"].(map[string]any)["sources"].([]map[string]any)[0]["commit_id"] = commitInput
+			dir := t.TempDir()
+			out, err := run(t, dir, payload, `touch "$TEST_DIR/build-started"`)
+			if err == nil || !strings.Contains(string(out), "preparation failed") {
+				t.Fatalf("unconfirmed commit accepted: %v\n%s", err, out)
+			}
+			if commitInput == tagObject && !strings.Contains(string(out), "checked out commit differs from plan") {
+				t.Fatalf("missing checkout confirmation: %s", out)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "build-started")); !os.IsNotExist(err) {
+				t.Fatalf("build started without confirmed commit: %v", err)
+			}
+		})
+	}
+	for _, name := range []string{"../example.spec", "/example.spec", "src/code", ".git/config"} {
+		t.Run("unsafe spec path "+name, func(t *testing.T) {
+			payload := makePayload()
+			payload["spec_file_name"] = name
+			out, err := run(t, t.TempDir(), payload, "")
+			if err == nil || !strings.Contains(string(out), "preparation failed") {
+				t.Fatalf("unsafe spec path accepted: %v\n%s", err, out)
 			}
 		})
 	}
