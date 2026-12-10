@@ -523,12 +523,6 @@ func (c *Controller) jobPayload(
 	}
 	// The project-level list names package repositories, not spec files. Only a matching Job receives the flag; otherwise
 	// omit the base list.
-	if packageRepoListed(configured["disable_check_path"], depend.RepoName) {
-		payload["disable_check_path"] = true
-	}
-	if packageRepoListed(configured["use_kmod_libs"], depend.RepoName) {
-		payload["use_kmod_libs"] = true
-	}
 	if packageRepoListed(configured["use_git_lfs"], depend.RepoName) {
 		payload["use_git_lfs"] = true
 	}

@@ -517,8 +517,6 @@ func TestJobRepositoryReferenceNormalizesArtifactPath(t *testing.T) {
 
 func TestJobPayloadPackageFlagsMatchRepository(t *testing.T) {
 	for _, flag := range []string{
-		"disable_check_path",
-		"use_kmod_libs",
 		"use_git_lfs",
 		"use_root",
 		"use_xz",
