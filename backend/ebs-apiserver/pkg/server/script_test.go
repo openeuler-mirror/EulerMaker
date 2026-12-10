@@ -1128,7 +1128,7 @@ main
 					t.Fatalf("load RPM macros: %v\n%s", err, output)
 				}
 				calls, err := os.ReadFile(filepath.Join(dir, "calls"))
-				if err != nil || string(calls) != "dnf\nrpmspec\nrpmbuild\n" {
+				if err != nil || string(calls) != "dnf\ndnf\nrpmspec\nrpmbuild\n" {
 					t.Fatalf("build calls = %q: %v", calls, err)
 				}
 				if _, err := os.Stat(filepath.Join(dir, "must-not-exist")); !os.IsNotExist(err) {
@@ -1231,7 +1231,7 @@ main
 }
 
 func TestDefaultRpmbuildScriptAdaptsPackageSources(t *testing.T) {
-	for _, tool := range []string{"git", "tar", "bzip2", "rpmspec", "rpmbuild"} {
+	for _, tool := range []string{"git", "tar", "bzip2"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skipf("%s required: %v", tool, err)
 		}
@@ -1283,18 +1283,10 @@ func TestDefaultRpmbuildScriptAdaptsPackageSources(t *testing.T) {
 		return dir, commit
 	}
 	kernel, kernelCommit := newRepo("kernel", map[string]string{"kernel.c": "kernel source", ".gitignore": "ignored"})
-	kernelSpec, _ := newRepo("src-kernel", map[string]string{"SOURCE": "v1\n"})
-	integration, _ := newRepo("kata_integration", map[string]string{"integration.txt": "integration source"})
 	// No test may contact the public source hosts.
-	env = append(env, "GIT_ALLOW_PROTOCOL=file", "GIT_CONFIG_COUNT=3")
-	for i, mapping := range []struct{ local, remote string }{
-		{kernel, "https://gitcode.com/openeuler/kernel.git"},
-		{kernelSpec, "https://atomgit.com/src-openeuler/kernel.git"},
-		{integration, "https://atomgit.com/src-openeuler/kata_integration.git"},
-	} {
-		env = append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=url.file://%s.insteadOf", i, mapping.local),
-			fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, mapping.remote))
-	}
+	env = append(env, "GIT_ALLOW_PROTOCOL=file", "GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=url.file://"+kernel+".insteadOf",
+		"GIT_CONFIG_VALUE_0=https://gitcode.com/openeuler/kernel.git")
 	for _, test := range []struct {
 		name, pkg, ref, kernelRef, origin, wantError string
 		skip                                         bool
@@ -1303,17 +1295,14 @@ func TestDefaultRpmbuildScriptAdaptsPackageSources(t *testing.T) {
 		{name: "kernel SHA", pkg: "kernel", kernelRef: kernelCommit},
 		{name: "kernel short SHA", pkg: "kernel", kernelRef: kernelCommit[:12]},
 		{name: "kernel branch", pkg: "kernel", kernelRef: "refs/heads/release"},
-		{name: "kata branch", pkg: "kata-containers", ref: "refs/heads/release"},
-		{name: "kata-go tag", pkg: "kata-containers-go", ref: "refs/tags/v1"},
-		{name: "kata PR", pkg: "kata-containers", ref: "refs/merge-requests/501/head"},
-		{name: "Kata archive failure", pkg: "kata-containers", ref: "refs/heads/release", wantError: "test archive failure"},
-		{name: "unexpanded Kata source", pkg: "kata-containers", ref: "refs/heads/release", wantError: "invalid or unexpanded Source1"},
-		{name: "conflicting Kata sources", pkg: "kata-containers-go", ref: "refs/heads/release", wantError: "conflicting Kata source archive"},
-		{name: "kuasar", pkg: "kuasar", ref: "refs/heads/release"},
-		{name: "missing ref", pkg: "kuasar", wantError: "payload.origin_ref must be a full ref"},
-		{name: "missing remote ref", pkg: "kata-containers", ref: "refs/heads/absent", wantError: "remote ref"},
+		{name: "kata-containers-go has no legacy adaptation", pkg: "kata-containers-go", ref: "refs/heads/release", skip: true},
+		{name: "kata-containers-go needs no legacy ref", pkg: "kata-containers-go", skip: true},
+		{name: "kuasar has no legacy adaptation", pkg: "kuasar", ref: "refs/heads/release", skip: true},
+		{name: "kuasar needs no legacy ref", pkg: "kuasar", skip: true},
 		{name: "missing SOURCE", pkg: "kernel", wantError: "SOURCE"},
 		{name: "invalid SOURCE", pkg: "kernel", kernelRef: "--upload-pack=evil", wantError: "invalid source repository reference"},
+		{name: "kata-containers has no legacy adaptation", pkg: "kata-containers", ref: "refs/heads/release", skip: true},
+		{name: "kata-containers needs no legacy ref", pkg: "kata-containers", skip: true},
 		{name: "ordinary package", pkg: "example", skip: true},
 		{name: "kunpeng kernel", pkg: "kernel", origin: "https://example.com/kunpengcompute/kernel", skip: true},
 	} {
@@ -1321,35 +1310,6 @@ func TestDefaultRpmbuildScriptAdaptsPackageSources(t *testing.T) {
 			dir := t.TempDir()
 			source := filepath.Join(dir, "source")
 			topdir := filepath.Join(dir, "rpmbuild")
-			spec := `%define kata_extracted %(test -e %{_sourcedir}/kata_integration_clone && echo 1 || echo 0)
-%define VERSION 1.2
-Name: example
-Version: %{VERSION}
-Release: 1
-Summary: Fixture
-License: MIT
-Source0: https://example.com/kata-integration-%{version}.tar.gz
-Source1: %{name}-%{version}.tar.gz
-Source2: kernel.tar.gz
-%description
-Fixture
-%prep
-%if %{kata_extracted}
-sh %{_sourcedir}/kata_integration_clone
-%else
-%setup -T -c -a 0 -n kata_integration
-%setup -T -c -a 1 -n kata-containers
-%endif
-%setup -T -c -a 2 -n kernel
-`
-			switch test.name {
-			case "unexpanded Kata source":
-				spec = strings.Replace(spec, "Source1: %{name}-%{version}.tar.gz", "Source1: %{unknown_source}.tar.gz", 1)
-			case "conflicting Kata sources":
-				spec = strings.Replace(spec, "Source1: %{name}-%{version}.tar.gz", "Source1: kernel.tar.gz", 1)
-			}
-			write(filepath.Join(source, "example.spec"), spec)
-			write(filepath.Join(topdir, "SPECS", "example.spec"), spec)
 			write(filepath.Join(topdir, "SOURCES", "existing"), "preserve")
 			const cloneScript = "#!/bin/sh\necho unexpected online clone >&2\nexit 99\n"
 			write(filepath.Join(source, "kata_integration_clone"), cloneScript)
@@ -1367,19 +1327,10 @@ sh %{_sourcedir}/kata_integration_clone
 			setup := `
 source_dir=$TEST_DIR/source
 topdir=$TEST_DIR/rpmbuild
-spec=$topdir/SPECS/example.spec
 package_name=$TEST_PACKAGE
 origin_ref=$TEST_REF
 origin_url=$TEST_ORIGIN
 `
-			if test.name == "Kata archive failure" {
-				setup += `
-tar() {
-  if [[ "$2" == */example-1.2.tar.gz ]]; then echo 'test archive failure' >&2; return 17; fi
-  command tar "$@"
-}
-`
-			}
 			cmd.Stdin = strings.NewReader(script + setup + "\nadapt_package_sources\n")
 			out, err := cmd.CombinedOutput()
 			if test.wantError != "" {
@@ -1392,13 +1343,8 @@ tar() {
 			if paths, err := filepath.Glob(filepath.Join(topdir, ".source-adapt.*")); err != nil || len(paths) != 0 {
 				t.Fatalf("temporary source repositories remain: %v, %v", paths, err)
 			}
-			kata := test.pkg == "kata-containers" || test.pkg == "kata-containers-go"
-			if data, err := os.ReadFile(clonePath); kata && test.wantError == "" {
-				if !os.IsNotExist(err) {
-					t.Fatalf("Kata clone helper must be removed after archive preparation: %v", err)
-				}
-			} else if err != nil || string(data) != cloneScript {
-				t.Fatalf("clone helper changed for failed adaptation or unrelated package: %q, %v", data, err)
+			if data, err := os.ReadFile(clonePath); err != nil || string(data) != cloneScript {
+				t.Fatalf("clone helper changed: %q, %v", data, err)
 			}
 			if data, err := os.ReadFile(filepath.Join(source, "kata_integration_clone")); err != nil || string(data) != cloneScript {
 				t.Fatalf("original checkout helper changed: %q, %v", data, err)
@@ -1414,19 +1360,11 @@ tar() {
 				return
 			}
 			archives := map[string]map[string]string{"kernel.tar.gz": {"kernel/kernel.c": "kernel source"}}
-			switch test.pkg {
-			case "kernel":
-				archives["patches.tar.bz2"] = map[string]string{"patches/fix.patch": "kernel patch"}
-			case "kata-containers", "kata-containers-go":
-				archives["kata-integration-1.2.tar.gz"] = map[string]string{"./integration.txt": "integration source"}
-				archives["example-1.2.tar.gz"] = map[string]string{"./pinned.txt": "pinned package source", "./example.spec": strings.TrimSpace(spec)}
-			case "kuasar":
-				archives["kuasar-openeuler.tar.gz"] = map[string]string{"kuasar-openeuler/pinned.txt": "pinned package source"}
-			}
+			archives["patches.tar.bz2"] = map[string]string{"patches/fix.patch": "kernel patch"}
 			for name, contents := range archives {
 				path := filepath.Join(topdir, "SOURCES", name)
 				listing := run("tar", "-tf", path)
-				if strings.Contains(listing, ".git") || (test.pkg == "kuasar" && strings.Contains(listing, ".spec")) {
+				if strings.Contains(listing, ".git") {
 					t.Fatalf("unexpected archive contents in %s: %s", name, listing)
 				}
 				for member, want := range contents {
@@ -1438,20 +1376,7 @@ tar() {
 			if _, err := os.Stat(filepath.Join(source, ".git", "config")); err != nil {
 				t.Fatalf("adaptation changed the pinned checkout: %v", err)
 			}
-			if kata {
-				buildDir := filepath.Join(topdir, "BUILD")
-				run("rpmbuild", "--nodeps", "--define", "_topdir "+topdir, "--define", "_builddir "+buildDir,
-					"-bp", filepath.Join(topdir, "SPECS", "example.spec"))
-				for path, want := range map[string]string{
-					"kata_integration/integration.txt": "integration source",
-					"kata-containers/pinned.txt":       "pinned package source",
-					"kernel/kernel/kernel.c":           "kernel source",
-				} {
-					if data, err := os.ReadFile(filepath.Join(buildDir, path)); err != nil || string(data) != want {
-						t.Fatalf("Kata %%prep output %s = %q, %v", path, data, err)
-					}
-				}
-			}
+
 		})
 	}
 }
@@ -1923,4 +1848,56 @@ func testScriptDelete(t *testing.T, name string) {
 		t.Fatalf("delete not persisted: deletes=%d", deletes)
 	}
 	call("GET", "/scripts/"+name, "", 404)
+}
+
+func TestDefaultRpmbuildScriptSyncsInstalledPackages(t *testing.T) {
+	storage := &bootstrapScriptStorage{}
+	if err := ensureDefaultScript(context.Background(), storage); err != nil {
+		t.Fatal(err)
+	}
+	script, _, found := strings.Cut(storage.object.Spec.Content, "\nmain \"$@\"")
+	if !found {
+		t.Fatal("default script main call not found")
+	}
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("syncFailure=%t", fail), func(t *testing.T) {
+			dir := t.TempDir()
+			setup := `
+dnf_args=(--disablerepo='*' --enablerepo=ebs-0 --setopt=ebs-0.priority=10)
+package_name=example
+unuse_gcc_secure=false
+preinstall_packages=(extra-tool)
+topdir=/workspace/rpmbuild
+spec=/workspace/rpmbuild/SPECS/example.spec
+dnf() {
+  printf '%s\n' "$*" >> "$TEST_DIR/calls"
+  if [[ "$*" == *distro-sync* && "$SYNC_FAIL" == true ]]; then return 42; fi
+}
+install_build_dependencies
+`
+			cmd := exec.Command("bash")
+			cmd.Env = append(os.Environ(), "TEST_DIR="+dir, fmt.Sprintf("SYNC_FAIL=%t", fail))
+			cmd.Stdin = strings.NewReader(script + setup)
+			output, err := cmd.CombinedOutput()
+			if fail {
+				var exitErr *exec.ExitError
+				if !errors.As(err, &exitErr) || exitErr.ExitCode() != 42 {
+					t.Fatalf("sync failure must stop the build: %v\n%s", err, output)
+				}
+			} else if err != nil {
+				t.Fatalf("install dependencies: %v\n%s", err, output)
+			}
+			prefix := "--disablerepo=* --enablerepo=ebs-0 --setopt=ebs-0.priority=10 -y "
+			want := prefix + "distro-sync --allowerasing\n"
+			if !fail {
+				for _, args := range []string{"install gcc_secure", "install extra-tool", "builddep --define _topdir /workspace/rpmbuild /workspace/rpmbuild/SPECS/example.spec"} {
+					want += prefix + args + "\n"
+				}
+			}
+			calls, err := os.ReadFile(filepath.Join(dir, "calls"))
+			if err != nil || string(calls) != want {
+				t.Fatalf("DNF calls = %q, want %q: %v", calls, want, err)
+			}
+		})
+	}
 }

@@ -144,7 +144,7 @@ type ProjectSpec struct {
 | `displayName` | string | 否 | 页面展示名称，默认使用创建时的 Project 名称 |
 | `description` | string | 否 | 项目描述 |
 | `defaultRef` | string | 否 | 默认完整 Git 引用，例如 `refs/heads/master`、`refs/tags/v1`；为空时默认 `refs/heads/master` |
-| `buildPayload` | string | 否 | 构建环境参数，YAML 格式；`disable_check_path`、`use_kmod_libs`、`use_git_lfs`、`use_root`、`use_xz` 和 `unuse_gcc_secure` 是包仓库名列表，命中时向 Job payload 写入相应布尔标记；`unparsable_spec` 是 spec 名列表，仅供 BuildInfo Controller 组装依赖时使用 |
+| `buildPayload` | string | 否 | 构建环境参数，YAML 格式；`use_git_lfs`、`use_root`、`use_xz` 和 `unuse_gcc_secure` 是包仓库名列表，命中时向 Job payload 写入相应布尔标记；`unparsable_spec` 是 spec 名列表，仅供 BuildInfo Controller 组装依赖时使用 |
 | `distro` | string | 是 | 工程统一的发行版标识，与 `Config/build-target.spec.content.targets` 的键精确匹配；不是镜像引用；创建后不可修改 |
 | `buildArches` | []string | 是 | 非空构建架构列表；架构非空且唯一；Project 创建或该数组修改时，全部架构须存在于 `Config/build-target` 的对应 distro 下 |
 | `packageRepos` | []PackageRepo | 否 | 包仓库列表；创建和更新时各条目 name 必须非空且在本 Project 内唯一，URL 或 ref 不同也不能使用同名条目 |

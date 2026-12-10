@@ -109,7 +109,6 @@ spec:
       if [[ -n "$preinstall_lines" ]]; then
         mapfile -t preinstall_packages <<< "$preinstall_lines"
       fi
-      use_kmod_libs=$(boolean_field use_kmod_libs)
       use_git_lfs=$(boolean_field use_git_lfs)
       use_root=$(boolean_field use_root)
       use_xz=$(boolean_field use_xz)
@@ -539,7 +538,7 @@ spec:
       fi
     }
 
-    # BEGIN temporary package source compatibility: kernel, kata-containers, kata-containers-go, kuasar.
+    # BEGIN temporary package source compatibility: kernel.
     # Keep these helpers together; remove them and the marked main call when declarative sources replace this workaround.
     fetch_source_repository() {
       local url=$1 ref=$2 destination=$3
@@ -558,81 +557,20 @@ spec:
       fi
     }
 
-    kata_source_archive_name() {
-      local expanded_spec
-      expanded_spec=$(rpmspec --define "_topdir $topdir" -P "$spec")
-      printf '%s\n' "$expanded_spec" | python3 -c '
-    import re
-    import sys
-    from urllib.parse import urlsplit
-
-    number = sys.argv[1]
-    pattern = r"^Source" + (r"(?:0)?" if number == "0" else number) + r":\s*(\S+)\s*$"
-    values = re.findall(pattern, sys.stdin.read(), re.MULTILINE | re.IGNORECASE)
-    if len(values) != 1:
-        sys.exit(f"expected one Source{number} for Kata source archive")
-    name = urlsplit(values[0]).path.rsplit("/", 1)[-1]
-    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*\.tar\.gz", name):
-        sys.exit(f"invalid or unexpanded Source{number} archive filename")
-    print(name)
-    ' "$1"
-    }
-
     adapt_package_sources() (
-      case "$package_name" in
-        kernel)
-          [[ "$origin_url" != *kunpengcompute* ]] || return 0
-          ;;
-        kata-containers|kata-containers-go|kuasar)
-          [[ "$origin_ref" == refs/* ]] && git check-ref-format "$origin_ref" || {
-            echo "payload.origin_ref must be a full ref for associated source repositories" >&2; return 1;
-          }
-          ;;
-        *) return 0 ;;
-      esac
+      [[ "$package_name" == kernel && "$origin_url" != *kunpengcompute* ]] || return 0
 
-      local workdir kernel_source kernel_ref integration_archive package_archive
+      local workdir kernel_ref
       workdir=$(mktemp -d "$topdir/.source-adapt.XXXXXX")
       trap 'rm -rf -- "$workdir"' EXIT
-      kernel_source="$source_dir/SOURCE"
-      if [[ "$package_name" != kernel ]]; then
-        fetch_source_repository https://atomgit.com/src-openeuler/kernel.git "$origin_ref" "$workdir/src-kernel"
-        kernel_source="$workdir/src-kernel/SOURCE"
-      fi
-      kernel_ref=$(tr -d '\r' < "$kernel_source")
+      kernel_ref=$(tr -d '\r' < "$source_dir/SOURCE")
       fetch_source_repository https://gitcode.com/openeuler/kernel.git "$kernel_ref" "$workdir/kernel"
       tar -czf "$workdir/kernel.tar.gz" --exclude='.git*' -C "$workdir" kernel
       mv -- "$workdir/kernel.tar.gz" "$topdir/SOURCES/kernel.tar.gz"
-
-      case "$package_name" in
-        kernel)
-          if [[ -d "$source_dir/patches" ]]; then
-            tar -cjf "$workdir/patches.tar.bz2" -C "$source_dir" patches
-            mv -- "$workdir/patches.tar.bz2" "$topdir/SOURCES/patches.tar.bz2"
-          fi
-          ;;
-        kata-containers|kata-containers-go)
-          integration_archive=$(kata_source_archive_name 0)
-          package_archive=$(kata_source_archive_name 1)
-          [[ "$integration_archive" != "$package_archive" && "$integration_archive" != kernel.tar.gz && "$package_archive" != kernel.tar.gz ]] || {
-            echo "conflicting Kata source archive filenames" >&2; return 1;
-          }
-          fetch_source_repository https://atomgit.com/src-openeuler/kata_integration.git "$origin_ref" "$workdir/kata_integration"
-          tar -czf "$workdir/$integration_archive" --exclude='.git*' -C "$workdir/kata_integration" .
-          # Archive the already pinned package checkout, never refetch its moving ref.
-          tar -czf "$workdir/$package_archive" --exclude='.git*' -C "$source_dir" .
-          mv -- "$workdir/$integration_archive" "$workdir/$package_archive" "$topdir/SOURCES/"
-          # Its presence makes Kata specs clone again instead of unpacking Source0/Source1.
-          rm -f -- "$topdir/SOURCES/kata_integration_clone"
-          ;;
-        kuasar)
-          mkdir "$workdir/kuasar-openeuler"
-          cp -a "$source_dir/." "$workdir/kuasar-openeuler/"
-          tar -czf "$workdir/kuasar-openeuler.tar.gz" --exclude='.git*' --exclude='*.spec' \
-            -C "$workdir" kuasar-openeuler
-          mv -- "$workdir/kuasar-openeuler.tar.gz" "$topdir/SOURCES/kuasar-openeuler.tar.gz"
-          ;;
-      esac
+      if [[ -d "$source_dir/patches" ]]; then
+        tar -cjf "$workdir/patches.tar.bz2" -C "$source_dir" patches
+        mv -- "$workdir/patches.tar.bz2" "$topdir/SOURCES/patches.tar.bz2"
+      fi
     )
 
     # END temporary package source compatibility.
@@ -744,6 +682,8 @@ spec:
     # END temporary signing compatibility.
 
     install_build_dependencies() {
+      # Refresh image-provided tools even when they already satisfy unversioned dependencies.
+      dnf "${dnf_args[@]}" -y distro-sync --allowerasing
       if [[ "$package_name" != gcc-10 && "$unuse_gcc_secure" != true ]]; then
         dnf "${dnf_args[@]}" -y install gcc_secure
       fi
@@ -751,9 +691,6 @@ spec:
         dnf "${dnf_args[@]}" -y install "${preinstall_packages[@]}"
       fi
       dnf "${dnf_args[@]}" -y builddep --define "_topdir $topdir" "$spec"
-      if [[ "$use_kmod_libs" == true ]]; then
-        dnf "${dnf_args[@]}" -y install kmod-libs
-      fi
     }
 
     download_source_files() {

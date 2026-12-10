@@ -31,14 +31,10 @@ PR 引用在 Snapshot 阶段解析，完整引用保留在 Job payload 的 `orig
 | 包仓库 | 源码准备 |
 | --- | --- |
 | `kernel` | 从当前固定提交的 `SOURCE` 读取内核引用，拉取 `https://gitcode.com/openeuler/kernel.git`，生成包含 `kernel/` 顶层目录的 `kernel.tar.gz`；存在 `patches/` 时生成 `patches.tar.bz2`。`origin_url` 包含 `kunpengcompute` 时跳过此适配。 |
-| `kata-containers`、`kata-containers-go` | 按 `origin_ref` 拉取 `https://atomgit.com/src-openeuler/kernel.git`，读取其 `SOURCE` 并生成内核包；同样按 `origin_ref` 拉取 `https://atomgit.com/src-openeuler/kata_integration.git`，将仓库内容打包到展开后的 `Source0` 文件名；将当前包已检出的固定提交内容打包到 `Source1` 文件名。两个 Kata 压缩包均不附加仓库名顶层目录。 |
-| `kuasar` | 按相同方式准备内核包；将当前固定提交的源码打包为包含 `kuasar-openeuler/` 顶层目录的 `kuasar-openeuler.tar.gz`，排除 spec 文件。 |
 
-压缩源码时排除 `.git*`。Kata 的 Source 文件名通过 `rpmspec -P` 展开宏后提取，必须为有效的 `.tar.gz` 文件名且不能相互覆盖或覆盖内核包；不能解析时明确失败。内核 `SOURCE` 支持分支、标签、完整引用和 commit；短 SHA 使用完整克隆后解析，其余引用使用浅 fetch，不执行 `SOURCE` 内容。
+压缩源码时排除 `.git*`。内核 `SOURCE` 支持分支、标签、完整引用和 commit；短 SHA 使用完整克隆后解析，其余引用使用浅 fetch，不执行 `SOURCE` 内容。
 
-Kata 的内核、Source0 和 Source1 归档全部生成并放入 SOURCES 后，移除工作目录中的 `SOURCES/kata_integration_clone`。部分 Kata spec 通过该文件是否存在选择 `%prep` 路径；移除后使用已有归档，避免再次联网克隆并依赖旧的 `spec_branch` 环境变量。只移除构建目录中的副本，不修改主包 checkout 或归档中的源码；准备失败时不移除，其他包不受影响。
-
-关联的 `src-openeuler/kernel`、`kata_integration` 使用完整 `origin_ref`，不擅自转换 PR 引用或回退默认分支。引用为空、非法或远端不存在时构建失败；PR 构建因此要求关联仓库也存在同名 ref。当前包始终复用 Snapshot 固定提交的 checkout，不按 `origin_ref` 重新拉取；关联仓库与内核 `SOURCE` 的动态引用未纳入 Snapshot 固定，重试时可能漂移。构建容器必须能访问上述源站，内核 patches 打包还要求安装 `bzip2`。
+当前 kernel 包复用 Snapshot 固定提交的 checkout。内核 SOURCE 指向的动态引用未纳入 Snapshot 固定，重试时可能漂移。构建容器必须能访问内核源站；patches 打包还要求安装 `bzip2`。
 
 适配使用独立临时目录，并在成功或失败退出时删除，不将关联仓库留在 SOURCES 中。SIGKILL 等不可处理故障由 Runner 工作目录回收兜底。
 
@@ -48,9 +44,9 @@ Kata 的内核、Source0 和 Source1 归档全部生成并放入 SOURCES 后，�
 
 脚本在安装依赖和解析 spec 前，将宏追加到 `/root/.rpmmacros`，保留镜像已有宏，并在已有内容与新宏之间补换行。非 root 构建在用户创建后、执行 `rpmbuild` 前，将同一份宏追加到 `/home/eulermaker/.rpmmacros` 并调整文件归属。因此 root 执行的 `dnf builddep`、`rpmspec -P` 和实际构建用户执行的 `rpmbuild` 都加载项目宏；同名定义遵循 RPM 加载顺序，spec 内定义仍可覆盖它们。宏本身可能包含 RPM shell/Lua 展开，不应视为不可执行的普通数据；管理面解析风险边界见 BuildInfo Controller 设计的 21.1 节 BI-02。
 
-默认 `rpmbuild` 脚本读取 Job payload 中的 `preinstall` 字符串数组（来自已固化的 `BuildInfo.spec.buildPayload`），使用 Job 配置的 RPM 仓库先执行 `dnf install`，再执行 `dnf builddep`。未配置、值为 null 或数组为空时跳过预装；其他非数组值或包含空包名时构建失败。此能力只处理工程级预装列表，不解释旧架构的 `exclude_*` 条件规则。
+默认脚本在安装 `gcc_secure`、预装包和 spec 构建依赖之前，使用相同的 Job 仓库配置与优先级执行 `dnf distro-sync -y --allowerasing`，将镜像中已安装的 RPM（包括 `debugedit` 等构建工具）同步到仓库可用版本；该操作可能升级、降级或移除冲突包。同步失败即停止构建。未配置 Job 仓库时使用镜像现有仓库。
 
-`BuildInfo.spec.buildPayload.use_kmod_libs` 是包仓库名列表。BuildInfo Controller 仅为匹配仓库的 Job 写入 `use_kmod_libs: true`；默认脚本在 `dnf builddep` 之后、`rpmbuild` 之前从相同 RPM 仓库安装 `kmod-libs`。未命中时 Job 不带此字段，脚本跳过安装。
+默认 `rpmbuild` 脚本读取 Job payload 中的 `preinstall` 字符串数组（来自已固化的 `BuildInfo.spec.buildPayload`），使用 Job 配置的 RPM 仓库先执行 `dnf install`，再执行 `dnf builddep`。未配置、值为 null 或数组为空时跳过预装；其他非数组值或包含空包名时构建失败。此能力只处理工程级预装列表，不解释旧架构的 `exclude_*` 条件规则。
 
 `BuildInfo.spec.buildPayload.use_git_lfs` 是包仓库名列表，命中时 Job 携带 `use_git_lfs: true` 与 `package_name`。该开关可与 `.ebs-sources.yaml` 并存：携带 source_plan 时，先按计划检出固定提交，再对 main 和所有关联源码执行 LFS 下载，随后按 exports 打包，详见[多源码流程](#8-多源码清单与脚本消费)。未携带计划的旧主包路径从固定地址 `https://atomgit.com/src-openeuler/${package_name}.git` 获取源码，检出 Snapshot 的 commit_id 后执行 `git lfs pull`，非命中 Job 使用 clone_url。启用该开关时构建镜像必须预装 Git LFS；无法获取该 commit 或 LFS 对象时明确失败，不切换引用。
 
@@ -313,7 +309,7 @@ Git 拉取和检出阶段禁用 LFS 自动 smudge，先核验 HEAD，再下载 L
 
 正式启用前需要协调 Controller、Runner、Script 的协议升级，不允许旧 Runner 遗漏关联源地址转换，或旧 Script 忽略 source_plan 后执行不完整构建；部署时暂停派发、完成或取消旧任务，统一升级并以新 Snapshot 作为构建基准。具体存量处置在实施前确认，不自动增加旧对象兼容或批量改写逻辑。
 
-未携带计划的任务保留[原有包名适配](#软件包源码适配)，携带计划时完全跳过。Controller 对无清单包省略 source_plan，因此 kernel/Kata/kuasar 等尚未迁移清单的包继续走临时适配；迁移后只消费清单中声明的固定源码计划。
+未携带计划的任务保留[原有包名适配](#软件包源码适配)，携带计划时完全跳过。Controller 对无清单包省略 source_plan，因此 kernel 等尚未迁移清单的包继续走临时适配。kuasar、kata-containers 和 kata-containers-go 已移除包名适配，需要通过清单声明关联来源和归档导出；无清单时不会自动准备这些归档。
 
 ### 8.5 验证要求与参考
 

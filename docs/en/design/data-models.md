@@ -133,7 +133,7 @@ type ProjectSpec struct {
 | displayName | string | No | UI name; defaults to Project name at creation |
 | description | string | No | Description |
 | defaultRef | string | No | Complete Git ref, e.g. refs/heads/master or refs/tags/v1; empty defaults to refs/heads/master |
-| buildPayload | string | No | YAML environment parameters. disable_check_path, use_kmod_libs, use_git_lfs, use_root, use_xz, and unuse_gcc_secure are repository-name lists that emit corresponding Job payload Booleans on a match. unparsable_spec is a spec-name list used only by BuildInfo dependency assembly |
+| buildPayload | string | No | YAML environment parameters. use_git_lfs, use_root, use_xz, and unuse_gcc_secure are repository-name lists that emit corresponding Job payload Booleans on a match. unparsable_spec is a spec-name list used only by BuildInfo dependency assembly |
 | distro | string | Yes | Exact Config/build-target.spec.content.targets key; not an image; immutable after creation |
 | buildArches | []string | Yes | Nonempty, unique, nonempty architecture names; on creation/change, all must exist under the distro in Config/build-target |
 | packageRepos | []PackageRepo | No | Repository entries require nonempty, Project-unique names on creation/update, even when URL/ref differ |
