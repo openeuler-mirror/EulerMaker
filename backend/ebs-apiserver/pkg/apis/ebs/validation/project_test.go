@@ -50,7 +50,7 @@ func TestPackageRepoCommitID(t *testing.T) {
 		{"refs/heads/main", false},
 	} {
 		project := validProject()
-		project.Spec.PackageRepos = []ebsv1.PackageRepo{{Name: "gcc", CommitID: tc.commitID}}
+		project.Spec.PackageRepos = []ebsv1.PackageRepo{{Name: "gcc", URL: "https://example.com/gcc.git", CommitID: tc.commitID}}
 		snapshot := &ebsv1.Snapshot{Spec: ebsv1.SnapshotSpec{PackageRepos: project.Spec.PackageRepos}}
 		for operation, errs := range map[string]field.ErrorList{
 			"project create":  ValidateProject(project),
@@ -137,6 +137,7 @@ func TestProjectPackageRepoNameUniqueness(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			project := validProject()
+			project.Spec.PackageURLTemplate = "https://example.com/{name}.git"
 			project.Spec.PackageRepos = tt.repos
 			for operation, errs := range map[string]field.ErrorList{
 				"create": ValidateProject(project),
@@ -229,7 +230,7 @@ func TestValidateProject(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Name: "project-a"},
 				Spec: ebsv1.ProjectSpec{
 					Distro: "openEuler", BuildArches: []string{"x86_64"},
-					PackageRepos: []ebsv1.PackageRepo{{Name: "pkg-a", Ref: "refs/heads/"}},
+					PackageRepos: []ebsv1.PackageRepo{{Name: "pkg-a", URL: "https://example.com/pkg-a.git", Ref: "refs/heads/"}},
 				},
 			},
 			wantErrs: 1,
@@ -403,5 +404,37 @@ func TestValidateProjectArtifactInstance(t *testing.T) {
 func validProjectSpec() ebsv1.ProjectSpec {
 	return ebsv1.ProjectSpec{
 		Distro: "openEuler", BuildArches: []string{"x86_64"},
+	}
+}
+
+func TestProjectPackageURLTemplate(t *testing.T) {
+	for _, tc := range []struct {
+		name, template, url string
+		valid               bool
+	}{
+		{"template", "https://example.com/{name}.git", "", true},
+		{"explicit", "", "https://example.com/override.git", true},
+		{"override", "https://example.com/{name}.git", "git@example.com:override.git", true},
+		{"missing", "", "", false},
+		{"host", "https://{name}.example.com/repo.git", "", false},
+		{"credentials", "https://user:secret@example.com/{name}.git", "", false},
+		{"query", "https://example.com/repo?name={name}", "", false},
+		{"duplicate", "https://example.com/{name}/{name}", "", false},
+		{"unknown", "https://example.com/{name}/{other}", "", false},
+		{"scheme", "file:///tmp/{name}", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := validProject()
+			p.Spec.PackageURLTemplate = tc.template
+			p.Spec.PackageRepos = []ebsv1.PackageRepo{{Name: "gcc", URL: tc.url}}
+			for _, errs := range []field.ErrorList{ValidateProject(p), ValidateProjectUpdate(p, validProject())} {
+				if (len(errs) == 0) != tc.valid {
+					t.Fatalf("errors=%v, valid=%v", errs, tc.valid)
+				}
+			}
+			if p.Spec.PackageRepos[0].URL != tc.url {
+				t.Fatal("validation mutated Project")
+			}
+		})
 	}
 }

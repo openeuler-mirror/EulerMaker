@@ -102,10 +102,13 @@ type Project struct {
 }
 
 type ProjectSpec struct {
-	DisplayName  string `json:"displayName,omitempty"`
-	Description  string `json:"description,omitempty"`
-	DefaultRef   string `json:"defaultRef,omitempty"`
-	BuildPayload string `json:"buildPayload,omitempty"`
+	// PackageURLTemplate supplies omitted package repository URLs when a Snapshot is created.
+	// It is an HTTP(S) URL with exactly one {name} placeholder in its path.
+	PackageURLTemplate string `json:"packageURLTemplate,omitempty"`
+	DisplayName        string `json:"displayName,omitempty"`
+	Description        string `json:"description,omitempty"`
+	DefaultRef         string `json:"defaultRef,omitempty"`
+	BuildPayload       string `json:"buildPayload,omitempty"`
 	// Distro selects the distribution in Config/build-target and is immutable after creation.
 	Distro string `json:"distro,omitempty"`
 	// BuildArches lists the unique architectures available to builds in this project.

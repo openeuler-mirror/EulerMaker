@@ -1502,6 +1502,13 @@ func schema_ebs_api_ebs_v1_ProjectSpec(ref common.ReferenceCallback) common.Open
 			SchemaProps: spec.SchemaProps{
 				Type: []string{"object"},
 				Properties: map[string]spec.Schema{
+					"packageURLTemplate": {
+						SchemaProps: spec.SchemaProps{
+							Description: "PackageURLTemplate supplies omitted package repository URLs when a Snapshot is created. It is an HTTP(S) URL with exactly one {name} placeholder in its path.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
 					"displayName": {
 						SchemaProps: spec.SchemaProps{
 							Type:   []string{"string"},

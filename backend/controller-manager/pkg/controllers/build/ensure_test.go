@@ -1148,3 +1148,31 @@ func TestPendingRetriesWhenHistoricalRpmRepoReadFails(t *testing.T) {
 		})
 	}
 }
+
+func TestSnapshotResolvesPackageURLTemplate(t *testing.T) {
+	project := &ebsv1.Project{Spec: ebsv1.ProjectSpec{
+		PackageURLTemplate: "https://example.com/{name}.git",
+		PackageRepos:       []ebsv1.PackageRepo{{Name: "lib#demo"}, {Name: "custom", URL: "https://other.example.com/custom.git"}},
+	}}
+	for _, kind := range []ebsv1.BuildType{ebsv1.BuildTypeFull, ebsv1.BuildTypeSingle} {
+		build := &ebsv1.Build{Spec: ebsv1.BuildSpec{BuildType: kind, Packages: []string{"lib#demo"}}}
+		snapshot := newSnapshot(build, project)
+		if snapshot.Spec.PackageRepos[0].URL != "https://example.com/lib%23demo.git" {
+			t.Fatal(snapshot.Spec.PackageRepos)
+		}
+		if kind == ebsv1.BuildTypeFull && snapshot.Spec.PackageRepos[1].URL != project.Spec.PackageRepos[1].URL {
+			t.Fatal("explicit URL changed")
+		}
+		if kind == ebsv1.BuildTypeSingle && len(snapshot.Spec.PackageRepos) != 1 {
+			t.Fatal("single selection changed")
+		}
+		if project.Spec.PackageRepos[0].URL != "" {
+			t.Fatal("Project mutated")
+		}
+		project.Spec.PackageURLTemplate = "https://new.example.com/{name}.git"
+		if snapshot.Spec.PackageRepos[0].URL != "https://example.com/lib%23demo.git" {
+			t.Fatal("Snapshot changed with Project")
+		}
+		project.Spec.PackageURLTemplate = "https://example.com/{name}.git"
+	}
+}

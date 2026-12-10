@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"slices"
+	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -230,6 +232,12 @@ func newSnapshot(build *ebsv1.Build, project *ebsv1.Project) *ebsv1.Snapshot {
 			DefaultRef:   project.Spec.DefaultRef,
 			PackageRepos: selectPackageRepos(build, project),
 		},
+	}
+	for i := range snapshot.Spec.PackageRepos {
+		repo := &snapshot.Spec.PackageRepos[i]
+		if repo.URL == "" {
+			repo.URL = strings.ReplaceAll(project.Spec.PackageURLTemplate, "{name}", url.PathEscape(repo.Name))
+		}
 	}
 	if ref, exists := build.Annotations[ebsv1.BuildGitRefAnnotation]; exists {
 		for i := range snapshot.Spec.PackageRepos {

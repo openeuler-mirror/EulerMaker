@@ -1,6 +1,9 @@
 package validation
 
 import (
+	"net/url"
+	"strings"
+
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
@@ -53,11 +56,22 @@ func ValidateProject(obj *ebsv1.Project) field.ErrorList {
 	}
 	packageReposPath := field.NewPath("spec", "packageRepos")
 	allErrs = append(allErrs, validateDefaultRef(obj.Spec.DefaultRef, field.NewPath("spec", "defaultRef"))...)
+	template := obj.Spec.PackageURLTemplate
+	if template != "" && !validPackageURLTemplate(template) {
+		allErrs = append(allErrs, field.Invalid(field.NewPath("spec", "packageURLTemplate"), template,
+			"must be an HTTP(S) URL without credentials, query or fragment, with exactly one {name} placeholder in its path"))
+	}
 	seenRepoNames := make(map[string]struct{}, len(obj.Spec.PackageRepos))
 	for i, repo := range obj.Spec.PackageRepos {
 		if repo.Name == "" {
 			allErrs = append(allErrs, field.Required(packageReposPath.Index(i).Child("name"), "name is required"))
 			continue
+		}
+		if repo.URL == "" && template == "" {
+			allErrs = append(allErrs, field.Required(packageReposPath.Index(i).Child("url"), "url or spec.packageURLTemplate is required"))
+		}
+		if repo.URL == "" && template != "" && (repo.Name == "." || repo.Name == ".." || strings.ContainsAny(repo.Name, "/\\") || strings.ContainsAny(repo.Name, "\x00\r\n")) {
+			allErrs = append(allErrs, field.Invalid(packageReposPath.Index(i).Child("name"), repo.Name, "must be a repository path segment"))
 		}
 		if _, exists := seenRepoNames[repo.Name]; exists {
 			allErrs = append(allErrs, field.Duplicate(packageReposPath.Index(i).Child("name"), repo.Name))
@@ -112,4 +126,15 @@ func ValidateProjectUpdate(newObj, oldObj *ebsv1.Project) field.ErrorList {
 func ValidateProjectStatusUpdate(newObj, oldObj *ebsv1.Project) field.ErrorList {
 	var allErrs field.ErrorList
 	return allErrs
+}
+
+func validPackageURLTemplate(value string) bool {
+	if strings.Count(value, "{name}") != 1 || strings.ContainsAny(strings.ReplaceAll(value, "{name}", ""), "{}") {
+		return false
+	}
+	u, err := url.Parse(strings.ReplaceAll(value, "{name}", "__package_name__"))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(value, "#") {
+		return false
+	}
+	return !strings.Contains(u.Host, "__package_name__") && strings.Contains(u.Path, "__package_name__") && !strings.ContainsAny(value, " \t\r\n\\")
 }

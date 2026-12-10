@@ -154,3 +154,5 @@ npm run dev
 2. 保持改动聚焦，同步更新相关测试与文档。
 3. 运行受影响模块的测试；前端修改执行类型检查和构建。
 4. 提交 Pull Request，说明改动目的、验证结果以及 API 或存量数据影响。
+
+Project 支持 `spec.packageURLTemplate`（例如 `https://atomgit.com/src-openeuler/{name}.git`）。包条目省略 `url` 时，Build Controller 在创建 Snapshot 时补全并固定地址；显式 URL 优先，模板变更不影响已有 Snapshot。
