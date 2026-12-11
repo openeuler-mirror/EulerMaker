@@ -200,6 +200,7 @@ func TestCTExecutorCreatesContainerWithPayloadFile(t *testing.T) {
 	job := gateway.JobResource{
 		Metadata: gateway.ObjectMeta{Name: "job-a", Namespace: "project-a"},
 		Spec: gateway.JobSpec{
+			Resources:   gateway.ResourceRequirements{Limits: map[string]string{"cpu": "2500m", "memory": "8Gi"}},
 			RuntimeSpec: runtimeSpec,
 			Payload:     `{"build":{"target":"rpm"}}`,
 		},
@@ -218,6 +219,9 @@ func TestCTExecutorCreatesContainerWithPayloadFile(t *testing.T) {
 	}
 	if string(payload) != `{"build":{"target":"rpm"}}` {
 		t.Fatalf("payload = %q", string(payload))
+	}
+	if container.created.CPUQuota != 250000 || container.created.CPUPeriod != 100000 || container.created.MemoryLimit != 8589934592 || container.created.Env["EBS_CPU_QUOTA_US"] != "250000" {
+		t.Fatalf("container resource propagation failed: %+v", container.created)
 	}
 	if container.created.Image != "openeuler:22.03" {
 		t.Fatalf("image = %q", container.created.Image)
@@ -627,4 +631,27 @@ func mustJSON(t *testing.T, value any) json.RawMessage {
 		t.Fatalf("marshal json: %v", err)
 	}
 	return data
+}
+
+func TestJobResourceLimits(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		resources   gateway.ResourceRequirements
+		cpu, memory int64
+		invalid     bool
+	}{
+		{name: "unset"},
+		{name: "requests fallback", resources: gateway.ResourceRequirements{Requests: map[string]string{"cpu": "4", "memory": "8Gi"}}, cpu: 400000, memory: 8589934592},
+		{name: "limits override", resources: gateway.ResourceRequirements{Requests: map[string]string{"cpu": "4"}, Limits: map[string]string{"cpu": "1500m", "memory": "512Mi"}}, cpu: 150000, memory: 536870912},
+		{name: "invalid", resources: gateway.ResourceRequirements{Limits: map[string]string{"cpu": "bad"}}, invalid: true},
+		{name: "overflow", resources: gateway.ResourceRequirements{Limits: map[string]string{"memory": "100Ei"}}, invalid: true},
+		{name: "negative", resources: gateway.ResourceRequirements{Limits: map[string]string{"cpu": "-1"}}, invalid: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cpu, memory, err := jobResourceLimits(tt.resources)
+			if (err != nil) != tt.invalid || (!tt.invalid && (cpu != tt.cpu || memory != tt.memory)) {
+				t.Fatalf("limits = %d, %d, %v", cpu, memory, err)
+			}
+		})
+	}
 }

@@ -156,3 +156,5 @@ npm run dev
 4. 提交 Pull Request，说明改动目的、验证结果以及 API 或存量数据影响。
 
 Project 支持 `spec.packageURLTemplate`（例如 `https://atomgit.com/src-openeuler/{name}.git`）。包条目省略 `url` 时，Build Controller 在创建 Snapshot 时补全并固定地址；显式 URL 优先，模板变更不影响已有 Snapshot。
+
+Runner 对 Docker/containerd 构建容器实施 Job CPU、内存限制；资源单位和升级要求见 [Runner 设计](docs/zh/design/runner.md)。
