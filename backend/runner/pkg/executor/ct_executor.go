@@ -7,11 +7,16 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
+
+	"k8s.io/apimachinery/pkg/api/resource"
 
 	"ebs-runner/pkg/artifact"
 	containerruntime "ebs-runner/pkg/container"
@@ -72,6 +77,20 @@ func (e *CTExecutor) Execute(ctx context.Context, job gateway.JobResource) (stri
 	if err != nil {
 		return "", err
 	}
+	cpuQuota, memoryLimit, err := jobResourceLimits(job.Spec.Resources)
+	if err != nil {
+		return "", err
+	}
+	// Copy the environment so resource-derived values cannot mutate the Job.
+	env := make(map[string]string, len(spec.Env)+1)
+	for k, v := range spec.Env {
+		env[k] = v
+	}
+	delete(env, "EBS_CPU_QUOTA_US")
+	if cpuQuota > 0 {
+		env["EBS_CPU_QUOTA_US"] = strconv.FormatInt(cpuQuota, 10)
+	}
+	spec.Env = env
 	if spec.Image == "" {
 		return "", fmt.Errorf("ct runtimeSpec.image is required")
 	}
@@ -159,6 +178,7 @@ func (e *CTExecutor) Execute(ctx context.Context, job gateway.JobResource) (stri
 	}
 
 	containerSpec := containerruntime.Spec{
+		CPUQuota: cpuQuota, CPUPeriod: 100000, MemoryLimit: memoryLimit,
 		Name:        containerName,
 		Image:       spec.Image,
 		Privileged:  spec.Privileged,
@@ -456,4 +476,41 @@ func valueOrDefault(value, defaultValue string) string {
 		return defaultValue
 	}
 	return value
+}
+
+// Use the same quantity syntax as the API; reject overflow rather than disabling limits.
+func jobResourceLimits(resources gateway.ResourceRequirements) (cpuQuota, memory int64, err error) {
+	for _, key := range []string{"cpu", "memory"} {
+		value := resources.Limits[key]
+		if value == "" {
+			value = resources.Requests[key]
+		}
+		if value == "" {
+			continue
+		}
+		q, e := resource.ParseQuantity(value)
+		if e != nil || q.Sign() <= 0 {
+			return 0, 0, fmt.Errorf("invalid %s resource limit %q", key, value)
+		}
+		r, ok := new(big.Rat).SetString(q.AsDec().String())
+		if !ok {
+			return 0, 0, fmt.Errorf("invalid %s resource limit %q", key, value)
+		}
+		if key == "cpu" {
+			r.Mul(r, big.NewRat(100000, 1))
+		}
+		n := new(big.Int).Quo(r.Num(), r.Denom())
+		if !n.IsInt64() || n.Sign() <= 0 || n.Int64() == math.MaxInt64 {
+			return 0, 0, fmt.Errorf("%s resource limit out of range", key)
+		}
+		if key == "cpu" {
+			if n.Int64() < 1000 {
+				return 0, 0, fmt.Errorf("CPU limit must be at least 10m")
+			}
+			cpuQuota = n.Int64()
+		} else {
+			memory = n.Int64()
+		}
+	}
+	return
 }

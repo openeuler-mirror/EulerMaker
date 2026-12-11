@@ -95,6 +95,7 @@ func (d *Docker) Create(ctx context.Context, spec Spec) (string, error) {
 	}
 	sort.Strings(config.Env)
 	host := &dockertypes.HostConfig{
+		Resources:   dockertypes.Resources{CPUQuota: spec.CPUQuota, CPUPeriod: int64(spec.CPUPeriod), Memory: spec.MemoryLimit},
 		NetworkMode: dockertypes.NetworkMode(spec.NetworkMode),
 		Privileged:  spec.Privileged,
 		// Some ARM hosts deny clone3 with EPERM, preventing glibc's clone fallback.

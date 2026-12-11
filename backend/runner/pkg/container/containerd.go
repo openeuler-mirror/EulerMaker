@@ -493,6 +493,12 @@ func containerdSpecOptions(image oci.Image, spec Spec) ([]oci.SpecOpts, error) {
 	if spec.Privileged {
 		opts = append(opts, oci.WithPrivileged, oci.WithHostDevices, oci.WithAllDevicesAllowed)
 	}
+	if spec.CPUQuota > 0 {
+		opts = append(opts, oci.WithCPUCFS(spec.CPUQuota, spec.CPUPeriod))
+	}
+	if spec.MemoryLimit > 0 {
+		opts = append(opts, oci.WithMemoryLimit(uint64(spec.MemoryLimit)))
+	}
 	// No seccomp profile is installed, matching Docker's current unconfined setting.
 	return opts, nil
 }

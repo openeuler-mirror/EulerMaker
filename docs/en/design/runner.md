@@ -984,3 +984,11 @@ End-to-end testing starts Gateway, Artifact Manager, Runner, and a container pro
 | Signing | pkg/signing | Socket isolation, streaming, auth retries, cancellation/output |
 
 Unit tests, race checks, and real-runtime integration provide different evidence. Client/runtime substitutes do not prove production Docker/containerd, external signing, or disk-failure recovery. Documentation-only work does not claim these business tests ran.
+
+### Build container resource limits
+
+The CT executor passes Job CPU and memory limits to Docker and containerd, falling back to the matching request when a limit is absent. Docker uses CFS quota/period and a memory byte limit; containerd uses OCI Linux resources. Unspecified resources retain runtime defaults. Invalid or out-of-range quantities fail the Job. The CPU period is 100000 microseconds and the minimum supported CPU limit is 10m. Memory requires appropriate units: `64Gi` means 64 GiB, while `64` means 64 bytes.
+
+Runner exposes the CPU quota as `EBS_CPU_QUOTA_US` for container scripts without changing script or tool parallelism. CPU quota does not constrain the cpuset; tools may still see all host CPUs.
+
+Before upgrading, stop new assignments and wait for running builds and uploads to finish. Preserve rootDir and instance ID. Limits apply only to newly created containers. This change does not require a rpmbuild Script update. Enforcing limits may expose resource shortages or incorrect units, so verify per-package resource configuration.

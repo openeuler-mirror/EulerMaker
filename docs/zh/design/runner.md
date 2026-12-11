@@ -1115,3 +1115,11 @@ secrets:
 | 签名代理 | `backend/runner/pkg/signing` | Socket 隔离、流式正文、认证重试、取消和客户端输出 |
 
 受影响模块的单元测试、并发检查与真实容器联调分别提供不同证据。仅通过客户端或运行时替身测试不能证明目标 Docker/containerd 环境、外部签名服务和磁盘故障恢复已验证；仅调整文档时不声称执行了这些业务测试。
+
+### 构建容器资源限制
+
+CT 执行器将 Job CPU、内存 limits 传递到 Docker 和 containerd；缺少 limit 时使用同项 request。Docker 使用 CFS quota/period 和内存字节限制，containerd 使用对应 OCI Linux resources。未配置的资源保持运行时默认行为；无效或超出范围的数量导致任务失败。CPU 配额周期为 100000 微秒，最小支持 10m；内存必须使用正确单位，例如 `64Gi`，裸值 `64` 表示 64 字节。
+
+Runner 通过 `EBS_CPU_QUOTA_US` 将 CPU 配额提供给容器内脚本，但不自动修改脚本或工具并发。CPU quota 不等同于 cpuset，工具仍可能看到整机 CPU 数量。
+
+升级前停止分配新任务，等待在途构建和上传完成，保留原 rootDir 与 instance ID 后升级 Runner。限制只应用于新创建的容器。本变更不要求更新 rpmbuild Script；硬限制可能暴露此前的资源不足或单位配置错误，应核对包级资源配置。
