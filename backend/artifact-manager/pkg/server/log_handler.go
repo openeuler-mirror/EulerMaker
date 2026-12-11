@@ -6,9 +6,11 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"time"
 
@@ -57,16 +59,25 @@ func (s *Server) appendLog(w http.ResponseWriter, r *http.Request, p, j string) 
 		writeErr(w, r, 422, "LogChunkMismatch", "log chunk mismatch", true, nil)
 		return
 	}
-	if current, ok := s.store.GetLog(p, j); ok && seq < current.NextSequence-int64(logDedupeWindow) {
+	current, err := s.store.GetLog(p, j)
+	if err != nil && !os.IsNotExist(err) {
+		s.mapErr(w, r, err)
+		return
+	}
+	if current != nil && seq < current.NextSequence-int64(logDedupeWindow) {
 		writeErr(w, r, 409, "SequenceConflict", "sequence is outside the deduplication window", false, map[string]any{"nextSequence": current.NextSequence})
 		return
 	}
-	if current, ok := s.store.GetLog(p, j); ok && current.CommittedBytes+int64(len(data)) > s.cfg.Upload.MaxLogSize {
+	if current != nil && current.CommittedBytes+int64(len(data)) > s.cfg.Upload.MaxLogSize {
 		writeErr(w, r, 413, "LogQuotaExceeded", "log size limit exceeded", false, nil)
 		return
 	}
 	l, e := s.store.AppendLog(p, j, id.Name, seq, data, sum)
 	if e != nil {
+		if errors.Is(e, upload.ErrJobRecovery) {
+			s.mapErr(w, r, e)
+			return
+		}
 		recordFailure(r, "", e)
 		details := map[string]any{}
 		if l != nil {
@@ -93,9 +104,13 @@ func (s *Server) logStatus(w http.ResponseWriter, r *http.Request, p, j string) 
 		writeErr(w, r, 401, "Unauthorized", "invalid runner token", false, nil)
 		return
 	}
-	l, ok := s.store.GetLog(p, j)
-	if !ok {
+	l, err := s.store.GetLog(p, j)
+	if os.IsNotExist(err) {
 		writeJSON(w, 200, map[string]any{"stream": "combined", "state": upload.LogOpen, "nextSequence": 0, "committedBytes": 0})
+		return
+	}
+	if err != nil {
+		s.mapErr(w, r, err)
 		return
 	}
 	writeJSON(w, 200, l)
@@ -104,6 +119,10 @@ func (s *Server) logStatus(w http.ResponseWriter, r *http.Request, p, j string) 
 func (s *Server) logContent(w http.ResponseWriter, r *http.Request, p, j string) {
 	f, l, e := s.store.OpenLog(p, j)
 	if e != nil {
+		if !os.IsNotExist(e) {
+			s.mapErr(w, r, e)
+			return
+		}
 		writeErr(w, r, 404, "NotFound", "log not found", false, nil)
 		return
 	}
@@ -136,12 +155,18 @@ func (s *Server) logSSE(w http.ResponseWriter, r *http.Request, p, j string) {
 	}
 	ch, done := s.store.Subscribe(p, j)
 	defer done()
+	if _, err := s.store.GetLog(p, j); err != nil && !os.IsNotExist(err) {
+		s.mapErr(w, r, err)
+		return
+	}
 	var replay []upload.LogEvent
 	if supplied {
 		replay, _, e = s.store.ReplayLog(p, j, after, logReplayWindow)
 		if e != nil {
 			if e.Error() == "ReplayWindowExceeded" {
 				writeErr(w, r, 409, e.Error(), e.Error(), false, nil)
+			} else if !os.IsNotExist(e) {
+				s.mapErr(w, r, e)
 			} else {
 				writeErr(w, r, 404, "NotFound", "log not found", false, nil)
 			}

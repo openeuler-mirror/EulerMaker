@@ -208,6 +208,11 @@ func (s *Server) validPartHeaders(p *multipart.Part) bool {
 
 func (s *Server) mapErr(w http.ResponseWriter, r *http.Request, e error) {
 	recordFailure(r, "", e)
+	if errors.Is(e, upload.ErrJobRecovery) {
+		w.Header().Set("Retry-After", "5")
+		writeErr(w, r, http.StatusServiceUnavailable, "StorageError", "job recovery failed", true, nil)
+		return
+	}
 	var seal *upload.SealError
 	if errors.As(e, &seal) {
 		if seal.Retryable {
@@ -276,6 +281,10 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request, p, j string) {
 	cat := upload.Category(r.URL.Query().Get("category"))
 	items, err := s.store.ListArtifacts(p, j, cat)
 	if err != nil {
+		if errors.Is(err, upload.ErrJobRecovery) {
+			s.mapErr(w, r, err)
+			return
+		}
 		recordFailure(r, "", err)
 		writeErr(w, r, http.StatusInternalServerError, "StorageError", "read artifact metadata failed", true, nil)
 		return
@@ -284,8 +293,12 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request, p, j string) {
 }
 
 func (s *Server) download(w http.ResponseWriter, r *http.Request, project, job, id string) {
-	a, ok := s.store.GetJobArtifact(project, job, id)
-	if !ok || a.State != upload.Completed {
+	a, err := s.store.GetJobArtifact(project, job, id)
+	if err != nil && !os.IsNotExist(err) {
+		s.mapErr(w, r, err)
+		return
+	}
+	if err != nil || a.State != upload.Completed {
 		writeErr(w, r, 404, "NotFound", "artifact not found", false, nil)
 		return
 	}

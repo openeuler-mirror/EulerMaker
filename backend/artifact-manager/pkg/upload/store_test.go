@@ -149,12 +149,15 @@ func TestInterruptedUploadRecoversJobTemporaryFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(tmp); !os.IsNotExist(err) {
-		t.Fatalf("interrupted temporary file was not removed: %v", err)
+	if _, err := os.Stat(tmp); err != nil {
+		t.Fatalf("startup touched interrupted upload: %v", err)
 	}
 	retried, replay, err := store.BeginUpload("project", "job", "key", metadata, 1024)
 	if err != nil || replay || retried.ID != a.ID || retried.State != upload.Pending {
 		t.Fatalf("retry recovered upload: %+v, %t, %v", retried, replay, err)
+	}
+	if _, err := os.Stat(tmp); !os.IsNotExist(err) {
+		t.Fatalf("interrupted temporary file was not removed: %v", err)
 	}
 }
 
@@ -203,6 +206,10 @@ func TestCorruptedUploadIsQuarantinedWithinJob(t *testing.T) {
 			t.Fatal(err)
 		}
 		for project, a := range artifacts {
+			got, err := store.GetJobArtifact(project, "job", a.ID)
+			if err != nil || got.State != upload.Failed || got.Failure == nil || got.Failure.Code != "Corrupted" {
+				t.Fatalf("recovered artifact: %+v, %v", got, err)
+			}
 			path := filepath.Join(root, "artifacts", project, "jobs", "job", ".quarantine", a.ID+".corrupted")
 			data, err := os.ReadFile(path)
 			if err != nil || string(data) != "corrupted-"+project {
@@ -210,10 +217,6 @@ func TestCorruptedUploadIsQuarantinedWithinJob(t *testing.T) {
 			}
 			if _, err := os.Stat(store.ArtifactPath(a)); !os.IsNotExist(err) {
 				t.Fatalf("corrupted final path remains: %v", err)
-			}
-			got, ok := store.GetJobArtifact(project, "job", a.ID)
-			if !ok || got.State != upload.Failed || got.Failure == nil || got.Failure.Code != "Corrupted" {
-				t.Fatalf("recovered artifact: %+v", got)
 			}
 		}
 	}
@@ -350,8 +353,8 @@ func TestArtifactMetadataReadOnDemand(t *testing.T) {
 	if err := fileutil.AtomicJSON(path, a); err != nil {
 		t.Fatal(err)
 	}
-	loaded, ok := store.GetJobArtifact("project", "job", a.ID)
-	if !ok || loaded.ContentType != a.ContentType {
+	loaded, err := store.GetJobArtifact("project", "job", a.ID)
+	if err != nil || loaded.ContentType != a.ContentType {
 		t.Fatalf("read disk metadata: %+v", loaded)
 	}
 	items, err := store.ListArtifacts("project", "job", upload.CategoryArtifact)
@@ -537,8 +540,8 @@ func TestJobMetadataLayoutSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, job := range jobs {
-		artifact, ok := store.GetJobArtifact(job.project, job.job, job.artifact.ID)
-		if !ok || artifact.ID != job.artifact.ID || artifact.State != upload.Completed {
+		artifact, err := store.GetJobArtifact(job.project, job.job, job.artifact.ID)
+		if err != nil || artifact.ID != job.artifact.ID || artifact.State != upload.Completed {
 			t.Fatalf("loaded Job artifact: %+v", artifact)
 		}
 		manifest, err := store.GetManifest(job.project, job.job)
@@ -553,8 +556,8 @@ func TestJobMetadataLayoutSurvivesRestart(t *testing.T) {
 		if err != nil || !replay || replayed.ID != job.artifact.ID {
 			t.Fatalf("replay: %+v, replay=%t, error: %v", replayed, replay, err)
 		}
-		log, ok := store.GetLog(job.project, job.job)
-		if !ok || log.State != upload.LogCompleted || log.ArtifactID != job.log.ID {
+		log, err := store.GetLog(job.project, job.job)
+		if err != nil || log.State != upload.LogCompleted || log.ArtifactID != job.log.ID {
 			t.Fatalf("loaded log: %+v", log)
 		}
 	}
@@ -577,8 +580,12 @@ func TestJobMetadataRecoverySkipsUploadedDirectories(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := upload.NewStore(root); err != nil {
+	store, err := upload.NewStore(root)
+	if err != nil {
 		t.Fatalf("recover store with uploaded JSON files: %v", err)
+	}
+	if _, err := store.ListArtifacts("project", "job", ""); err != nil {
+		t.Fatalf("lazy recovery inspected uploaded content: %v", err)
 	}
 }
 
@@ -664,7 +671,7 @@ func TestArtifactOwnershipSurvivesRestart(t *testing.T) {
 			}
 		}
 		for _, scope := range [][2]string{{"another-project", "job"}, {"project", "another-job"}} {
-			if _, ok := store.GetJobArtifact(scope[0], scope[1], a.ID); ok {
+			if _, err := store.GetJobArtifact(scope[0], scope[1], a.ID); err == nil {
 				t.Fatalf("artifact visible to %v after restart=%t", scope, restart)
 			}
 			if _, err := store.CompleteManifest(context.Background(), scope[0], scope[1], "runner", request); err == nil || err.Error() != "ArtifactMismatch" {
@@ -705,8 +712,8 @@ func TestStoreRecoversPendingCommittedUploadAndLogTail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recovered, ok := s.GetJobArtifact("project", "job", a.ID)
-	if !ok || recovered.State != upload.Completed {
+	recovered, err := s.GetJobArtifact("project", "job", a.ID)
+	if err != nil || recovered.State != upload.Completed {
 		t.Fatalf("artifact was not recovered: %#v", recovered)
 	}
 
@@ -725,8 +732,8 @@ func TestStoreRecoversPendingCommittedUploadAndLogTail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l, ok := s.GetLog("project", "another-job")
-	if !ok || l.CommittedBytes != int64(len(chunk)) {
+	l, err := s.GetLog("project", "another-job")
+	if err != nil || l.CommittedBytes != int64(len(chunk)) {
 		t.Fatalf("log was not recovered: %#v", l)
 	}
 	content, _ := os.ReadFile(body)
@@ -767,8 +774,8 @@ func TestStoreRestartOnlyVerifiesProcessingUploads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	loaded, ok := store.GetJobArtifact("project", "job", artifact.ID)
-	if !ok || loaded.State != upload.Completed {
+	loaded, err := store.GetJobArtifact("project", "job", artifact.ID)
+	if err != nil || loaded.State != upload.Completed {
 		t.Fatalf("completed upload changed during startup: %+v", loaded)
 	}
 	_, replay, err := store.BeginUpload("project", "job", "key", metadata, 1024)
@@ -805,8 +812,8 @@ func TestStoreUploadIdempotencySurvivesRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	loaded, ok := store.GetJobArtifact("project", "job", artifact.ID)
-	if !ok || loaded.IdempotencyKey != "key" {
+	loaded, err := store.GetJobArtifact("project", "job", artifact.ID)
+	if err != nil || loaded.IdempotencyKey != "key" {
 		t.Fatalf("upload identity was not persisted: %+v", loaded)
 	}
 	replayed, replay, err := store.BeginUpload("project", "job", "key", metadata, 1024)

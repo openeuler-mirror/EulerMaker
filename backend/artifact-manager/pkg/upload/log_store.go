@@ -24,6 +24,28 @@ func (s *Store) LogPaths(p, j string) (string, string, string) {
 
 // loadLog requires the Job lock: interrupted writes may need recovery before use.
 func (s *Store) loadLog(p, j string) (*LogStream, error) {
+	if err := s.recoverJob(p, j); err != nil {
+		return nil, err
+	}
+	l, err := s.readLog(p, j)
+	if err != nil {
+		return nil, err
+	}
+	k := logKey(p, j, "combined")
+	s.mu.RLock()
+	_, interrupted := s.logRecovery[k]
+	s.mu.RUnlock()
+	if interrupted || l.State == LogFinalizing {
+		if err := s.recoverLog(l); err != nil {
+			return l, err
+		}
+		s.markLogRecovery(k, false)
+	}
+	return l, nil
+}
+
+// readLog reads metadata without initiating recovery; the caller holds the Job lock.
+func (s *Store) readLog(p, j string) (*LogStream, error) {
 	for _, part := range []string{p, j} {
 		if part == "" || part == "." || part == ".." || strings.ContainsAny(part, "/\\\x00") {
 			return nil, errors.New("invalid log location")
@@ -40,16 +62,6 @@ func (s *Store) loadLog(p, j string) (*LogStream, error) {
 	}
 	if l.Project != p || l.JobName != j || l.Stream != "combined" {
 		return nil, errors.New("log identity mismatch")
-	}
-	k := logKey(p, j, "combined")
-	s.mu.RLock()
-	_, interrupted := s.logRecovery[k]
-	s.mu.RUnlock()
-	if interrupted || l.State == LogFinalizing {
-		if err := s.recoverLog(&l); err != nil {
-			return &l, err
-		}
-		s.markLogRecovery(k, false)
 	}
 	return &l, nil
 }
@@ -78,6 +90,7 @@ func (s *Store) loadOrCreateLog(p, j, runner string) (*LogStream, error) {
 	if err := fileutil.AtomicJSON(meta, l); err != nil {
 		return nil, err
 	}
+	s.markJobRecovered(p, j)
 	return l, nil
 }
 
@@ -337,11 +350,10 @@ func (s *Store) ReplayLog(p, j string, after int64, limit int) ([]LogEvent, int6
 	return out, l.NextSequence, sc.Err()
 }
 
-func (s *Store) GetLog(p, j string) (*LogStream, bool) {
+func (s *Store) GetLog(p, j string) (*LogStream, error) {
 	unlock := s.lockJob(p, j)
 	defer unlock()
-	l, err := s.loadLog(p, j)
-	return l, err == nil
+	return s.loadLog(p, j)
 }
 
 // OpenLog pins the body matching this metadata snapshot before completion can rename it.

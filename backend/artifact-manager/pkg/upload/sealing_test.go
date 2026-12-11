@@ -182,8 +182,8 @@ func TestSealSignsPrivateCopiesAndPublishesFinalMetadata(t *testing.T) {
 	if err := fileutil.VerifyFile(s.ArtifactPath(&a), a.Size, a.SHA256); err != nil {
 		t.Fatal("original changed", err)
 	}
-	effective, ok := s.GetJobArtifact("project", "job", a.ID)
-	if !ok || effective.SHA256 == a.SHA256 || effective.Size != a.Size+7 {
+	effective, err := s.GetJobArtifact("project", "job", a.ID)
+	if err != nil || effective.SHA256 == a.SHA256 || effective.Size != a.Size+7 {
 		t.Fatalf("final artifact = %+v", effective)
 	}
 	if effective.StorageKey != "artifacts/project/jobs/job/.signed/"+a.ID+".rpm" {
@@ -217,8 +217,8 @@ func TestSealSignsPrivateCopiesAndPublishesFinalMetadata(t *testing.T) {
 	if err := os.Remove(s.ArtifactPath(effective)); err != nil {
 		t.Fatal(err)
 	}
-	projected, ok := s.GetJobArtifact("project", "job", a.ID)
-	if !ok || projected.StorageKey != effective.StorageKey {
+	projected, err := s.GetJobArtifact("project", "job", a.ID)
+	if err != nil || projected.StorageKey != effective.StorageKey {
 		t.Fatal("fell back to raw content")
 	}
 }

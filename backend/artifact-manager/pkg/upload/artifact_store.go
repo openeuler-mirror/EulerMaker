@@ -21,6 +21,7 @@ type Store struct {
 	root        string
 	mu          sync.RWMutex
 	jobs        map[string]*jobLock
+	recovered   map[string]struct{}
 	logRecovery map[string]struct{}
 	subscribers map[string]map[chan LogEvent]struct{}
 	sealer      *Sealer
@@ -70,14 +71,12 @@ func NewStore(root string) (*Store, error) {
 	s := &Store{
 		root:        root,
 		jobs:        make(map[string]*jobLock),
+		recovered:   make(map[string]struct{}),
 		logRecovery: make(map[string]struct{}),
 		subscribers: make(map[string]map[chan LogEvent]struct{}),
 		sealing:     make(map[string]bool),
 	}
 	if err := os.MkdirAll(filepath.Join(root, "artifacts"), 0750); err != nil {
-		return nil, err
-	}
-	if err := s.load(); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -137,53 +136,55 @@ func (s *Store) CleanupTemporary(ctx context.Context, ttl time.Duration) error {
 	})
 }
 
-func (s *Store) load() error {
-	root := filepath.Join(s.root, "artifacts")
-	return filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+var ErrJobRecovery = errors.New("Job recovery failed")
+
+// recoverJob requires the Job lock. Only successful recovery is remembered: retry
+// failures on the next request, but never recover an upload already streaming in this process.
+func (s *Store) recoverJob(project, job string) (err error) {
+	if err := validateScope(project, job); err != nil {
+		return err
+	}
+	defer func() {
 		if err != nil {
-			return err
+			err = fmt.Errorf("%w: %w", ErrJobRecovery, err)
 		}
-		rel, _ := filepath.Rel(root, path)
-		parts := strings.Split(filepath.ToSlash(rel), "/")
-		if d.IsDir() {
-			// Only traverse Job artifact metadata and the direct logs directory.
-			if (len(parts) == 2 && parts[1] != "jobs") ||
-				(len(parts) == 4 && parts[3] != ".artifacts" && parts[3] != "logs") || len(parts) > 4 {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if filepath.Ext(path) != ".json" {
-			return nil
-		}
-		isArtifact := len(parts) == 5 && parts[3] == ".artifacts"
-		isLog := len(parts) == 5 && parts[3] == "logs" && parts[4] == ".combined.json"
-		if !isArtifact && !isLog {
-			return nil
-		}
-		b, e := os.ReadFile(path)
-		if e != nil {
-			return e
-		}
-		switch {
-		case isArtifact:
-			var v Artifact
-			if e := json.Unmarshal(b, &v); e != nil || v.ID == "" || v.ID+".json" != parts[4] {
-				return fmt.Errorf("load artifact metadata %s: invalid JSON", path)
-			}
-			return s.recoverArtifact(parts[0], parts[2], &v)
-		case isLog:
-			var v LogStream
-			if e := json.Unmarshal(b, &v); e != nil || v.Project != parts[0] || v.JobName != parts[2] || v.Stream != "combined" {
-				return fmt.Errorf("load log metadata %s: invalid JSON", path)
-			}
-			if v.State == LogCompleted {
-				return nil
-			}
-			return s.recoverLog(&v)
-		}
+	}()
+	key := logKey(project, job, "")
+	s.mu.RLock()
+	_, recovered := s.recovered[key]
+	s.mu.RUnlock()
+	if recovered {
 		return nil
-	})
+	}
+	artifacts, err := s.readJobArtifacts(project, job)
+	if err != nil {
+		return fmt.Errorf("recover Job artifacts: %w", err)
+	}
+	for i := range artifacts {
+		if err := s.recoverArtifact(project, job, &artifacts[i]); err != nil {
+			return fmt.Errorf("recover Job artifact: %w", err)
+		}
+	}
+	log, err := s.readLog(project, job)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("recover Job log metadata: %w", err)
+	}
+	if log != nil && log.State != LogCompleted {
+		if err := s.recoverLog(log); err != nil {
+			return fmt.Errorf("recover Job log: %w", err)
+		}
+	}
+	// Do not retain markers for arbitrary missing Jobs requested by readers.
+	if len(artifacts) != 0 || log != nil {
+		s.markJobRecovered(project, job)
+	}
+	return nil
+}
+
+func (s *Store) markJobRecovered(project, job string) {
+	s.mu.Lock()
+	s.recovered[logKey(project, job, "")] = struct{}{}
+	s.mu.Unlock()
 }
 
 func (s *Store) recoverArtifact(project, job string, a *Artifact) error {
@@ -242,7 +243,7 @@ func (s *Store) persistArtifact(project, job string, a *Artifact) error {
 	return fileutil.AtomicJSON(s.artifactMeta(project, job, a.ID), a)
 }
 
-// readArtifact and readJobArtifacts require the Job lock, or exclusive startup access.
+// readArtifact and readJobArtifacts require the Job lock.
 func (s *Store) readArtifact(project, job, id string) (*Artifact, error) {
 	for _, part := range []string{project, job, id} {
 		if part == "" || part == "." || part == ".." || strings.ContainsAny(part, `/\`+"\x00") {
@@ -303,6 +304,9 @@ func sameUploadMetadata(a *Artifact, m UploadMetadata) bool {
 func (s *Store) BeginUpload(project, job, key string, m UploadMetadata, maxJobSize int64) (*Artifact, bool, error) {
 	unlock := s.lockJob(project, job)
 	defer unlock()
+	if err := s.recoverJob(project, job); err != nil {
+		return nil, false, err
+	}
 	rel, e := fileutil.SafeRelative(m.RelativePath)
 	if e != nil {
 		return nil, false, e
@@ -429,12 +433,16 @@ func (s *Store) BeginUpload(project, job, key string, m UploadMetadata, maxJobSi
 	if e = s.persistArtifact(project, job, a); e != nil {
 		return nil, false, e
 	}
+	s.markJobRecovered(project, job)
 	return a, false, nil
 }
 
 func (s *Store) CompleteUpload(project, job string, a *Artifact, tmp string) error {
 	unlock := s.lockJob(project, job)
 	defer unlock()
+	if err := s.recoverJob(project, job); err != nil {
+		return err
+	}
 	manifest, err := s.readManifest(project, job)
 	if err != nil && !os.IsNotExist(err) {
 		return err
@@ -466,36 +474,48 @@ func (s *Store) CompleteUpload(project, job string, a *Artifact, tmp string) err
 func (s *Store) UploadCommitted(project, job string, a *Artifact) bool {
 	unlock := s.lockJob(project, job)
 	defer unlock()
+	if err := s.recoverJob(project, job); err != nil {
+		return false
+	}
 	return fileutil.VerifyFile(s.ArtifactPath(a), a.Size, a.SHA256) == nil
 }
 
 func (s *Store) FailUpload(project, job string, a *Artifact, code, msg string) {
 	unlock := s.lockJob(project, job)
 	defer unlock()
+	if err := s.recoverJob(project, job); err != nil {
+		return
+	}
 	_ = s.failArtifact(project, job, a, code, msg)
 }
 
 // GetJobArtifact returns an artifact only when it belongs to the requested Job.
-func (s *Store) GetJobArtifact(project, job, id string) (*Artifact, bool) {
+func (s *Store) GetJobArtifact(project, job, id string) (*Artifact, error) {
 	unlock := s.lockJob(project, job)
 	defer unlock()
+	if err := s.recoverJob(project, job); err != nil {
+		return nil, err
+	}
 	a, err := s.readArtifact(project, job, id)
 	if err != nil {
-		return nil, false
+		return nil, err
 	}
 	manifest, err := s.readManifest(project, job)
 	if err != nil && !os.IsNotExist(err) {
-		return nil, false
+		return nil, err
 	}
 	if err := projectArtifact(a, project, job, manifest); err != nil {
-		return nil, false
+		return nil, err
 	}
-	return a, true
+	return a, nil
 }
 
 func (s *Store) ListArtifacts(project, job string, cat Category) ([]Artifact, error) {
 	unlock := s.lockJob(project, job)
 	defer unlock()
+	if err := s.recoverJob(project, job); err != nil {
+		return nil, err
+	}
 	var out []Artifact
 	artifacts, err := s.readJobArtifacts(project, job)
 	if err != nil {

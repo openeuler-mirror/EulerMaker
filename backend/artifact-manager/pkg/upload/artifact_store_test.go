@@ -1,0 +1,227 @@
+package upload
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+
+	"artifact-manager/pkg/fileutil"
+)
+
+func pendingJob(t *testing.T, s *Store, job string) *Artifact {
+	t.Helper()
+	a, _, err := s.BeginUpload("project", job, "key", UploadMetadata{
+		Category: CategoryArtifact, FileName: "file", RelativePath: "file", Size: 3, SHA256: hashText("rpm"),
+	}, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a crash after final-body rename but before metadata completion.
+	if err := os.WriteFile(s.ArtifactPath(a), []byte("rpm"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AppendLog("project", job, "runner", 0, []byte("log"), hashText("log")); err != nil {
+		t.Fatal(err)
+	}
+	body, _, _ := s.LogPaths("project", job)
+	appendTestFile(t, body, []byte("uncommitted"))
+	return a
+}
+
+func TestJobRecoveryOnFirstAccess(t *testing.T) {
+	for _, operation := range []string{"artifact", "list", "manifest", "seal", "upload", "log", "content", "replay", "append", "complete"} {
+		t.Run(operation, func(t *testing.T) {
+			root := t.TempDir()
+			s, err := NewStore(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := pendingJob(t, s, "job")
+			other := pendingJob(t, s, "other")
+			s, err = NewStore(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, err := s.readArtifact("project", "job", a.ID)
+			if err != nil || before.State != Pending || len(s.recovered) != 0 {
+				t.Fatalf("startup recovered Job: %+v, %v", before, err)
+			}
+			switch operation {
+			case "artifact":
+				_, err = s.GetJobArtifact("project", "job", a.ID)
+			case "list":
+				_, err = s.ListArtifacts("project", "job", "")
+			case "manifest":
+				_, err = s.GetManifest("project", "job")
+				if os.IsNotExist(err) {
+					err = nil
+				}
+			case "seal":
+				_, err = s.CompleteManifest(context.Background(), "project", "job", "runner", CompleteManifestRequest{
+					Files: []ManifestFile{{ArtifactID: a.ID, RelativePath: a.RelativePath, Category: a.Category, Size: a.Size, SHA256: a.SHA256}},
+				})
+			case "upload":
+				_, _, err = s.BeginUpload("project", "job", "key", UploadMetadata{
+					Category: a.Category, FileName: a.FileName, RelativePath: a.RelativePath, Size: a.Size, SHA256: a.SHA256,
+				}, 1024)
+			case "log":
+				_, err = s.GetLog("project", "job")
+			case "content":
+				var f *os.File
+				f, _, err = s.OpenLog("project", "job")
+				if f != nil {
+					f.Close()
+				}
+			case "replay":
+				_, _, err = s.ReplayLog("project", "job", -1, 10)
+			case "append":
+				_, err = s.AppendLog("project", "job", "runner", 1, []byte("log"), hashText("log"))
+			case "complete":
+				_, err = s.CompleteLog("project", "job", "runner", CompleteLogRequest{
+					Stream: "combined", LastSequence: 0, Size: 3, SHA256: hashText("log"),
+				})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := s.GetJobArtifact("project", "job", a.ID)
+			if err != nil || got.State != Completed {
+				t.Fatalf("artifact recovery: %+v, %v", got, err)
+			}
+			f, log, err := s.OpenLog("project", "job")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			info, err := f.Stat()
+			if err != nil || info.Size() != log.CommittedBytes {
+				t.Fatalf("log recovery did not discard tail: %v, %v", info, err)
+			}
+			untouched, err := s.readArtifact("project", "other", other.ID)
+			if err != nil || untouched.State != Pending || len(s.recovered) != 1 {
+				t.Fatalf("unrelated Job recovered: %+v, %v", untouched, err)
+			}
+			body, _, _ := s.LogPaths("project", "other")
+			if data, err := os.ReadFile(body); err != nil || string(data) != "loguncommitted" {
+				t.Fatalf("unrelated log changed: %q, %v", data, err)
+			}
+		})
+	}
+}
+
+func TestJobRecoveryFailureRetriesAndAllowsDeletion(t *testing.T) {
+	root := t.TempDir()
+	s, err := NewStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := pendingJob(t, s, "job")
+	_, _, meta := s.LogPaths("project", "job")
+	original, err := os.ReadFile(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(meta, []byte("broken"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	s, err = NewStore(root)
+	if err != nil {
+		t.Fatalf("broken Job blocked startup: %v", err)
+	}
+	if _, err := s.GetLog("project", "missing"); !os.IsNotExist(err) || len(s.recovered) != 0 {
+		t.Fatalf("missing Job retained a recovery marker: %v", err)
+	}
+	for range 2 {
+		_, err := s.GetManifest("project", "job")
+		if !errors.Is(err, ErrJobRecovery) || os.IsNotExist(err) || len(s.recovered) != 0 {
+			t.Fatalf("recovery failure hidden/cached: %v", err)
+		}
+	}
+	if _, err := s.AppendLog("project", "other", "runner", 0, []byte("ok"), hashText("ok")); err != nil {
+		t.Fatalf("broken Job blocked another Job: %v", err)
+	}
+	if err := os.WriteFile(meta, original, 0640); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetJobArtifact("project", "job", a.ID)
+	if err != nil || got.State != Completed {
+		t.Fatalf("recovery did not retry after repair: %+v, %v", got, err)
+	}
+	if err := os.WriteFile(s.artifactMeta("project", "job", a.ID), []byte("broken"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	s, err = NewStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetLog("project", "job"); !errors.Is(err, ErrJobRecovery) {
+		t.Fatalf("broken artifact metadata ignored: %v", err)
+	}
+	if err := s.DeleteJob("project", "job"); err != nil {
+		t.Fatalf("corrupt metadata prevented deletion: %v", err)
+	}
+	if _, err := os.Stat(filepath.Dir(meta)); !os.IsNotExist(err) {
+		t.Fatalf("deleted Job remains: %v", err)
+	}
+}
+
+func TestConcurrentRecoveryDoesNotResetActiveUpload(t *testing.T) {
+	root := t.TempDir()
+	s, err := NewStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := UploadMetadata{Category: CategoryArtifact, FileName: "file", RelativePath: "file", Size: 3, SHA256: hashText("rpm")}
+	a, _, err := s.BeginUpload("project", "job", "key", m, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := s.TemporaryUploadPath("project", "job", a.ID)
+	if err := os.WriteFile(tmp, []byte("interrupted"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err = NewStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock := s.lockJob("project", "job")
+	var once sync.Once
+	release := func() { once.Do(unlock) }
+	defer release()
+	results := make(chan error, 8)
+	for range cap(results) {
+		go func() {
+			got, _, err := s.BeginUpload("project", "job", "key", m, 1024)
+			if err == nil {
+				err = os.WriteFile(s.TemporaryUploadPath("project", "job", got.ID), []byte("rpm"), 0600)
+			}
+			results <- err
+		}()
+	}
+	waitJobLockRefs(t, s, "project", "job", cap(results)+1)
+	if _, err := s.AppendLog("project", "other", "runner", 0, []byte("ok"), hashText("ok")); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	successes := 0
+	for range cap(results) {
+		err := <-results
+		if err == nil {
+			successes++
+		} else if err.Error() != "UploadInProgress" {
+			t.Fatal(err)
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("recovery reset active reservation: successful uploads=%d", successes)
+	}
+	if err := fileutil.VerifyFile(tmp, m.Size, m.SHA256); err != nil {
+		t.Fatalf("active temporary body removed: %v", err)
+	}
+	if err := s.CompleteUpload("project", "job", a, tmp); err != nil {
+		t.Fatal(err)
+	}
+}

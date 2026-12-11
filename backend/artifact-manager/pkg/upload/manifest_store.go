@@ -75,6 +75,10 @@ func (s *Store) CompleteManifest(ctx context.Context, project, job, runner strin
 	guard, release := s.retainJob(project, job)
 	defer release()
 	guard.Lock()
+	if err := s.recoverJob(project, job); err != nil {
+		guard.Unlock()
+		return nil, err
+	}
 	old, err := s.readManifest(project, job)
 	if err != nil && !os.IsNotExist(err) {
 		guard.Unlock()
@@ -276,6 +280,9 @@ func (s *Store) prepareFiles(ctx context.Context, project, job string, record *s
 func (s *Store) GetManifest(p, j string) (*JobUploadManifest, error) {
 	unlock := s.lockJob(p, j)
 	defer unlock()
+	if err := s.recoverJob(p, j); err != nil {
+		return nil, err
+	}
 	return s.readManifest(p, j)
 }
 
