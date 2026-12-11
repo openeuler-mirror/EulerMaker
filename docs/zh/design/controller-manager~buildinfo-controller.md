@@ -918,7 +918,7 @@ Worker 数和轮询周期属于运行配置，统一见 9.1，不作为性能达
 | Job 构造 | B.3.1 / 8.2.3：确定性名称、AlreadyExists 身份核验、确认 GET 404、迟到写入、重启恢复、payload 与标签编码、镜像跨轮复用；E-19/E-27：架构门禁及配置缺失/恢复，覆盖 single/full、重复等待的写入次数和已有 Job 回填 |
 | 停止派发 | 5.5/5.5.1、E-28～E-31：覆盖多页、旧代与构建集外 Job，Pending/Processing、零 Job/仍有运行中 Job，Conflict/Unknown、单项中止失败、分页及批次边界、重启恢复。E-31 另覆盖 YAML/顶层类型错误、脚本列表或非法名称、空 payload 默认值、诊断脱敏、Project 配置变更后的停止标记，以及 Failed 对象的轮询过滤；按对应规则断言新 Job 数量、最终状态及终态等待差异 |
 | 缓存 | 4.4 生命周期与计数边界；B.9 持久化顺序；B.10 刷新与分层；B.11 命中、LRU 淘汰、补源失败 |
-| 解析 | C.1～C.3 版本选择、约束比较、宏、架构归一、buildRemoves 与 rpmspec 失败不回退 |
+| 解析 | C.1～C.3 版本选择、约束比较、宏、架构归一、buildRemoves；四种构建类型的临时原文降级、关键字段拒绝边界及包级提示生命周期 |
 | 写入与队列 | 6.5 所有错误分类；8.2.2 Conflict 及同轮连续写入的对象/resourceVersion 衔接（普通成功与 Unknown 确认成功）；8.2.3 Unknown 意图比较、UID 变化、确认失败及 context 取消 |
 | condition 与观测 | 8.1.1 生命周期、8.1.2 FakeClock、9.2.2 指标计数时机 |
 
@@ -1548,15 +1548,24 @@ func rpmAvailable(sources []rpmMetaSource, name, constraint) bool {
 
 > Go 落地点：`specparse.go`（解析产物为 `SpecDepend`）。
 
-本节描述当前本地解析实现，包括命令参数、受限补源、结果建模及不回退原文解析规则。
+本节描述当前本地解析实现，包括命令参数、受限补源、结果建模及临时原文降级规则。
 
 > **解析产物去向（B.11）**：spec 文件原始内容先写入全局 `Cache.specFileCache`（两层 key `commitID`→`specFileName`，LRU，写入与解析成败解耦），解析结果（`map[string]SpecDepend`）按 specName 合并为 BuildInfo 级全量视图后写入 per-BuildInfo 缓存 `Cache.specDependsCache`（key = `<namespace>/<buildinfo.name>`，6.2.2），不再落库至 `BuildInfo.spec`。
 
-**解析流程**：固定使用 `rpmspec --target=<arch> -P <spec路径> --load=<宏定义文件> --define "_sourcedir <隔离SOURCES目录>"` 展开，再按下述行语法建模。执行前静态扫描原始 spec 的 `SourceN` 声明，仅对 `%{load:%{SOURCEN}}` 和 Lua `io.open(rpm.expand("%SOURCEN"))` / `io.lines(...)` 中明确引用的根目录文本文件预取；文件名只允许字面量或使用字面量 `Name` 展开 `%{name}`，不解释任意宏或 Lua。普通 `SourceN` 声明不触发预取。报错包含 `No such file or directory` 或 Lua 的 `Unable to open`，且指向隔离 `SOURCES` 目录内文件时，可补取同一仓库、同一 commit 的根目录文件后重试。预取与重试合计最多 3 个文件、每个不超过 1 MiB；其他路径或解析错误不补取。命令不可用、超时、最终非零退出码或 stdout 为空均视为该 spec 解析失败，不回退到原始文本解析；跳过该 spec，按来源 key 写 PrepareFailed 条目，错误仅保存在 `SpecResult.message` 中，不汇总到 `BuildInfo.status.conditions`；`No compatible architectures found for build` 同样按解析失败处理，不特殊转换为 `ArchUnsupported`，不阻断同仓库其余 spec。controller-manager 镜像必须安装提供 `rpmspec` 的 `rpm-build`。
+**解析流程**：固定使用 `rpmspec --target=<arch> -P <spec路径> --load=<宏定义文件> --define "_sourcedir <隔离SOURCES目录>"` 展开，再按下述行语法建模。执行前静态扫描原始 spec 的 `SourceN` 声明，仅对 `%{load:%{SOURCEN}}` 和 Lua `io.open(rpm.expand("%SOURCEN"))` / `io.lines(...)` 中明确引用的根目录文本文件预取；文件名只允许字面量或使用字面量 `Name` 展开 `%{name}`，不解释任意宏或 Lua。普通 `SourceN` 声明不触发预取。报错包含 `No such file or directory` 或 Lua 的 `Unable to open`，且指向隔离 `SOURCES` 目录内文件时，可补取同一仓库、同一 commit 的根目录文件后重试。预取与重试合计最多 3 个文件、每个不超过 1 MiB；其他路径或解析错误不补取。controller-manager 镜像必须安装提供 `rpmspec` 的 `rpm-build`。
+
+**临时原文降级（所有构建类型）**：`full`、`incremental`、`specified`、`single` 共用以下兼容路径，不增加配置开关或 API 字段：
+
+- `rpmspec` 非零退出且不属于补源失败时，丢弃其 stdout，尝试解析同一 commit 的原始 spec；不使用可能不完整的展开输出。命令不可用、启动失败、超时、空输出及补源缺失/超限/重试失败不降级，Git Server 瞬态读取错误保留原有重试分类。
+- 原文解析仅收集主包头部，到首个 `%package`、`%description` 或执行阶段边界即停止，不把描述或 shell 正文当成元数据。头部行尾未转义的反斜杠续行先以空格拼接，再解析标签和简单宏，支持多行说明宏、依赖和架构列表；未完成、接入空行/注释或跨越 section、条件指令的续行仍失败。使用 spec 与 buildPayload 中的简单宏定义，不执行 shell/Lua，也不加载运行环境的完整宏集合。所消费的名称、版本、依赖和架构字段展开后仍有表达式时拒绝降级；缺少 Name/Version 同样失败。未被识别的独立宏行不生成依赖或子包。
+- 宽松降级忽略 `%if`、`%ifarch`、`%ifnarch`、`%ifos`、`%ifnos` 及对应 `%elif*`、`%else`、`%endif` 控制行，不计算条件；嵌套条件同理。各分支可识别字段按原文顺序收集：依赖和架构列表累积，单值字段及同名宏以后出现的值为准。结果可能包含未启用分支、遗漏宏生成的依赖，甚至改变架构判断，不等同于完整 RPM 解析；实际构建仍使用原始 spec。
+- 成功时，`SpecDepend.parseWarning` 随解析缓存保留；构建集条目写入 `SpecResult.message`，内容以 `Spec parsing degraded: using raw spec; dependencies may be incomplete or include inactive branches.` 开头并附原始错误摘要，通过现有前端“原因”列展示。记录 `SpecParseDegraded` 日志，不增加失败状态、不写 BuildInfo Condition，不向 Job payload 传递警告或修改实际构建宏。
+- 等待派发及 Job Pending/Running 时保留提示；Job 成功后清除，构建/安装失败、架构不支持或其他终态裁决用实际原因替换。重入不覆盖已有派发和终态。原文也解析失败时写 `PrepareFailed`，message 同时保留展开失败与降级失败原因，不阻断其他 spec。
+- 不根据 `No compatible architectures found for build` 字符串直接标记 `ArchUnsupported`；降级成功后仍通过解析出的架构约束执行已有架构判断，降级失败则保持 `PrepareFailed`。全量和增量构建也接受降级依赖可能遗漏或不精确的风险，可能影响排序及构建结果；这是临时兼容能力，后续应通过匹配宏环境逐步消除降级。
 
 `rpmspec` 是本地子进程，`exec.Command` 不包装 shell，但 RPM 宏解析本身会执行 `%(...)` 和 `%{lua:...}`。包仓库中的 spec 与 `--load` 宏文件因此能以 controller-manager 身份执行代码；当前实现要求全部包源可信，尚未提供解析隔离。
 
-**Python 解析依赖**：镜像显式安装 `python3` 和 `python3-unversioned-command`，后者提供运行 Python 3 的 `/usr/bin/python`，支持 spec 在展开时计算 `python(abi)` 等依赖版本。`%{__python}`、`%{__python3}` 和 `%{python3_version}` 等宏由 `rpm-build` 依赖的 `openEuler-rpm-config` 提供，不硬编码 ABI 版本。解析使用 Controller Manager 镜像内的 Python，不等同于目标发行版的完整构建环境；不提供 Python 2，也不自动安装全部 `BuildRequires`。缺少其他解析依赖仍按上述解析失败规则处理，不忽略错误或伪造版本。
+**Python 解析依赖**：镜像显式安装 `python3` 和 `python3-unversioned-command`，后者提供运行 Python 3 的 `/usr/bin/python`，支持 spec 在展开时计算 `python(abi)` 等依赖版本。`%{__python}`、`%{__python3}` 和 `%{python3_version}` 等宏由 `rpm-build` 依赖的 `openEuler-rpm-config` 提供，不硬编码 ABI 版本。解析使用 Controller Manager 镜像内的 Python，不等同于目标发行版的完整构建环境；不提供 Python 2，也不自动安装全部 `BuildRequires`。缺少其他解析依赖时按上述展开与降级规则处理；不能为通过降级而伪造名称、版本、依赖或架构。
 
 **`--load` 宏定义文件行语法**：
 

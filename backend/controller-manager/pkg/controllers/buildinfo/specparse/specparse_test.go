@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func parseExpandedText(t *testing.T, spec string) *SpecDepend {
@@ -394,7 +395,7 @@ func TestRpmspecOutputUsed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	if depend.SpecName != "expanded" || depend.Version != "9.9" {
+	if depend.SpecName != "expanded" || depend.Version != "9.9" || depend.ParseWarning != "" {
 		t.Fatalf("primary path not used: %+v", depend)
 	}
 	argv, err := os.ReadFile(*argvFile)
@@ -490,9 +491,183 @@ func TestRpmspecExitFailureDoesNotUseStdout(t *testing.T) {
 	}
 	rpmspecCommand = script
 	t.Cleanup(func() { rpmspecCommand = old })
-	if _, err := Parse("Name: raw\nVersion: 1.0\n", "x.spec", "repo", "x86_64", nil); err == nil ||
-		!strings.Contains(err.Error(), "failed") {
-		t.Fatalf("expected rpmspec exit error, got %v", err)
+	depend, err := Parse("Name: raw\nVersion: 1.0\n", "x.spec", "repo", "x86_64", nil)
+	if err != nil || depend.SpecName != "raw" || depend.Version != "1.0" || !strings.Contains(depend.ParseWarning, "failed") {
+		t.Fatalf("raw fallback: depend=%+v err=%v", depend, err)
+	}
+}
+
+func TestRawSpecFallback(t *testing.T) {
+	old := rpmspecCommand
+	script := filepath.Join(t.TempDir(), "rpmspec-stub")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho \"Unknown option v in pytest()\" >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rpmspecCommand = script
+	t.Cleanup(func() { rpmspecCommand = old })
+	base := "%global srcname systemd\nName: python-%{srcname}\nVersion: 1\nRelease: 2%{?dist}\nBuildRequires: gcc\nExclusiveArch: aarch64\n"
+	for _, tail := range []string{
+		"%description\ndescription\n%check\n%pytest -v\nName: shell-text\nVersion: 99\nBuildRequires: not-a-dependency\n",
+		"%python_extras_subpkg -n python3-bleach -i /unused css\n%description\nbleach\n",
+		"%package devel\nRequires: %{unknown_subpackage_macro}\n%description devel\nsubpackage\n",
+	} {
+		depend, err := Parse(base+tail, "python.spec", "python", "aarch64", []string{"%dist .test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if depend.SpecName != "python-systemd" || depend.Version != "1-2.test" || len(depend.BuildRequires) != 1 ||
+			!reflect.DeepEqual(depend.ExclusiveArch, []string{"aarch64"}) || !strings.HasPrefix(depend.ParseWarning, RawFallbackWarning) {
+			t.Fatalf("fallback metadata: %+v", depend)
+		}
+		if _, ok := depend.BuildRequires["gcc"]; !ok {
+			t.Fatal("build dependency lost")
+		}
+	}
+	for name, spec := range map[string]string{
+		"missing name":             "Version: 1\n",
+		"missing version":          "Name: demo\n",
+		"unresolved name":          "Name: %{unknown}\nVersion: 1\n",
+		"unresolved dependency":    base + "BuildRequires: %{unknown}\n",
+		"unresolved architecture":  base + "ExclusiveArch: %arm64\n",
+		"executable version":       "Name: demo\nVersion: %(echo 1)\n",
+		"unfinished continuation":  base + "BuildRequires: gcc \\",
+		"empty continuation":       base + "BuildRequires: gcc \\\n",
+		"comment continuation":     base + "BuildRequires: gcc \\\n# ambiguous dependency\n",
+		"section continuation":     base + "BuildRequires: gcc \\\n%description\ntext\n",
+		"conditional continuation": base + "BuildRequires: gcc \\\n%ifarch aarch64\nmake\n%endif\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Parse(spec, "demo.spec", "demo", "aarch64", nil); err == nil ||
+				!strings.Contains(err.Error(), "Unknown option v") || !strings.Contains(err.Error(), "raw spec fallback failed") {
+				t.Fatalf("must retain both diagnostics: %v", err)
+			}
+		})
+	}
+}
+
+func TestRawSpecFallbackConditionals(t *testing.T) {
+	old := rpmspecCommand
+	script := filepath.Join(t.TempDir(), "rpmspec-stub")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho 'Unknown tag: %python_extras_subpkg' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rpmspecCommand = script
+	t.Cleanup(func() { rpmspecCommand = old })
+	const base = "Name: python-requests\nVersion: 1\n%python_extras_subpkg -n python3-requests -i /unused socks\n"
+	for _, directive := range []string{"%if 0", "%ifarch aarch64", "%ifnarch aarch64", "%ifos linux", "%ifnos linux"} {
+		t.Run(directive, func(t *testing.T) {
+			spec := base + directive + `
+BuildRequires: first
+ExclusiveArch: aarch64
+%if 0
+BuildRequires: nested
+%else
+BuildRequires: nested-alternative
+%endif
+%elif 1
+BuildRequires: second
+%elifarch x86_64
+BuildRequires: third
+%elifnarch aarch64
+BuildRequires: fourth
+%elifos linux
+BuildRequires: fifth
+%elifnos linux
+BuildRequires: sixth
+%else
+BuildRequires: last
+ExclusiveArch: x86_64
+Version: 2
+%endif
+%description
+BuildRequires: not-metadata
+`
+			depend, err := Parse(spec, "python-requests.spec", "python-requests", "aarch64", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if depend.SpecName != "python-requests" || depend.Version != "2" || len(depend.BuildRequires) != 9 ||
+				!reflect.DeepEqual(depend.ExclusiveArch, []string{"x86_64", "aarch64"}) ||
+				!strings.HasPrefix(depend.ParseWarning, RawFallbackWarning) || !strings.Contains(depend.ParseWarning, "Unknown tag") {
+				t.Fatalf("conditional fallback metadata: %+v", depend)
+			}
+			for _, name := range []string{"first", "nested", "nested-alternative", "second", "third", "fourth", "fifth", "sixth", "last"} {
+				if _, ok := depend.BuildRequires[name]; !ok {
+					t.Errorf("missing dependency from raw branch: %s", name)
+				}
+			}
+		})
+	}
+	t.Run("condition is not executed", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "executed")
+		spec := base + "%if %(touch " + marker + ")\nBuildRequires: gcc\n%endif\n"
+		if _, err := Parse(spec, "python-requests.spec", "python-requests", "aarch64", nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatalf("raw fallback must not execute conditions: %v", err)
+		}
+	})
+}
+
+func TestRawSpecFallbackHeaderContinuations(t *testing.T) {
+	old := rpmspecCommand
+	script := filepath.Join(t.TempDir(), "rpmspec-stub")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho \"Unknown option W in pytest()\" >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rpmspecCommand = script
+	t.Cleanup(func() { rpmspecCommand = old })
+	const spec = `%global _description \
+Python driver for MongoDB. \
+This description does not declare dependencies.
+%global build_deps gcc, \
+    make >= 4
+Name: python-pymongo
+Version: 1
+BuildRequires: %{build_deps}, \
+    python3-devel
+Requires: python3, \
+    glibc
+ExclusiveArch: aarch64 \
+    x86_64
+%description
+%{_description}
+%check
+%pytest -W error
+BuildRequires: must-not-be-collected
+`
+	for _, newline := range []string{"\n", "\r\n"} {
+		depend, err := Parse(strings.ReplaceAll(spec, "\n", newline), "python-pymongo.spec", "python-pymongo", "aarch64", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if depend.SpecName != "python-pymongo" || !strings.Contains(depend.ParseWarning, "Unknown option W") ||
+			len(depend.BuildRequires) != 3 || len(depend.Requires) != 2 {
+			t.Fatalf("continued header metadata: %+v", depend)
+		}
+		for _, name := range []string{"gcc", "make", "python3-devel"} {
+			if _, ok := depend.BuildRequires[name]; !ok {
+				t.Fatalf("missing continued dependency %s: %+v", name, depend.BuildRequires)
+			}
+		}
+		if depend.BuildRequires["make"].GE != "4" || !reflect.DeepEqual(depend.ExclusiveArch, []string{"aarch64", "x86_64"}) {
+			t.Fatalf("continued constraints lost: %+v", depend)
+		}
+	}
+}
+
+func TestRpmspecTimeoutDoesNotFallback(t *testing.T) {
+	oldCommand, oldTimeout := rpmspecCommand, rpmspecTimeout
+	script := filepath.Join(t.TempDir(), "rpmspec-stub")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexec sleep 5\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rpmspecCommand, rpmspecTimeout = script, 20*time.Millisecond
+	t.Cleanup(func() { rpmspecCommand, rpmspecTimeout = oldCommand, oldTimeout })
+	if _, err := Parse("Name: raw\nVersion: 1\n", "demo.spec", "demo", "aarch64", nil); err == nil ||
+		!strings.Contains(err.Error(), "deadline exceeded") {
+		t.Fatalf("timeout must fail: %v", err)
 	}
 }
 
@@ -631,7 +806,7 @@ func TestParseDoesNotFetchOutsideIsolatedSources(t *testing.T) {
 	}
 	rpmspecCommand = script
 	t.Cleanup(func() { rpmspecCommand = old })
-	_, err := ParseWithSources(
+	depend, err := ParseWithSources(
 		"Name: demo\nVersion: 1\n",
 		"demo.spec",
 		"demo",
@@ -642,8 +817,8 @@ func TestParseDoesNotFetchOutsideIsolatedSources(t *testing.T) {
 			return "", nil
 		},
 	)
-	if err == nil {
-		t.Fatal("expected rpmspec failure")
+	if err != nil || depend.ParseWarning == "" {
+		t.Fatalf("expected raw fallback without fetching external paths: depend=%+v err=%v", depend, err)
 	}
 }
 
