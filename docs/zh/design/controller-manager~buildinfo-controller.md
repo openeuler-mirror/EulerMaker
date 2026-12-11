@@ -345,7 +345,7 @@ specDepends 的组装与缓存见 B.11；构建集只在 Pending 阶段判定，
 
 该覆盖只取消命中 spec 的构建依赖边、`buildRequires` 下游反查和派发前的构建依赖可用性校验；`requires`/安装依赖、其他解析字段、spec 解析失败与实际 rpmbuild 的依赖检查均保持原规则。它不跳过 spec 解析，也不保证缺少构建依赖时 Job 能构建成功。`single` 已跳过建图和依赖门禁，配置对其派发结果无额外影响。该键仅供 BuildInfo Controller 使用，不透传到 Job payload；Project 后续修改不影响已创建 BuildInfo。
 
-**增量输入边界**：Build Controller 在 Snapshot Active 后，使用 `Build.status.baseBuildRef` 指向的最近一次成功发布 Build 计算变更仓库和上轮失败 spec 所属仓库，并将去重结果固化到本轮 `Build.spec.packages`，进入 Prepared 后才创建 BuildInfo。BuildInfo Controller 不再选择历史轮次、不比较历史 commit、不读取历史 BuildInfo。`incremental` 即使 `packages=[]` 也可表示合法的无种子结果；BuildInfo 只消费已进入 Prepared 的父 Build 输入。详细基准与写入规则见 [build-controller.md](controller-manager~build-controller.md) 6.2。
+**增量输入边界**：Build Controller 在 Snapshot Active 后，与 `Build.status.baseBuildRef` 指向的直接基准比较源码变化，并沿指定构建的基线链继承尚未解决的失败 spec；成功消除和回查边界见 [Build Pending](controller-manager~build-controller.md#52-pending)。去重结果固化到本轮 `Build.spec.packages`，进入 Prepared 后才创建 BuildInfo。BuildInfo Controller 不选择历史轮次、不比较历史 commit、不读取历史 BuildInfo。`incremental` 即使 `packages=[]` 也可表示合法的无种子结果；BuildInfo 只消费已进入 Prepared 的父 Build 输入。
 
 **失败仓库归属**：准备失败按真实来源 key 持久化。Build Controller 从非 Succeeded 的终态结果 key 提取仓库名、去重排序，作为下一轮增量种子；不从 condition message 或 Job label 反推。最终恢复成功的条目不再计为失败。
 

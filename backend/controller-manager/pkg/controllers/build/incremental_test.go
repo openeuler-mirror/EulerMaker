@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	clientpkg "controller-manager/pkg/clients/apiserver"
@@ -71,6 +74,7 @@ func TestIncrementalSourceInputs(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			api := newFakeAPI()
 			api.builds[key("project-a", "build-a")] = unresolvedIncremental("previous")
+			api.storeBuild(newBuild("project-a", "previous", ebsv1.BuildTypeFull, nil))
 			current := snapshotWithCommits("build-a", map[string]string{"pkg": "a"})
 			e := current.Status.PackageRepoStatuses["pkg"]
 			e.SourceManifest = &ebsv1.SourceManifest{
@@ -164,6 +168,7 @@ func TestSameSourceInputsIgnoresManifestOrder(t *testing.T) {
 func TestIncrementalPackagesUsePublishedBaselineAndFailedPackages(t *testing.T) {
 	api := newFakeAPI()
 	api.builds[key("project-a", "build-a")] = unresolvedIncremental("build-prev")
+	api.storeBuild(newBuild("project-a", "build-prev", ebsv1.BuildTypeFull, nil))
 	api.storeSnapshot(snapshotWithCommits("build-a", map[string]string{"gcc": "a", "glibc": "b", "zlib": "c"}))
 	api.storeSnapshot(snapshotWithCommits("build-prev", map[string]string{"gcc": "a", "glibc": "old", "removed": "r"}))
 	api.storeBuildInfo(&ebsv1.BuildInfo{
@@ -197,6 +202,7 @@ func TestIncrementalPackagesUsePublishedBaselineAndFailedPackages(t *testing.T) 
 func TestIncrementalEmptySeedIsResolved(t *testing.T) {
 	api := newFakeAPI()
 	api.builds[key("project-a", "build-a")] = unresolvedIncremental("build-prev")
+	api.storeBuild(newBuild("project-a", "build-prev", ebsv1.BuildTypeFull, nil))
 	api.storeSnapshot(snapshotWithCommits("build-a", map[string]string{"gcc": "a"}))
 	api.storeSnapshot(snapshotWithCommits("build-prev", map[string]string{"gcc": "a"}))
 	api.storeBuildInfo(&ebsv1.BuildInfo{
@@ -210,6 +216,161 @@ func TestIncrementalEmptySeedIsResolved(t *testing.T) {
 	stored := api.build("project-a", "build-a")
 	if len(stored.Spec.Packages) != 0 || api.CallCount("UpdateBuild ") != 0 || api.CallCount("CreateRpmRepo ") != 1 {
 		t.Fatalf("empty seed was not resolved: spec=%+v status=%+v calls=%v", stored.Spec, stored.Status, api.Calls())
+	}
+}
+
+func seedBaselineRound(api *fakeAPI, name string, typ ebsv1.BuildType, base string, results ebsv1.SpecResults) {
+	build := newBuild("project-a", name, typ, nil)
+	build.Status.Phase = ebsv1.BuildSuccess
+	build.Status.Stage = ebsv1.BuildStagePublish
+	build.Status.BaseBuildRef = &ebsv1.BaseBuildRef{Name: base}
+	api.storeBuild(build)
+	api.storeBuildInfo(&ebsv1.BuildInfo{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "project-a"},
+		Status:     ebsv1.BuildInfoStatus{Phase: ebsv1.BuildInfoCompleted, SpecResults: results},
+	})
+}
+
+func TestIncrementalInheritsUnresolvedFailuresAcrossSpecifiedRounds(t *testing.T) {
+	for _, baselineType := range []ebsv1.BuildType{ebsv1.BuildTypeFull, ebsv1.BuildTypeIncremental} {
+		t.Run(string(baselineType), func(t *testing.T) {
+			api := newFakeAPI()
+			api.storeBuild(unresolvedIncremental("specified-2"))
+			commits := map[string]string{}
+			for _, repo := range []string{"unresolved", "fixed", "failed-again", "siblings", "discovery", "mixed", "new-failure", "changed", "install"} {
+				commits[repo] = "same"
+			}
+			api.storeSnapshot(snapshotWithCommits("specified-2", commits))
+			commits["changed"] = "new"
+			api.storeSnapshot(snapshotWithCommits("build-a", commits))
+			seedBaselineRound(api, "normal", baselineType, "must-not-read", ebsv1.SpecResults{
+				"unresolved/a.spec":   {Status: ebsv1.SpecPrepareFailed},
+				"fixed/a.spec":        {Status: ebsv1.SpecBuildFailed},
+				"failed-again/a.spec": {Status: ebsv1.SpecBuildFailed},
+				"siblings/a.spec":     {Status: ebsv1.SpecBuildFailed},
+				"siblings/b.spec":     {Status: ebsv1.SpecBuildFailed},
+				"discovery/":          {Status: ebsv1.SpecPrepareFailed},
+				"removed/a.spec":      {Status: ebsv1.SpecBuildFailed},
+				"changed/a.spec":      {Status: ebsv1.SpecBuildFailed},
+			})
+			seedBaselineRound(api, "specified-1", ebsv1.BuildTypeSpecified, "normal", ebsv1.SpecResults{
+				"fixed/a.spec":        {Status: ebsv1.SpecSucceeded},
+				"failed-again/a.spec": {Status: ebsv1.SpecSucceeded},
+				"siblings/a.spec":     {Status: ebsv1.SpecSucceeded},
+				"discovery/a.spec":    {Status: ebsv1.SpecSucceeded},
+				"changed/a.spec":      {Status: ebsv1.SpecSucceeded},
+			})
+			seedBaselineRound(api, "specified-2", ebsv1.BuildTypeSpecified, "specified-1", ebsv1.SpecResults{
+				"mixed/":              {Status: ebsv1.SpecPrepareFailed},
+				"mixed/a.spec":        {Status: ebsv1.SpecSucceeded},
+				"failed-again/a.spec": {Status: ebsv1.SpecBuildFailed},
+				"new-failure/a.spec":  {Status: ebsv1.SpecRpmDependsMissing},
+				"install/a.spec":      {Status: ebsv1.SpecInstallFailed},
+			})
+			c := newTestController(t, api, newTestClock())
+			if _, err := c.sync(context.Background(), "project-a/build-a"); err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"changed", "failed-again", "install", "mixed", "new-failure", "siblings", "unresolved"}
+			stored := api.build("project-a", "build-a")
+			if !slices.Equal(stored.Spec.Packages, want) || stored.Status.Phase != ebsv1.BuildPrepared {
+				t.Fatalf("packages=%v phase=%s, want %v Prepared", stored.Spec.Packages, stored.Status.Phase, want)
+			}
+			for _, name := range []string{"specified-2", "specified-1", "normal"} {
+				if api.CallCount("GetBuild project-a/"+name) != 1 || api.CallCount("GetBuildInfo project-a/"+name) != 1 {
+					t.Fatalf("history must be read once per round: %v", api.Calls())
+				}
+			}
+			if api.CallCount("GetBuild project-a/must-not-read") != 0 || api.CallCount("GetSnapshot project-a/normal") != 0 {
+				t.Fatalf("read beyond history boundary: %v", api.Calls())
+			}
+		})
+	}
+}
+
+func TestIncrementalSpecifiedHistoryErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		setup     func(*fakeAPI)
+		permanent bool
+	}{
+		{name: "missing Build", permanent: true, setup: func(api *fakeAPI) { delete(api.builds, key("project-a", "normal")) }},
+		{name: "missing BuildInfo", permanent: true, setup: func(api *fakeAPI) {
+			api.hooks.getBuildInfo = func(project, name string) (*ebsv1.BuildInfo, error) {
+				if name == "normal" {
+					return nil, apierrors.NewNotFound(buildInfosResource, name)
+				}
+				return api.buildInfo(project, name), nil
+			}
+		}},
+		{name: "Build read unavailable", setup: func(api *fakeAPI) {
+			api.hooks.getBuild = func(project, name string) (*ebsv1.Build, error) {
+				if name == "normal" {
+					return nil, apierrors.NewServiceUnavailable("temporary")
+				}
+				return api.build(project, name), nil
+			}
+		}},
+		{name: "BuildInfo read unavailable", setup: func(api *fakeAPI) {
+			api.hooks.getBuildInfo = func(project, name string) (*ebsv1.BuildInfo, error) {
+				return nil, apierrors.NewServiceUnavailable("temporary")
+			}
+		}},
+		{name: "incomplete BuildInfo", permanent: true, setup: func(api *fakeAPI) {
+			info := api.buildInfo("project-a", "normal")
+			info.Status.Phase = ebsv1.BuildInfoProcessing
+			api.storeBuildInfo(info)
+		}},
+		{name: "cycle", permanent: true, setup: func(api *fakeAPI) {
+			seedBaselineRound(api, "normal", ebsv1.BuildTypeSpecified, "specified", nil)
+		}},
+		{name: "current Build cycle", permanent: true, setup: func(api *fakeAPI) {
+			seedBaselineRound(api, "normal", ebsv1.BuildTypeSpecified, "build-a", nil)
+		}},
+		{name: "unresolved reference", permanent: true, setup: func(api *fakeAPI) {
+			build := api.build("project-a", "specified")
+			build.Status.BaseBuildRef = nil
+			api.storeBuild(build)
+		}},
+		{name: "invalid baseline type", permanent: true, setup: func(api *fakeAPI) {
+			seedBaselineRound(api, "normal", ebsv1.BuildTypeSingle, "", nil)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newFakeAPI()
+			api.storeBuild(unresolvedIncremental("specified"))
+			api.storeSnapshot(snapshotWithCommits("build-a", map[string]string{"a": "same"}))
+			api.storeSnapshot(snapshotWithCommits("specified", map[string]string{"a": "same"}))
+			seedBaselineRound(api, "specified", ebsv1.BuildTypeSpecified, "normal", nil)
+			seedBaselineRound(api, "normal", ebsv1.BuildTypeFull, "", nil)
+			tc.setup(api)
+			c := newTestController(t, api, newTestClock())
+			if _, err := c.sync(context.Background(), "project-a/build-a"); err == nil || controller.IsPermanent(err) != tc.permanent {
+				t.Fatalf("error=%v, want permanent=%t", err, tc.permanent)
+			}
+			for _, call := range api.Calls() {
+				if strings.HasPrefix(call, "UpdateBuild") || strings.HasPrefix(call, "CreateRpmRepo") {
+					t.Fatalf("incomplete history must not advance Build: %v", api.Calls())
+				}
+			}
+		})
+	}
+}
+
+func TestIncrementalSpecifiedWithoutEarlierBaseline(t *testing.T) {
+	api := newFakeAPI()
+	api.storeBuild(unresolvedIncremental("specified"))
+	seedBaselineRound(api, "specified", ebsv1.BuildTypeSpecified, "", ebsv1.SpecResults{
+		"a/a.spec": {Status: ebsv1.SpecBuildFailed},
+	})
+	api.storeSnapshot(snapshotWithCommits("build-a", map[string]string{"a": "same"}))
+	api.storeSnapshot(snapshotWithCommits("specified", map[string]string{"a": "same"}))
+	c := newTestController(t, api, newTestClock())
+	if _, err := c.sync(context.Background(), "project-a/build-a"); err != nil {
+		t.Fatal(err)
+	}
+	if got := api.build("project-a", "build-a").Spec.Packages; !slices.Equal(got, []string{"a"}) {
+		t.Fatalf("packages=%v, want [a]", got)
 	}
 }
 
