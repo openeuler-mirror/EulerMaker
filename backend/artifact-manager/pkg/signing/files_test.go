@@ -10,7 +10,35 @@ import (
 	"time"
 
 	"github.com/pelletier/go-toml/v2"
+
+	"artifact-manager/pkg/diagnostics"
 )
+
+func TestFileSignerStartupDiagnostics(t *testing.T) {
+	signer := fileSignerFixture(t, "exit 0")
+	for _, test := range []struct {
+		name, config, want string
+	}{
+		{"syntax", "password = 'secret-token", "load --signatrust-config: invalid Signatrust TOML"},
+		{"server", "password = 'secret-token'", "load --signatrust-config: Signatrust server configuration is required"},
+		{"workers", "[server]\npassword = 'secret-token'", "load --signatrust-config: Signatrust worker_threads, buffer_size and max_concurrency must be positive integers"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if err := os.WriteFile(signer.configPath, []byte(test.config), 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := NewFileSigner(signer.configPath)
+			if got := diagnostics.Cause(err); got != test.want || strings.Contains(got, "secret-token") {
+				t.Fatalf("file signing startup diagnostic = %q", got)
+			}
+		})
+	}
+	t.Setenv("PATH", t.TempDir())
+	_, err := NewFileSigner(signer.configPath)
+	if got := diagnostics.Cause(err); got != "find Signatrust client executable: executable not found" {
+		t.Fatalf("missing client diagnostic = %q", got)
+	}
+}
 
 const successfulFileSummary = "[2026-12-02T00:00:00Z INFO  client::client::cmd::add] Successfully signed 1 files failed 0 files"
 

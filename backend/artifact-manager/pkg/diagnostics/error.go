@@ -2,6 +2,7 @@ package diagnostics
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -10,10 +11,43 @@ import (
 	"syscall"
 )
 
+type safeError struct {
+	message string
+	cause   error
+}
+
+func (e *safeError) Error() string {
+	if e.cause == nil {
+		return e.message
+	}
+	return e.message + ": " + Cause(e.cause)
+}
+
+func (e *safeError) Unwrap() error { return e.cause }
+
+// NewError marks a code-controlled diagnostic as safe to log. Never pass request,
+// configuration values, file contents or external error text as the message.
+func NewError(message string) error {
+	return &safeError{message: message}
+}
+
+// Wrap adds a code-controlled operation description while redacting the cause.
+// It preserves the error chain for errors.Is/As; message follows NewError's rules.
+func Wrap(message string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &safeError{message: message, cause: err}
+}
+
 // Cause reports system failures without copying URLs, filenames, command output or arbitrary error text.
 func Cause(err error) string {
 	if err == nil {
 		return ""
+	}
+	var safe *safeError
+	if errors.As(err, &safe) {
+		return safe.Error()
 	}
 	if errors.Is(err, context.Canceled) {
 		return "context canceled"
@@ -35,6 +69,14 @@ func Cause(err error) string {
 	}
 	if errors.Is(err, exec.ErrNotFound) {
 		return "executable not found"
+	}
+	var syntax *json.SyntaxError
+	if errors.As(err, &syntax) {
+		return "invalid JSON syntax"
+	}
+	var valueType *json.UnmarshalTypeError
+	if errors.As(err, &valueType) {
+		return "invalid JSON field type"
 	}
 	for _, known := range []error{io.EOF, io.ErrUnexpectedEOF, os.ErrNotExist, os.ErrPermission, os.ErrDeadlineExceeded} {
 		if errors.Is(err, known) {

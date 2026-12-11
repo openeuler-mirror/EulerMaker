@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"artifact-manager/pkg/diagnostics"
 	"artifact-manager/pkg/signing"
 )
 
@@ -71,7 +72,7 @@ func New(config Config, signer *signing.FileSigner) (*Manager, error) {
 
 func newManager(config Config, signer *signing.FileSigner, path string) (*Manager, error) {
 	if config.Workers <= 0 || config.Timeout <= 0 || signer == nil {
-		return nil, errors.New("invalid file signing configuration")
+		return nil, diagnostics.NewError("file signing requires a signer, positive worker count and timeout")
 	}
 	path, err := filepath.Abs(path)
 	if err != nil {
@@ -85,7 +86,7 @@ func newManager(config Config, signer *signing.FileSigner, path string) (*Manage
 		return nil, err
 	}
 	if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
-		return nil, errors.New("file signing root must be a private owned directory")
+		return nil, diagnostics.NewError("file signing root must be a private owned directory")
 	}
 	if err := os.Chmod(path, 0700); err != nil {
 		return nil, err
@@ -102,7 +103,7 @@ func newManager(config Config, signer *signing.FileSigner, path string) (*Manage
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		lock.Close()
 		root.Close()
-		return nil, errors.New("file signing root is in use")
+		return nil, diagnostics.Wrap("lock file signing root (another process may still be using it)", err)
 	}
 	m := &Manager{
 		config: config, signer: signer, root: root, lock: lock,
@@ -118,7 +119,7 @@ func newManager(config Config, signer *signing.FileSigner, path string) (*Manage
 					break
 				}
 			} else if entry.Name() != ".lock" {
-				err = errors.New("unexpected file in signing root")
+				err = diagnostics.NewError("unexpected file in signing root")
 				break
 			}
 		}

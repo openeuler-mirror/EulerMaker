@@ -27,15 +27,20 @@ type options struct {
 func newCommand(start func(options) error) *cobra.Command {
 	opts := options{config: server.DefaultConfig(), listen: ":8081", shutdownTimeout: 30 * time.Second}
 	cmd := &cobra.Command{
-		Use:           "artifact-manager",
-		Short:         "Run the EulerMaker artifact manager",
-		Args:          cobra.NoArgs,
+		Use:   "artifact-manager",
+		Short: "Run the EulerMaker artifact manager",
+		Args: func(cmd *cobra.Command, args []string) error {
+			return diagnostics.Wrap("validate command arguments: no positional arguments are accepted", cobra.NoArgs(cmd, args))
+		},
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(_ *cobra.Command, _ []string) error {
 			return start(opts)
 		},
 	}
+	cmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error {
+		return diagnostics.Wrap("parse command-line flags: check flag names and value types", err)
+	})
 	c := &opts.config
 	flags := cmd.Flags()
 	loggingFlags := flag.NewFlagSet("logging", flag.ContinueOnError)
@@ -141,7 +146,7 @@ func (opts options) validate() error {
 	}
 	for _, check := range checks {
 		if check.invalid {
-			return fmt.Errorf("--%s %s", check.flag, check.constraint)
+			return diagnostics.NewError(fmt.Sprintf("--%s %s", check.flag, check.constraint))
 		}
 	}
 	return nil
@@ -149,12 +154,12 @@ func (opts options) validate() error {
 
 func run(opts options) error {
 	if err := opts.validate(); err != nil {
-		return err
+		return diagnostics.Wrap("validate startup options", err)
 	}
 	c := opts.config
 	authorizer, err := auth.NewGatewayAuthorizer(c.Gateway)
 	if err != nil {
-		return err
+		return diagnostics.Wrap("initialize Gateway authentication", err)
 	}
 	defer authorizer.Close()
 	handler, err := server.NewHandler(c, authorizer)
@@ -174,7 +179,7 @@ func run(opts options) error {
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
-		return err
+		return diagnostics.Wrap("serve HTTP", err)
 	case <-ctx.Done():
 		klog.InfoS("Artifact Manager shutting down")
 		handler.StopFileSigning()
@@ -185,7 +190,7 @@ func run(opts options) error {
 			_ = server.Close()
 		}
 		if err := <-serverError; err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return err
+			return diagnostics.Wrap("serve HTTP", err)
 		}
 		return nil
 	}
