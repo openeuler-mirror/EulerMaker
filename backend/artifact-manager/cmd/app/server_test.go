@@ -1,11 +1,16 @@
 package app
 
 import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"k8s.io/klog/v2"
 
+	"artifact-manager/pkg/diagnostics"
 	"artifact-manager/pkg/server"
 )
 
@@ -49,6 +54,46 @@ func TestServerCommandBindsOptions(t *testing.T) {
 	if got.config.Signing.SignatrustKeyName != "openeuler-default-key" {
 		t.Fatalf("default Signatrust key name = %q", got.config.Signing.SignatrustKeyName)
 	}
+}
+
+func TestStartupErrorsRetainSafeDiagnostics(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"validation", []string{"--max-file-size=0"}, "validate startup options: --max-file-size must be greater than 0"},
+		{"flag type", []string{"--max-file-size=secret-token"}, "parse command-line flags"},
+		{"unknown flag", []string{"--secret-token=secret-token"}, "parse command-line flags"},
+		{"positional argument", []string{"secret-token"}, "validate command arguments"},
+		{"signing", []string{"--rpm-signing-mode=signatrust"}, "initialize RPM signing: RPM signing requires --release-public-key"},
+		{"file signing", []string{"--file-signing-enabled"}, "initialize file signing client: file signing requires --signatrust-config"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cmd := NewServerCommand()
+			var output bytes.Buffer
+			cmd.SetOut(&output)
+			cmd.SetErr(&output)
+			cmd.SetArgs(append([]string{"--data-dir=" + t.TempDir()}, test.args...))
+			err := cmd.Execute()
+			got := diagnostics.Cause(err)
+			if err == nil || !strings.Contains(got, test.want) || strings.Contains(got+output.String(), "secret-token") {
+				t.Fatalf("startup diagnostic = %q, output=%q", got, output.String())
+			}
+		})
+	}
+	t.Run("gateway CA", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "secret-token.pem")
+		if err := os.WriteFile(path, []byte("secret-token"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		opts := options{config: server.DefaultConfig(), listen: ":8081", shutdownTimeout: time.Second}
+		opts.config.Gateway.CA = path
+		got := diagnostics.Cause(run(opts))
+		if got != "initialize Gateway authentication: --gateway-ca contains no valid PEM certificates" {
+			t.Fatalf("startup diagnostic = %q", got)
+		}
+	})
 }
 
 func TestOptionsValidation(t *testing.T) {

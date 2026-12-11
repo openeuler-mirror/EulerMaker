@@ -179,6 +179,8 @@ RpmRepo Controller 根据 Job phase 与 labels 选批，不预查 Manifest；Art
 
 命令行接入 klog 参数，包括 `--v`、`--vmodule`、`--logtostderr`。启动和正常退出使用 `InfoS`，启动或关闭失败使用 `ErrorS`，进程退出前执行 `klog.Flush()`。klog 本身不提供自动脱敏，所有错误日志仍通过上述安全诊断提取，不能直接传入未经处理的原始 error。
 
+启动失败的 `cause` 保留初始化阶段和代码中明确标记为安全的错误说明，包括参数校验、Gateway 认证、上传存储、RPM 签名、Manifest 封账、过程仓/发布恢复及文件签名。安全说明只使用固定文案或程序内定义的参数名、约束，不拼接实际配置值、文件路径或外部错误正文；底层错误保留用于分类，日志仅提取系统原因、JSON 格式类别或命令退出码。例如 `initialize file signing client: file signing requires --signatrust-config`。未标记的未知错误仍仅输出类型，不通过提高日志级别暴露原文。
+
 审计记录 requestID、工程、Job UID、Runner、类型、keyName、输入/输出摘要、耗时和稳定错误码；
 `--v=2` 在文件签名 Handler 入口立即记录 `File signing request started`（工程、Job），不等待鉴权、正文接收或签名完成；
 通过鉴权、元数据校验及并发准入后，沿用请求结束时的详细审计。默认级别不记录高频成功请求。

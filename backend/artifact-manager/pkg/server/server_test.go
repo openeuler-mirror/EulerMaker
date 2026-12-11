@@ -11,8 +11,41 @@ import (
 	"testing"
 	"time"
 
+	"artifact-manager/pkg/diagnostics"
 	"artifact-manager/pkg/upload"
 )
+
+func TestInitializationErrorStages(t *testing.T) {
+	for _, test := range []struct {
+		name, path, content, want string
+	}{
+		{"upload", "artifacts", "secret-token", "initialize upload storage: filesystem mkdir:"},
+		{"repository JSON", "repositories/project/arch/history/build/.records/id.json", "secret-token", "initialize process repositories: load repository records: read repository metadata state: decode repository metadata: invalid JSON syntax"},
+		{"repository scope", "repositories/project/arch/history/build/.records/id.json", `{}`, "repository metadata identity, state or scope is invalid"},
+		{"release JSON", "repositories/project/arch/releases/.records/build.json", "secret-token", "initialize releases: read release metadata: decode release metadata: invalid JSON syntax"},
+		{"release scope", "repositories/project/arch/releases/.records/build.json", `{}`, "initialize releases: read release metadata: release metadata identity or scope is invalid"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := DefaultConfig()
+			c.DataDir = filepath.Join(t.TempDir(), "secret-token")
+			path := filepath.Join(c.DataDir, test.path)
+			if err := os.MkdirAll(filepath.Dir(path), 0750); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(test.content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			s, err := NewHandler(c, testAuthorizer{})
+			if s != nil {
+				s.Close()
+			}
+			got := diagnostics.Cause(err)
+			if err == nil || !strings.Contains(got, test.want) || strings.Contains(got, "secret-token") {
+				t.Fatalf("startup diagnostic = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
 
 func TestLazyJobRecoveryFailureDoesNotBlockReadiness(t *testing.T) {
 	c := DefaultConfig()

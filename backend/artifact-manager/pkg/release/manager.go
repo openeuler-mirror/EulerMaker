@@ -539,7 +539,7 @@ func (m *Manager) recordLocked(name string) (*ReleaseRecord, error) {
 
 func (m *Manager) readRecord(name string) (*ReleaseRecord, error) {
 	if !validIdentifier(name) {
-		return nil, errors.New("invalid release name")
+		return nil, diagnostics.NewError("invalid release name")
 	}
 	if m.metaPath(name) == "" {
 		return nil, nil
@@ -553,12 +553,12 @@ func (m *Manager) readRecord(name string) (*ReleaseRecord, error) {
 	}
 	var record ReleaseRecord
 	if err := json.Unmarshal(data, &record); err != nil {
-		return nil, err
+		return nil, diagnostics.Wrap("decode release metadata", err)
 	}
 	if record.BuildName != name ||
 		!validIdentifier(record.Project) ||
 		!validIdentifier(record.TargetArch) || m.metaPath(name) != m.recordMetaPath(&record) {
-		return nil, errors.New("invalid release metadata")
+		return nil, diagnostics.NewError("release metadata identity or scope is invalid")
 	}
 	return &record, nil
 }

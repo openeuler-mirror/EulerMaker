@@ -4,8 +4,45 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
+
+	"artifact-manager/pkg/diagnostics"
 )
+
+func TestSigningStartupCommandDiagnostics(t *testing.T) {
+	for _, test := range []struct {
+		name, gpg, rpmkeys, want string
+	}{
+		{"read key", "echo secret-token >&2; exit 7", "exit 0", "read RPM signing public key with gpg: command exited with code 7"},
+		{"import key", "printf 'pub::::::::::\\nfpr:::::::::0123456789012345678901234567890123456789:\\n'", "echo secret-token >&2; exit 9", "import RPM signing public key with rpmkeys: command exited with code 9"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for name, script := range map[string]string{"client": "exit 0", "gpg": test.gpg, "rpmkeys": test.rpmkeys} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("PATH", dir)
+			path := filepath.Join(dir, "secret-token")
+			if err := os.WriteFile(path, []byte("secret-token"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			s, err := New(Config{
+				Mode: Signatrust, PublicKey: path, SignatrustConfig: path,
+				SignatrustKeyName: "secret-token", Timeout: time.Second,
+			})
+			if s != nil {
+				s.Close()
+			}
+			if got := diagnostics.Cause(err); got != test.want || strings.Contains(got, "secret-token") {
+				t.Fatalf("signing startup diagnostic = %q", got)
+			}
+		})
+	}
+}
 
 func TestDisabledSignerDoesNotSign(t *testing.T) {
 	signer, err := New(Config{Mode: Disabled})

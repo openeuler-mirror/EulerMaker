@@ -35,18 +35,18 @@ type Server struct {
 func NewHandler(c Config, a auth.Authorizer) (*Server, error) {
 	st, e := upload.NewStore(c.DataDir)
 	if e != nil {
-		return nil, e
+		return nil, diagnostics.Wrap("initialize upload storage", e)
 	}
 	signingConfig := c.Signing
 	signingConfig.PublicKey = c.Release.PublicKey
 	signer, err := signing.New(signingConfig)
 	if err != nil {
-		return nil, err
+		return nil, diagnostics.Wrap("initialize RPM signing", err)
 	}
 	sealer, err := upload.NewSealer(c.Upload, signer, c.Repository.RPMQueryCommand, c.Signing.Workers, c.Signing.Timeout)
 	if err != nil {
 		_ = signer.Close()
-		return nil, err
+		return nil, diagnostics.Wrap("initialize manifest sealing", err)
 	}
 	st.SetSealer(sealer)
 	materializer := repository.NewFilesystemMaterializer(c.DataDir, c.Repository, st, signer.Fingerprint())
@@ -61,17 +61,17 @@ func NewHandler(c Config, a auth.Authorizer) (*Server, error) {
 	if c.FileSigning.Enabled {
 		if _, ok := a.(auth.SigningAuthorizer); !ok {
 			s.Close()
-			return nil, errors.New("file signing requires live Gateway authorization")
+			return nil, diagnostics.NewError("initialize file signing: live Gateway authorization is required")
 		}
 		fileSigner, err := signing.NewFileSigner(c.Signing.SignatrustConfig)
 		if err != nil {
 			s.Close()
-			return nil, err
+			return nil, diagnostics.Wrap("initialize file signing client", err)
 		}
 		s.files, err = filesigning.New(c.FileSigning, fileSigner)
 		if err != nil {
 			s.Close()
-			return nil, err
+			return nil, diagnostics.Wrap("initialize file signing workspace", err)
 		}
 	}
 	s.startTemporaryCleanup(func(ctx context.Context) error {
@@ -121,12 +121,12 @@ func (s *Server) StopFileSigning() {
 func newServer(c Config, a auth.Authorizer, store *upload.Store, materializer repository.Materializer, signingFingerprint string) (*Server, error) {
 	repositories, err := repository.NewManager(c.DataDir, c.Repository, materializer, signingFingerprint)
 	if err != nil {
-		return nil, err
+		return nil, diagnostics.Wrap("initialize process repositories", err)
 	}
 	releases, err := release.NewManager(c.DataDir, c.Release, repositories, release.NewFilesystemMaterializer(c.DataDir, c.Release, c.Repository))
 	if err != nil {
 		repositories.Stop()
-		return nil, err
+		return nil, diagnostics.Wrap("initialize releases", err)
 	}
 	s := &Server{cfg: c, store: store, auth: a, repositories: repositories, releases: releases}
 	s.router = s.newRouter()

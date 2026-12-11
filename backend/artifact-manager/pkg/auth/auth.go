@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"artifact-manager/pkg/diagnostics"
 )
 
 var ErrGatewayUnavailable = errors.New("gateway authentication unavailable")
@@ -56,11 +58,11 @@ func NewGatewayAuthorizer(c Config) (*GatewayAuthorizer, error) {
 	if c.CA != "" {
 		b, e := os.ReadFile(c.CA)
 		if e != nil {
-			return nil, e
+			return nil, diagnostics.Wrap("read --gateway-ca", e)
 		}
 		p := x509.NewCertPool()
 		if !p.AppendCertsFromPEM(b) {
-			return nil, fmt.Errorf("invalid gateway CA")
+			return nil, diagnostics.NewError("--gateway-ca contains no valid PEM certificates")
 		}
 		tc.RootCAs = p
 	}

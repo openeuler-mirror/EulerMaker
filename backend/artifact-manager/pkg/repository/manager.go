@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -56,11 +55,11 @@ func NewManager(root string, c Config, materializer Materializer, signingFingerp
 	}
 	if err := m.load(); err != nil {
 		cancel()
-		return nil, err
+		return nil, diagnostics.Wrap("load repository records", err)
 	}
 	if err := m.recover(c.WorkTTL); err != nil {
 		cancel()
-		return nil, err
+		return nil, diagnostics.Wrap("recover repositories and clean expired work", err)
 	}
 	m.retryPending()
 	for i := 0; i < c.Workers; i++ {
@@ -105,17 +104,17 @@ func (m *Manager) load() error {
 		return err
 	}
 	m.metadataPaths = paths
-	for uid, path := range paths {
+	for uid := range paths {
 		state, err := m.scanRecord(uid)
 		if err != nil {
-			return fmt.Errorf("load repository metadata %s: %w", path, err)
+			return diagnostics.Wrap("read repository metadata state", err)
 		}
 		if state != RepositoryCreating && state != RepositoryDeleting {
 			continue
 		}
 		record, err := m.readRecord(uid)
 		if err != nil {
-			return fmt.Errorf("load repository metadata %s: %w", path, err)
+			return diagnostics.Wrap("read active repository metadata", err)
 		}
 		if record == nil {
 			continue
@@ -147,10 +146,16 @@ func (m *Manager) scanRecord(uid string) (RepositoryState, error) {
 	location := &RepositoryRecord{
 		RepositoryUID: uid, Project: header.Project, BuildName: header.BuildName, TargetArch: header.TargetArch,
 	}
-	if decodeErr != nil || closeErr != nil || header.RepositoryUID != uid || header.State == "" ||
+	if decodeErr != nil {
+		return "", diagnostics.Wrap("decode repository metadata", decodeErr)
+	}
+	if closeErr != nil {
+		return "", closeErr
+	}
+	if header.RepositoryUID != uid || header.State == "" ||
 		!validIdentifier(header.Project) || !validIdentifier(header.TargetArch) || !validIdentifier(header.BuildName) ||
 		m.metaPath(uid) != m.recordMetaPath(location) {
-		return "", fmt.Errorf("invalid repository metadata for %s", uid)
+		return "", diagnostics.NewError("repository metadata identity, state or scope is invalid")
 	}
 	return header.State, nil
 }
@@ -169,10 +174,16 @@ func (m *Manager) readRecord(uid string) (*RepositoryRecord, error) {
 	var record RepositoryRecord
 	decodeErr := json.NewDecoder(file).Decode(&record)
 	closeErr := file.Close()
-	if decodeErr != nil || closeErr != nil || record.RepositoryUID != uid ||
+	if decodeErr != nil {
+		return nil, diagnostics.Wrap("decode repository metadata", decodeErr)
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	if record.RepositoryUID != uid ||
 		!validIdentifier(record.Project) || !validIdentifier(record.TargetArch) || !validIdentifier(record.BuildName) ||
 		m.metaPath(uid) != m.recordMetaPath(&record) {
-		return nil, fmt.Errorf("invalid repository metadata for %s", uid)
+		return nil, diagnostics.NewError("repository metadata identity or scope is invalid")
 	}
 	if record.State == RepositoryReady {
 		if _, err := os.Stat(filepath.Join(m.RepositoryPath(&record), ".repository.json")); err != nil {

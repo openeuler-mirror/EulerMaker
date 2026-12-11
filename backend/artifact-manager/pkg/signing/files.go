@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/pelletier/go-toml/v2"
+
+	"artifact-manager/pkg/diagnostics"
 )
 
 const MaxSigningFileSize int64 = 512 << 20 // 512 MiB per input/output.
@@ -50,7 +52,7 @@ func FileExtension(kind string) string {
 
 func NewFileSigner(configPath string) (*FileSigner, error) {
 	if configPath == "" {
-		return nil, errors.New("file signing requires --signatrust-config")
+		return nil, diagnostics.NewError("file signing requires --signatrust-config")
 	}
 	path, err := filepath.Abs(configPath)
 	if err != nil {
@@ -58,7 +60,7 @@ func NewFileSigner(configPath string) (*FileSigner, error) {
 	}
 	command, err := exec.LookPath("client")
 	if err != nil {
-		return nil, errors.New("Signatrust client is unavailable")
+		return nil, diagnostics.Wrap("find Signatrust client executable", err)
 	}
 	command, err = filepath.Abs(command)
 	if err != nil {
@@ -70,7 +72,7 @@ func NewFileSigner(configPath string) (*FileSigner, error) {
 	}
 	s := &FileSigner{configPath: path, command: command, workingDir: cwd}
 	if _, err := s.configuration(cwd); err != nil {
-		return nil, err
+		return nil, diagnostics.Wrap("load --signatrust-config", err)
 	}
 	return s, nil
 }
@@ -86,7 +88,7 @@ func (s *FileSigner) configuration(work string) ([]byte, error) {
 		return nil, err
 	}
 	if !st.Mode().IsRegular() || st.Size() > maxClientConfig {
-		return nil, errors.New("invalid Signatrust configuration file")
+		return nil, diagnostics.NewError("Signatrust configuration must be a regular file no larger than 64 KiB")
 	}
 	b, err := io.ReadAll(io.LimitReader(f, maxClientConfig+1))
 	if err != nil {
@@ -94,15 +96,15 @@ func (s *FileSigner) configuration(work string) ([]byte, error) {
 	}
 	var config map[string]any
 	if len(b) > maxClientConfig || toml.Unmarshal(b, &config) != nil {
-		return nil, errors.New("invalid Signatrust TOML")
+		return nil, diagnostics.NewError("invalid Signatrust TOML")
 	}
 	server, ok := config["server"].(map[string]any)
 	if !ok {
-		return nil, errors.New("Signatrust server configuration is required")
+		return nil, diagnostics.NewError("Signatrust server configuration is required")
 	}
 	for _, key := range []string{"worker_threads", "buffer_size", "max_concurrency"} {
 		if value, ok := config[key].(int64); !ok || value <= 0 {
-			return nil, errors.New("Signatrust worker, buffer and concurrency settings must be positive integers")
+			return nil, diagnostics.NewError("Signatrust worker_threads, buffer_size and max_concurrency must be positive integers")
 		}
 	}
 	for _, key := range []string{"tls_cert", "tls_key", "ca_cert", "ca_file"} {
@@ -113,7 +115,7 @@ func (s *FileSigner) configuration(work string) ([]byte, error) {
 	config["working_dir"] = work
 	b, err = toml.Marshal(config)
 	if err != nil || len(b) > maxClientConfig {
-		return nil, errors.New("invalid Signatrust configuration size")
+		return nil, diagnostics.NewError("invalid Signatrust configuration size")
 	}
 	return b, nil
 }

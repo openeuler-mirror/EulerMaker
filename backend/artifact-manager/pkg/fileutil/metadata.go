@@ -1,16 +1,17 @@
 package fileutil
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"artifact-manager/pkg/diagnostics"
 )
 
 // RepositoryMetadataPaths indexes scoped state files without traversing repository content.
 func RepositoryMetadataPaths(root, kind string) (map[string]string, error) {
 	if kind != "history" && kind != "releases" {
-		return nil, fmt.Errorf("invalid repository record directory %q", kind)
+		return nil, diagnostics.NewError("invalid repository record directory kind")
 	}
 	recordDepth := 4
 	if kind == "history" {
@@ -35,11 +36,11 @@ func RepositoryMetadataPaths(root, kind string) (map[string]string, error) {
 			return nil
 		}
 		if !entry.Type().IsRegular() {
-			return fmt.Errorf("invalid metadata file %s", path)
+			return diagnostics.NewError("repository metadata must be a regular file")
 		}
 		id := strings.TrimSuffix(entry.Name(), ".json")
-		if previous, exists := paths[id]; exists {
-			return fmt.Errorf("duplicate metadata identity %s: %s and %s", id, previous, path)
+		if _, exists := paths[id]; exists {
+			return diagnostics.NewError("duplicate repository metadata identity across scopes")
 		}
 		paths[id] = path
 		return nil

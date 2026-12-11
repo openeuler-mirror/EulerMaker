@@ -61,7 +61,7 @@ type Sealer struct {
 
 func NewSealer(c Config, signer Signer, query string, workers int, timeout time.Duration) (*Sealer, error) {
 	if workers <= 0 || timeout <= 0 || c.MaxFileSize <= 0 || c.MaxJobSize <= 0 || query == "" {
-		return nil, errors.New("invalid manifest signing configuration")
+		return nil, diagnostics.NewError("manifest sealing requires positive workers, timeout and upload limits, and an RPM query command")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Sealer{

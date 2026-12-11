@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"artifact-manager/pkg/diagnostics"
 )
 
 const (
@@ -47,34 +49,34 @@ func New(config Config) (*Signer, error) {
 		return s, nil
 	}
 	if config.Timeout <= 0 || config.PublicKey == "" {
-		return nil, errors.New("RPM signing requires a public key and positive timeout")
+		return nil, diagnostics.NewError("RPM signing requires --release-public-key and a positive --rpm-signing-timeout")
 	}
 	switch config.Mode {
 	case LocalGPG:
 		if config.GPGHome == "" {
-			return nil, errors.New("local RPM signing requires a GPG home")
+			return nil, diagnostics.NewError("local RPM signing requires --rpm-signing-gpg-home")
 		}
 		if err := checkDirectory(config.GPGHome); err != nil {
-			return nil, fmt.Errorf("GPG home: %w", err)
+			return nil, diagnostics.Wrap("check --rpm-signing-gpg-home", err)
 		}
 		if _, err := exec.LookPath("rpmsign"); err != nil {
-			return nil, errors.New("rpmsign is unavailable")
+			return nil, diagnostics.Wrap("find rpmsign executable", err)
 		}
 	case Signatrust:
 		if config.SignatrustConfig == "" || config.SignatrustKeyName == "" {
-			return nil, errors.New("Signatrust requires a client config and key name")
+			return nil, diagnostics.NewError("Signatrust requires --signatrust-config and --rpm-signing-signatrust-key-name")
 		}
 		if err := checkRegularFile(config.SignatrustConfig); err != nil {
-			return nil, fmt.Errorf("Signatrust config: %w", err)
+			return nil, diagnostics.Wrap("check --signatrust-config", err)
 		}
 		if _, err := exec.LookPath("client"); err != nil {
-			return nil, errors.New("Signatrust client is unavailable")
+			return nil, diagnostics.Wrap("find Signatrust client executable", err)
 		}
 	default:
-		return nil, fmt.Errorf("unsupported RPM signing mode %q", config.Mode)
+		return nil, diagnostics.NewError("--rpm-signing-mode must be disabled, local-gpg or signatrust")
 	}
 	if _, err := exec.LookPath("rpmkeys"); err != nil {
-		return nil, errors.New("rpmkeys is unavailable")
+		return nil, diagnostics.Wrap("find rpmkeys executable", err)
 	}
 	fingerprint, err := PublicKeyFingerprint(config.PublicKey)
 	if err != nil {
@@ -82,14 +84,14 @@ func New(config Config) (*Signer, error) {
 	}
 	dbPath, err := os.MkdirTemp("", "artifact-rpm-keyring-")
 	if err != nil {
-		return nil, err
+		return nil, diagnostics.Wrap("create temporary RPM keyring", err)
 	}
 	s.dbPath = dbPath
 	command := exec.Command("rpmkeys", "--dbpath", dbPath, "--import", config.PublicKey)
 	command.Env = restrictedEnv("")
 	if err := command.Run(); err != nil {
 		_ = s.Close()
-		return nil, errors.New("cannot import RPM signing public key")
+		return nil, diagnostics.Wrap("import RPM signing public key with rpmkeys", err)
 	}
 	s.fingerprint = fingerprint
 	return s, nil
@@ -140,21 +142,21 @@ func (s *Signer) Verify(ctx context.Context, path string) error {
 
 func PublicKeyFingerprint(path string) (string, error) {
 	if err := checkRegularFile(path); err != nil {
-		return "", fmt.Errorf("RPM signing public key: %w", err)
+		return "", diagnostics.Wrap("check --release-public-key", err)
 	}
 	if _, err := exec.LookPath("gpg"); err != nil {
-		return "", errors.New("gpg is unavailable")
+		return "", diagnostics.Wrap("find gpg executable", err)
 	}
 	home, err := os.MkdirTemp("", "artifact-gpg-key-read-")
 	if err != nil {
-		return "", err
+		return "", diagnostics.Wrap("create temporary GPG home", err)
 	}
 	defer os.RemoveAll(home)
 	command := exec.Command("gpg", "--batch", "--no-options", "--homedir", home, "--with-colons", "--show-keys", path)
 	command.Env = restrictedEnv("")
 	output, err := command.Output()
 	if err != nil {
-		return "", errors.New("cannot read RPM signing public key")
+		return "", diagnostics.Wrap("read RPM signing public key with gpg", err)
 	}
 	var fingerprint string
 	wantFingerprint := false
@@ -166,7 +168,7 @@ func PublicKeyFingerprint(path string) (string, error) {
 		switch fields[0] {
 		case "pub":
 			if fingerprint != "" {
-				return "", errors.New("RPM signing public key contains multiple keys")
+				return "", diagnostics.NewError("RPM signing public key contains multiple keys")
 			}
 			wantFingerprint = true
 		case "fpr":
@@ -177,7 +179,7 @@ func PublicKeyFingerprint(path string) (string, error) {
 		}
 	}
 	if len(fingerprint) < 40 {
-		return "", errors.New("RPM signing public key has no full fingerprint")
+		return "", diagnostics.NewError("RPM signing public key has no full fingerprint")
 	}
 	return fingerprint, nil
 }
@@ -188,7 +190,7 @@ func checkDirectory(path string) error {
 		return err
 	}
 	if !info.IsDir() {
-		return errors.New("not a directory")
+		return diagnostics.NewError("not a directory")
 	}
 	return nil
 }
@@ -199,7 +201,7 @@ func checkRegularFile(path string) error {
 		return err
 	}
 	if !info.Mode().IsRegular() {
-		return errors.New("not a regular file")
+		return diagnostics.NewError("not a regular file")
 	}
 	return nil
 }
