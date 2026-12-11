@@ -28,6 +28,7 @@ func (s *Store) DeleteJob(project, job string) error {
 	delete(s.subscribers, key)
 	delete(s.logRecovery, key)
 	delete(s.sealing, logKey(project, job, ""))
+	delete(s.recovered, logKey(project, job, ""))
 	return nil
 }
 

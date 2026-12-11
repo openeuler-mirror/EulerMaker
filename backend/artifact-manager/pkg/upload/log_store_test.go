@@ -48,9 +48,7 @@ func TestLogOperationsUseJobLock(t *testing.T) {
 				case "append":
 					_, err = s.AppendLog("project", "job", "runner", 1, []byte("more"), hashText("more"))
 				case "query":
-					if _, ok := s.GetLog("project", "job"); !ok {
-						err = fmt.Errorf("log missing")
-					}
+					_, err = s.GetLog("project", "job")
 				case "content":
 					var f *os.File
 					f, _, err = s.OpenLog("project", "job")
@@ -289,13 +287,19 @@ func TestJobLogLayoutSurvivesRestartAndCompletion(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Startup recovery must discard a body tail that has no committed index entry.
+	// First access after restart discards a tail that has no committed index entry.
 	body := filepath.Join(jobDir, "logs/combined.log")
 	if err := os.WriteFile(body, []byte("hellouncommitted"), 0640); err != nil {
 		t.Fatal(err)
 	}
 	s, err = NewStore(root)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if content, err := os.ReadFile(body); err != nil || string(content) != "hellouncommitted" {
+		t.Fatalf("startup touched log body: %q, %v", content, err)
+	}
+	if _, err := s.GetLog("project", "job"); err != nil {
 		t.Fatal(err)
 	}
 	if content, err := os.ReadFile(body); err != nil || !bytes.Equal(content, data) {
@@ -372,8 +376,8 @@ func TestLogMetadataReadOnDemand(t *testing.T) {
 	if err := fileutil.AtomicJSON(meta, l); err != nil {
 		t.Fatal(err)
 	}
-	loaded, ok := s.GetLog("project", "job")
-	if !ok || loaded.RunnerName != l.RunnerName {
+	loaded, err := s.GetLog("project", "job")
+	if err != nil || loaded.RunnerName != l.RunnerName {
 		t.Fatalf("disk metadata: %+v", loaded)
 	}
 	if _, err := s.AppendLog("project", "job", l.RunnerName, 1, chunk, hashText(string(chunk))); err != nil {
@@ -384,8 +388,8 @@ func TestLogMetadataReadOnDemand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	finalizing, ok := s.GetLog("project", "job")
-	if !ok {
+	finalizing, err := s.GetLog("project", "job")
+	if err != nil {
 		t.Fatal("completed log metadata missing")
 	}
 	finalizing.State, finalizing.CompletedAt = LogFinalizing, nil
@@ -437,8 +441,8 @@ func TestRestartSkipsCompletedLogVerification(t *testing.T) {
 				if err != nil {
 					t.Fatalf("restart %d: %v", attempt+1, err)
 				}
-				log, ok := store.GetLog("project", "job")
-				if !ok || log.State != LogCompleted || log.ArtifactID != artifact.ID {
+				log, err := store.GetLog("project", "job")
+				if err != nil || log.State != LogCompleted || log.ArtifactID != artifact.ID {
 					t.Fatalf("restart %d log: %+v", attempt+1, log)
 				}
 				after, err := os.ReadFile(meta)
@@ -475,8 +479,8 @@ func TestRestartWithMissingOpenLogBody(t *testing.T) {
 		if err != nil {
 			t.Fatalf("restart %d: %v", attempt+1, err)
 		}
-		log, ok := store.GetLog("project", "job")
-		if !ok || log.State != LogFailed || log.Failure == nil || log.Failure.Code != "Corrupted" {
+		log, err := store.GetLog("project", "job")
+		if err != nil || log.State != LogFailed || log.Failure == nil || log.Failure.Code != "Corrupted" {
 			t.Fatalf("restart %d log: %+v", attempt+1, log)
 		}
 	}

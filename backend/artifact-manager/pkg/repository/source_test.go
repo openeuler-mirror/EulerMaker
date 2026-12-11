@@ -14,6 +14,7 @@ type memoryArtifactReader struct {
 	manifest      *upload.JobUploadManifest
 	manifestError error
 	artifact      *upload.Artifact
+	artifactError error
 	path          string
 }
 
@@ -56,8 +57,40 @@ func TestRepositoryManifestReadErrors(t *testing.T) {
 	}
 }
 
-func (r *memoryArtifactReader) GetJobArtifact(project, jobName, id string) (*upload.Artifact, bool) {
-	return r.artifact, r.artifact.ID == id && r.manifest.Project == project && r.manifest.JobName == jobName
+func (r *memoryArtifactReader) GetJobArtifact(project, jobName, id string) (*upload.Artifact, error) {
+	if r.artifactError != nil {
+		return nil, r.artifactError
+	}
+	if r.artifact == nil || r.artifact.ID != id || r.manifest.Project != project || r.manifest.JobName != jobName {
+		return nil, os.ErrNotExist
+	}
+	return r.artifact, nil
+}
+
+func TestRepositoryArtifactReadErrors(t *testing.T) {
+	manifest := &upload.JobUploadManifest{
+		Project: "project", JobName: "job", State: upload.ManifestCompleted,
+		Files: []upload.ManifestFile{{ArtifactID: "artifact", RelativePath: "packages/test.rpm", Category: upload.CategoryArtifact}},
+	}
+	manifest.Digest = upload.ManifestDigest(manifest.Files)
+	for _, test := range []struct {
+		name, code string
+		err        error
+		retryable  bool
+	}{
+		{"missing", "MaterializationInputExpired", os.ErrNotExist, false},
+		{"storage", "StorageError", os.ErrPermission, true},
+		{"recovery", "StorageError", upload.ErrJobRecovery, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reader := &memoryArtifactReader{manifest: manifest, artifactError: test.err}
+			_, err := repositoryArtifacts(reader, "project", []ManifestReference{{JobName: "job"}}, "")
+			var typed *Error
+			if !errors.As(err, &typed) || typed.Code != test.code || typed.Retryable != test.retryable {
+				t.Fatalf("artifact read error: %+v", err)
+			}
+		})
+	}
 }
 
 func (r *memoryArtifactReader) ArtifactPath(_ *upload.Artifact) string {

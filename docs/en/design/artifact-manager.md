@@ -89,7 +89,7 @@ RpmRepo Controller selects Jobs by phase and labels without pre-querying Manifes
 |---|---|---|
 | Local filesystem, one writer | Use local content/metadata with rename, fsync and hard links | No concurrent writers sharing dataDir; repository and input must share a filesystem |
 | Immutable content, hard links | Avoid copying/retransmitting complete RPMs | Deletion unlinks names; upstream protects active inputs; cross-filesystem links do not fall back to copies |
-| On-demand metadata, active-record cache | Avoid retaining all history in memory | Startup still scans directories; queries and quotas require disk I/O; capacity needs measurement |
+| On-demand metadata, active-record cache | Avoid retaining all history in memory | First Job access pays recovery I/O; repositories/releases still require startup scans; queries and quotas require disk I/O |
 | Explicit, separate commits | Recover acknowledged results across multiple files | No cross-file transaction; upload, seal, log and release commit orders must be preserved |
 | Independent signing flows | Reuse frozen RPM-sealing results; return temporary build-file results synchronously | Build signing trusts client success without independent verification; concurrency, digests and retries differ |
 | Control/data-plane separation | Controllers make business decisions; this service owns files and local tasks | No determination of Build deletion eligibility, cross-build references or business release order |
@@ -159,9 +159,9 @@ For 5,000 packages, one Job each, five RPMs including SRPMs per Job, expect abou
 | Metadata/inodes | Artifact, Manifest/log metadata, indexes and repodata need separate files; blocks/inodes are reclaimed only after the last hard link and open reference disappear |
 | Signing overhead | Keep original and final signed content, plus parallel temporary copies and failure residue; upload quotas do not describe total disk use |
 | Peak disk | Retained data + uploads + active logs + materialization/release work + trash/quarantine; work cannot cross filesystems |
-| Memory | Active tasks, repository/release path indexes, queues, auth cache and SSE; history loads on demand. Peaks include full concurrent RPM indexes, per-Job lists, log replay and command output |
+| Memory | Active tasks, recovery-complete markers for accessed Jobs, repository/release path indexes, queues, auth cache and SSE; history loads on demand. Peaks include full concurrent RPM indexes, per-Job lists, log replay and command output |
 | Concurrency | Default eight service-wide sealing workers; materialization creates no signing workers; release workers and createrepo_c consume additional resources |
-| Startup | Scan historical metadata; recover incomplete logs from indexes; skip Completed log rehashing; temporary-upload cleanup and initial release-retention scan run in background |
+| Startup | No Job artifact/log metadata scan; recover each Job on first access. Repository/release scans remain; temporary-upload cleanup and initial release-retention scan run in background |
 
 At 2 KiB of JSON index per RPM, 25,000 entries require about 49 MiB before Go decoding, maps and temporary copies. Do not use that estimate as a 49 MiB process limit.
 
@@ -186,7 +186,7 @@ GET /healthz   # always 200 after HTTP starts listening
 GET /readyz    # always 200 after HTTP starts listening
 ```
 
-Required upload/log/repository recovery and signing initialization happen before HTTP listens, so probes cannot connect during that work. Completed log content is not revalidated. Expired-upload cleanup and initial historical-release retention run asynchronously; readiness does not wait for them. After listening, neither probe continuously checks storage, current pointers or worker health, and neither switches state for shutdown. A readyz 200 does not establish healthy business dependencies.
+Required repository/release recovery and signing initialization happen before HTTP listens, so probes cannot connect during that work. Job artifacts/logs recover on first related access, not before listening. Expired-upload cleanup and initial historical-release retention run asynchronously; readiness does not wait for them. After listening, neither probe continuously checks storage, current pointers or worker health, and neither switches state for shutdown. A readyz 200 does not establish healthy business dependencies.
 
 <a id="123-备份恢复与磁盘故障"></a>
 
@@ -198,7 +198,7 @@ There is no online backup barrier or worker-drain guarantee. Stop incoming reque
 
 On full/read-only disks, even Failed metadata may not persist; the last durable record remains authoritative. Pause new writes, reclaim confirmed-safe space or repair storage, then query or idempotently retry original work. Do not delete unknown work directories, current releases or sole inputs. Section 10 defines cleanup; TTL does not promise automatic disk-full recovery.
 
-Corrupt metadata may prevent startup. Preserve evidence and restore a consistent backup or repair explicitly scoped objects. Do not delete metadata and infer the latest version by scanning directories. Skipping full historical Ready validation is not proof of corruption detection; integrity audits are separate operational work.
+Corrupt Job metadata blocks related access to that Job, not readiness or other Jobs. Corrupt repository/release metadata may still prevent startup. Preserve evidence and restore a consistent backup or repair explicitly scoped objects. Do not delete metadata and infer the latest version by scanning directories. Skipping full historical Ready validation is not proof of corruption detection; integrity audits are separate operational work.
 
 ### Upgrade, shutdown and rollback
 
@@ -275,7 +275,11 @@ Hidden metadata is neither listed nor downloadable as an Artifact. Downloads res
 
 Metadata is addressed directly by Project/JobName/artifactID, without global Artifact, ownership or idempotency indexes. Queries, quotas, path conflicts and retry checks read only the current Job's `.artifacts/`; sealing and materialization read IDs referenced by Manifests. Records live only for the call, with Job locking around reads/writes and check-then-write operations.
 
-Startup scans `.artifacts/` and `logs/`, reads Artifact and `.combined.json` metadata, performs recovery and releases records. It skips other content/nested directories and does not retain history. Manifests load on demand rather than at startup.
+Startup does not scan Job artifact/log metadata. On a Job's first upload, query, download, log read/append/finalization or Manifest read/sealing, recover its `.artifacts/` records and then its `logs/.combined.json` stream under the Job lock. Repository materialization goes through the same Manifest read boundary. Inspect only that Job's direct metadata, without recursive content traversal. Do not rehash Completed artifacts/logs during recovery; Manifests still load on demand.
+
+Keep only a process-local completion marker after successful recovery, not complete historical records. Later requests skip recovery scans so a currently streaming Pending upload cannot be mistaken for a crash remnant. Do not retain markers for missing Jobs without newly created data. Markers grow with accessed Jobs, are removed on deletion and rebuilt lazily after restart; arbitrary runtime eviction could reset active uploads. Separate interrupted-log-write markers still trigger runtime recovery.
+
+On recovery I/O or metadata-read failure, do not mark completion or proceed with business reads/writes. HTTP returns `503 StorageError`, `retryable=true` and `Retry-After: 5`, never an empty log or a false not-found result. Retry recovery on the next request. Same-Job requests serialize; no global lock blocks other Jobs. First access pays metadata, incomplete-content verification and log-index recovery costs. Deletion bypasses recovery under Section 10.3, so corrupt metadata cannot prevent cleanup.
 
 Check Manifest/seal records under the Job lock before receiving and committing content. Frozen inputs reject new or completing uploads; identical already-Completed uploads retain their original receipt. Only missing files mean absent records; corrupt JSON, ownership mismatch and I/O errors block writes. Manifest GET returns 404 before successful sealing and a storage error on read failure, never an empty manifest.
 
@@ -338,7 +342,7 @@ New request -> Pending -> Completed
 Failed -> Pending (retry with identical upload metadata)
 ```
 
-Pending remains the state while receiving content. If final content is committed before metadata completion, retry/startup recovery repairs Completed (5.1.2). Only Completed Artifacts are publicly downloadable.
+Pending remains the state while receiving content. If final content is committed before metadata completion, retry or first-access recovery repairs Completed (5.1.2). Only Completed Artifacts are publicly downloadable.
 
 ID, path, size, digest, StorageKey, IdempotencyKey and upload-layer Job ownership are immutable. The service sets IdempotencyKey only for ordinary uploads, not log-finalization Artifacts. Size is nonnegative; SHA256 is 64 lowercase hexadecimal digits without `sha256:`. FileName is display-only and is not currently checked against the last RelativePath component. Only the service generates StorageKey; callers cannot assign it, and normal lists do not use it to construct local paths.
 
@@ -549,9 +553,9 @@ This is not a multi-file atomic transaction. The final-content rename is the con
 5. Atomically persist Completed and CompletedAt, then fsync the metadata parent directory.
 6. Release the lock and return success.
 
-After step 4, never delete final content on failure. Return a retryable error; same-key retry/startup recovery completes metadata. Before step 4, close/delete temporary content and mark Failed, allowing identical-metadata whole-file retry.
+After step 4, never delete final content on failure. Return a retryable error; same-key retry or first Job access after restart completes metadata. Before step 4, close/delete temporary content and mark Failed, allowing identical-metadata whole-file retry.
 
-Startup reads each record but checks content only for Pending Artifacts with an idempotency key; Completed/Failed records are released without rehashing.
+During first-access Job recovery (4.1), read that Job's artifact records and check content only for Pending Artifacts with an idempotency key; release Completed/Failed records without rehashing.
 
 | Recovery state | Action |
 |---|---|
@@ -683,7 +687,7 @@ Use an append protocol independent of Artifact uploads. Initially one combined s
 Open -> Finalizing -> Completed
 ```
 
-Pre-finalization sequence/size/digest validation errors do not mark Failed. Recovery completes Finalizing with valid final content, or restores Open when active content remains. Corrupt incomplete indexes/content become Failed/Corrupted. Completed history is not rechecked or rewritten at startup (6.2.6).
+Pre-finalization sequence/size/digest validation errors do not mark Failed. First-access or runtime recovery completes Finalizing with valid final content, or restores Open when active content remains. Corrupt incomplete indexes/content become Failed/Corrupted. Completed history is not rechecked or rewritten during recovery (6.2.6).
 
 Use the Job layout in 4.1. `.combined.index.jsonl` persists sequence, byte range and digest; `.combined.json` stores only a compact state/summary. Append to one active file, not permanent per-chunk files.
 
@@ -847,7 +851,7 @@ Repeated completion returns the same Artifact. A different lastSequence/size/dig
 
 ##### 6.2.6 Crash recovery and cleanup
 
-Read/release metadata per stream at startup; do not retain historical LogStreams. Completed validates metadata identity only, without opening content/index, rehashing or rewriting terminal state for missing/corrupt content. Content requests report read errors on demand. Initial finalization and Finalizing recovery still verify integrity; operations owns historical audits.
+Read log metadata during first-access Job recovery (4.1); do not retain historical LogStreams. Completed validates metadata identity only, without opening content/index, rehashing or rewriting terminal state for missing/corrupt content. Content requests report read errors on demand. Initial finalization and Finalizing recovery still verify integrity; operations owns historical audits.
 
 For incomplete streams:
 
@@ -1564,11 +1568,13 @@ These are single-writer boundaries. Upload storage has a Job lock per `(project,
 
 Take source snapshots before entering destination critical sections. Stop markers use Release Manager→Repository Manager; other cross-module calls do not nest both locks. Never execute signing commands holding Store/Repository Manager locks; Store does not call back into higher Managers. No cross-process Job/repository coordination exists; the signing-root lock protects only its own lifecycle.
 
-Store's global lock covers the Job-lock table, log-recovery/sealing flags and SSE, never file operations, hashing or sync. Register a reference then release global lock before waiting for Job lock; unlock Job before decrementing. References include holders/waiters; remove zero-reference entries. Manifest retains its reference while temporarily releasing Job lock. Never wait for Job lock while holding global lock.
+Store's global lock covers the Job-lock table, Job recovery-complete markers, interrupted-log-write/sealing flags and SSE, never file operations, hashing or sync. Register a reference then release global lock before waiting for Job lock; unlock Job before decrementing. References include holders/waiters; remove zero-reference lock entries. Manifest retains its reference while temporarily releasing Job lock. Never wait for Job lock while holding global lock.
 
 Log finalization hashes all bytes under that Job lock to exclude concurrent mutation, without blocking other Jobs. Cross-Job concurrency still shares disk capacity; do not omit fsync. Ordinary upload/RPM sealing rely on upstream shutdown/drain, not a full-duration lock; see 10.2–10.3.
 
 #### 10.2 Cleanup entry points and lifecycle
+
+Temporary cleanup does not trigger Job recovery. Pending uploads in unaccessed Jobs remain protected until first-access recovery or explicit deletion; TTL alone cannot discard an unconfirmed upload.
 
 - After initialization, run CleanupTemporary once in background over Job .uploads/ only. Remove expired regular .tmp files by mtime under temporary-upload-ttl, without following symlinks or scanning other content/metadata. Recheck under Job lock and skip Pending. Concurrent disappearance counts as handled. Log sanitized scan failure, do not block readiness, retry next startup; cancel/wait at shutdown. No periodic scan means TTL is not a strict maximum lifetime.
 - Before workers start, scan only history/{buildName}/.work/ and releases/.work/ per target for expired task directories under WorkTTL. Skip steps, release content, metadata, trash and symlinks. Work/trash are never public.
@@ -1597,7 +1603,7 @@ DELETE /internal/v1/projects/{project}/jobs/{job}
 - Filesystem errors return 503 JobDataCleanupFailed, retryable=true, Retry-After: 5. Retry the fixed directory after partial cleanup/restart, even if metadata is gone; do not depend on metadata to enumerate temporaries. Unopenable data root is storage failure, not absent Job.
 - Unknown responses permit identical DELETE replay. Absence is expressed by 204; 404 may mean an unsupported route/wrong address and is not success.
 
-Delete under Job lock, not Store global lock. After success briefly lock globally to close SSE and clear recovery/sealing flags. pkg/filesigning blocks/cancels/drains this Job and cleans temporary files before Job-body removal (7.6). There is no durable deletion tombstone or post-completion reupload prevention.
+Delete under Job lock, not Store global lock, without requiring metadata recovery. After success briefly lock globally to close SSE and clear Job recovery-complete markers and interrupted-log-write/sealing flags. pkg/filesigning blocks/cancels/drains this Job and cleans temporary files before Job-body removal (7.6). There is no durable deletion tombstone or post-completion reupload prevention.
 
 Only Job Controller invokes this for deleting OldJob after original Job disappearance, confirmed archival, writer shutdown and input drain; not from the live-Job branch or dry-run. Only 204 permits removal of ebs.io/job-cleanup. On error/unknown outcome retain object/finalizer. API objects may remain after file deletion; do not recreate data to roll back. Archive intent, migration confirmation and stopped archive writes follow the [API Server archival contract](../../zh/design/ebs-apiserver.md#job-删除与归档-finalizer), not a DELETE/Watch event alone.
 
@@ -1710,6 +1716,7 @@ These are required checks, not evidence that every scenario has automated covera
 
 | Scenario | Required invariant |
 |---|---|
+| Lazy Job recovery | 4.1: startup never reads Job metadata; recover before first read/write/seal/materialization; concurrent access recovers once without resetting active uploads; retry failures independently; deletion bypasses corruption and clears markers |
 | Upload/retry/duplicates | 5.1: one body per scope; identical replay returns original, changed input conflicts |
 | Upload crash | 5.1.2: inject failures around temporary sync, rename and metadata; no duplication/discard of committed content |
 | Sealing versus active uploads | 5.2: freeze, original/final digest separation, identical retry/conflict, no seal on signing failure, log-only manifests |
