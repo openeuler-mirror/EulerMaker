@@ -987,7 +987,7 @@ status:                                            # apiserver forces initial Pe
 | spec.runtimeSpec | RawExtension with frozen image and networkMode=host; Runner configures Docker/containerd host networking ([Runner](runner.md)) |
 | spec.scriptRefs | One observed Script name/UID/resourceVersion; default rpmbuild or selected script. Failed GET prevents creation; reference does not freeze execution-time body |
 | spec.timeoutSeconds | 10800 (3 hours), matching server default |
-| spec.resources | Deep-copy CPU/memory requests/limits from Config/build-resource: default → packages[specName].default → packages[specName].arches[arch], fieldwise. Unavailable configuration pauses under E-27 ([matching rules](data-models~config.md#32-matching-and-validation)) |
+| spec.resources | Deep-copy CPU/memory requests/limits from Config/build-resource: default → packages[packageName].default → packages[packageName].arches[arch], fieldwise. Unavailable configuration pauses under E-27 ([matching rules](data-models~config.md#32-matching-and-validation)) |
 | spec.nodeSelector | ebs.io/runner-arch=Build.arch; gating adds ebs.io/pool=gating based on frozen Build ebs.io/build-purpose, never current Project labels |
 | spec.tolerations | Empty normally; gating adds key=ebs.io/dedicated,value=gating,operator=Equal,effect=NoSchedule and label ebs.io/build-purpose=gating ([labels](../../zh/design/labels.md#34-门禁构建用途)); same for redispatch |
 | spec.payload | Whitelisted/derived JSON string below |

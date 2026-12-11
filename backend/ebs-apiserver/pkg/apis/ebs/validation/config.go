@@ -20,7 +20,7 @@ import (
 )
 
 var architecturePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
-var resourcePackagePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9+._-]*(:[A-Za-z0-9][A-Za-z0-9+._-]*)*$`)
+var resourcePackagePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9+._-]*$`)
 
 func ValidateConfig(obj *ebsv1.Config) field.ErrorList {
 	var errs field.ErrorList

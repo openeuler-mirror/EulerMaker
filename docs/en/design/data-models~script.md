@@ -180,7 +180,7 @@ Remaining integration:
 With Script support, BuildInfo Controller creates new Jobs as follows:
 
 1. Use frozen `BuildInfo.spec.image` directly; see [Config build workflow](data-models~config.md#25-build-workflow).
-2. Read `Config/build-resource` and resolve each field through table defaults, spec package, and architecture; see [build-resource content](data-models~config.md#3-build-resource-content).
+2. Read `Config/build-resource` and resolve each field through table defaults, package name, and architecture; see [build-resource content](data-models~config.md#3-build-resource-content).
 3. Parse buildPayload.rpmbuild_script, default to rpmbuild, read Script, and construct a single-element scriptRefs as in Section 3.
 4. After successful parsing, submit image, resource requirements, observed Script metadata, and payload in one Job-create request. Parsing/read errors prevent dispatch of that new Job.
 5. Reuse existing Jobs without rewriting them for configuration changes. For unknown create results, confirm the original write intent first.
