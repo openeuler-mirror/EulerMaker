@@ -210,10 +210,46 @@ func TestResolveResourcesMerge(t *testing.T) {
 	if merged.Requests["cpu"] != "2" || merged.Requests["memory"] != "2Gi" {
 		t.Fatalf("arch-miss requests = %v, want cpu=2 memory=2Gi", merged.Requests)
 	}
-	// A spec without a package entry gets the table default.
+	// A package without an entry gets the table default.
 	merged = resolveResources(resource, "b", testArch)
 	if merged.Requests["cpu"] != "1" || merged.Limits["memory"] != "2Gi" {
 		t.Fatalf("default requests/limits = %+v, want cpu=1 memory=2Gi", merged)
+	}
+}
+
+func TestJobResourcesMatchPackageName(t *testing.T) {
+	c, _, _, _ := newTestController(t)
+	round := &reconcileRound{current: testBuildInfoObj(ebsv1.BuildInfoProcessing), build: testBuildObj("full")}
+	resource := &ebsv1.BuildResourceContent{
+		Default: ebsv1.ResourceRequirements{Requests: map[string]string{"cpu": "4", "memory": "8Gi"}},
+		Packages: map[string]ebsv1.PackageResourceConfig{
+			"repo1": {
+				Default: ebsv1.ResourceRequirements{Requests: map[string]string{"cpu": "16"}},
+				Arches: map[string]ebsv1.ResourceRequirements{
+					testArch: {Requests: map[string]string{"memory": "64Gi"}},
+				},
+			},
+			"a": {Default: ebsv1.ResourceRequirements{Requests: map[string]string{"cpu": "32"}}},
+		},
+	}
+	for _, tc := range []struct{ spec, repo, cpu, memory string }{
+		{"a", "repo1", "16", "64Gi"},
+		{"b", "repo1", "16", "64Gi"},
+		{"a", "unconfigured", "4", "8Gi"},
+	} {
+		t.Run(tc.spec+"/"+tc.repo, func(t *testing.T) {
+			depend := dependEntry(tc.spec)
+			depend.RepoName = tc.repo
+			snapshot := readyJobSnapshot()
+			snapshot.Status.PackageRepoStatuses[tc.repo] = snapshot.Status.PackageRepoStatuses["repo1"]
+			job := c.jobForSpec(round, tc.spec, &depend, snapshot, testImage, testRepoURL,
+				resource, testScriptRef(), "job-resource", 1, nil)
+			for _, level := range []map[string]string{job.Spec.Resources.Requests, job.Spec.Resources.Limits} {
+				if level["cpu"] != tc.cpu || level["memory"] != tc.memory {
+					t.Fatalf("resources = %+v, want cpu=%s memory=%s", job.Spec.Resources, tc.cpu, tc.memory)
+				}
+			}
+		})
 	}
 }
 

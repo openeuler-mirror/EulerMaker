@@ -946,11 +946,6 @@ packages:
       requests:
         cpu: "32"
         memory: 64Gi
-  "kernel:kernel-rt":
-    default:
-      requests:
-        cpu: "32"
-        memory: 16Gi
   "kf5-akonadi-calendar":
     default:
       requests:

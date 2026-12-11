@@ -9,7 +9,7 @@
 | 对象 | 配置内容 | 作用域 | Job 中的结果 |
 |------|----------|--------|-------------|
 | `Config/build-target` | 发行版标识（distro）、Arch 和构建镜像映射 | 集群级，Ops/Admin | `BuildInfo.spec.image` → `Job.spec.runtimeSpec.image` |
-| `Config/build-resource` | spec 软件包及架构的 CPU、内存规则 | 集群级，Ops/Admin | `spec.resources` |
+| `Config/build-resource` | 软件包名及架构的 CPU、内存规则 | 集群级，Ops/Admin | `spec.resources` |
 | `Config/services` | Artifact Manager 实例地址和 Git Server 管理地址 | 集群级，Ops/Admin | 仅固化 Artifact 实例标识和 Git 逻辑克隆地址，不复制配置全文 |
 
 `Config` 对象验证通用元数据和内容格式；apiserver 还在创建、更新 `Config/build-target`、`Config/build-resource` 和 `Config/services` 时解析并校验业务内容。使用方必须处理读取和解析错误；具体业务校验职责及配置结构见第 2～4 章，公共资源字段见 [数据模型](data-models.md)。
@@ -189,7 +189,7 @@ ebsctl 注册集群级 Config 的 get/list/create/replace/patch；`-p/-n` 不改
 
 ### 3.1 对象与内容格式
 
-`Config/build-resource` 是全部 Project 共用的资源规则表。BuildInfo Controller 在创建 Job 时读取该对象，以 spec 包名和架构解析资源，并固化到 `Job.spec.resources`；Scheduler、Runner 不读取 Config。包名指 spec 包名（如 `gcc`），不是二进制 RPM 子包名。规则与目标 OS 无关。
+`Config/build-resource` 是全部 Project 共用的资源规则表。BuildInfo Controller 在创建 Job 时读取该对象，以软件包名（package name，取 depend.RepoName）和架构解析资源，并固化到 `Job.spec.resources`；Scheduler、Runner 不读取 Config。软件包名指源码仓库名称，配置键对应 Project 的 packageRepos[].name，例如 `openjdk-1.8.0`。同一软件包下的所有 spec 分别使用同一套资源规则。规则与目标 OS 无关。
 
 ```yaml
 apiVersion: ebs/v1
@@ -225,17 +225,19 @@ spec:
 
 ### 3.2 匹配与校验
 
-按 `content.default` → `content.packages[specName].default` → `content.packages[specName].arches[arch]` 逐字段覆盖 `requests` 和 `limits` 的 `cpu`、`memory`。同一级声明 request 而未声明对应 limit 时，limit 取该级 request；该级没有声明该项 request 时，request 和 limit 均继承上一级。最终有效结果必须包含 CPU、内存的 requests 与 limits，且每项 limit ≥ request。资源单位使用现有 Kubernetes quantity 语义，数值须大于 0。
+按 `content.default` → `content.packages[packageName].default` → `content.packages[packageName].arches[arch]` 逐字段覆盖 `requests` 和 `limits` 的 `cpu`、`memory`。同一级声明 request 而未声明对应 limit 时，limit 取该级 request；该级没有声明该项 request 时，request 和 limit 均继承上一级。最终有效结果必须包含 CPU、内存的 requests 与 limits，且每项 limit ≥ request。资源单位使用现有 Kubernetes quantity 语义，数值须大于 0。
 
 apiserver 创建、更新 `Config/build-resource` 时完整校验：
 
 - 顶层 `default.requests` 必须同时包含 `cpu`、`memory`；`limits` 可缺省。
 - 仅允许 `cpu`、`memory`，未知字段或资源键（如 `memroy`）报错，不静默忽略。
-- spec 包名非空、符合现有 spec 名称规则；允许 `kernel:kernel-rt` 形式，每一段均须合法。
+- 软件包名匹配 `^[A-Za-z0-9][A-Za-z0-9+._-]*$`；不支持 `kernel:kernel-rt` 形式的 spec 专属规则。
 - 架构 key 满足 `^[a-z0-9][a-z0-9._-]{0,62}$`，与 Build Target/Runner 使用的名称精确匹配，不做别名转换。
 - 每层 quantity 可解析且大于 0；合并后的 limits 不小于 requests。
 
 以上规则仅用于具名 `Config/build-resource`，创建、更新时严格解析 YAML/JSON，拒绝未知字段、重复键和非法资源规则，返回 422。未知的其他 Config 名称可存储不同格式的 `content`。运维 UI 和 ebsctl 可提供保存前预检。BuildInfo Controller 信任 apiserver 保存的资源规则，只读取、反序列化并按继承规则合并，不重复校验包名、架构、quantity 或最终 requests/limits。新规则仅影响后续创建的 Job，已有 Job 的资源不回写。
+
+升级前须将已有 Config 中的 spec 名配置键改为软件包名，并将同一软件包的规则合并为一项。默认模板不会覆盖已有 Config；已创建 Job 不会重新分配资源。
 
 ### 3.3 读取与失败处理
 

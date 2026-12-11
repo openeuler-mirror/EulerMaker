@@ -20,7 +20,8 @@ func TestValidateBuildResourceContent(t *testing.T) {
 	}{
 		{"defaults", defaults, false},
 		{"package override", defaults + "packages: {gcc: {default: {requests: {cpu: '8'}}}}", false},
-		{"architecture override", defaults + "packages: {'kernel:kernel-rt': {arches: {aarch64: {requests: {memory: 16Gi}}}}}", false},
+		{"architecture override", defaults + "packages: {kernel: {arches: {aarch64: {requests: {memory: 16Gi}}}}}", false},
+		{"spec-qualified key", defaults + "packages: {'kernel:kernel-rt': {default: {requests: {memory: 16Gi}}}}", true},
 		{"limit override", defaults + "packages: {gcc: {default: {limits: {cpu: '8'}}}}", false},
 		{"missing defaults", "{}", true},
 		{"missing memory", "default: {requests: {cpu: '4'}}", true},

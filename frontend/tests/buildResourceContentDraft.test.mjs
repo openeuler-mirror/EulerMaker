@@ -12,7 +12,7 @@ test("round trip preserves defaults, architectures, custom resources and extra f
     extra: { retained: true },
     default: { requests: { cpu: "4", memory: "8Gi", "example.com/gpu": "1" }, limits: { cpu: "8" } },
     packages: {
-      "kernel:kernel-rt": { extra: 1, default: { requests: { memory: "16Gi" } }, arches: {
+      "kernel": { extra: 1, default: { requests: { memory: "16Gi" } }, arches: {
         aarch64: { requests: { cpu: "8" }, limits: { memory: "32Gi" }, extra: true },
       } },
     },

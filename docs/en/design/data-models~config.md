@@ -9,7 +9,7 @@ Cluster-scoped Config stores YAML text in spec.content, parsed by consumers acco
 | Object | Content | Scope | Result carried by Job |
 |--------|---------|-------|-----------------------|
 | Config/build-target | Distribution (distro), architecture, and image mappings | Cluster; Ops/Admin | BuildInfo.spec.image → Job.spec.runtimeSpec.image |
-| Config/build-resource | CPU/memory rules by spec package and architecture | Cluster; Ops/Admin | spec.resources |
+| Config/build-resource | CPU/memory rules by package name and architecture | Cluster; Ops/Admin | spec.resources |
 | Config/services | Artifact Manager instance endpoints and Git Server management endpoint | Cluster; Ops/Admin | Artifact instance identity and logical Git clone URL, not the complete configuration |
 
 Config validates common metadata/content format. API Server additionally parses and validates business content when creating/updating build-target, build-resource, and services. Consumers must handle read/parse failures. Sections 2–4 define validation ownership and structures; see [data models](data-models.md) for public fields.
@@ -181,7 +181,7 @@ Acceptance covers valid/invalid images and targets, empty configuration, Project
 
 ### 3.1 Object and format
 
-Config/build-resource is shared by all Projects. On Job creation, BuildInfo Controller reads it, resolves by spec package and architecture, and freezes Job.spec.resources. Scheduler/Runner do not read Config. Package means the spec package, e.g. gcc, not a binary RPM subpackage. Rules are independent of target OS.
+Config/build-resource is shared by all Projects. On Job creation, BuildInfo Controller reads it, resolves by package name (depend.RepoName) and architecture, and freezes Job.spec.resources. Scheduler/Runner do not read Config. Package name means the source repository name and matches Project packageRepos[].name, e.g. openjdk-1.8.0. Each spec in the same package receives the same resource rules independently. Rules are independent of target OS.
 
 ```yaml
 apiVersion: ebs/v1
@@ -217,17 +217,19 @@ default, packages, and arches are YAML fields inside content, not separate Confi
 
 ### 3.2 Matching and validation
 
-Merge content.default → content.packages[specName].default → content.packages[specName].arches[arch], overriding cpu/memory requests and limits per field. A request declared without a corresponding limit at that level supplies that level's limit. Where no request is declared, the request and unspecified limit inherit from the previous level. Final CPU/memory requests/limits must all exist, with each limit ≥ request. Use Kubernetes quantity semantics and strictly positive values.
+Merge content.default → content.packages[packageName].default → content.packages[packageName].arches[arch], overriding cpu/memory requests and limits per field. A request declared without a corresponding limit at that level supplies that level's limit. Where no request is declared, the request and unspecified limit inherit from the previous level. Final CPU/memory requests/limits must all exist, with each limit ≥ request. Use Kubernetes quantity semantics and strictly positive values.
 
 API Server fully validates build-resource writes:
 
 - Top-level default.requests includes cpu and memory; limits may be omitted.
 - Only cpu/memory keys; unknown fields or misspellings such as memroy fail rather than disappear.
-- Spec package names are nonempty and valid under existing rules; kernel:kernel-rt is allowed when every segment is valid.
+- Package names match `^[A-Za-z0-9][A-Za-z0-9+._-]*$`; spec-specific keys such as kernel:kernel-rt are not supported.
 - Architecture keys match `^[a-z0-9][a-z0-9._-]{0,62}$` and exactly match Build Target/Runner names without alias conversion.
 - Every quantity parses and is positive; merged limits cover requests.
 
 These rules apply to named build-resource only. Strict YAML/JSON parsing rejects unknown fields, duplicate keys, and invalid rules with 422. Other Config names may store different content formats. UI/ebsctl may preflight. BuildInfo Controller trusts API Server-validated rules: read, deserialize, and merge, without repeating package/architecture/quantity/final-resource validation. New rules affect only subsequently created Jobs.
+
+Before upgrading, migrate existing Config keys from spec names to package names and consolidate rules for the same package. The default template does not overwrite existing Config objects; existing Jobs retain their resources.
 
 ### 3.3 Reads and failures
 

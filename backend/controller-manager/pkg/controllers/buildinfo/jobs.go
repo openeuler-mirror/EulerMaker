@@ -465,7 +465,7 @@ func (c *Controller) jobForSpec(
 			Runtime:        ebsv1.ExecutionTypeContainer,
 			RuntimeSpec:    runtime.RawExtension{Raw: runtimeSpec},
 			TimeoutSeconds: jobTimeoutSeconds,
-			Resources:      resolveResources(resource, specName, arch),
+			Resources:      resolveResources(resource, depend.RepoName, arch),
 			NodeSelector:   map[string]string{runnerArchSelector: arch},
 			Payload:        c.jobPayload(round, specName, depend, snapshot, contentURL, sources),
 		},
@@ -692,11 +692,11 @@ func (c *Controller) marshalPayload(round *reconcileRound, fields map[string]any
 	return string(payload)
 }
 
-// resolveResources overlays spec defaults, package defaults, then architecture settings. Missing limits inherit
+// resolveResources overlays table defaults, package defaults, then architecture settings. Missing limits inherit
 // requests from the same level.
-func resolveResources(resource *ebsv1.BuildResourceContent, specName, arch string) ebsv1.ResourceRequirements {
+func resolveResources(resource *ebsv1.BuildResourceContent, packageName, arch string) ebsv1.ResourceRequirements {
 	merged := normalizeResourceLevel(resource.Default)
-	if pkg, ok := resource.Packages[specName]; ok {
+	if pkg, ok := resource.Packages[packageName]; ok {
 		merged = overlayResources(merged, pkg.Default)
 		if archLevel, ok := pkg.Arches[arch]; ok {
 			merged = overlayResources(merged, archLevel)
