@@ -35,17 +35,11 @@ func (r *reconciler) incrementalPackageSeeds(snapshot *ebsv1.Snapshot) ([]string
 		for _, repo := range baseSnapshot.Spec.PackageRepos {
 			baseURLs[repo.Name] = repo.URL
 		}
-		baseInfo, err := r.controller.client.GetBuildInfo(r.ctx, r.project, baseName)
+		failed, err := r.historicalFailedPackages(baseName)
 		if err != nil {
-			return nil, historicalReadError("BuildInfo", baseName, err)
+			return nil, err
 		}
-		if baseInfo.Status.Phase != ebsv1.BuildInfoCompleted {
-			return nil, controller.NewPermanentError(fmt.Errorf("historical BuildInfo %s/%s is not Completed", r.project, baseName))
-		}
-		for _, name := range baseInfo.Status.SpecResults.FailedPackages() {
-			if name == "" {
-				return nil, controller.NewPermanentError(fmt.Errorf("historical BuildInfo %s/%s has an empty failed package", r.project, baseName))
-			}
+		for _, name := range failed {
 			seeds[name] = struct{}{}
 		}
 	}
@@ -64,6 +58,68 @@ func (r *reconciler) incrementalPackageSeeds(snapshot *ebsv1.Snapshot) ([]string
 		if _, exists := current[name]; exists {
 			packages = append(packages, name)
 		}
+	}
+	sort.Strings(packages)
+	return packages, nil
+}
+
+// historicalFailedPackages follows specified rounds newest first. Only the latest verdict for a spec counts;
+// successful siblings cannot hide an unresolved failure. A normal incremental/full round closes the history.
+func (r *reconciler) historicalFailedPackages(name string) ([]string, error) {
+	visited := map[string]bool{r.current.Name: true}
+	seenSpecs := map[string]bool{}
+	seenRepos := map[string]bool{}
+	failed := map[string]bool{}
+	for name != "" {
+		if visited[name] {
+			return nil, controller.NewPermanentError(fmt.Errorf("historical Build baseline cycle at %s/%s", r.project, name))
+		}
+		visited[name] = true
+		build, err := r.controller.client.GetBuild(r.ctx, r.project, name)
+		if err != nil {
+			return nil, historicalReadError("Build", name, err)
+		}
+		info, err := r.controller.client.GetBuildInfo(r.ctx, r.project, name)
+		if err != nil {
+			return nil, historicalReadError("BuildInfo", name, err)
+		}
+		if info.Status.Phase != ebsv1.BuildInfoCompleted {
+			return nil, controller.NewPermanentError(fmt.Errorf("historical BuildInfo %s/%s is not Completed", r.project, name))
+		}
+		for key, result := range info.Status.SpecResults {
+			repo := ebsv1.SpecResultRepo(key)
+			if repo == "" {
+				return nil, controller.NewPermanentError(fmt.Errorf("historical BuildInfo %s/%s has an empty package", r.project, name))
+			}
+			// A later round that reached a verdict supersedes an older repository-wide discovery failure.
+			if seenSpecs[key] || key == repo+"/" && seenRepos[repo] || !result.Status.IsTerminal() {
+				continue
+			}
+			seenSpecs[key] = true
+			if result.Status != ebsv1.SpecSucceeded {
+				failed[repo] = true
+			}
+		}
+		for key, result := range info.Status.SpecResults {
+			if result.Status.IsTerminal() {
+				seenRepos[ebsv1.SpecResultRepo(key)] = true
+			}
+		}
+		switch build.Spec.BuildType {
+		case ebsv1.BuildTypeFull, ebsv1.BuildTypeIncremental:
+			name = ""
+		case ebsv1.BuildTypeSpecified:
+			if build.Status.BaseBuildRef == nil {
+				return nil, controller.NewPermanentError(fmt.Errorf("historical specified Build %s/%s has no resolved baseline", r.project, name))
+			}
+			name = build.Status.BaseBuildRef.Name
+		default:
+			return nil, controller.NewPermanentError(fmt.Errorf("historical Build %s/%s has invalid baseline type %q", r.project, name, build.Spec.BuildType))
+		}
+	}
+	packages := make([]string, 0, len(failed))
+	for repo := range failed {
+		packages = append(packages, repo)
 	}
 	sort.Strings(packages)
 	return packages, nil

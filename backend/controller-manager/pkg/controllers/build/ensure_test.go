@@ -784,6 +784,7 @@ func TestCreateRejectionLogsTheChildKind(t *testing.T) {
 }
 
 func seedIncrementalHistory(api *fakeAPI) {
+	api.storeBuild(newBuild("project-a", "build-prev", ebsv1.BuildTypeFull, nil))
 	api.storeSnapshot(snapshotWithCommits("build-a", map[string]string{"gcc": "commit"}))
 	api.storeSnapshot(snapshotWithCommits("build-prev", map[string]string{"gcc": "commit"}))
 	api.storeBuildInfo(&ebsv1.BuildInfo{
