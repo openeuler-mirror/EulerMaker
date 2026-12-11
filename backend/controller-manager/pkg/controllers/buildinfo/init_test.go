@@ -16,6 +16,7 @@ import (
 	"controller-manager/pkg/clients/gitserver"
 	"controller-manager/pkg/controller"
 	"controller-manager/pkg/controllers/buildinfo/rpmver"
+	"controller-manager/pkg/controllers/buildinfo/specparse"
 	"controller-manager/pkg/labelcodec"
 	"controller-manager/pkg/serviceconfig"
 	ebsv1 "ebs-api/ebs/v1"
@@ -55,6 +56,61 @@ func requireSpecNames(t *testing.T, bi *ebsv1.BuildInfo, want ...string) {
 }
 
 // --- Build-set determination ---
+
+func TestInitRawSpecFallbackAllBuildTypes(t *testing.T) {
+	for _, buildType := range []string{"full", "incremental", "specified", "single"} {
+		t.Run(buildType, func(t *testing.T) {
+			c, client, git, _ := newTestController(t)
+			command, err := exec.LookPath("rpmspec")
+			if err != nil {
+				t.Fatal(err)
+			}
+			stub := "#!/bin/sh\nprintf 'Name: partial\\nVersion: 99\\n'\necho \"Unknown option v in pytest()\" >&2\nexit 1\n"
+			if err := os.WriteFile(command, []byte(stub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			seedHealthyBasics(client, buildType, "repo1")
+			const commit = "1111111111111111111111111111111111111111"
+			client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: commit, declare: true}))
+			client.SeedRpmRepo(testRpmRepoObj(""))
+			raw := "%if 0\n%global raw_name unused\n%else\n%global raw_name a\n%endif\n" +
+				specText("%{raw_name}") + "\n%check\n%pytest -v\n"
+			git.repo(gitURL1, commit, map[string]string{"a.spec": raw})
+			reconcileOnce(t, c)
+			bi := getBuildInfo(t, client)
+			requirePhase(t, bi, ebsv1.BuildInfoProcessing)
+			result := bi.Status.SpecResults["repo1/a.spec"]
+			if result.SpecName != "a" || result.DispatchCount != 1 ||
+				!strings.HasPrefix(result.Message, specparse.RawFallbackWarning) || !strings.Contains(result.Message, "Unknown option v") {
+				t.Fatalf("fallback diagnostic: %+v", result)
+			}
+			for _, condition := range bi.Status.Conditions {
+				if strings.Contains(condition.Message, "pytest") || strings.Contains(condition.Message, "degraded") {
+					t.Fatalf("package warning leaked into BuildInfo condition: %+v", condition)
+				}
+			}
+			jobs := listJobs(t, client)
+			if len(jobs) != 1 || strings.Contains(jobs[0].Spec.Payload, "Spec parsing degraded") {
+				t.Fatalf("unexpected dispatched Jobs: %+v", jobs)
+			}
+			cached, ok := c.specDependsCache.Get(testNS + "/" + testBuild)
+			if !ok || cached["a"].ParseWarning == "" {
+				t.Fatalf("fallback warning missing from parsed cache: %+v", cached)
+			}
+			original, ok := c.specFiles.Get(commit, "a.spec")
+			if !ok || original != raw {
+				t.Fatal("raw spec cache changed by fallback")
+			}
+			jobs[0].Status.Phase = ebsv1.JobRunning
+			client.SeedJob(&jobs[0])
+			reconcileOnce(t, c)
+			result = getBuildInfo(t, client).Status.SpecResults["repo1/a.spec"]
+			if result.Status != ebsv1.SpecRunning || !strings.HasPrefix(result.Message, specparse.RawFallbackWarning) || len(listJobs(t, client)) != 1 {
+				t.Fatalf("running Job lost warning or was redispatched: %+v", result)
+			}
+		})
+	}
+}
 
 func TestInitFullHappyPath(t *testing.T) {
 	c, client, git, _ := newTestController(t)
@@ -545,7 +601,10 @@ cat "$3"
 				client.SeedSnapshot(testSnapshotObj(
 					repoEntry{name: "ubturbo", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
 				client.SeedRpmRepo(testRpmRepoObj(""))
-				git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{"ubturbo.spec": specText("ubturbo"), "a.spec": specText("a")})
+				git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{
+					"ubturbo.spec": specText("ubturbo", "%{unresolved_dependency}"),
+					"a.spec":       specText("a"),
+				})
 
 				reconcileOnce(t, c)
 
@@ -557,6 +616,9 @@ cat "$3"
 				}
 				if !strings.Contains(result.Message, "rpmspec ubturbo.spec: exit status 1: error: "+diagnostic) {
 					t.Fatalf("spec diagnostic = %q", result.Message)
+				}
+				if !strings.Contains(result.Message, "raw spec fallback failed") {
+					t.Fatalf("missing fallback failure diagnostic: %q", result.Message)
 				}
 				if findCondition(bi.Status.Conditions, ConditionSpecDependsFillFailed) != nil {
 					t.Fatalf("spec diagnostic was aggregated: %+v", bi.Status.Conditions)

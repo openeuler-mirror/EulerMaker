@@ -377,6 +377,9 @@ func (c *Controller) fetchRepoSpecs(
 			continue
 		}
 		depend := result.depend
+		if depend.ParseWarning != "" {
+			c.logf(round.key, "SpecParseDegraded", "repo %s spec %s: %s", repo, file, sanitizeMessage(depend.ParseWarning))
+		}
 		if previous, clash := specs[depend.SpecName]; clash {
 			asm.prepareFailed(repo, previous.SpecFileName, "duplicate spec name: "+depend.SpecName)
 			// Same as the cross-repo clash below: files iterate in dictionary order, so the lexicographically later file wins —

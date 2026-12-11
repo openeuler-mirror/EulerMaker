@@ -17,6 +17,7 @@ import (
 	clientpkg "controller-manager/pkg/clients/apiserver"
 	"controller-manager/pkg/controller"
 	"controller-manager/pkg/controllers/buildinfo/rpmver"
+	"controller-manager/pkg/controllers/buildinfo/specparse"
 	"controller-manager/pkg/labelcodec"
 	ebsv1 "ebs-api/ebs/v1"
 )
@@ -46,6 +47,32 @@ func TestApplyJobPhaseReplacesDiagnostic(t *testing.T) {
 			}
 			if len(result.MissingDeps) != 0 {
 				t.Fatalf("stale missing dependencies: %v", result.MissingDeps)
+			}
+		})
+	}
+}
+
+func TestApplyJobPhaseRetainsParseWarningUntilTerminal(t *testing.T) {
+	const warning = specparse.RawFallbackWarning + "Unknown option v in pytest()"
+	for _, phase := range []ebsv1.JobPhase{ebsv1.JobPending, ebsv1.JobRunning, ebsv1.JobSucceeded, ebsv1.JobFailed, ebsv1.JobAborted} {
+		t.Run(string(phase), func(t *testing.T) {
+			result := ebsv1.SpecResult{SpecName: "a", Status: ebsv1.SpecPrepared, Message: warning}
+			job := testJobObj(testBuildInfoObj(ebsv1.BuildInfoProcessing), "a", 1, phase)
+			job.Status.Result = &ebsv1.JobResult{Status: ebsv1.JobResultSucceeded}
+			applyJobPhase(&result, job)
+			switch phase {
+			case ebsv1.JobPending, ebsv1.JobRunning:
+				if result.Status != ebsv1.SpecRunning || result.Message != warning {
+					t.Fatalf("warning not retained: %+v", result)
+				}
+			case ebsv1.JobSucceeded:
+				if result.Status != ebsv1.SpecSucceeded || result.Message != "" {
+					t.Fatalf("successful build retained warning: %+v", result)
+				}
+			default:
+				if result.Status != ebsv1.SpecBuildFailed || result.Message == "" || strings.Contains(result.Message, warning) {
+					t.Fatalf("failure did not replace warning: %+v", result)
+				}
 			}
 		})
 	}

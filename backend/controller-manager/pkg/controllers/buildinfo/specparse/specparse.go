@@ -1,6 +1,6 @@
 // Package specparse parses *.spec files into SpecDepend. It first expands each spec with rpmspec. RPM macro expansion
 // can execute %(...) shell escapes and %{lua:...} blocks on the controller host, so package sources must be trusted.
-// rpmspec errors do not fall back to raw text parsing. The expanded text is then converted into SpecDepend.
+// As a temporary compatibility measure, failed expansion may fall back to raw header parsing with a warning.
 package specparse
 
 import (
@@ -32,7 +32,14 @@ type SpecDepend struct {
 	Requires      map[string]ebsv1.VersionConstraint `json:"requires,omitempty"`
 	BuildRequires map[string]ebsv1.VersionConstraint `json:"buildRequires,omitempty"`
 	BuildRemoves  map[string]ebsv1.VersionConstraint `json:"buildRemoves,omitempty"`
+	ParseWarning  string                             `json:"parseWarning,omitempty"`
 }
+
+// RawFallbackWarning identifies the current-stage diagnostic retained until the Job reaches a terminal state.
+const RawFallbackWarning = "Spec parsing degraded: using raw spec; dependencies may be incomplete or include inactive branches. "
+
+// expansionFailure excludes infrastructure failures and exhausted supplementary-source retrieval from fallback.
+type expansionFailure struct{ error }
 
 // defaultExclusiveArch is the platform default architecture set used when a spec declares no ExclusiveArch. Callers
 // receive a copy; the package array is never mutated.
@@ -88,7 +95,16 @@ func ParseWithSources(
 ) (*SpecDepend, error) {
 	text, err := expandWithSources(specText, arch, macros, fetch)
 	if err != nil {
-		return nil, fmt.Errorf("rpmspec %s: %w", specFileName, err)
+		var failed *expansionFailure
+		if !errors.As(err, &failed) {
+			return nil, fmt.Errorf("rpmspec %s: %w", specFileName, err)
+		}
+		depend, fallbackErr := parseRawSpec(specText, specFileName, repoName, macros)
+		if fallbackErr != nil {
+			return nil, fmt.Errorf("rpmspec %s: %w; raw spec fallback failed: %v", specFileName, err, fallbackErr)
+		}
+		depend.ParseWarning = RawFallbackWarning + err.Error()
+		return depend, nil
 	}
 	return parseSpec(text, specFileName, repoName, macros)
 }
@@ -175,7 +191,10 @@ func expandWithSources(specText, arch string, macros []string, fetch func(string
 		}
 		stderr := strings.TrimSpace(string(exitErr.Stderr))
 		name := missingSourceName(stderr, sourceDir)
-		if fetch == nil || name == "" || len(loaded) >= maxSourceFiles || attempt == maxSourceFiles {
+		if name == "" {
+			return "", &expansionFailure{fmt.Errorf("%w: %s", runErr, stderr)}
+		}
+		if fetch == nil || len(loaded) >= maxSourceFiles || attempt == maxSourceFiles {
 			return "", fmt.Errorf("%w: %s", runErr, stderr)
 		}
 		if _, exists := loaded[name]; exists {
@@ -349,6 +368,66 @@ func knownTag(name string) bool {
 func parseSpec(text, specFileName, repoName string, macros []string) (*SpecDepend, error) {
 	m := &specModel{macros: payloadMacroDefinitions(macros), props: map[string]string{}}
 	parseLines(text, m)
+	return buildSpec(m, specFileName, repoName)
+}
+
+// parseRawSpec never executes macros or consumes shell/description text as package metadata. Conditional directives
+// are ignored: both branches contribute fields, so callers must retain the degraded-parsing warning.
+func parseRawSpec(text, specFileName, repoName string, macros []string) (*SpecDepend, error) {
+	var header []string
+	var continued []string
+headerLines:
+	for _, raw := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(raw)
+		words := strings.Fields(line)
+		if len(words) == 0 || strings.HasPrefix(line, "#") {
+			if len(continued) != 0 {
+				return nil, fmt.Errorf("incomplete continued header line")
+			}
+			continue
+		}
+		switch words[0] {
+		case "%package", "%description", "%prep", "%generate_buildrequires", "%build", "%install", "%check", "%files", "%changelog":
+			if len(continued) != 0 {
+				return nil, fmt.Errorf("continued header line crosses section %s", words[0])
+			}
+			break headerLines
+		case "%if", "%ifarch", "%ifnarch", "%ifos", "%ifnos", "%elif", "%elifarch", "%elifnarch", "%elifos", "%elifnos", "%else", "%endif":
+			if len(continued) != 0 {
+				return nil, fmt.Errorf("continued header line crosses conditional %s", words[0])
+			}
+			continue
+		}
+		if (len(line)-len(strings.TrimRight(line, "\\")))%2 == 1 {
+			continued = append(continued, strings.TrimSuffix(line, "\\"))
+			continue
+		}
+		if len(continued) != 0 {
+			line = strings.Join(append(continued, line), " ")
+			continued = nil
+		}
+		header = append(header, line)
+	}
+	if len(continued) != 0 {
+		return nil, fmt.Errorf("incomplete continued header line")
+	}
+	m := &specModel{macros: payloadMacroDefinitions(macros), props: map[string]string{}}
+	parseLines(strings.Join(header, "\n"), m)
+	values := []string{m.props["name"], m.props["version"], m.props["release"], m.props["epoch"], m.props["buildarch"]}
+	values = append(values, m.requires...)
+	values = append(values, m.buildRequires...)
+	values = append(values, m.provides...)
+	values = append(values, m.exclusiveArch...)
+	values = append(values, m.excludeArch...)
+	for _, value := range values {
+		expanded, err := expandMacros(value, m)
+		if err != nil {
+			return nil, err
+		}
+		if strings.Contains(expanded, "%") || strings.Contains(expanded, "$") {
+			return nil, fmt.Errorf("unresolved expression in package metadata: %s", expanded)
+		}
+	}
 	return buildSpec(m, specFileName, repoName)
 }
 

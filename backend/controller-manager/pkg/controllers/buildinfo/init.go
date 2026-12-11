@@ -141,7 +141,9 @@ func (c *Controller) persistBuildSetResults(
 		}
 		key := depend.RepoName + "/" + depend.SpecFileName
 		if existing, ok := next.Status.SpecResults[key]; !ok || existing.Status == ebsv1.SpecPrepareFailed {
-			next.Status.SpecResults[key] = ebsv1.SpecResult{SpecName: name, Status: ebsv1.SpecPrepared}
+			result := ebsv1.SpecResult{SpecName: name, Status: ebsv1.SpecPrepared}
+			setSpecMessage(&result, depend.ParseWarning)
+			next.Status.SpecResults[key] = result
 		}
 	}
 	return c.writeStatusIfChanged(ctx, round, next)

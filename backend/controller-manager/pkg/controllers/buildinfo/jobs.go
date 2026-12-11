@@ -896,7 +896,10 @@ func jobLess(a, b *ebsv1.Job) bool {
 func applyJobPhase(ss *ebsv1.SpecResult, job *ebsv1.Job) bool {
 	switch job.Status.Phase {
 	case ebsv1.JobPending, ebsv1.JobRunning, ebsv1.JobSucceeded, ebsv1.JobFailed, ebsv1.JobAborted:
-		ss.Message = ""
+		if (job.Status.Phase != ebsv1.JobPending && job.Status.Phase != ebsv1.JobRunning) ||
+			!strings.HasPrefix(ss.Message, specparse.RawFallbackWarning) {
+			ss.Message = ""
+		}
 		ss.MissingDeps = nil
 	default:
 		return false
