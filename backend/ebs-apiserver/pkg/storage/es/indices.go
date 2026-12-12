@@ -178,6 +178,7 @@ const buildClaimMapping = `{
       "creationTimestamp":{"type":"date"}
     }},
     "data":{"dynamic":"strict","properties":{
+      "scope":{"type":"keyword"},
       "project":{"type":"keyword"},
       "arch":{"type":"keyword"},
       "claimID":{"type":"keyword"},

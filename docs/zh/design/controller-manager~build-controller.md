@@ -338,11 +338,11 @@ single 与非 single 的 `publish=false` 分支均不写 `PublishSucceed`，不�
 
 **生命周期与范围**
 
-- 删除资格在 [apiserver 删除入口](ebs-apiserver.md#build-删除-finalizer) 校验：非终态先中止，发布成功构建禁止删除。Controller 只处理已受理的删除标记，不在清理过程中重新判定删除资格。
+- 删除资格在 [apiserver 删除入口](ebs-apiserver.md#build-删除-finalizer) 校验：非终态先中止，发布成功构建仅允许删除同目标最新一版，并保留依赖与并发校验。Controller 只处理已受理的删除标记，不在清理过程中重新判定删除资格。
 - apiserver 在 Build 创建时写入 `metadata.finalizers: [ebs.io/build-cleanup]`；dry-run 只返回默认值，不落库。Controller 开始正常编排前必须确认该 finalizer 存在。
 - DELETE 只标记 `metadata.deletionTimestamp`；不把 Build 改为 Aborted/Failed，不改原 phase/stage，不清空 finalizers。重复 DELETE 幂等。清理优先于业务终态守卫。
 - Build Controller 只清理自己创建的 BuildInfo、Snapshot、RpmRepo，顺序见下文。BuildInfo 缺失按该直接子资源已完成处理，不跨级扫描或清理 Job、OldJob、BuildGraph。single 未创建的 RpmRepo 按 NotFound 处理。Project、Config、Script、Runner、基准 Build 及其子资源不在清理范围。
-- Build/BuildInfo Controller 不直接调用 Artifact Manager 或移除子对象 finalizer。Job Controller 负责 archive 和 OldJob 数据清理，见 [Job Controller 6.4](controller-manager~job-controller.md#64-oldjob-数据清理)。RpmRepo Controller 按构建作用域清理过程仓和发布仓；Artifact Manager 保护 current，不自动回滚发布。
+- Build/BuildInfo Controller 不直接调用 Artifact Manager 或移除子对象 finalizer。Job Controller 负责 archive 和 OldJob 数据清理，见 [Job Controller 6.4](controller-manager~job-controller.md#64-oldjob-数据清理)。RpmRepo Controller 按构建作用域清理过程仓和发布仓；Artifact Manager 的普通 DELETE 仍保护 current；RpmRepo Controller 先显式回滚或撤销发布，再清理发布仓。
 
 **直接子资源归属**
 
@@ -351,8 +351,10 @@ single 与非 single 的 `publish=false` 分支均不写 `PublishSucceed`，不�
 
 **执行顺序**
 
+已发布 Build 在任何子资源删除之前等待 RpmRepo CleanupReady=True。RpmRepo Controller 通过删除中的 Build 轮询源获得调谐机会，先完成回滚/撤销及发布仓清理，再确认 CleanupReady。
+
 1. 同一 Build 的业务与删除调谐使用同一个队列 key。GET 最新 Build，确认 UID、deletionTimestamp 和 cleanup finalizer。NotFound 或 UID 改变结束旧周期；没有自身 finalizer 时不接管其他 finalizer。
-2. 停止派生资源生产，按最新对象状态清理直接子资源；读取错误保留 finalizer，NotFound 视为该子资源已不存在，删除分支不补发 CREATE。RpmRepo Controller 同时收敛已登记的 Artifact Manager 操作；其检查点只阻塞 Job/OldJob 清理，不阻塞 BuildInfo 删除标记和 BuildGraph 清理。
+2. 停止派生资源生产，按最新对象状态清理直接子资源；读取错误保留 finalizer，NotFound 视为该子资源已不存在，删除分支不补发 CREATE。RpmRepo Controller 同时收敛已登记的 Artifact Manager 操作；其检查点阻塞 Job/OldJob 清理；已发布 Build 还须在删除任何子资源前等待回滚确认，不阻塞 BuildInfo 删除标记和 BuildGraph 清理。
 3. GET 同名 BuildInfo，尚未删除时确认 `ebs.io/buildinfo-cleanup` 后条件 DELETE，不跨级编排其子资源删除。随后读取并条件 DELETE Snapshot，无需等待 BuildInfo 消失；BuildInfo 已删除中时仍继续处理 Snapshot。BuildInfo finalizer 独立推进 BuildGraph 与 Job/OldJob 两条清理分支，清理不依赖 Snapshot，详见 [BuildInfo 删除协议](controller-manager~buildinfo-controller.md#buildinfo-删除与-build-删除协作)。DELETE 受理不等于清理完成。
 4. BuildInfo GET 或 DELETE 返回 NotFound 后，才读取并条件 DELETE RpmRepo，确保其仓库不再被下级任务使用；RpmRepo 的 `ebs.io/rpmrepo-cleanup` finalizer 由其 Controller 排空在途操作、确认 CleanupReady 并完成本构建的仓库清理后移除。三个独立清理方法遵循相同的确认语义：GET/DELETE 返回 NotFound 表示已消失，删除中或 DELETE 受理后等待后续读取确认。Build Controller 不移除子资源 finalizer。
 5. 每轮 GET 最新的直接子资源，确认 BuildInfo、Snapshot、RpmRepo 均不存在后，再 GET Build，以最新 resourceVersion 移除自身 finalizer，保留其他 finalizers 和所有 spec/status 字段。最后一个 finalizer 移除后由 apiserver 物理删除 Build。
@@ -658,7 +660,7 @@ build_controller_ensure_terminating_total
 
 | 场景 | 验收要求 | 验证层级 |
 |------|----------|----------|
-| 删除入口状态校验 | 单个/批量 DELETE 及 dry-run 拒绝非终态、Success/publish；Success/build、Failed、Aborted 允许删除 | apiserver 单元测试 |
+| 删除入口状态校验 | 单个/批量 DELETE 及 dry-run 拒绝非终态；最新 Success/publish 在依赖与并发校验通过后允许删除 | apiserver 单元测试 |
 | 允许删除的终态 Build、single 缺少 RpmRepo | 同一队列进入删除分支；保留业务状态及其它 finalizer | Controller 单元测试 |
 | BuildInfo 存在且持有 cleanup finalizer | 仅发起 BuildInfo DELETE 并等待，不与 BuildInfo Controller 并行编排 Job 删除 | Controller 单元测试 |
 | BuildInfo 缺失 | 继续处理 Snapshot/RpmRepo，不跨级访问 Job、OldJob、BuildGraph | Controller 单元测试 |

@@ -144,7 +144,7 @@ func Initializer(config Config, services serviceconfig.Provider) manager.InitFun
 			return nil, false, err
 		}
 
-		for _, gvr := range []schema.GroupVersionResource{source.BuildInfosGVR, source.RpmReposGVR} {
+		for _, gvr := range []schema.GroupVersionResource{source.BuildsGVR, source.BuildInfosGVR, source.RpmReposGVR} {
 			deleting, err := init.Dependencies.PollingFactory.ForResource(gvr, config.PollPeriod,
 				metav1.ListOptions{FieldSelector: "metadata.deletionTimestamp!=null"})
 			if err != nil {

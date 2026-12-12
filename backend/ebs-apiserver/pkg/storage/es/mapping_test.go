@@ -350,3 +350,34 @@ func TestUpdateMappingsAliasAndReadErrors(t *testing.T) {
 		t.Fatal("cancellation ignored")
 	}
 }
+
+func TestBuildClaimScopeMappingUpgrade(t *testing.T) {
+	client, f := newMappingFixture(t, "buildclaim")
+	index := f.aliases[resourceIndex("buildclaim")]
+	current := f.mappings[index]
+	data := mappingObject(mappingObject(current["properties"])["data"])
+	properties := mappingObject(data["properties"])
+	if current["dynamic"] != "strict" || data["dynamic"] != "strict" || mappingObject(properties["scope"])["type"] != "keyword" {
+		t.Fatalf("coordination mapping must remain strict and map scope as keyword: %v", current)
+	}
+	delete(properties, "scope")
+	report, err := client.UpdateMappings(context.Background(), []string{"buildclaim"}, false)
+	if err != nil || len(report.Results) != 1 || len(report.Results[0].Changes) != 1 || len(f.writes) != 0 {
+		t.Fatalf("preview=%+v err=%v writes=%v", report, err, f.writes)
+	}
+	change := report.Results[0].Changes[0]
+	if change.Kind != "Add" || change.Path != "data.scope" {
+		t.Fatalf("unexpected mapping change: %+v", change)
+	}
+	report, err = client.UpdateMappings(context.Background(), []string{"buildclaim"}, true)
+	if err != nil || report.Results[0].Status != "Updated" || len(f.writes) != 1 || f.writes[0] != index {
+		t.Fatalf("apply=%+v err=%v writes=%v", report, err, f.writes)
+	}
+	if current["dynamic"] != "strict" || data["dynamic"] != "strict" || mappingObject(properties["scope"])["type"] != "keyword" {
+		t.Fatalf("upgrade changed strictness or failed to add scope: %v", current)
+	}
+	report, err = client.UpdateMappings(context.Background(), []string{"buildclaim"}, true)
+	if err != nil || report.HasAdditions() || len(f.writes) != 1 {
+		t.Fatalf("repeat apply=%+v err=%v writes=%v", report, err, f.writes)
+	}
+}

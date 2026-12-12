@@ -607,13 +607,19 @@ Content-Type: application/json
 
 ### Build 删除 finalizer
 
-删除入口由 apiserver 校验当前存储的 Build 状态：仅允许终态，拒绝 `Pending`、`Prepared`、`Processing`；同时拒绝 `phase=Success && stage=publish` 的发布成功构建，不区分是否仍为 current。单包或未开启发布构建的 `Success/build`、`Failed`、`Aborted` 可删除。非终态须先调用 `/abort` 并确认 Build 已终态，再发起删除；Build 终态不代表 Job 已停止，子任务仍由清理流程收敛。
+删除入口由 apiserver 校验当前存储的 Build 状态：仅允许终态，拒绝 `Pending`、`Prepared`、`Processing`；`phase=Success && stage=publish` 仅允许删除同 Project、同架构的最新已发布构建。单包或未开启发布构建的 `Success/build`、`Failed`、`Aborted` 可删除。非终态须先调用 `/abort` 并确认 Build 已终态，再发起删除；Build 终态不代表 Job 已停止，子任务仍由清理流程收敛。
 
 单个 DELETE、DeleteCollection 的逐对象删除及 dry-run 共用该校验；拒绝返回 `409 Conflict`，不写 deletionTimestamp、不触发派生资源清理。批量删除不是原子操作，遇到拒绝时停止，之前已受理的对象不回滚。校验与删除标记使用同一次 GET 的对象及 ES 版本 CAS，状态并发变化时返回冲突，调用方重新读取后决策。删除资格与权限分离，Gateway 不重复实现状态门卫。
 
+所有构建（含 single）创建和删除共用 Project/Arch 准入占用；创建持有至写入确认，删除持有至物理删除。占用通过 ES create-only/CAS 协调多个 apiserver，重启后扫描恢复；dry-run 仅读取。删除校验分页检查同目标其它 Build：非终态、删除中或 baseBuildRef 引用待删除构建时返回 409。终态的 stage 与 baseBuildRef 不可变。最新已发布构建删除后按冻结的 baseBuildRef 回滚；空引用撤销发布，最后一版也允许删除。
+
+删除拒绝保留 HTTP 409/Conflict，通过标准 Status.details.causes[].reason 返回稳定原因：BuildNotLatestPublished（非最新发布）、BuildDependency（仍被引用）、BuildTargetBusy（目标占用）。message 保留涉及的构建名；UID/resourceVersion 冲突仍使用通用 Conflict。
+
+升级时先更新 Artifact Manager 和 Controller Manager，再整体更新 apiserver；所有 apiserver 实例都支持准入占用后才能使用发布构建删除，避免旧实例绕过并发保护。
+
 Build 创建时由服务端加入 `ebs.io/build-cleanup` finalizer，保留调用方其它合法 finalizer；DELETE 和 DeleteCollection 的逐对象删除只设置 deletionTimestamp，含该 finalizer 时不物理删除。重复删除不改变原构建结果；带删除标记的成功响应表示受理，不表示派生资源已清理。
 
-Controller Manager 通过带 resourceVersion 的 Build 主资源更新移除自身 finalizer，保留 spec/status 与其它 metadata；普通更新仍禁止修改 status。删除中禁止更改 spec、清除 deletionTimestamp 或新增 finalizer。最后一个 finalizer 被移除时走实际删除及占用释放回调；仅标记删除不能释放非终态 Build 的目标占用。已终态 Build 的占用此前按终态规则释放，不重新获取。Gateway 不开放 Build PUT/PATCH，所以用户不能借该入口绕过清理。
+Controller Manager 通过带 resourceVersion 的 Build 主资源更新移除自身 finalizer，保留 spec/status 与其它 metadata；普通更新仍禁止修改 status。删除中禁止更改 spec、清除 deletionTimestamp 或新增 finalizer。最后一个 finalizer 被移除时走实际删除及占用释放回调；仅标记删除不能释放非终态 Build 的目标占用。已终态 Build 的运行占用此前按终态规则释放；删除另持有持久化准入占用，直到 Build 物理删除。Gateway 不开放 Build PUT/PATCH，所以用户不能借该入口绕过清理。
 
 完整清理流程由 [Build Controller 7.7](controller-manager~build-controller.md#77-build-删除与派生-api-资源清理) 定义：服务端不在 DELETE 请求中同步遍历子对象，也不调用 Artifact Manager。没有通用 ownerReferences 垃圾回收能力，不把 propagationPolicy 解释为已实现的级联承诺。
 
@@ -1429,6 +1435,30 @@ ebs-apiserver mapping \
 资源键取自现有 ES 资源映射表，包括业务资源、IAM 资源和辅助索引，不接受任意索引名或通配符。省略 `--resources` 时检查全部已知资源：alias 不存在的资源报告 `Missing` 并跳过，支持未启用 IAM 的部署；显式指定的资源缺失时按错误处理。两种模式均不创建缺失索引或修复 alias，鉴权失败或连接错误不能解释成资源未部署。
 
 通过稳定 alias 解析实际物理索引，要求只指向一个索引且 `is_write_index=true`；多个目标、只读 alias 或 alias 异常都拒绝执行。物理索引版本可以不是 v1，命令不拼接固定版本名，也不修改 alias 的过滤或路由配置。
+
+#### Build 协调记录 scope 升级
+
+构建创建/删除准入记录使用 data.scope，协调索引根级与 data 均保留 dynamic=strict，scope 显式映射为 keyword。已有索引必须补充该字段；重启不会更新已有 mapping，也不需要重建索引或迁移文档。
+
+以下命令按仓库 Kubernetes 部署配置使用现有 ES API Key 与 SSL_CERT_FILE。先部署包含此 mapping 修复的 ebs-apiserver 镜像，并确认所有副本滚动更新完成；旧二进制不会发现缺失的 scope。
+
+```bash
+# Check only
+kubectl -n ebs exec deploy/ebs-apiserver -c ebs-apiserver -- \
+  /app/ebs-apiserver mapping \
+  --es-servers=https://elasticsearch:9200 \
+  --es-api-key-file=/etc/ebs/es/api-key \
+  --resources=buildclaim
+
+# Apply the additive mapping change
+kubectl -n ebs exec deploy/ebs-apiserver -c ebs-apiserver -- \
+  /app/ebs-apiserver mapping \
+  --es-servers=https://elasticsearch:9200 \
+  --es-api-key-file=/etc/ebs/es/api-key \
+  --resources=buildclaim --apply
+```
+
+检查发现新增字段时退出码为 2，这是预期结果。应用后重跑检查，应不再显示 Add，退出码为 0，然后重试构建创建或删除。本操作仅修改 buildclaim 对应 alias 指向的实际索引字段，不修改严格模式。
 
 #### 差异分类
 

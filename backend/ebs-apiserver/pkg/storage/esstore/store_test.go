@@ -897,7 +897,7 @@ func TestBuildDeletionValidationBeforePersistence(t *testing.T) {
 		allowed bool
 	}{
 		{"processing", ebsv1.BuildProcessing, ebsv1.BuildStageBuild, false},
-		{"published", ebsv1.BuildSuccess, ebsv1.BuildStagePublish, false},
+		{"published", ebsv1.BuildSuccess, ebsv1.BuildStagePublish, true},
 		{"single succeeded", ebsv1.BuildSuccess, ebsv1.BuildStageBuild, true},
 		{"aborted", ebsv1.BuildAborted, ebsv1.BuildStageBuild, true},
 	} {

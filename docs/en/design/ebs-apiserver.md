@@ -520,13 +520,19 @@ Cover Pending/Running and repeated abort, all terminal states, 404/UID mismatch/
 
 ### Build deletion finalizers
 
-Apiserver permits deletion only of terminal Builds, rejecting Pending/Prepared/Processing and Success/publish regardless of whether the release is current. Success/build (single or publishing disabled), Failed, and Aborted may be deleted. Nonterminal Builds must first be aborted and confirmed terminal; terminal Build does not prove its Jobs stopped.
+Apiserver permits deletion only of terminal Builds, rejecting Pending/Prepared/Processing. Success/publish may be deleted only for the latest published Build of the same Project and architecture. Success/build (single or publishing disabled), Failed, and Aborted may be deleted. Nonterminal Builds must first be aborted and confirmed terminal; terminal Build does not prove its Jobs stopped.
 
 Single DELETE, per-item DeleteCollection, and dry-run share eligibility checks. Rejection returns 409 without deletionTimestamp or child cleanup. Collection deletion stops on rejection without rolling back previously accepted items. Validation and deletion marking use the same read object/version with ES CAS; races return Conflict. Gateway handles permission separately and does not duplicate the state gate.
 
+Creation (including single builds) and deletion share a durable Project/Arch admission claim, coordinated with ES create-only/CAS across apiservers. Creation releases it after confirmed persistence; deletion holds it until physical removal. Recovery scans claims after restart; dry-run only reads. Deletion rejects other active/deleting Builds and any baseBuildRef dependency on the target. Terminal stage and baseBuildRef are immutable. Published deletion rolls back to the frozen baseBuildRef; an empty reference withdraws publication, allowing the last release to be deleted.
+
+Deletion refusals retain HTTP 409/Conflict and expose stable causes in Status.details.causes[].reason: BuildNotLatestPublished, BuildDependency, and BuildTargetBusy. Messages identify the relevant builds; UID/resourceVersion mismatches remain generic Conflict responses.
+
+Upgrade Artifact Manager and Controller Manager first, then all apiserver instances before using published deletion. Old apiservers do not participate in the new admission gate.
+
 Creation adds `ebs.io/build-cleanup`, preserving other valid finalizers. DELETE marks deletion rather than removing a protected object; repeat deletion preserves the build result. Accepted deletion does not mean cleanup finished.
 
-Controller Manager removes its finalizer through a resourceVersion-protected main update, retaining spec/status and other metadata. During deletion, spec changes, deletionTimestamp clearing, and finalizer additions are forbidden. Removing the last finalizer triggers physical deletion and claim-release callbacks. Marking deletion alone cannot release a nonterminal claim; already-terminal claims remain released. Gateway exposes no Build PUT/PATCH bypass.
+Controller Manager removes its finalizer through a resourceVersion-protected main update, retaining spec/status and other metadata. During deletion, spec changes, deletionTimestamp clearing, and finalizer additions are forbidden. Removing the last finalizer triggers physical deletion and claim-release callbacks. Marking deletion alone cannot release a nonterminal claim; terminal runtime claims remain released, while a separate admission claim is held until physical deletion. Gateway exposes no Build PUT/PATCH bypass.
 
 [Build Controller cleanup](../../zh/design/controller-manager~build-controller.md#77-build-删除与派生-api-资源清理) owns child orchestration. DELETE does not traverse children synchronously or call Artifact Manager. There is no generic ownerReferences garbage collector or cascading guarantee from propagationPolicy.
 
@@ -1206,6 +1212,30 @@ ebs-apiserver mapping \
 Keys come from the resource map, including business, IAM, and auxiliary indexes. Arbitrary index names/wildcards are not accepted. Omission checks all known resources: absent aliases report Missing and are skipped, supporting IAM-disabled deployments. Explicitly selected missing resources are errors. Neither mode creates indexes or repairs aliases; authentication/connection failures do not mean undeployed resources.
 
 Resolve stable aliases to exactly one physical index with is_write_index=true. Reject multiple targets, read-only aliases, or malformed alias state. Physical versions need not be v1. Do not construct fixed version names or change alias filters/routing.
+
+#### Build coordination scope upgrade
+
+Creation/deletion admission records use data.scope. Both the root and data retain dynamic=strict, with scope explicitly mapped as keyword. Existing indices require this additive field; restarting does not update their mappings. No reindexing or document migration is required.
+
+The following commands use the repository Kubernetes deployment’s existing ES API key and SSL_CERT_FILE. Deploy an ebs-apiserver image containing this mapping fix and complete the rollout for all replicas first; an old binary cannot detect the missing scope.
+
+```bash
+# Check only
+kubectl -n ebs exec deploy/ebs-apiserver -c ebs-apiserver -- \
+  /app/ebs-apiserver mapping \
+  --es-servers=https://elasticsearch:9200 \
+  --es-api-key-file=/etc/ebs/es/api-key \
+  --resources=buildclaim
+
+# Apply the additive mapping change
+kubectl -n ebs exec deploy/ebs-apiserver -c ebs-apiserver -- \
+  /app/ebs-apiserver mapping \
+  --es-servers=https://elasticsearch:9200 \
+  --es-api-key-file=/etc/ebs/es/api-key \
+  --resources=buildclaim --apply
+```
+
+The check exits with code 2 when additions are available; this is expected. After applying, rerun the check: no Add entries and exit code 0, then retry build creation/deletion. Only fields in the index resolved from the buildclaim alias are updated; strict mode is preserved.
 
 #### Difference classification
 

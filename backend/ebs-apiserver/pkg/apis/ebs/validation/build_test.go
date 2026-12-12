@@ -20,7 +20,7 @@ func TestValidateBuildDelete(t *testing.T) {
 		{name: "prepared", phase: ebsv1.BuildPrepared},
 		{name: "building", phase: ebsv1.BuildProcessing, stage: ebsv1.BuildStageBuild},
 		{name: "publishing", phase: ebsv1.BuildProcessing, stage: ebsv1.BuildStagePublish},
-		{name: "published", phase: ebsv1.BuildSuccess, stage: ebsv1.BuildStagePublish},
+		{name: "published", phase: ebsv1.BuildSuccess, stage: ebsv1.BuildStagePublish, allowed: true},
 		{name: "build succeeded without publishing", phase: ebsv1.BuildSuccess, stage: ebsv1.BuildStageBuild, allowed: true},
 		{name: "build failed", phase: ebsv1.BuildFailed, stage: ebsv1.BuildStageBuild, allowed: true},
 		{name: "publish failed", phase: ebsv1.BuildFailed, stage: ebsv1.BuildStagePublish, allowed: true},
@@ -307,7 +307,6 @@ func TestTerminalBuildPhaseImmutable(t *testing.T) {
 			old.Status.Phase = oldPhase
 			next := old.DeepCopy()
 			next.Status.Phase = ebsv1.BuildPhase(phase)
-			next.Status.Stage = ebsv1.BuildStagePublish
 			errs := ValidateBuildStatusUpdate(next, old)
 			if (len(errs) == 0) != (next.Status.Phase == oldPhase) {
 				t.Fatalf("%s -> %s: %v", oldPhase, phase, errs)
@@ -438,5 +437,22 @@ func validBuild() *ebsv1.Build {
 			Packages:  []string{"pkg-a"},
 			Arch:      "x86_64",
 		},
+	}
+}
+
+func TestTerminalBuildPublicationIdentityImmutable(t *testing.T) {
+	old := validBuild()
+	old.Status.Phase = ebsv1.BuildSuccess
+	old.Status.Stage = ebsv1.BuildStagePublish
+	old.Status.BaseBuildRef = &ebsv1.BaseBuildRef{Name: "previous"}
+	for _, change := range []func(*ebsv1.Build){
+		func(b *ebsv1.Build) { b.Status.Stage = ebsv1.BuildStageBuild },
+		func(b *ebsv1.Build) { b.Status.BaseBuildRef.Name = "different" },
+	} {
+		next := old.DeepCopy()
+		change(next)
+		if len(ValidateBuildStatusUpdate(next, old)) == 0 {
+			t.Fatal("terminal publication identity changed")
+		}
 	}
 }

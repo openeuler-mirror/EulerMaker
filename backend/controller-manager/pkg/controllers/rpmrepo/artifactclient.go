@@ -90,6 +90,7 @@ type ReleaseResponse struct {
 // ArtifactManagerClient talks to the Artifact Manager control API. It keeps the stable error codes, the
 // retryable flag and Retry-After so callers can classify a response without parsing messages.
 type ArtifactManagerClient interface {
+	RollbackBuildRelease(ctx context.Context, project, buildName, arch, previous string) (bool, error)
 	SubmitRepository(ctx context.Context, req CreateRepositoryRequest) (RepositoryResponse, error)
 	GetRepository(ctx context.Context, project, buildName, repositoryUID string) (RepositoryResponse, error)
 	SubmitRelease(ctx context.Context, req CreateReleaseRequest) (ReleaseResponse, error)
@@ -390,4 +391,23 @@ func operationFor(path, method string) string {
 		return "get-repository"
 	}
 	return strings.ToLower(method)
+}
+
+func (c *httpArtifactClient) RollbackBuildRelease(ctx context.Context, project, buildName, arch, previous string) (bool, error) {
+	body := struct {
+		TargetArch    string `json:"targetArch"`
+		PreviousBuild string `json:"previousBuild,omitempty"`
+	}{arch, previous}
+	status, err := c.callStatus(ctx, http.MethodPost, buildPath(project, buildName)+"/releases/rollback", body, nil)
+	if err != nil {
+		return false, err
+	}
+	switch status {
+	case http.StatusNoContent:
+		return true, nil
+	case http.StatusAccepted:
+		return false, nil
+	default:
+		return false, fmt.Errorf("unexpected rollback status %d", status)
+	}
 }

@@ -472,6 +472,8 @@ Manager context 已取消时返回零值 + `ctx.Err()`，停止后续请求，�
 
 ## 7. 删除收敛与父资源协作
 
+已发布 Build 删除时，先按 Build.status.baseBuildRef 回滚（空引用则撤销发布），再排空发布仓并确认 CleanupReady。删除中的 Build 与 BuildInfo、RpmRepo 一起加入轮询源；不能仅依赖非终态 RpmRepo 轮询。回滚失败时不确认 CleanupReady，保留子资源与 finalizer。
+
 apiserver 创建 RpmRepo 时加入 `ebs.io/rpmrepo-cleanup` finalizer。上层 DELETE 只设置 `deletionTimestamp`；RpmRepo Controller 排空在途操作，调用 Artifact Manager 清理本 Build 的过程仓和发布仓，确认完成后移除自身 finalizer，其他 finalizer 保持不变。直接删除 RpmRepo 同样适用，不依赖父 Build/BuildInfo 是否存在或删除中。
 
 对象自身未删除且未确认 CleanupReady 时，读取父 Build；NotFound、Build 或同名 BuildInfo 删除中均转入检查点排空，先于业务终态、BuildInfo 失败及普通恢复分支，不创建替代 RpmRepo。

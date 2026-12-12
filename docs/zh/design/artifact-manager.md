@@ -1868,8 +1868,6 @@ DELETE /internal/v1/projects/{project}/builds/{buildName}/repositories
 ##
 ### 已发布构建删除与回滚
 
-本批仅提供 Artifact Manager 内部接口；API Server 删除准入和 Controller 调用尚待后续接入，当前用户删除已发布构建的限制仍保留。
-
 RpmRepo Controller 调用 `POST /internal/v1/projects/{project}/builds/{build}/releases/rollback`，
 正文为 `{"targetArch":"aarch64","previousBuild":"上一版构建名"}`；previousBuild 为空时撤销发布。
 接口沿用内部受信任组件网络边界，不向 Gateway 用户开放。

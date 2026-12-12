@@ -8,6 +8,7 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 
 	"controller-manager/pkg/controller"
 	ebsv1 "ebs-api/ebs/v1"
@@ -19,6 +20,15 @@ func (c *Controller) cleanupBuild(ctx context.Context, build *ebsv1.Build) (cont
 		return controller.ReconcileResult{}, nil
 	}
 	wait := controller.ReconcileResult{RequeueAfter: time.Second}
+	if build.Status.Phase == ebsv1.BuildSuccess && build.Status.Stage == ebsv1.BuildStagePublish {
+		repo, err := c.client.GetRpmRepo(ctx, build.Namespace, build.Name)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return controller.ReconcileResult{}, err
+		}
+		if err == nil && !meta.IsStatusConditionTrue(repo.Status.Conditions, ebsv1.RpmRepoConditionCleanupReady) {
+			return wait, nil
+		}
+	}
 	// Delegate to BuildInfo whenever it exists; its finalizer owns Jobs and BuildGraph.
 	infoDone, err := c.cleanupBuildInfo(ctx, build)
 	if err != nil {

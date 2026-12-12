@@ -54,6 +54,7 @@ func sourceFilter(ctx context.Context) (es.SourceFilter, bool) {
 }
 
 type Store struct {
+	deleteTransaction func(context.Context, runtime.Object, bool, func() (runtime.Object, bool, error)) (runtime.Object, bool, error)
 	client            *es.Client
 	resource          schema.GroupResource
 	singular          schema.GroupResource
@@ -98,6 +99,11 @@ func New(client *es.Client, resourceName, kind string, template *genericregistry
 
 func NewStatus(parent *Store, template *genericregistry.Store) *StatusStore {
 	return &StatusStore{parent: parent, updateStrategy: template.UpdateStrategy}
+}
+
+// SetDeleteTransaction coordinates admission through the deletion-mark write.
+func (s *Store) SetDeleteTransaction(hook func(context.Context, runtime.Object, bool, func() (runtime.Object, bool, error)) (runtime.Object, bool, error)) {
+	s.deleteTransaction = hook
 }
 
 // SetDeleteHook registers cleanup that must succeed before an object is removed.
@@ -430,42 +436,48 @@ func (s *Store) Delete(ctx context.Context, name string, admission rest.Validate
 			return nil, false, err
 		}
 	}
-	if len(accessor.GetFinalizers()) > 0 {
-		if accessor.GetDeletionTimestamp() == nil {
-			now := metav1.Now()
-			accessor.SetDeletionTimestamp(&now)
-			zero := int64(0)
-			accessor.SetDeletionGracePeriodSeconds(&zero)
-			if !dryrun.IsDryRun(options.DryRun) {
-				doc, id, docErr := s.documentFor(ctx, obj)
-				if docErr != nil {
-					return nil, false, docErr
+	persist := func() (runtime.Object, bool, error) {
+		if len(accessor.GetFinalizers()) > 0 {
+			if accessor.GetDeletionTimestamp() == nil {
+				now := metav1.Now()
+				accessor.SetDeletionTimestamp(&now)
+				zero := int64(0)
+				accessor.SetDeletionGracePeriodSeconds(&zero)
+				if !dryrun.IsDryRun(options.DryRun) {
+					doc, id, docErr := s.documentFor(ctx, obj)
+					if docErr != nil {
+						return nil, false, docErr
+					}
+					stored, docErr := s.documentForUpdate(hit, doc)
+					if docErr != nil {
+						return nil, false, docErr
+					}
+					version, updateErr := s.client.Update(ctx, s.resourceName, id, stored, hit.SeqNo, hit.PrimaryTerm)
+					if updateErr != nil {
+						return nil, false, s.apiError(updateErr, name)
+					}
+					accessor.SetResourceVersion(encodeVersion(version.SeqNo, version.PrimaryTerm))
 				}
-				stored, docErr := s.documentForUpdate(hit, doc)
-				if docErr != nil {
-					return nil, false, docErr
-				}
-				version, updateErr := s.client.Update(ctx, s.resourceName, id, stored, hit.SeqNo, hit.PrimaryTerm)
-				if updateErr != nil {
-					return nil, false, s.apiError(updateErr, name)
-				}
-				accessor.SetResourceVersion(encodeVersion(version.SeqNo, version.PrimaryTerm))
 			}
+			return obj, false, nil
 		}
-		return obj, false, nil
-	}
-	if !dryrun.IsDryRun(options.DryRun) {
-		if s.deleteHook != nil {
-			if err := s.deleteHook(ctx, name); err != nil {
-				return nil, false, apierrors.NewInternalError(err)
+		if !dryrun.IsDryRun(options.DryRun) {
+			if s.deleteHook != nil {
+				if err := s.deleteHook(ctx, name); err != nil {
+					return nil, false, apierrors.NewInternalError(err)
+				}
 			}
+			if err := s.client.Delete(ctx, s.resourceName, hit.ID, hit.SeqNo, hit.PrimaryTerm); err != nil {
+				return nil, false, s.apiError(err, name)
+			}
+			s.notifyWrite(ctx, obj, true)
 		}
-		if err := s.client.Delete(ctx, s.resourceName, hit.ID, hit.SeqNo, hit.PrimaryTerm); err != nil {
-			return nil, false, s.apiError(err, name)
-		}
-		s.notifyWrite(ctx, obj, true)
+		return obj, true, nil
 	}
-	return obj, true, nil
+	if s.deleteTransaction != nil {
+		return s.deleteTransaction(ctx, obj, dryrun.IsDryRun(options.DryRun), persist)
+	}
+	return persist()
 }
 
 func (s *Store) DeleteCollection(ctx context.Context, admission rest.ValidateObjectFunc, options *metav1.DeleteOptions, listOptions *internalversion.ListOptions) (runtime.Object, error) {

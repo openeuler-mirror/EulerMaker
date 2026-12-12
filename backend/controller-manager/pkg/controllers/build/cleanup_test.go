@@ -243,3 +243,23 @@ func TestBuildCleanupHandlesChildDisappearingDuringDelete(t *testing.T) {
 		})
 	}
 }
+
+func TestPublishedBuildWaitsForRollbackBeforeDeletingChildren(t *testing.T) {
+	f, c, b := cleanupFixture(t)
+	b.Status.Stage = ebsv1.BuildStagePublish
+	k := key(b.Namespace, b.Name)
+	f.builds[k] = b.DeepCopy()
+	f.snapshots[k] = &ebsv1.Snapshot{ObjectMeta: metav1.ObjectMeta{Name: b.Name, Namespace: b.Namespace}}
+	f.rpmRepos[k] = &ebsv1.RpmRepo{ObjectMeta: metav1.ObjectMeta{Name: b.Name, Namespace: b.Namespace}}
+	result, err := c.sync(context.Background(), k)
+	if err != nil || result.RequeueAfter == 0 || len(f.cleanupWrites) != 0 {
+		t.Fatalf("children touched before rollback: %v %v %v", result, err, f.cleanupWrites)
+	}
+	f.rpmRepos[k].Status.Conditions = []metav1.Condition{{Type: ebsv1.RpmRepoConditionCleanupReady, Status: metav1.ConditionTrue}}
+	if _, err := c.sync(context.Background(), k); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.cleanupWrites) == 0 {
+		t.Fatal("cleanup did not proceed after rollback")
+	}
+}
