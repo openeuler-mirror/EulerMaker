@@ -240,3 +240,224 @@ test("editing and saving Git refs never writes the inherited project default", a
     assert.equal(submitted.spec.defaultRef, "refs/heads/master");
   }
 });
+
+test("published deletion uses independent latest releases even on older pages", () => {
+  const declaration = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "canDeleteBuild");
+  const js = ts.transpileModule(declaration.getText(source), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+  const owner = ref(true);
+  const published = (name, arch) => ({
+    metadata: { name, uid: name, resourceVersion: "1" },
+    spec: { arch }, status: { phase: "Success", stage: "publish" },
+  });
+  const latest = published("new", "aarch64");
+  const old = published("old", "aarch64");
+  const other = published("other", "x86_64");
+  const latestPublishedBuilds = ref({ aarch64: latest, x86_64: other });
+  const latestFunction = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "isLatestPublishedBuild");
+  const latestJS = ts.transpileModule(latestFunction.getText(source), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+  const pending = ref({});
+  const loading = ref(false);
+  const canDelete = new Function("isProjectOwner", "latestPublishedBuilds", "pendingBuildDeletions", "buildPageLoading",
+    latestJS + js + "; return canDeleteBuild;")(owner, latestPublishedBuilds, pending, loading);
+  assert.equal(canDelete(latest), true);
+  assert.equal(canDelete(other), true);
+  assert.equal(canDelete(old), false);
+  latestPublishedBuilds.value = {};
+  assert.equal(canDelete(old), false);
+  latestPublishedBuilds.value = { aarch64: latest, x86_64: other };
+  loading.value = true;
+  assert.equal(canDelete(latest), false);
+  loading.value = false;
+  pending.value = { new: "new" };
+  assert.equal(canDelete(latest), false);
+  pending.value = {};
+  owner.value = false;
+  assert.equal(canDelete(latest), false);
+  owner.value = true;
+  latest.metadata.deletionTimestamp = "2026-12-12T00:00:00Z";
+  assert.equal(canDelete(latest), false);
+});
+
+const apiJS = ts.transpileModule(readFileSync(new URL("../src/api.ts", import.meta.url), "utf8"), {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+}).outputText;
+const { ApiError } = await import("data:text/javascript;base64," + Buffer.from(apiJS).toString("base64"));
+
+function buildHistorySetup() {
+  const names = ["loadBuildPage", "resetBuildPagination", "isLatestPublishedBuild", "canDeleteBuild",
+    "openBuildDelete", "confirmBuildDelete", "refreshBuildDeletions", "scheduleBuildDeletionRefresh"];
+  const selected = source.statements.filter(node =>
+    ts.isFunctionDeclaration(node) && names.includes(node.name?.text)
+    || ts.isVariableStatement(node) && node.declarationList.declarations.some(item => item.name.getText(source) === "canConfirmBuildDelete"));
+  const js = ts.transpileModule(selected.map(node => node.getText(source)).join("\n"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const calls = [];
+  const timers = new Map();
+  const handlers = {
+    list: async () => ({ items: [], next: "" }),
+    request: async () => { throw new ApiError(404, "errors.notFound"); },
+  };
+  const state = {
+    computed, ApiError, name: ref("demo"), project: ref({ spec: { buildArches: ["aarch64"] } }),
+    isProjectOwner: ref(true), builds: ref([]), selectedBuildName: ref(""),
+    hideSingleBuilds: ref(false), buildPageSize: ref(20), buildCurrentPage: ref(1),
+    buildPageTokens: ref([""]), buildNextToken: ref(""), buildTotalCount: ref(null),
+    buildPageLoading: ref(false), buildPageErrorKey: ref(""), buildLoadFailed: ref(false),
+    latestPublishedBuilds: ref({}), latestPublishedError: ref(false),
+    pendingBuildDeletions: ref({}), completedBuildDeletions: ref([]), buildDeletionRefreshFailed: ref(false),
+    buildDeleteTarget: ref(null), deletingBuild: ref(false), buildDeleteErrorKey: ref(""),
+    buildDeleteErrorDetail: ref(""), buildActionErrorKey: ref(""),
+    errorTranslationKey: (error, fallback) => error instanceof ApiError ? error.translationKey : fallback,
+    list: async path => { calls.push(path); return handlers.list(path); },
+    request: async (path, init) => handlers.request(path, init),
+    window: { clearTimeout: id => timers.delete(id), setTimeout: callback => { const id = Symbol(); timers.set(id, callback); return id; } },
+  };
+  const actions = new Function(...Object.keys(state),
+    "let buildLoadSequence = 0, buildDeletionTimer, buildDeletionPolling = false, buildHistoryDisposed = false;\n" +
+    js + "\nreturn {" + names.join(",") + ",canConfirmBuildDelete, dispose: () => { buildHistoryDisposed = true; buildLoadSequence++; window.clearTimeout(buildDeletionTimer); }};"
+  )(...Object.values(state));
+  return { state, actions, calls, handlers, timers };
+}
+function publishedBuild(name, previous = {}) {
+  return { metadata: { name, uid: name, resourceVersion: "1" }, spec: { arch: "aarch64" },
+    status: { phase: "Success", stage: "publish", baseBuildRef: previous } };
+}
+
+test("older pages query the latest release independently, and lookup failure disables published deletion", async () => {
+  const view = buildHistorySetup();
+  const old = publishedBuild("old"), latest = publishedBuild("new");
+  view.handlers.list = async path => {
+    const query = new URL(path, "https://example.com").searchParams;
+    if (query.has("fieldSelector")) {
+      assert.equal(query.get("continue"), null);
+      assert.equal(query.get("limit"), "1");
+      assert.equal(query.get("labelSelector"), "ebs.io/target-arch=aarch64");
+      return { items: [latest], next: "" };
+    }
+    assert.equal(query.get("continue"), "older-page");
+    return { items: [old], next: "" };
+  };
+  assert.equal(await view.actions.loadBuildPage("older-page", 2), true);
+  assert.equal(view.actions.canDeleteBuild(old), false);
+  view.handlers.list = async path => {
+    if (path.includes("fieldSelector")) throw new Error("unavailable");
+    return { items: [old], next: "" };
+  };
+  await view.actions.loadBuildPage("", 1);
+  assert.equal(view.state.latestPublishedError.value, true);
+  assert.equal(view.actions.canDeleteBuild(old), false);
+  view.state.latestPublishedBuilds.value = { aarch64: latest };
+  view.handlers.list = async () => { throw new Error("history unavailable"); };
+  assert.equal(await view.actions.loadBuildPage("", 1), false);
+  assert.equal(view.actions.canDeleteBuild(latest), false);
+});
+
+test("a late page response cannot overwrite a newer page or an unmounted view", async () => {
+  const view = buildHistorySetup();
+  let finish;
+  view.handlers.list = () => new Promise(resolve => { finish = resolve; });
+  const oldRequest = view.actions.loadBuildPage("", 1);
+  view.handlers.list = async () => ({ items: [], next: "" });
+  await view.actions.loadBuildPage("", 2);
+  finish({ items: [publishedBuild("stale")], next: "" });
+  assert.equal(await oldRequest, false);
+  assert.deepEqual(view.state.builds.value, []);
+  view.handlers.list = () => new Promise(resolve => { finish = resolve; });
+  const unmounted = view.actions.loadBuildPage("", 1);
+  view.actions.dispose();
+  finish({ items: [publishedBuild("stale")], next: "" });
+  assert.equal(await unmounted, false);
+  assert.equal(view.timers.size, 0);
+});
+
+test("deletion stays pending off-page and across refresh errors, then resets pagination only after confirmed removal", async () => {
+  const view = buildHistorySetup();
+  const build = publishedBuild("deleting");
+  build.metadata.deletionTimestamp = "2026-12-12T00:00:00Z";
+  view.state.pendingBuildDeletions.value = { deleting: "deleting" };
+  view.state.buildCurrentPage.value = 3;
+  view.state.buildPageTokens.value = ["", "page2", "old-snapshot"];
+  view.handlers.request = async () => build;
+  await view.actions.refreshBuildDeletions();
+  assert.deepEqual(view.state.completedBuildDeletions.value, []);
+  assert.equal(view.state.buildCurrentPage.value, 3);
+  assert.equal(view.timers.size, 1);
+  view.handlers.request = async () => { throw new ApiError(503, "errors.unavailable"); };
+  await view.actions.refreshBuildDeletions();
+  assert.equal(view.state.buildDeletionRefreshFailed.value, true);
+  assert.equal(view.state.pendingBuildDeletions.value.deleting, "deleting");
+  view.handlers.request = async () => { throw new ApiError(404, "errors.notFound"); };
+  await view.actions.refreshBuildDeletions();
+  assert.deepEqual(view.state.completedBuildDeletions.value, ["deleting"]);
+  assert.deepEqual(view.state.pendingBuildDeletions.value, {});
+  assert.equal(view.state.buildCurrentPage.value, 1);
+  assert.equal(view.state.buildDeletionRefreshFailed.value, false);
+  assert.equal(view.timers.size, 0);
+  assert.ok(view.calls.every(path => !new URL(path, "https://example.com").searchParams.has("continue")));
+});
+
+test("delete confirmation blocks unknown baseline and preserves precise refusal reasons and original preconditions", async () => {
+  for (const [cause, key] of Object.entries({
+    BuildDependency: "project.deleteBuildDependency", BuildNotLatestPublished: "project.deleteBuildNotLatest",
+    BuildTargetBusy: "project.deleteBuildTargetBusy", Unknown: "project.deleteBuildConflict",
+  })) {
+    const view = buildHistorySetup();
+    const build = publishedBuild("new", { name: "previous" });
+    view.state.latestPublishedBuilds.value = { aarch64: build };
+    view.actions.openBuildDelete(build);
+    assert.equal(view.actions.canConfirmBuildDelete.value, true);
+    delete view.state.buildDeleteTarget.value.status.baseBuildRef;
+    assert.equal(view.actions.canConfirmBuildDelete.value, false);
+    view.state.buildDeleteTarget.value.status.baseBuildRef = {};
+    assert.equal(view.actions.canConfirmBuildDelete.value, true);
+    view.handlers.request = async (_path, init) => {
+      assert.deepEqual(JSON.parse(init.body).preconditions, { uid: "new", resourceVersion: "1" });
+      throw new ApiError(409, "errors.conflict", undefined, "specific backend reason", [cause]);
+    };
+    await view.actions.confirmBuildDelete();
+    assert.equal(view.state.buildDeleteErrorKey.value, key);
+    assert.equal(view.state.buildDeleteErrorDetail.value, "specific backend reason");
+    assert.equal(view.state.buildDeleteTarget.value.metadata.resourceVersion, "1");
+    assert.deepEqual(view.state.completedBuildDeletions.value, []);
+  }
+});
+
+test("successful DELETE is only acceptance while the same build still exists", async () => {
+  const view = buildHistorySetup();
+  const build = publishedBuild("latest");
+  view.state.latestPublishedBuilds.value = { aarch64: build };
+  view.state.builds.value = [build];
+  view.actions.openBuildDelete(build);
+  view.handlers.request = async (_path, init) => {
+    if (init?.method === "DELETE") return {};
+    return { ...build, metadata: { ...build.metadata, deletionTimestamp: "2026-12-12T00:00:00Z" } };
+  };
+  await view.actions.confirmBuildDelete();
+  assert.equal(view.state.buildDeleteTarget.value, null);
+  assert.equal(view.state.pendingBuildDeletions.value.latest, "latest");
+  assert.deepEqual(view.state.completedBuildDeletions.value, []);
+  assert.equal(view.actions.canDeleteBuild(build), false);
+  assert.equal(view.state.builds.value[0].metadata.deletionTimestamp, "2026-12-12T00:00:00Z");
+  assert.equal(view.timers.size, 1);
+  view.actions.dispose();
+  assert.equal(view.timers.size, 0);
+});
+
+test("published deletion confirmation names the rollback target or explicitly withdraws the last release", async () => {
+  const template = descriptor.template.content.match(/<template v-if="buildDeleteTarget.status[\s\S]*?<\/template>/)?.[0];
+  assert.ok(template);
+  const render = new Function("Vue", compile(template, { mode: "function", prefixIdentifiers: true }).code)(Vue);
+  for (const [previous, expected] of [
+    [{ name: "previous-release" }, "project.deleteBuildRollback:previous-release"],
+    [{}, "project.deleteBuildWithdraw:"],
+    [undefined, "project.deleteBuildBaselineUnknown:"],
+  ]) {
+    const target = publishedBuild("latest");
+    target.status.baseBuildRef = previous;
+    const html = await renderToString(Vue.createSSRApp({
+      setup: () => ({ buildDeleteTarget: target, t: (key, params) => key + ":" + (params?.name || "") }), render,
+    }));
+    assert.ok(html.includes(expected), html);
+  }
+});
