@@ -214,7 +214,7 @@ Never run old and new processes as concurrent writers to the same dataDir. Shutd
 | File-signing client/scripts | Success recognition depends on a fixed client version. Revalidate output format and EFI/KO/IMA results, Runner proxy and default Script adaptation when upgrading; RPM validation is not a substitute |
 | Downgrade | Old-version compatibility with new writes has not been fully validated. Do not promise direct downgrade. If compatibility is unproven, stop writes and restore matching binaries, configuration, credentials and the pre-upgrade backup; deployment must assess loss of post-backup writes |
 
-Service rollback differs from release-version activation. There is no independent publication rollback API; replaying historical Ready requests must not switch current, and choosing the newest directory manually does not replace recovery.
+Service rollback differs from release-version activation. Published Build deletion uses an internal rollback API with an explicit previous version or withdrawal; replaying historical Ready requests must not switch current, and choosing the newest directory manually does not replace recovery.
 
 Acceptance must cover existing-data reads, incomplete upload/seal/log/repository/release recovery and restoration with matching versions. These are pending validation requirements, not completed compatibility tests. Deployment commands belong in the [Kubernetes deployment guide](../../../deploy/kubernetes/README.md).
 
@@ -1529,7 +1529,7 @@ Step 13 is the sole activation point. Earlier failure serves the old version; la
 - Controller serializes each target and retains its checkpoint until GET Ready before advancing. POST authorizes full automatic activation; the service does not infer business order.
 - createrepo_c, disk or key-read failures cannot switch current; persist retryability with Failed.
 - Submission timeout means unknown outcome: GET same Build before retry, never blindly pick another.
-- Ready replay/recovery confirms existing results without switching current back. No independent rollback API exists.
+- Ready replay/recovery confirms existing results without switching current back. Rollback requires an explicit request from the accepted Build deletion flow.
 - Current protection/retention follows 9.6.
 
 #### 9.6 Recovery and retention
@@ -1650,7 +1650,24 @@ Scan architecture directories under Project for this Build, skipping Project .st
 
 Order is release DELETE 204 → upstream Job/OldJob cleanup → process DELETE. Direct RpmRepo deletion also removes releases first. Only 204 advances deletion; other/unknown results retain progress for retry. Checkpoints, CleanupReady and finalizers follow [RpmRepo deletion coordination](../../zh/design/controller-manager~rpmrepo-controller.md#删除收敛与父资源协作); parent/child order follows [Build Controller 7.7](../../zh/design/controller-manager~build-controller.md#77-build-删除与派生-api-资源清理). See 12.4 for acceptance.
 
-### 11. Authentication, quotas and security
+#
+### Published Build deletion and rollback
+
+This change provides only the Artifact Manager internal endpoint. API Server deletion admission and Controller integration remain pending; users cannot yet delete successfully published Builds.
+
+RpmRepo Controller calls `POST /internal/v1/projects/{project}/builds/{build}/releases/rollback`
+with `{"targetArch":"aarch64","previousBuild":"previous-build"}`; an empty previousBuild withdraws publication.
+This uses the trusted internal component network boundary and is not exposed through Gateway.
+The manager durably fences the deleted build and waits for accepted work, then checks current under its release lock.
+The pointer must reference the deleted build or the already completed rollback target; another version returns
+409 ReleaseCurrentConflict. The previous release must belong to the same Project/Arch, be Ready, active and have
+a usable repomd.xml; otherwise 409 RollbackReleaseUnavailable preserves the pointer and build data.
+A historical release removed by retention is not automatically rebuilt or skipped.
+Switching uses an atomic symlink rename; withdrawal removes current and the stable endpoint reports unpublished.
+Directory fsync precedes 204; draining returns 202. Retries and restart never overwrite an unexpected newer current.
+Ordinary release DELETE retains ReleaseInUse protection; cleanup follows confirmed rollback/withdrawal.
+
+## 11. Authentication, quotas and security
 
 #### 11.1 Runner authentication and access
 

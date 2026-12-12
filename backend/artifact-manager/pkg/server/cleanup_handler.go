@@ -66,3 +66,20 @@ func writeCleanupResult(c *gin.Context, done bool) {
 	}
 	c.Status(http.StatusNoContent)
 }
+
+func (s *Server) rollbackBuildRelease(c *gin.Context) {
+	var body struct {
+		TargetArch    string `json:"targetArch"`
+		PreviousBuild string `json:"previousBuild,omitempty"`
+	}
+	if err := decodeJSON(c.Request.Body, s.cfg.Upload.MaxMetadataSize, &body); err != nil {
+		writeErr(c.Writer, c.Request, http.StatusBadRequest, "InvalidRequest", "invalid request body", false, nil)
+		return
+	}
+	done, err := s.releases.RollbackBuild(c.Param("project"), c.Param("build"), body.TargetArch, body.PreviousBuild)
+	if err != nil {
+		s.writeReleaseError(c.Writer, c.Request, err)
+		return
+	}
+	writeCleanupResult(c, done)
+}
