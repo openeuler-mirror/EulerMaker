@@ -206,9 +206,11 @@ Spec 状态列表展示包的 Commit ID：从 `BuildInfo.status.specResults` 条
 
 Bootstrap repositories 同样仅向工程 owner 提供列表编辑能力。每项包含名称与仓库地址，允许新增、删除、修改或保存空列表以清除配置，并复用 Project PUT、`resourceVersion` 和冲突处理流程。
 
-工程配置采用左右分区：左侧依次展示基础配置、构建架构、Bootstrap repositories、用户管理和工程标签，右侧使用等高独立面板完整展示 `buildPayload`；Package repositories 位于工程详情 Tab。窄屏设备按左侧面板、Build payload 的顺序折叠为单列。
+工程配置采用左右分区：左侧依次展示基础配置、构建架构、Bootstrap repositories、用户管理、工程注解和工程标签，右侧使用等高独立面板完整展示 `buildPayload`；Package repositories 位于工程详情 Tab。窄屏设备按左侧面板、Build payload 的顺序折叠为单列。
 
 工程配置编辑对 User、Ops 和 Admin 均要求当前用户是 owner，不授予跨工程编辑权限。工程标签支持 owner 新增、修改和删除，owner 标签始终只读；普通用户不能修改已有工程类型及构建用途，Ops/Admin owner 均可修改工程类型和用途。标签键值与重复键在前端预检，最终权限由 Gateway 校验。保存前读取最新 Project 并核对 UID，仅对变更的标签发送携带 UID/resourceVersion 的 Merge Patch，删除使用 null；保留无关标签的并发修改，同一键冲突时保留草稿并提示。保存成功后使用返回的 Project 更新页面。
+
+工程注解支持 owner 以键值形式新增、修改和删除 `metadata.annotations`，值支持多行文本和空字符串。注解区位于用户管理下方、工程标签上方；`ebs.io/artifacts` 仅 Ops/Admin 且为工程 owner 可新增、修改或删除，普通 owner 对该项只读但仍可编辑其他注解。该项用于选择 Artifact Manager 实例，未设置时使用 default，已有 Job 保持原实例。保存前校验键格式与重复键，并读取最新 Project 核对 UID 和 owner；仅对改动键发送携带最新 UID/resourceVersion 的 Merge Patch，删除使用 null。无关并发修改保留，同一键冲突或请求失败时保留草稿，不自动重试；实例有效性由服务端校验。
 
 具有工程编辑权限的用户可在 Build payload 面板内切换编辑状态。编辑时只读代码块替换为保留换行的多行文本框，并提供取消和保存操作；保存复用 Project PUT 与冲突处理，失败时保留草稿。
 

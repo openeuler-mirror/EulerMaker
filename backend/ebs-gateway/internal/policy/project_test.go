@@ -341,3 +341,55 @@ func TestProjectOrdinaryUpdateDelegatesStatusToAPIServer(t *testing.T) {
 		}
 	}
 }
+
+func TestProjectArtifactInstanceRequiresPrivilegedOwner(t *testing.T) {
+	const raw = `{"metadata":{"name":"team","resourceVersion":"1","labels":{"ebs.io/owner-user":"alice"},"annotations":{"ebs.io/artifacts":"art-01","note":"keep"}}}`
+	for _, tc := range []struct {
+		name, method, contentType, body string
+		changed                         bool
+	}{
+		{"PUT replace", "PUT", "application/json", strings.Replace(raw, "art-01", "art-02", 1), true},
+		{"merge replace", "PATCH", "application/merge-patch+json", `{"metadata":{"annotations":{"ebs.io/artifacts":"art-02"}}}`, true},
+		{"merge delete", "PATCH", "application/merge-patch+json", `{"metadata":{"annotations":{"ebs.io/artifacts":null}}}`, true},
+		{"delete all", "PATCH", "application/merge-patch+json", `{"metadata":{"annotations":null}}`, true},
+		{"json replace", "PATCH", "application/json-patch+json", `[{"op":"replace","path":"/metadata/annotations/ebs.io~1artifacts","value":"art-02"}]`, true},
+		{"json move", "PATCH", "application/json-patch+json", `[{"op":"move","from":"/metadata/annotations/ebs.io~1artifacts","path":"/metadata/annotations/other"}]`, true},
+		{"json copy", "PATCH", "application/json-patch+json", `[{"op":"copy","from":"/metadata/annotations/note","path":"/metadata/annotations/ebs.io~1artifacts"}]`, true},
+		{"same value", "PATCH", "application/merge-patch+json", `{"metadata":{"annotations":{"ebs.io/artifacts":"art-01"}}}`, false},
+		{"other annotation", "PATCH", "application/merge-patch+json", `{"metadata":{"annotations":{"note":"updated"}}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, old, next, err := mutation.Prepare([]byte(raw), []byte(tc.body), tc.method, tc.contentType, 1<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, scope := range []identity.Scope{identity.UserScope, identity.OpsScope, identity.AdminScope} {
+				for _, subject := range []string{"alice", "other"} {
+					who := identity.Principal{Type: identity.UserType, Subject: subject, Scope: scope}
+					err := (&Authorizer{}).ValidateUpdate(context.Background(), who, Route{Resource: "projects", Name: "team", Method: tc.method}, old, next)
+					allowed := !tc.changed || (who.IsPrivileged() && subject == "alice")
+					if (err == nil) != allowed {
+						t.Fatalf("scope=%s subject=%s error=%v allowed=%v", scope, subject, err, allowed)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestProjectArtifactInstanceCreatePermissions(t *testing.T) {
+	for _, scope := range []identity.Scope{identity.UserScope, identity.OpsScope, identity.AdminScope} {
+		for _, configured := range []bool{false, true} {
+			meta := map[string]any{"name": "team"}
+			if configured {
+				meta["annotations"] = map[string]any{ebsv1.ProjectArtifactsAnnotation: "art-01"}
+			}
+			raw, _ := json.Marshal(mutation.Object{"metadata": meta})
+			who := identity.Principal{Type: identity.UserType, Subject: "alice", Scope: scope}
+			_, err := (&Authorizer{}).PrepareCreate(context.Background(), who, Route{Resource: "projects", Method: http.MethodPost}, raw)
+			if (err == nil) != (!configured || who.IsPrivileged()) {
+				t.Fatalf("scope=%s configured=%v error=%v", scope, configured, err)
+			}
+		}
+	}
+}
