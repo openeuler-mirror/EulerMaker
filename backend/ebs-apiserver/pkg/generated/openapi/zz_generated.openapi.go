@@ -39,6 +39,7 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		"ebs-api/ebs/v1.JobResult":               schema_ebs_api_ebs_v1_JobResult(ref),
 		"ebs-api/ebs/v1.JobSpec":                 schema_ebs_api_ebs_v1_JobSpec(ref),
 		"ebs-api/ebs/v1.JobStatus":               schema_ebs_api_ebs_v1_JobStatus(ref),
+		"ebs-api/ebs/v1.MemoryUsage":             schema_ebs_api_ebs_v1_MemoryUsage(ref),
 		"ebs-api/ebs/v1.MissingDep":              schema_ebs_api_ebs_v1_MissingDep(ref),
 		"ebs-api/ebs/v1.PackageRepo":             schema_ebs_api_ebs_v1_PackageRepo(ref),
 		"ebs-api/ebs/v1.PackageRepoError":        schema_ebs_api_ebs_v1_PackageRepoError(ref),
@@ -52,6 +53,7 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		"ebs-api/ebs/v1.RepositoryInput":         schema_ebs_api_ebs_v1_RepositoryInput(ref),
 		"ebs-api/ebs/v1.RepositoryTransition":    schema_ebs_api_ebs_v1_RepositoryTransition(ref),
 		"ebs-api/ebs/v1.ResourceRequirements":    schema_ebs_api_ebs_v1_ResourceRequirements(ref),
+		"ebs-api/ebs/v1.ResourceUsage":           schema_ebs_api_ebs_v1_ResourceUsage(ref),
 		"ebs-api/ebs/v1.RpmRepo":                 schema_ebs_api_ebs_v1_RpmRepo(ref),
 		"ebs-api/ebs/v1.RpmRepoList":             schema_ebs_api_ebs_v1_RpmRepoList(ref),
 		"ebs-api/ebs/v1.RpmRepoReleaseStatus":    schema_ebs_api_ebs_v1_RpmRepoReleaseStatus(ref),
@@ -1181,6 +1183,11 @@ func schema_ebs_api_ebs_v1_JobStatus(ref common.ReferenceCallback) common.OpenAP
 			SchemaProps: spec.SchemaProps{
 				Type: []string{"object"},
 				Properties: map[string]spec.Schema{
+					"resourceUsage": {
+						SchemaProps: spec.SchemaProps{
+							Ref: ref("ebs-api/ebs/v1.ResourceUsage"),
+						},
+					},
 					"phase": {
 						SchemaProps: spec.SchemaProps{
 							Type:   []string{"string"},
@@ -1224,7 +1231,57 @@ func schema_ebs_api_ebs_v1_JobStatus(ref common.ReferenceCallback) common.OpenAP
 			},
 		},
 		Dependencies: []string{
-			"ebs-api/ebs/v1.JobResult", "k8s.io/apimachinery/pkg/apis/meta/v1.Time"},
+			"ebs-api/ebs/v1.JobResult", "ebs-api/ebs/v1.ResourceUsage", "k8s.io/apimachinery/pkg/apis/meta/v1.Time"},
+	}
+}
+
+func schema_ebs_api_ebs_v1_MemoryUsage(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Type: []string{"object"},
+				Properties: map[string]spec.Schema{
+					"peakBytes": {
+						SchemaProps: spec.SchemaProps{
+							Type:   []string{"integer"},
+							Format: "int64",
+						},
+					},
+					"peakSource": {
+						SchemaProps: spec.SchemaProps{
+							Type:   []string{"string"},
+							Format: "",
+						},
+					},
+					"oomKills": {
+						SchemaProps: spec.SchemaProps{
+							Type:   []string{"integer"},
+							Format: "int64",
+						},
+					},
+					"oomObserved": {
+						SchemaProps: spec.SchemaProps{
+							Type:   []string{"boolean"},
+							Format: "",
+						},
+					},
+					"collectionStatus": {
+						SchemaProps: spec.SchemaProps{
+							Default: "",
+							Type:    []string{"string"},
+							Format:  "",
+						},
+					},
+					"reason": {
+						SchemaProps: spec.SchemaProps{
+							Type:   []string{"string"},
+							Format: "",
+						},
+					},
+				},
+				Required: []string{"collectionStatus"},
+			},
+		},
 	}
 }
 
@@ -1741,6 +1798,26 @@ func schema_ebs_api_ebs_v1_ResourceRequirements(ref common.ReferenceCallback) co
 				},
 			},
 		},
+	}
+}
+
+func schema_ebs_api_ebs_v1_ResourceUsage(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ResourceUsage records observed build container resource usage.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"memory": {
+						SchemaProps: spec.SchemaProps{
+							Ref: ref("ebs-api/ebs/v1.MemoryUsage"),
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			"ebs-api/ebs/v1.MemoryUsage"},
 	}
 }
 

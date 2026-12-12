@@ -2273,6 +2273,9 @@
           "phase": {
             "type": "string"
           },
+          "resourceUsage": {
+            "$ref": "#/components/schemas/ebs-api.ebs.v1.ResourceUsage"
+          },
           "result": {
             "$ref": "#/components/schemas/ebs-api.ebs.v1.JobResult"
           },
@@ -2286,6 +2289,35 @@
             "$ref": "#/components/schemas/k8s.io.apimachinery.pkg.apis.meta.v1.Time"
           }
         },
+        "type": "object"
+      },
+      "ebs-api.ebs.v1.MemoryUsage": {
+        "properties": {
+          "collectionStatus": {
+            "default": "",
+            "type": "string"
+          },
+          "oomKills": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "oomObserved": {
+            "type": "boolean"
+          },
+          "peakBytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "peakSource": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "collectionStatus"
+        ],
         "type": "object"
       },
       "ebs-api.ebs.v1.MissingDep": {
@@ -2543,6 +2575,15 @@
               "type": "string"
             },
             "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "ebs-api.ebs.v1.ResourceUsage": {
+        "description": "ResourceUsage records observed build container resource usage.",
+        "properties": {
+          "memory": {
+            "$ref": "#/components/schemas/ebs-api.ebs.v1.MemoryUsage"
           }
         },
         "type": "object"

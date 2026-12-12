@@ -841,6 +841,7 @@ type Toleration struct {
 ```go
 
 type JobStatus struct {
+    ResourceUsage *ResourceUsage `json:"resourceUsage,omitempty"`
     Phase      JobPhase    `json:"phase,omitempty"`
     Stage      JobStage    `json:"stage,omitempty"`
     Result     *JobResult `json:"result,omitempty"`
@@ -860,6 +861,19 @@ type JobStatus struct {
 | `startTime` | metav1.Time | 开始时间 |
 | `endTime` | metav1.Time | 结束时间 |
 | `message` | string | 执行或上传错误说明，不承载安装检查的结构化结果 |
+
+### Job 内存统计
+
+`status.resourceUsage.memory` 为可选字段。Gateway 仅允许该 Job 分配的 Runner 通过状态更新上报，终态 Job 的状态仍不可修改。已有 Job 缺少统计数据时仍然有效。此 API 契约本身不会启用运行时采集，Runner 的采集和上报单独实现。
+
+| 字段 | Go 类型 | 说明 |
+|------|---------|------|
+| peakBytes | *uint64 | 内存峰值，单位为字节；未知时省略 |
+| peakSource | string | `kernel` 表示运行时 API 返回的内核记录峰值；`sampled` 表示采样最大值，可能遗漏瞬时峰值。有 peakBytes 时必填，无 peakBytes 时不可填写 |
+| oomKills | *uint64 | 观测到的 OOM kill 次数；无法获取时省略，显式零值表示已知为零 |
+| oomObserved | *bool | 运行时是否有 OOM 发生的证据；未知时省略，不替代 OOM kill 次数 |
+| collectionStatus | string | 必填：`complete`、`partial` 或 `unavailable`。`complete` 要求内核峰值和 OOM kill 次数均已获取；仅有采样峰值或缺少部分指标时使用 `partial`；无可用指标时使用 `unavailable` |
+| reason | string | 可选的采集限制或失败原因，最多 4096 字节 |
 
 ### JobResult
 

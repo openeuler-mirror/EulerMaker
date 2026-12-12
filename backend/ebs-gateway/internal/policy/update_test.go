@@ -74,6 +74,35 @@ func TestRunnerJobStatusUpdateWhitelist(t *testing.T) {
 	}
 }
 
+func TestRunnerJobMemoryUsageUpdate(t *testing.T) {
+	route := Route{Resource: "jobs", Project: "team", Name: "job-1", Subresource: "status", Method: http.MethodPatch}
+	for _, phase := range []string{"Running", "Succeeded", "Failed"} {
+		for _, subject := range []string{"runner-1", "runner-2"} {
+			t.Run(phase+"/"+subject, func(t *testing.T) {
+				old := mutation.Object{
+					"metadata": map[string]any{"name": "job-1", "namespace": "team", "resourceVersion": "1"},
+					"status":   map[string]any{"runner": "runner-1", "phase": "Running", "stage": "PostRun"},
+				}
+				candidate := mutation.Object{"metadata": old["metadata"], "status": map[string]any{
+					"runner": "runner-1", "phase": phase, "stage": "PostRun",
+					"resourceUsage": map[string]any{"memory": map[string]any{
+						"peakBytes": float64(1024), "peakSource": "sampled", "collectionStatus": "partial",
+					}},
+				}}
+				who := identity.Principal{Type: identity.RunnerType, Subject: subject}
+				err := (&Authorizer{}).ValidateUpdate(context.Background(), who, route, old, candidate)
+				if subject == "runner-1" {
+					if err != nil {
+						t.Fatalf("assigned runner memory report rejected: %v", err)
+					}
+				} else if denied, ok := err.(*Error); !ok || denied.Status != http.StatusForbidden {
+					t.Fatalf("foreign runner report: error=%v, want forbidden", err)
+				}
+			})
+		}
+	}
+}
+
 func TestUpdateVersionAndStatusBoundaries(t *testing.T) {
 	for _, tc := range []struct {
 		name, resource, subresource string
