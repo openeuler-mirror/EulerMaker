@@ -75,14 +75,14 @@ func TestInitializerBuildsThePollingSource(t *testing.T) {
 	if !active || instance == nil || instance.Name() != Name {
 		t.Fatalf("the initializer must return an active %q controller, got %v active=%t", Name, instance, active)
 	}
-	resources := []schema.GroupVersionResource{source.RpmReposGVR, source.BuildInfosGVR, source.RpmReposGVR}
+	resources := []schema.GroupVersionResource{source.RpmReposGVR, source.BuildsGVR, source.BuildInfosGVR, source.RpmReposGVR}
 	if factory.calls != len(resources) || !slices.Equal(factory.resources, resources) {
 		t.Fatalf("unexpected polling resources %v", factory.resources)
 	}
 	if factory.period != config.PollPeriod {
 		t.Fatalf("unexpected poll period %s", factory.period)
 	}
-	selectors := []string{expectedNonTerminalSelector, "metadata.deletionTimestamp!=null", "metadata.deletionTimestamp!=null"}
+	selectors := []string{expectedNonTerminalSelector, "metadata.deletionTimestamp!=null", "metadata.deletionTimestamp!=null", "metadata.deletionTimestamp!=null"}
 	if !slices.Equal(factory.selectors, selectors) {
 		t.Fatalf("unexpected field selectors %v", factory.selectors)
 	}

@@ -276,11 +276,11 @@ Deletion is a separate reconciliation branch within Build Controller, using Sect
 
 **Lifecycle and scope**
 
-- The [apiserver deletion entry](ebs-apiserver.md#build-deletion-finalizers) validates eligibility: abort nonterminal Builds first; successfully published Builds cannot be deleted. The Controller handles accepted deletion markers without reevaluating eligibility during cleanup.
+- The [apiserver deletion entry](ebs-apiserver.md#build-deletion-finalizers) validates eligibility: abort nonterminal Builds first; only the latest published Build of a target can be deleted, subject to dependency and concurrency checks. The Controller handles accepted deletion markers without reevaluating eligibility during cleanup.
 - At Build creation, apiserver sets `metadata.finalizers: [ebs.io/build-cleanup]`; dry-run returns defaults without persistence. The Controller must confirm this finalizer before normal orchestration.
 - DELETE only marks `metadata.deletionTimestamp`; it does not change phase/stage to Aborted/Failed or clear finalizers. Repeated DELETE is idempotent. Cleanup precedes the business terminal guard.
 - Build Controller cleans only its own BuildInfo, Snapshot, and RpmRepo in the order below. Missing BuildInfo means that direct child is finished; do not scan or clean Job, OldJob, or BuildGraph across ownership levels. Treat a single Build's uncreated RpmRepo as NotFound. Project, Config, Script, Runner, the baseline Build, and its children are outside scope.
-- Build/BuildInfo Controllers never call Artifact Manager directly or remove child finalizers. Job Controller owns archive and OldJob data cleanup; see [Job Controller 6.4](../../zh/design/controller-manager~job-controller.md#64-oldjob-数据清理). RpmRepo Controller cleans build-scoped staging and release repositories. Artifact Manager protects current and does not automatically roll back publication.
+- Build/BuildInfo Controllers never call Artifact Manager directly or remove child finalizers. Job Controller owns archive and OldJob data cleanup; see [Job Controller 6.4](../../zh/design/controller-manager~job-controller.md#64-oldjob-数据清理). RpmRepo Controller cleans build-scoped staging and release repositories. Artifact Manager ordinary DELETE still protects current. RpmRepo Controller explicitly rolls back or withdraws publication first.
 
 **Direct-child ownership**
 
@@ -289,8 +289,11 @@ Deletion is a separate reconciliation branch within Build Controller, using Sect
 
 **Execution order**
 
+Published Builds wait for RpmRepo CleanupReady=True before deleting any child. The deleting-Build polling source
+enqueues RpmRepo reconciliation, which confirms rollback/withdrawal and release cleanup before acknowledging CleanupReady.
+
 1. Use the same queue key for business and deletion reconciliation of a Build. GET the latest Build and confirm UID, deletionTimestamp, and cleanup finalizer. NotFound or changed UID ends the old cycle; without its own finalizer, do not take over another finalizer.
-2. Stop producing derived resources and clean direct children from current state. Retain the finalizer on read errors; NotFound means absence. Never CREATE in deletion. RpmRepo Controller concurrently converges registered Artifact Manager operations; its checkpoints block only Job/OldJob cleanup, not BuildInfo's deletion marker or BuildGraph cleanup.
+2. Stop producing derived resources and clean direct children from current state. Retain the finalizer on read errors; NotFound means absence. Never CREATE in deletion. RpmRepo Controller concurrently converges registered Artifact Manager operations; its checkpoints block Job/OldJob cleanup and, for published Builds, all child deletion, not BuildInfo's deletion marker or BuildGraph cleanup.
 3. GET same-name BuildInfo. If not deleting, confirm `ebs.io/buildinfo-cleanup` and issue conditional DELETE without orchestrating its children. Then read and conditionally DELETE Snapshot, without waiting for BuildInfo to disappear; continue Snapshot handling even when BuildInfo is already deleting. BuildInfo's finalizer independently advances BuildGraph and Job/OldJob cleanup; neither depends on Snapshot. See the [BuildInfo deletion protocol](../../zh/design/controller-manager~buildinfo-controller.md#buildinfo-删除与-build-删除协作). Accepted DELETE is not completed cleanup.
 4. Read and conditionally DELETE RpmRepo only after BuildInfo GET or DELETE returns NotFound, ensuring lower-level tasks no longer use its repositories. RpmRepo Controller drains in-flight operations, confirms CleanupReady, cleans this Build's repositories, and removes `ebs.io/rpmrepo-cleanup`. All three cleanup methods use the same confirmation rules: GET/DELETE NotFound means gone; deleting objects or accepted DELETE require subsequent reads. Build Controller never removes child finalizers.
 5. GET the latest direct children each round. Once BuildInfo, Snapshot, and RpmRepo are all absent, GET Build again and remove only its own finalizer using the latest resourceVersion, preserving other finalizers and all spec/status fields. Apiserver physically deletes Build when the last finalizer is removed.
@@ -554,7 +557,7 @@ Unit tests use a Fake with UID/resourceVersion validation, main-resource updates
 
 | Scenario | Acceptance requirement | Validation level |
 | --- | --- | --- |
-| Deletion entry validation | Single/batch DELETE and dry-run reject nonterminal and Success/publish; allow Success/build, Failed, and Aborted | Apiserver unit tests |
+| Deletion entry validation | Single/batch DELETE and dry-run reject nonterminal; the latest Success/publish is allowed after dependency and concurrency checks | Apiserver unit tests |
 | Deletable terminal Build; single without RpmRepo | Same queue enters deletion; preserve business state and other finalizers | Controller unit tests |
 | BuildInfo exists with cleanup finalizer | Request its DELETE and wait; do not orchestrate Job deletion alongside BuildInfo Controller | Controller unit tests |
 | BuildInfo missing | Continue Snapshot/RpmRepo; no cross-level Job/OldJob/BuildGraph access | Controller unit tests |

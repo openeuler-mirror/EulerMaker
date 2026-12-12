@@ -80,6 +80,22 @@ func (r *reconciler) drainCheckpoints(repo *ebsv1.RpmRepo) (controller.Reconcile
 	if err := r.selectArtifactManager(repo); err != nil {
 		return controller.ReconcileResult{}, err
 	}
+	build, err := r.controller.client.GetBuild(r.ctx, r.project, repo.Name)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return controller.ReconcileResult{}, classifyReadError(err)
+	}
+	if err == nil && build.DeletionTimestamp != nil && build.Status.Phase == ebsv1.BuildSuccess && build.Status.Stage == ebsv1.BuildStagePublish {
+		if build.Status.BaseBuildRef == nil {
+			return controller.ReconcileResult{}, fmt.Errorf("published Build baseline is not recorded")
+		}
+		done, err := r.artifactClient().RollbackBuildRelease(r.ctx, r.project, repo.Name, build.Spec.Arch, build.Status.BaseBuildRef.Name)
+		if err != nil {
+			return controller.ReconcileResult{}, classifyArtifactReadError(err)
+		}
+		if !done {
+			return controller.ReconcileResult{RequeueAfter: 5 * time.Second}, nil
+		}
+	}
 	done, err := r.artifactClient().DeleteBuildReleases(r.ctx, r.project, repo.Name)
 	if err != nil {
 		return controller.ReconcileResult{}, classifyArtifactReadError(err)

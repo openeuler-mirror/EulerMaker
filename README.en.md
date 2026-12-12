@@ -19,6 +19,8 @@ The project uses a multi-module Go backend and a Vue 3 / TypeScript frontend. Ku
 Controllers continuously reconcile persisted resource state, using checkpoints, idempotent operations, and retries to recover unfinished work.
 Runner supports upload recovery, and finalizers coordinate resource cleanup. Component and deployment guides describe operating constraints and security considerations.
 
+The latest published build per project and architecture can be deleted: roll back to the previous release, or withdraw publication when none exists. Dependency and concurrency checks still apply; an unavailable rollback release blocks cleanup and preserves data.
+
 ## Architecture overview
 
 ![EulerMaker architecture](docs/assets/architecture.png)

@@ -63,6 +63,12 @@ func TestEnsureIndicesOnlyCreatesESPrimaryResources(t *testing.T) {
 	if !strings.Contains(mappings["ebs-rpmrepos-v1"], `"release"`) {
 		t.Fatalf("rpmrepo index does not map release status: %s", mappings["ebs-rpmrepos-v1"])
 	}
+	claimMapping := mappingObject(decodeMapping(t, mappings["ebs-build-target-claims-v1"])["mappings"])
+	claimData := mappingObject(mappingObject(claimMapping["properties"])["data"])
+	if claimMapping["dynamic"] != "strict" || claimData["dynamic"] != "strict" ||
+		mappingObject(mappingObject(claimData["properties"])["scope"])["type"] != "keyword" {
+		t.Fatalf("new coordination index must strictly map scope as keyword: %v", claimMapping)
+	}
 	for index, mapping := range mappings {
 		var decoded struct {
 			Aliases map[string]struct {

@@ -13,6 +13,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/internalversion"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	request "k8s.io/apiserver/pkg/endpoints/request"
@@ -45,6 +47,7 @@ type coordinationBackend interface {
 }
 
 type claim struct {
+	Scope         string    `json:"scope,omitempty"`
 	Project       string    `json:"project"`
 	Arch          string    `json:"arch"`
 	ClaimID       string    `json:"claimID"`
@@ -76,7 +79,8 @@ type ClaimManager struct {
 // NewClaimManager attaches claim acquisition and release hooks to the Build store.
 func NewClaimManager(store *esstore.Store, backend coordinationBackend) *ClaimManager {
 	manager := newClaimManager(backend, store, store)
-	store.SetCreateTransaction(manager.create)
+	store.SetCreateTransaction(manager.createWithGate)
+	store.SetDeleteTransaction(manager.deleteWithGate)
 	store.SetAfterWrite(manager.afterWrite)
 	return manager
 }
@@ -92,7 +96,12 @@ func coordinationID(parts ...string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (c claim) id() string { return coordinationID(c.Project, c.Arch) }
+func (c claim) id() string {
+	if c.Scope != "" {
+		return coordinationID(c.Scope, c.Project, c.Arch)
+	}
+	return coordinationID(c.Project, c.Arch)
+}
 
 func coordinationDocument(id, project, kind string, created time.Time, value interface{}) es.Document {
 	data, _ := json.Marshal(value) // Only the concrete string/time records above are used.
@@ -161,7 +170,7 @@ func (m *ClaimManager) getBuild(ctx context.Context, c claim) (*ebsv1.Build, err
 	if !ok || b == nil {
 		return nil, fmt.Errorf("expected Build, got %T", obj)
 	}
-	if b.Namespace != c.Project || b.Name != c.BuildName || b.Spec.Arch != c.Arch || !limitedBuild(b) {
+	if b.Namespace != c.Project || b.Name != c.BuildName || b.Spec.Arch != c.Arch || (c.Scope == "" && !limitedBuild(b)) {
 		return nil, fmt.Errorf("Build identity/target mismatch for claim %s", c.ClaimID)
 	}
 	return b, nil
@@ -176,13 +185,17 @@ func coordinationError(err error) error {
 
 func claimConflict(c claim) error {
 	claimConflicts.Inc()
-	return apierrors.NewConflict(ebsv1.Resource("builds"), c.BuildName,
-		fmt.Errorf("target %s/%s is occupied by build %q (claim state %s)", c.Project, c.Arch, c.BuildName, c.State))
+	return buildDeletionConflict(c.BuildName, "BuildTargetBusy",
+		fmt.Sprintf("target %s/%s is occupied by build %q (claim state %s)", c.Project, c.Arch, c.BuildName, c.State))
 }
 
 func (m *ClaimManager) acquire(ctx context.Context, b *ebsv1.Build) (*claimRecord, error) {
+	return m.reserve(ctx, b, "")
+}
+
+func (m *ClaimManager) reserve(ctx context.Context, b *ebsv1.Build, scope string) (*claimRecord, error) {
 	now := m.now().UTC()
-	c := claim{Project: b.Namespace, Arch: b.Spec.Arch, ClaimID: string(uuid.NewUUID()), BuildName: b.Name, State: reserved, CreatedAt: now, UpdatedAt: now}
+	c := claim{Scope: scope, Project: b.Namespace, Arch: b.Spec.Arch, ClaimID: string(uuid.NewUUID()), BuildName: b.Name, State: reserved, CreatedAt: now, UpdatedAt: now}
 	version, err := m.backend.Create(ctx, claimResource, c.id(), c.document())
 	if err == nil {
 		return &claimRecord{claim: c, version: version}, nil
@@ -313,6 +326,12 @@ func (m *ClaimManager) logError(err error, operation string, c claim) {
 
 func (m *ClaimManager) afterWrite(ctx context.Context, obj runtime.Object, deleted bool) {
 	b, ok := obj.(*ebsv1.Build)
+	if ok && deleted {
+		id := coordinationID(admissionGate, b.Namespace, b.Spec.Arch)
+		if gate, err := m.get(ctx, id); err == nil && gate.BuildName == b.Name && gate.State == deletingGate {
+			m.cleanup(ctx, gate, "Deleted")
+		}
+	}
 	if !ok || !limitedBuild(b) || (!deleted && !b.Status.Phase.IsTerminal()) {
 		return
 	}
@@ -352,6 +371,28 @@ func (m *ClaimManager) recoverOne(ctx context.Context, id string, expected ...st
 	if len(expected) > 0 && c.ClaimID != expected[0] {
 		return false, 0, nil
 	}
+	if c.Scope == admissionGate && c.State != reserved && c.State != releasing {
+		_, err := m.getBuild(ctx, c.claim)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return false, 0, err
+		}
+		// A realtime GET can precede ES refresh. Keep admission closed until the
+		// search-based baseline/dependency queries also observe this write.
+		visible, searchErr := m.list.Exists(request.WithNamespace(ctx, c.Project), &internalversion.ListOptions{
+			LabelSelector: labels.Everything(), FieldSelector: fields.OneTermEqualSelector("metadata.name", c.BuildName), Limit: 1,
+		})
+		if searchErr != nil {
+			return false, 0, searchErr
+		}
+		if apierrors.IsNotFound(err) && !visible && c.State == deletingGate {
+			return false, 0, m.release(ctx, c, "Deleted")
+		}
+		if err == nil && visible && c.State == creating {
+			return false, 0, m.release(ctx, c, "Admitted")
+		}
+		return true, m.now().Sub(c.CreatedAt), nil
+	}
+
 	switch c.State {
 	case reserved:
 		return false, 0, m.release(ctx, c, "CreateNotSent")

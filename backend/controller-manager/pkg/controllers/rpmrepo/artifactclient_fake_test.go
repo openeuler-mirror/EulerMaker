@@ -8,6 +8,7 @@ import (
 // FakeArtifactManager is an in-memory ArtifactManagerClient. Every method can be scripted, and the recorded
 // requests let a test assert that a replay used exactly the frozen checkpoint.
 type FakeArtifactManager struct {
+	RollbackBuildReleaseFunc    func(context.Context, string, string, string, string) (bool, error)
 	SubmitRepositoryFunc        func(context.Context, CreateRepositoryRequest) (RepositoryResponse, error)
 	GetRepositoryFunc           func(context.Context, string, string, string) (RepositoryResponse, error)
 	SubmitReleaseFunc           func(context.Context, CreateReleaseRequest) (ReleaseResponse, error)
@@ -69,6 +70,13 @@ func (f *FakeArtifactManager) DeleteBuildRepositories(ctx context.Context, proje
 	f.DeleteBuildRequests = append(f.DeleteBuildRequests, [2]string{project, buildName})
 	if f.DeleteBuildRepositoriesFunc != nil {
 		return f.DeleteBuildRepositoriesFunc(ctx, project, buildName)
+	}
+	return true, nil
+}
+
+func (f *FakeArtifactManager) RollbackBuildRelease(ctx context.Context, project, build, arch, previous string) (bool, error) {
+	if f.RollbackBuildReleaseFunc != nil {
+		return f.RollbackBuildReleaseFunc(ctx, project, build, arch, previous)
 	}
 	return true, nil
 }

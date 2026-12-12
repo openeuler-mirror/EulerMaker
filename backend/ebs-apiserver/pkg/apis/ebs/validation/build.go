@@ -100,9 +100,7 @@ func ValidateBuildDelete(obj *ebsv1.Build) field.ErrorList {
 	if !obj.Status.Phase.IsTerminal() {
 		return field.ErrorList{field.Forbidden(field.NewPath("status", "phase"), "only terminal builds can be deleted; abort the build first")}
 	}
-	if obj.Status.Phase == ebsv1.BuildSuccess && obj.Status.Stage == ebsv1.BuildStagePublish {
-		return field.ErrorList{field.Forbidden(field.NewPath("status"), "successfully published builds cannot be deleted")}
-	}
+
 	return nil
 }
 
@@ -136,6 +134,10 @@ func ValidateBuildStatusUpdate(newObj, oldObj *ebsv1.Build) field.ErrorList {
 	}
 	if oldObj.Status.Phase.IsTerminal() && newObj.Status.Phase != oldObj.Status.Phase {
 		allErrs = append(allErrs, field.Forbidden(field.NewPath("status", "phase"), "terminal Build phase is immutable"))
+	}
+	if oldObj.Status.Phase.IsTerminal() && (newObj.Status.Stage != oldObj.Status.Stage ||
+		!apiequality.Semantic.DeepEqual(newObj.Status.BaseBuildRef, oldObj.Status.BaseBuildRef)) {
+		allErrs = append(allErrs, field.Forbidden(field.NewPath("status"), "terminal Build stage and baseline are immutable"))
 	}
 	if !newObj.Status.Phase.IsValid() {
 		allErrs = append(allErrs, field.NotSupported(field.NewPath("status", "phase"), newObj.Status.Phase, ebsv1.BuildPhaseValues()))

@@ -421,3 +421,25 @@ func TestArtifactErrorFormattingIsStable(t *testing.T) {
 		}
 	}
 }
+
+func TestRollbackBuildReleaseHTTP(t *testing.T) {
+	for _, status := range []int{204, 202, 404, 409, 503, 200} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			s := newScriptedArtifactServer(t, status, "", nil)
+			done, err := s.client(t).RollbackBuildRelease(context.Background(), "project", "build", "arch", "previous")
+			if done != (status == 204) || (err != nil) != (status != 204 && status != 202) {
+				t.Fatalf("status=%d done=%v error=%v", status, done, err)
+			}
+			if s.requests[0].Method != http.MethodPost || s.requests[0].URL.Path != "/internal/v1/projects/project/builds/build/releases/rollback" {
+				t.Fatal("wrong rollback route")
+			}
+			var body map[string]string
+			if err := json.Unmarshal([]byte(s.requestBody[0]), &body); err != nil {
+				t.Fatal(err)
+			}
+			if body["targetArch"] != "arch" || body["previousBuild"] != "previous" {
+				t.Fatalf("body=%v", body)
+			}
+		})
+	}
+}

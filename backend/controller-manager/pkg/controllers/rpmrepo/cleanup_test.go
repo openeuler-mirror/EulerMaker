@@ -327,3 +327,41 @@ func TestCleanupAcknowledgmentStopsFutureProduction(t *testing.T) {
 		t.Fatalf("unexpected release cleanup scope or repeated request: %v", artifacts.DeleteReleaseRequests)
 	}
 }
+
+func TestPublishedDeletionRollsBackBeforeDraining(t *testing.T) {
+	client, artifacts := NewFakeClient(), NewFakeArtifactManager()
+	repo := newRpmRepo(testBuild)
+	client.RpmRepos[key(testProject, testBuild)] = repo
+	now := metav1.Now()
+	client.Builds[key(testProject, testBuild)] = &ebsv1.Build{
+		ObjectMeta: metav1.ObjectMeta{Name: testBuild, Namespace: testProject, DeletionTimestamp: &now},
+		Spec:       ebsv1.BuildSpec{Arch: "arch"},
+		Status:     ebsv1.BuildStatus{Phase: ebsv1.BuildSuccess, Stage: ebsv1.BuildStagePublish, BaseBuildRef: &ebsv1.BaseBuildRef{Name: "previous"}},
+	}
+	ready := false
+	artifacts.RollbackBuildReleaseFunc = func(_ context.Context, project, build, arch, previous string) (bool, error) {
+		if project != testProject || build != testBuild || arch != "arch" || previous != "previous" {
+			t.Fatal("incorrect rollback target")
+		}
+		return ready, nil
+	}
+	drained := false
+	artifacts.DeleteBuildReleasesFunc = func(context.Context, string, string) (bool, error) {
+		if !ready {
+			t.Fatal("release deleted before rollback")
+		}
+		drained = true
+		return true, nil
+	}
+	c := newTestController(t, client, artifacts, testConfig())
+	if result, err := c.sync(context.Background(), key(testProject, testBuild)); err != nil || result.RequeueAfter == 0 || drained {
+		t.Fatalf("pending rollback: %v %v", result, err)
+	}
+	ready = true
+	if _, err := c.sync(context.Background(), key(testProject, testBuild)); err != nil {
+		t.Fatal(err)
+	}
+	if !drained || !meta.IsStatusConditionTrue(client.RpmRepos[key(testProject, testBuild)].Status.Conditions, ebsv1.RpmRepoConditionCleanupReady) {
+		t.Fatal("cleanup not acknowledged")
+	}
+}

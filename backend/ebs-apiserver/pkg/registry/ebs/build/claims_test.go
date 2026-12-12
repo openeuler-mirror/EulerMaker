@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"sort"
 	"sync"
 	"testing"
@@ -151,7 +153,7 @@ func (s coordinationBuilds) List(ctx context.Context, opts *internalversion.List
 	defer s.f.mu.Unlock()
 	list := &ebsv1.BuildList{}
 	for _, b := range s.f.builds {
-		if b.Namespace == ns && opts.LabelSelector.Matches(labels.Set(b.Labels)) && (opts.FieldSelector == nil || opts.FieldSelector.Matches(fields.Set{"status.phase": string(b.Status.Phase), "status.stage": string(b.Status.Stage)})) {
+		if b.Namespace == ns && opts.LabelSelector.Matches(labels.Set(b.Labels)) && (opts.FieldSelector == nil || opts.FieldSelector.Matches(fields.Set{"metadata.name": b.Name, "status.phase": string(b.Status.Phase), "status.stage": string(b.Status.Stage)})) {
 			list.Items = append(list.Items, *b.DeepCopy())
 		}
 	}
@@ -647,5 +649,58 @@ func TestClaimDryRunOccupiedAndCanceledRecovery(t *testing.T) {
 	m.Run(ctx)
 	if len(f.docs) != before {
 		t.Fatal("canceled recovery changed reservations")
+	}
+}
+
+// Compare the actual serialized claim with the production index definition.
+// A new field must not silently pass fake ES writes while strict ES rejects it.
+func TestClaimFieldsCoveredByStrictMapping(t *testing.T) {
+	current := map[string]any{"dynamic": "strict", "properties": map[string]any{}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/_alias/ebs-build-target-claims":
+			_ = json.NewEncoder(w).Encode(map[string]any{"claims-v1": map[string]any{"aliases": map[string]any{"ebs-build-target-claims": map[string]any{"is_write_index": true}}}})
+		case r.Method == http.MethodGet && r.URL.Path == "/claims-v1/_mapping":
+			_ = json.NewEncoder(w).Encode(map[string]any{"claims-v1": map[string]any{"mappings": current}})
+		case r.Method == http.MethodPut && r.URL.Path == "/claims-v1/_mapping":
+			var patch map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+				t.Error(err)
+				w.WriteHeader(400)
+				return
+			}
+			current["properties"] = patch["properties"]
+			_ = json.NewEncoder(w).Encode(map[string]bool{"acknowledged": true})
+		default:
+			t.Errorf("unexpected mapping request: %s %s", r.Method, r.URL)
+			w.WriteHeader(400)
+		}
+	}))
+	defer server.Close()
+	client := es.NewClientForTesting(server.URL, server.Client())
+	if _, err := client.UpdateMappings(context.Background(), []string{"buildclaim"}, true); err != nil {
+		t.Fatal(err)
+	}
+	data := current["properties"].(map[string]any)["data"].(map[string]any)
+	if current["dynamic"] != "strict" || data["dynamic"] != "strict" {
+		t.Fatal("claim mapping must remain strict")
+	}
+	properties := data["properties"].(map[string]any)
+	for _, scope := range []string{"", admissionGate} {
+		c := claim{Scope: scope, Project: "project", Arch: "arch", ClaimID: "claim", BuildName: "build",
+			State: deletingGate, ReleaseReason: "Deleted", CreatedAt: time.Now(), UpdatedAt: time.Now()}
+		var fields map[string]any
+		if err := json.Unmarshal(c.document().Data, &fields); err != nil {
+			t.Fatal(err)
+		}
+		for field := range fields {
+			if _, ok := properties[field]; !ok {
+				t.Errorf("serialized claim field %q is missing from strict data mapping", field)
+			}
+		}
+		if scope != "" && fields["scope"] != scope {
+			t.Fatal("admission claim did not serialize scope")
+		}
 	}
 }

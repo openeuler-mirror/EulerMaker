@@ -1653,8 +1653,6 @@ Order is release DELETE 204 → upstream Job/OldJob cleanup → process DELETE. 
 #
 ### Published Build deletion and rollback
 
-This change provides only the Artifact Manager internal endpoint. API Server deletion admission and Controller integration remain pending; users cannot yet delete successfully published Builds.
-
 RpmRepo Controller calls `POST /internal/v1/projects/{project}/builds/{build}/releases/rollback`
 with `{"targetArch":"aarch64","previousBuild":"previous-build"}`; an empty previousBuild withdraws publication.
 This uses the trusted internal component network boundary and is not exposed through Gateway.
