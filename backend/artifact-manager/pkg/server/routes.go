@@ -40,6 +40,7 @@ func (s *Server) newRouter() *gin.Engine {
 	builds.POST("/releases", s.createRelease)
 	builds.GET("/releases", s.getRelease)
 	builds.DELETE("/releases", s.deleteBuildReleases)
+	builds.POST("/releases/rollback", s.rollbackBuildRelease)
 	internal.Any("/projects/:project/jobs/:job", s.jobMethod(http.MethodDelete, s.deleteJobData))
 
 	router.Any("/repositories/*path", s.routeRepositoryContent)

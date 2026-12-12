@@ -224,7 +224,7 @@ Job 元数据损坏只阻止该 Job 的相关访问，不阻止服务就绪或�
 | 构建文件签名与脚本 | Signatrust 客户端成功确认适配依赖固定版本；升级客户端须重新验证输出格式及 EFI/KO/IMA 结果，同时核验 Runner 代理和默认 Script 适配，不以 RPM 签名通过替代该验证 |
 | 回滚数据与服务版本 | 尚无旧版本读取新版本写入数据的完整兼容验证，不承诺直接降级。若不能证明兼容，应停止写入，恢复匹配版本、配置、凭据和升级前一致性备份；恢复备份会丢弃备份点之后的写入，需由部署方确认影响 |
 
-服务版本回滚与正式仓库版本切换是不同操作。当前没有独立发布回滚接口；不能以重放历史 Ready 请求切换 current，也不能手工选择目录中“最新”版本代替发布恢复协议。
+服务版本回滚与正式仓库版本切换是不同操作。发布构建删除通过内部回滚接口切换到明确指定的上一版或撤销发布；不能以重放历史 Ready 请求切换 current，也不能手工选择目录中“最新”版本代替发布恢复协议。
 
 升级验收须覆盖存量数据读取、未完成上传/封账/日志/物化/发布的恢复，以及匹配版本的备份还原；这些是待验证条件，不代表已经完成兼容测试。部署命令以 [Kubernetes 部署指南](../../../deploy/kubernetes/README.md)为准，本节只定义运行前提。
 
@@ -1732,7 +1732,7 @@ single 传给 Job 的地址为 `artifact://{instance}/repositories/{project}/{ar
 - RpmRepo Controller 保证同一目标串行；Artifact Manager 不判断控制面的发布先后关系。POST 表示授权完整发布，正文生成后自动切换入口；Controller 在 GET 确认 Ready 前保持检查点，不推进下一候选。
 - `createrepo_c`、磁盘或读取配置公钥失败时不得切换指针；错误按是否可重试写入 Failed。
 - 提交响应超时属于结果未知，调用方必须先 GET 相同 Build name，不能改用其他 Build name 盲目重试。
-- Ready 重复提交或重启恢复只确认已有结果，不重新切换 current，避免旧版本覆盖后续发布；不提供独立回滚接口。
+- Ready 重复提交或重启恢复只确认已有结果，不重新切换 current，避免旧版本覆盖后续发布；回滚仅由已受理的 Build 删除流程显式请求。
 - 当前版本保护及旧版本保留规则见 9.6。
 
 #### 9.6 恢复与保留
@@ -1865,7 +1865,23 @@ DELETE /internal/v1/projects/{project}/builds/{buildName}/repositories
 
 ### 十一、认证、配额与安全
 
-#### 11.1 Runner 认证与访问边界
+##
+### 已发布构建删除与回滚
+
+本批仅提供 Artifact Manager 内部接口；API Server 删除准入和 Controller 调用尚待后续接入，当前用户删除已发布构建的限制仍保留。
+
+RpmRepo Controller 调用 `POST /internal/v1/projects/{project}/builds/{build}/releases/rollback`，
+正文为 `{"targetArch":"aarch64","previousBuild":"上一版构建名"}`；previousBuild 为空时撤销发布。
+接口沿用内部受信任组件网络边界，不向 Gateway 用户开放。
+先持久停止待删除构建的新提交与激活并等待排空，再在发布锁内校验 current。
+current 必须指向待删除构建或已完成回滚的目标；其它版本返回 409 ReleaseCurrentConflict。
+目标必须属于同 Project/Arch、处于 Ready、未停止且 repomd.xml 可用；否则返回 409 RollbackReleaseUnavailable，
+保留 current 和构建数据。历史发布仓已被保留策略清理时不会自动重建或跳过该版本。
+使用临时链接 rename 原子切换；最后一版移除 current，稳定仓库入口返回未发布。
+目录 fsync 后返回 204；等待排空返回 202。重试及重启不覆盖意外的新 current。
+普通发布仓 DELETE 仍保留 ReleaseInUse 检查，只有回滚/撤销确认后才删除当前构建的发布仓与过程仓。
+
+## 11.1 Runner 认证与访问边界
 
 Runner 使用现有短期 `type=runner` Token 直接请求 Artifact Manager。Artifact Manager 不自行签发 Token，也不依赖 Gateway 注入身份头，而是将 Token 发送给 ebs-gateway 公开 Token 校验接口：
 
