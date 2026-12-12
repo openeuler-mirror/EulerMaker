@@ -228,6 +228,22 @@ Snapshot、BuildInfo 和 RpmRepo 为控制器维护的只读资源，前端不�
 
 Project 普通配置使用结构化表单。复杂且可能丢失未知字段的对象不能通过“读取—局部表单—整体 PUT”更新，应发送 Merge Patch，并携带当前 `resourceVersion`。发生 409 时保留用户草稿，重新加载服务端对象并提示用户比较后重试。
 
+工程 Owner 可删除终态构建。列表按工程和架构独立查询最新已发布 Build（Success/publish，limit=1），
+查询不带历史页的 continue 或单包筛选条件。只有该结果对应的已发布构建显示删除入口；查询失败时禁用相关操作并提供重试。
+“最新已发布”标识描述构建历史记录，不代表删除过程中的 Artifact Manager current 实时状态。
+最终资格由 API Server 校验。
+
+删除确认框根据冻结的 baseBuildRef 显示具体回滚构建名；空引用明确提示撤销发布和仓库不可用，
+缺失引用则禁止确认。请求携带原 UID/resourceVersion。409 按标准 Status.details.causes 中的
+BuildNotLatestPublished、BuildDependency、BuildTargetBusy 分别提示非最新版本、依赖和并发占用，
+并以文本展示后端具体说明。未知冲突仍展示后端说明，不统一当作记录已变化，也不自动换版本重试。
+
+DELETE 成功只表示受理。前端每 5 秒按名称查询待删除 Build，离开当前历史页仍继续跟踪；
+查询失败显示提示并重试，不推断完成。收到 404 或确认同名对象 UID 已替换才确认原对象删除完成，
+重新从第一页查询，避免使用旧分页快照，并重新读取各架构最新发布记录。
+离开工程或卸载页面时停止旧任务的状态更新；再次加载列表时恢复对删除中对象的跟踪。
+
+
 ### 5.6 Build 创建流程
 
 工程详情提供全量构建、增量构建、单包构建和指定增量四个入口。单包构建与指定增量弹窗从 `Project.spec.packageRepos` 展示可搜索的软件包多选列表，至少选择一个软件包，并将所选名称写入 `spec.packages`；全量和普通增量不提交该字段。四种类型均在弹窗中选择工程已配置的 Build target，默认全选；每个目标创建一条 Build 记录。

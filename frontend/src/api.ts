@@ -8,6 +8,8 @@ export class ApiError extends Error {
     readonly status: number,
     readonly translationKey: string,
     readonly code?: string,
+    readonly serverMessage?: string,
+    readonly causes: string[] = [],
   ) {
     super(translationKey);
   }
@@ -35,7 +37,12 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
     const reason = body && typeof body === "object" && "reason" in body ? body.reason : undefined;
     const key = reason === "FullBuildRequired" ? "project.fullBuildRequired" : errorKeyForStatus(response.status);
     const code = body && typeof body === "object" && "code" in body && typeof body.code === "string" ? body.code : undefined;
-    throw new ApiError(response.status, key, code);
+    const serverMessage = body && typeof body === "object" && "message" in body && typeof body.message === "string" ? body.message : undefined;
+    const details = body && typeof body === "object" && "details" in body ? body.details : undefined;
+    const rawCauses = details && typeof details === "object" && "causes" in details ? details.causes : undefined;
+    const causes = Array.isArray(rawCauses) ? rawCauses.flatMap(cause =>
+      cause && typeof cause === "object" && typeof cause.reason === "string" ? [cause.reason] : []) : [];
+    throw new ApiError(response.status, key, code, serverMessage, causes);
   }
   if (response.status === 204) return undefined as T;
   return (await response.json()) as T;

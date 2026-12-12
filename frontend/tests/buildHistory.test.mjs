@@ -30,6 +30,8 @@ test("build history shows a separate publication badge only for non-single build
     const app = Vue.createSSRApp({
       setup: () => ({
         build: { spec: { buildType } },
+        pendingBuildDeletions: {},
+        isLatestPublishedBuild: () => false,
         buildDisplayStatus: () => "BuildCompleted",
         buildPublishStatus: () => "NotPublishing",
       }),
