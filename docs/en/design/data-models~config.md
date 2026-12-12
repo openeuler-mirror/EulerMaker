@@ -283,7 +283,7 @@ ServiceEndpoints separates control-plane and Runner addresses. artifactManagers 
 
 Git Runner addresses are HTTP(S) service bases without /git or repository paths, e.g. http://git.internal:8084. Combine with clone_path /git/atomgit.com/src-openeuler/gcc.git for the actual URL. Preserve reverse-proxy path prefixes. Both Runner addresses may be empty/omitted, with no fallback to management internalURL.
 
-The ebs.io/artifacts annotation and artifact://{instance}/... keep their semantics. On Project creation/annotation change, API Server verifies the artifactManagers key, default when absent. Other Project updates skip this check; Project stores no physical address.
+The ebs.io/artifacts annotation and artifact://{instance}/... keep their semantics. Gateway restricts adding, changing or removing this annotation to Ops/Admin project owners. Ordinary users cannot explicitly set it at creation; omission selects default. Unrelated updates preserving its existing value remain allowed. On Project creation/annotation change, API Server verifies the artifactManagers key, default when absent. Other Project updates skip this check; Project stores no physical address.
 
 Git Server returns deployment-independent clone_path (/git/...). Controller Manager prefixes git-server:// to produce git-server:///git/... in Snapshot.cloneURL and then Job payload.clone_url, never rewriting it with gitServer.internalURL. Empty authority identifies the sole Git Server. See [Runner](runner.md) for mode selection/local payload rewriting.
 

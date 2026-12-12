@@ -115,6 +115,9 @@ func (a *Authorizer) prepareProjectCreate(ctx context.Context, who identity.Prin
 	if meta == nil {
 		return &Error{Status: http.StatusBadRequest, Message: "Project metadata is required"}
 	}
+	if _, exists := objectMap(meta["annotations"])[ebsv1.ProjectArtifactsAnnotation]; exists && !who.IsPrivileged() {
+		return deny("Project artifact instance requires Ops or Admin")
+	}
 	labels := objectMap(meta["labels"])
 	if labels == nil {
 		labels = make(map[string]any)
@@ -143,6 +146,12 @@ func (a *Authorizer) prepareProjectCreate(ctx context.Context, who identity.Prin
 func (a *Authorizer) validateProjectUpdate(ctx context.Context, who identity.Principal, old, candidate mutation.Object) error {
 	oldMeta := objectMap(old["metadata"])
 	newMeta := objectMap(candidate["metadata"])
+	oldValue, oldSet := objectMap(oldMeta["annotations"])[ebsv1.ProjectArtifactsAnnotation]
+	newValue, newSet := objectMap(newMeta["annotations"])[ebsv1.ProjectArtifactsAnnotation]
+	if (oldSet != newSet || !reflect.DeepEqual(oldValue, newValue)) &&
+		(!who.IsPrivileged() || objectMap(oldMeta["labels"])[ebsv1.ProjectOwnerUserLabel] != who.Subject) {
+		return deny("Project artifact instance requires an Ops or Admin owner")
+	}
 	return a.validateProjectLabels(ctx, who, oldMeta, newMeta)
 }
 

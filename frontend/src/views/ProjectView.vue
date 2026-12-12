@@ -239,6 +239,7 @@
             </div>
             <p v-if="!memberUsernames.length" class="config-empty user-empty">{{ t("project.noMembers") }}</p>
           </article>
+          <ProjectAnnotations v-if="projectIsFull" :key="project.metadata?.uid || name" :project="project" @saved="project = $event" />
           <ProjectLabels v-if="projectIsFull" :key="project.metadata?.uid || name" :project="project" @saved="project = $event" />
         </div>
 
@@ -433,6 +434,7 @@ import ModalDialog from "@/components/ModalDialog.vue";
 import PackageReposYamlEditor from "@/components/PackageReposYamlEditor.vue";
 import ProjectReleaseRepoPicker from "@/components/ProjectReleaseRepoPicker.vue";
 import ProjectLabels from "@/components/ProjectLabels.vue";
+import ProjectAnnotations from "@/components/ProjectAnnotations.vue";
 import BuildTargetFields from "@/components/BuildTargetFields.vue";
 import { useBuildTargetConfig } from "@/composables/useBuildTargetConfig";
 import StatusBadge from "@/components/StatusBadge.vue";

@@ -291,7 +291,7 @@ type ServiceEndpoints struct {
 
 Git Server 的 Runner 地址填写 HTTP(S) 服务基础入口，不附加 `/git` 或仓库路径；例如 `http://git.internal:8084`，与 `clone_path: /git/atomgit.com/src-openeuler/gcc.git` 拼接后才是实际克隆地址。代理存在额外路径前缀时，将前缀保留在配置中。两个地址均可省略或为空，不回退到管理面的 `internalURL`。
 
-`ebs.io/artifacts` annotation 及 `artifact://{instance}/...` 保持原语义。Project 创建或修改该 annotation 时，apiserver 检查 `artifactManagers` 中是否存在目标键；未设置时检查 `default`。其他 Project 更新不重新检查，不在 Project 中存放物理地址。
+`ebs.io/artifacts` annotation 及 `artifact://{instance}/...` 保持原语义。Gateway 仅允许 Ops/Admin 工程 owner 新增、修改或删除该 annotation；普通用户创建工程时也不能显式设置该项，未设置时使用 default。保留原值的无关更新不受此限制。Project 创建或修改该 annotation 时，apiserver 检查 `artifactManagers` 中是否存在目标键；未设置时检查 `default`。其他 Project 更新不重新检查，不在 Project 中存放物理地址。
 
 Git Server 返回与部署地址无关的 `clone_path`（`/git/...`）。Controller Manager 客户端加 `git-server://` 前缀，形成 `git-server:///git/...` 逻辑地址，固化到 Snapshot `cloneURL`，再进入 Job payload 的 `clone_url`；不使用 `gitServer.internalURL` 重写该逻辑地址。空 authority 表示当前唯一的 Git Server。Runner 的模式选择及本地 payload 转换见 [Runner 设计](runner.md)。
 
