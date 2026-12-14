@@ -160,3 +160,5 @@ npm run dev
 Project 支持 `spec.packageURLTemplate`（例如 `https://atomgit.com/src-openeuler/{name}.git`）。包条目省略 `url` 时，Build Controller 在创建 Snapshot 时补全并固定地址；显式 URL 优先，模板变更不影响已有 Snapshot。
 
 Runner 对 Docker/containerd 构建容器实施 Job CPU、内存限制；资源单位和升级要求见 [Runner 设计](docs/zh/design/runner.md)。
+
+Runner 支持通过 Docker/containerd API 采集 Job 内存摘要，区分内核峰值与采样峰值，未知 OOM 次数留空，并在容器清理前持久化。详见 [Runner 设计](docs/zh/design/runner.md)。

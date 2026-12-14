@@ -282,6 +282,15 @@ func (e *CTExecutor) Execute(ctx context.Context, job gateway.JobResource) (stri
 	}()
 
 	exitCode, waitErr := waitContainer(ctx, container, id, gracePeriod)
+	if monitored, ok := container.(interface {
+		Finalize(context.Context, string) error
+	}); ok {
+		saveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := monitored.Finalize(saveCtx, id); err != nil {
+			log.Printf("persist Job memory: %v", err)
+		}
+		cancel()
+	}
 	if signingSession != nil {
 		if err := signingSession.Close(); err != nil {
 			log.Printf("clean completed Job signing socket: %v", err)

@@ -854,6 +854,29 @@ pkg/signing owns proxy/client; pkg/service supplies pinned target; Agent injects
 
 Automated coverage includes local proxy, Python client, executor lifecycle, and both backends' mount settings. Real root/non-root runtime calls and EFI/KO/IMA usability still require deployment acceptance. See [Script signing](data-models~script.md#build-stage-file-signing). Deploy Runner/Script/Artifact Manager compatibly and update existing Script/rpmbuild contents; Runner-only upgrade does not change old scripts.
 
+### 8.9 Build Container Memory Statistics
+
+The CT executor collects a memory summary for each Job execution through the existing runtime connection. Docker uses Engine Stats, Inspect, and container OOM events available at exit. Event history can be truncated. Containerd uses `Task.Metrics()`. Both use the existing deployment templates and socket permissions.
+
+| Metric | Docker | Containerd |
+| --- | --- | --- |
+| Peak memory | Use `memory_stats.max_usage` when available on cgroup v1. On v2, take the maximum of valid `memory_stats.usage` samples | Use `memory.usage.max` on v1 or `memory.max_usage` on v2 when available. Fall back to the maximum of valid samples |
+| OOM kills | Leave the count absent. Set `oomObserved=true` on `OOMKilled=true` or a container OOM event | Use `memory_events.oom_kill` on v2 or `memory_oom_control.oom_kill` when positive on v1. A zero v1 value remains absent because the protocol cannot distinguish missing support |
+
+The completion record and Job API carry the following summary under `status.resourceUsage.memory`.
+
+- `peakBytes` is measured in bytes. `peakSource` is `kernel` or `sampled`. A sampled peak is an observed lower bound. A kernel peak covers the container lifetime through the last successful read.
+- `oomKills` counts observed processes killed by an OOM killer in that execution's container. Omit the field when the count cannot be established and retain a confirmed zero. Use `oomObserved` for positive runtime evidence of OOM. Event counts, `failcnt`, and exit codes cannot establish the process count.
+- `collectionStatus` is `complete`, `partial`, or `unavailable`. Complete requires a confirmed final snapshot with both a kernel peak and an OOM kill count. Mark available data as partial when the final snapshot is missing, the peak is sampled, or counter support is unknown. Record a reason when no metrics are available.
+
+Start collection as soon as the container starts and sample every 2 seconds with a 3-second per-read timeout. Atomically checkpoint the latest summary at `${rootDir}/memory/{project}/{jobName}/{jobUID}.json`, recording the container ID and resetting the summary when a new container is created. After restart, recover checkpoints by managed container identity so a new container starts with its own counters.
+
+On exit, failure, timeout, or cancellation, use a separate bounded context for the final read. Containerd takes and persists this snapshot in `observeExit` before task deletion. When the Docker API cannot read metrics after exit, use the last successful running snapshot. Short tasks may have no valid sample, and runtimes may release metrics before the final read. Recovery also saves the available summary before removing an orphaned container.
+
+Persist the final summary atomically and sync the file and parent directory before removing the container. Retry write failures within a separate deadline. If writes still fail, retain the stopped container, available checkpoints, and diagnostics for recovery to finish saving and removing it. Normal completion reports the summary through the existing PostRun and final status writes, with the same UID, ownership, terminal status, and retry rules. Record collection errors separately from the build outcome. For aborted, terminal, and deleted Jobs, save the summary locally and preserve the existing server status protections.
+
+For deployment acceptance, exercise success, failure, timeout, and cancellation on both runtimes, including short tasks, missing metrics, restart recovery, and write retries. Compare peaks and counts against raw cgroup metrics under a controlled memory load. Verify that a regular SIGKILL leaves the OOM count unchanged and that the runtime cleanup follows persistence.
+
 ## 9. Failure Handling
 
 | Scenario | Handling |

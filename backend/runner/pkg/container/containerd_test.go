@@ -592,3 +592,32 @@ func TestContainerdIntegration(t *testing.T) {
 		t.Fatalf("runtime log remains after recovery: %v", err)
 	}
 }
+
+func TestContainerdPersistsMemoryBeforeTaskDeletion(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprint(fail), func(t *testing.T) {
+			saved, deleted := false, false
+			r := &Containerd{ctx: context.Background(), beforeDelete: func(context.Context, string) error {
+				if fail {
+					return errors.New("disk full")
+				}
+				saved = true
+				return nil
+			}}
+			task := &cleanupTask{deleteFn: func(context.Context) error {
+				if !saved {
+					t.Fatal("task deleted before memory persisted")
+				}
+				deleted = true
+				return nil
+			}}
+			execution := &containerdExecution{done: make(chan struct{}), code: -1}
+			exits := make(chan containerd.ExitStatus, 1)
+			exits <- *containerd.NewExitStatus(7, time.Now(), nil)
+			r.observeExit(task, exits, execution)
+			if deleted == fail || execution.code != 7 || (execution.cleanupErr != nil) != fail {
+				t.Fatalf("deleted=%v execution=%+v", deleted, execution)
+			}
+		})
+	}
+}

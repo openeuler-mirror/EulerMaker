@@ -169,3 +169,11 @@ Runner 不设置签名并发上限、准入数量限制或本地等待队列，�
 构建镜像需要 Python 3 标准库；root/非 root 均使用上述固定路径，不依赖 `runuser` 保留环境变量。不要覆盖 `/run/ebs-signing` 或它的父路径。容器化 Runner 和宿主机运行时必须看到同一绝对路径的 Runner 根目录。容器退出或 Job 中止时关闭本地代理，重启先停止旧容器再清理遗留 Socket。
 
 Runner 客户端、代理及 CT 执行器接入已实现；默认 `rpmbuild` 已提供临时 `brp-ebs-sign` 适配，真实 EFI/KO/IMA 文件验收仍待完成。已有部署还须更新 `Script/rpmbuild`，仅更新 Runner 或重启 apiserver 不会替换已有脚本内容。详细契约见 [Runner 设计](../../docs/zh/design/runner.md#十三构建阶段文件签名代理)。
+
+### Job 内存统计
+
+Runner 通过 Docker Stats/Inspect 和 containerd Task.Metrics 采集内存摘要，使用现有运行时连接。每 2 秒采集一次，单次读取期限为 3 秒。状态写入 `Job.status.resourceUsage.memory`，本地检查点位于 `${rootDir}/memory/{project}/{jobName}/{jobUID}.json`。更新服务端 API 和 Gateway 后再升级 Runner，以接受新增状态字段。
+
+`peakSource=kernel` 表示后端提供的内核峰值，`sampled` 表示观测到的最大样本。Docker OOM 次数留空，Inspect 或退出时可用的历史事件提供正向 `oomObserved` 信号。containerd v1 无法确认零计数的支持能力时也留空。详情见 [Runner 设计](../../docs/zh/design/runner.md)。
+
+清理前保存最终摘要，写入失败时保留已停止容器供恢复重试。已有快照按容器 ID 恢复，新执行重置摘要。检查点包含故障诊断，可随已归档 Job 的本地数据维护清理。真实运行时峰值和 OOM 计数需在目标节点通过受控负载验收。

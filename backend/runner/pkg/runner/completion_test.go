@@ -2,10 +2,14 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +17,7 @@ import (
 
 	"ebs-runner/pkg/artifact"
 	"ebs-runner/pkg/gateway"
+	"ebs-runner/pkg/memory"
 	"ebs-runner/pkg/options"
 )
 
@@ -350,5 +355,103 @@ func TestCompletionRejectsCorruptRecord(t *testing.T) {
 	job.Metadata.UID = "new-uid"
 	if record, err := loadCompletion(root, job); err != nil || record != nil {
 		t.Fatalf("reused old UID record: %v %v", record, err)
+	}
+}
+
+type completionTokens struct{}
+
+func (completionTokens) Token(context.Context) (string, error) { return "test-token", nil }
+func (completionTokens) RefreshAfterUnauthorized(context.Context, string) (string, error) {
+	return "test-token", nil
+}
+
+func TestPostRunMemoryUsageThroughHTTP(t *testing.T) {
+	for _, wantPhase := range []string{"Succeeded", "Failed"} {
+		t.Run(wantPhase, func(t *testing.T) {
+			root := t.TempDir()
+			job := completionJob()
+			usage := memory.MemoryUsage{PeakBytes: memory.Uint(4096), PeakSource: "kernel", OOMKills: memory.Uint(0), CollectionStatus: "complete"}
+			if err := memory.Save(root, &memory.Record{Version: 1, Project: "p", Job: "j", UID: "u", ContainerID: "container", Finalized: true, Memory: usage}); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(root, "results", "p", "j"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			var executionErr error
+			if wantPhase == "Failed" {
+				executionErr = errors.New("build failed")
+			}
+			if err := recordExecution(root, job, executionErr, false); err != nil {
+				t.Fatal(err)
+			}
+			record, err := loadCompletion(root, job)
+			if err != nil || record == nil {
+				t.Fatalf("load completion: %v", err)
+			}
+			var mu sync.Mutex
+			stored := job
+			var writes []gateway.JobStatus
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case req.Method == http.MethodGet && req.URL.Path == "/apis/ebs/v1/projects/p/jobs/j":
+				case req.Method == http.MethodPatch && req.URL.Path == "/apis/ebs/v1/projects/p/jobs/j/status":
+					var patch struct {
+						Metadata gateway.ObjectMeta `json:"metadata"`
+						Status   gateway.JobStatus  `json:"status"`
+					}
+					if err := json.NewDecoder(req.Body).Decode(&patch); err != nil {
+						http.Error(w, err.Error(), 400)
+						return
+					}
+					if patch.Metadata.ResourceVersion != stored.Metadata.ResourceVersion {
+						http.Error(w, "conflict", 409)
+						return
+					}
+					// Store only what crossed the HTTP boundary, never the caller's intended status.
+					stored.Status = patch.Status
+					writes = append(writes, patch.Status)
+					stored.Metadata.ResourceVersion = fmt.Sprint(len(writes) + 1)
+				default:
+					http.Error(w, "unexpected request", 404)
+					return
+				}
+				if err := json.NewEncoder(w).Encode(stored); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer server.Close()
+			client, err := gateway.NewClient(server.URL, completionTokens{}, server.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := &Agent{
+				cfg:       options.Config{RootDir: root, Artifact: artifact.Config{Upload: artifact.UploadConfig{Timeout: time.Second}}},
+				client:    client,
+				artifacts: &artifact.Processor{Remote: &fakeArtifactRemote{}, RootDir: root, MaxFileSize: 1024, MaxJobSize: 2048, MaxFiles: 10, Concurrency: 1},
+				cleanup:   &artifact.CleanupManager{RootDir: root},
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			a.resumeCompletion(ctx, "u", job, record)
+			mu.Lock()
+			defer mu.Unlock()
+			if stored.Status.Phase != wantPhase || stored.Status.EndTime == nil || len(writes) != 2 {
+				t.Fatalf("completion did not converge: status=%+v writes=%d", stored.Status, len(writes))
+			}
+			if writes[0].Phase != "Running" || writes[0].Stage != "PostRun" {
+				t.Fatalf("missing PostRun transition: %+v", writes[0])
+			}
+			for _, status := range writes {
+				if !reflect.DeepEqual(status.ResourceUsage, &memory.ResourceUsage{Memory: &usage}) {
+					t.Fatalf("memory summary lost: %+v", status)
+				}
+			}
+			if remaining, err := loadCompletion(root, job); err != nil || remaining != nil {
+				t.Fatalf("completion checkpoint not cleared: %+v %v", remaining, err)
+			}
+		})
 	}
 }

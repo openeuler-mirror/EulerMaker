@@ -371,3 +371,21 @@ func TestDockerIntegration(t *testing.T) {
 		t.Fatalf("forced stop = %d, %v", code, err)
 	}
 }
+
+func TestDockerMemorySampleDoesNotInventOOMCount(t *testing.T) {
+	runtime := dockerTestRuntime(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/json") {
+			_, _ = io.WriteString(w, `{"State":{"Running":true},"HostConfig":{"Memory":200}}`)
+		} else {
+			_, _ = io.WriteString(w, `{"read":"2026-12-12T00:00:00Z","memory_stats":{"usage":100,"limit":200}}`)
+		}
+	})
+	sample, err := runtime.Memory(context.Background(), "id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sample.OOMKills != nil || sample.PeakBytes != nil || sample.UsageBytes == nil || *sample.UsageBytes != 100 {
+		t.Fatalf("sample=%+v", sample)
+	}
+}

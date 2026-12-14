@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"ebs-runner/pkg/memory"
 )
 
 const testRunnerInstanceID = "01234567-89ab-4def-8123-456789abcdef"
@@ -357,5 +359,47 @@ func TestJobStatusPatchUsesObservedVersionAndExplicitClears(t *testing.T) {
 	job.Metadata.ResourceVersion = ""
 	if _, err := client.UpdateJobStatus(context.Background(), job, JobStatus{}); err == nil {
 		t.Fatal("unconditional update accepted")
+	}
+}
+
+func TestJobStatusPatchIncludesResourceUsage(t *testing.T) {
+	job := JobResource{Metadata: ObjectMeta{Name: "j", Namespace: "p", UID: "u", ResourceVersion: "7"}}
+	for _, tc := range []struct {
+		name  string
+		usage *memory.ResourceUsage
+		want  string
+	}{
+		{"kernel", &memory.ResourceUsage{Memory: &memory.MemoryUsage{
+			PeakBytes: memory.Uint(4096), PeakSource: "kernel", OOMKills: memory.Uint(0), CollectionStatus: "complete",
+		}}, `{"memory":{"peakBytes":4096,"peakSource":"kernel","oomKills":0,"collectionStatus":"complete"}}`},
+		{"sampled", &memory.ResourceUsage{Memory: &memory.MemoryUsage{
+			PeakBytes: memory.Uint(2048), PeakSource: "sampled", OOMObserved: memory.Bool(true), CollectionStatus: "partial",
+		}}, `{"memory":{"peakBytes":2048,"peakSource":"sampled","oomObserved":true,"collectionStatus":"partial"}}`},
+		{"unavailable", &memory.ResourceUsage{Memory: &memory.MemoryUsage{CollectionStatus: "unavailable", Reason: "no sample"}},
+			`{"memory":{"collectionStatus":"unavailable","reason":"no sample"}}`},
+		{"clear", nil, "null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newTestClient(t, func(req *http.Request) (*http.Response, error) {
+				var body struct {
+					Status map[string]any `json:"status"`
+				}
+				if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+					t.Fatal(err)
+				}
+				var want any
+				if err := json.Unmarshal([]byte(tc.want), &want); err != nil {
+					t.Fatal(err)
+				}
+				if got, ok := body.Status["resourceUsage"]; !ok || !reflect.DeepEqual(got, want) {
+					t.Fatalf("status=%v, want resourceUsage=%s", body.Status, tc.want)
+				}
+				return response(http.StatusOK, `{"metadata":{"uid":"u","resourceVersion":"8"},"status":{"resourceUsage":`+tc.want+`}}`), nil
+			})
+			got, err := client.UpdateJobStatus(context.Background(), job, JobStatus{ResourceUsage: tc.usage})
+			if err != nil || !reflect.DeepEqual(got.Status.ResourceUsage, tc.usage) {
+				t.Fatalf("response=%+v err=%v", got, err)
+			}
+		})
 	}
 }
