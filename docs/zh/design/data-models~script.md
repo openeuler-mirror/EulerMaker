@@ -50,6 +50,8 @@ PR 引用在 Snapshot 阶段解析，完整引用保留在 Job payload 的 `orig
 
 `BuildInfo.spec.buildPayload.use_git_lfs` 是包仓库名列表，命中时 Job 携带 `use_git_lfs: true` 与 `package_name`。该开关可与 `.ebs-sources.yaml` 并存：携带 source_plan 时，先按计划检出固定提交，再对 main 和所有关联源码执行 LFS 下载，随后按 exports 打包，详见[多源码流程](#8-多源码清单与脚本消费)。未携带计划的旧主包路径从固定地址 `https://atomgit.com/src-openeuler/${package_name}.git` 获取源码，检出 Snapshot 的 commit_id 后执行 `git lfs pull`，非命中 Job 使用 clone_url。启用该开关时构建镜像必须预装 Git LFS；无法获取该 commit 或 LFS 对象时明确失败，不切换引用。
 
+默认脚本对每个源码仓库的 LFS 下载最多尝试 10 次（含首次），失败后间隔 2 秒再试。单源码使用 clone_url 时，若自动 smudge 失败，脚本在新克隆目录中跳过 smudge 重新检出同一提交，再用剩余的 9 次机会执行 `git lfs pull`。多源码按来源独立计数。尝试耗尽后终止构建。
+
 `BuildInfo.spec.buildPayload.use_root` 也是包仓库名列表。命中时 Job 携带 `use_root: true`，默认脚本直接以 root 运行 `rpmbuild -ba`；未命中时，在安装构建依赖和准备源码后，将 `/workspace/rpmbuild` 交给 `eulermaker` 用户，并以该用户运行 `rpmbuild -ba`。执行 `rpmbuild` 前，脚本为实际构建用户写入 Maven `settings.xml`：root 使用 `/root/.m2`，普通构建使用 `/home/eulermaker/.m2`；默认将全部 Maven 仓库请求转向华为云镜像，本地仓库位于对应的 `.m2/repository`，目录归构建用户所有。其他准备、产物拷贝和安装检查步骤仍以 root 运行。构建镜像需提供 `useradd` 和 `runuser`。
 
 `BuildInfo.spec.buildPayload.use_xz` 也是包仓库名列表。命中时 Job 携带 `use_xz: true`；默认脚本在执行 `rpmbuild` 前，将 `SOURCES` 下每个非隐藏目录另打包为同名 `.tar.xz`，未命中时打包为 `.tar.gz`，原目录不删除。构建镜像需提供 `tar`，使用 `use_xz` 时还需提供 `xz`。
