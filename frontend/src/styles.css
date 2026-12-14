@@ -135,6 +135,13 @@ body.modal-open { overflow: hidden; }
 .search-box:focus-within { background: #fff; border-color: #7bb5f7; box-shadow: 0 0 0 3px rgb(20 120 242 / 10%); }
 .search-box svg { width: 17px; color: #8591a2; }
 .search-box input { width: 100%; border: 0; outline: 0; color: var(--ink); background: transparent; font-size: 14px; }
+.project-sort-button { display: inline-flex; align-items: center; gap: 6px; padding: 0; border: 0; color: inherit; background: transparent; font: inherit; cursor: pointer; }
+.project-sort-button:focus-visible { outline: 2px solid #68aaf4; outline-offset: 4px; }
+.project-sort-arrows { display: inline-flex; flex-direction: column; color: #9aa6b6; }
+.project-sort-arrows svg { width: 12px; height: 10px; }
+.project-sort-arrows svg + svg { margin-top: -3px; }
+.project-sort-arrows .active { color: var(--blue); }
+
 .project-table-wrap { overflow-x: auto; }
 .project-table { width: 100%; border-collapse: collapse; font-size: 14px; }
 .project-table th { padding: 13px 14px; color: #758196; background: #f6f8fb; border-bottom: 1px solid var(--line); text-align: left; font-size: 12px; font-weight: 650; white-space: nowrap; }

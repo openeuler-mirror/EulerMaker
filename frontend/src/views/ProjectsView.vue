@@ -390,11 +390,7 @@ function formatDate(value?: string): string {
 
 <style scoped>
 .list-toolbar { flex-wrap: wrap; }
-.project-sort-button { display: inline-flex; align-items: center; gap: 6px; padding: 0; border: 0; color: inherit; background: transparent; font: inherit; cursor: pointer; }
-.project-sort-button:focus-visible { outline: 2px solid #68aaf4; outline-offset: 4px; }
-.project-sort-arrows { display: inline-flex; flex-direction: column; color: #9aa6b6; }
-.project-sort-arrows svg { width: 12px; height: 10px; }
-.project-sort-arrows .active, .distro-filter-active { color: var(--blue); }
+.distro-filter-active { color: var(--blue); }
 .related-projects-filter { position: relative; display: inline-flex; align-items: center; gap: 8px; margin-right: auto; color: #536176; font-size: 13px; white-space: nowrap; cursor: pointer; }
 .related-projects-filter:hover:not(.disabled), .related-projects-filter.selected { color: var(--blue); }
 .related-projects-filter.disabled { opacity: .5; cursor: not-allowed; }
