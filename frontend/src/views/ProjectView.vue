@@ -135,9 +135,19 @@
         <p v-if="pendingJobsLoading" class="config-empty">{{ t("project.loadingPendingJobs") }}</p>
         <p v-if="!nonTerminalJobs.length && !pendingJobsLoading" class="config-empty">{{ t("project.noRunningJobs") }}</p>
         <template v-if="nonTerminalJobs.length">
-          <div class="project-table-wrap"><table class="project-table"><thead><tr><th>{{ t("jobControl.name") }}</th><th><ColumnMultiFilter v-model="selectedRunningBuilds" :label="t('project.builds')" :all-label="t('project.allRunningBuilds')" :options="runningBuildOptions" :width="300" /></th><th><ColumnMultiFilter v-model="selectedRunningSpecs" label="Spec" :all-label="t('project.allRunningSpecs')" :options="runningSpecOptions" :width="280" searchable :search-placeholder="t('project.searchRunningSpecs')" :no-results-label="t('project.noMatchingRunningSpecs')" /></th><th><ColumnMultiFilter v-model="selectedRunningPackages" :label="t('project.buildInfoPackageName')" :all-label="t('project.allRunningPackages')" :options="runningPackageOptions" :width="280" searchable :search-placeholder="t('project.searchRunningPackages')" :no-results-label="t('project.noMatchingRunningPackages')" /></th><th><ColumnMultiFilter v-model="selectedRunningPhases" :label="t('jobControl.phase')" :all-label="t('project.allRunningJobPhases')" :options="runningPhaseOptions" /></th><th>Runner</th><th>{{ t("jobControl.startedAt") }}</th><th v-if="canAbortJobs">{{ t('admin.actions') }}</th></tr></thead><tbody>
+          <div class="project-table-wrap"><table class="project-table"><thead><tr><th>{{ t("jobControl.name") }}</th><th><ColumnMultiFilter v-model="selectedRunningBuilds" :label="t('project.builds')" :all-label="t('project.allRunningBuilds')" :options="runningBuildOptions" :width="300" /></th><th><ColumnMultiFilter v-model="selectedRunningSpecs" label="Spec" :all-label="t('project.allRunningSpecs')" :options="runningSpecOptions" :width="280" searchable :search-placeholder="t('project.searchRunningSpecs')" :no-results-label="t('project.noMatchingRunningSpecs')" /></th><th><ColumnMultiFilter v-model="selectedRunningPackages" :label="t('project.buildInfoPackageName')" :all-label="t('project.allRunningPackages')" :options="runningPackageOptions" :width="280" searchable :search-placeholder="t('project.searchRunningPackages')" :no-results-label="t('project.noMatchingRunningPackages')" /></th><th><ColumnMultiFilter v-model="selectedRunningPhases" :label="t('jobControl.phase')" :all-label="t('project.allRunningJobPhases')" :options="runningPhaseOptions" /></th><th>Runner</th>
+            <th :aria-sort="runningJobsAscending ? 'ascending' : 'descending'">
+              <button class="project-sort-button" type="button" @click="runningJobsAscending = !runningJobsAscending">
+                {{ t("jobControl.startedAt") }}
+                <span class="project-sort-arrows" aria-hidden="true">
+                  <CaretTop :class="{ active: runningJobsAscending }" />
+                  <CaretBottom :class="{ active: !runningJobsAscending }" />
+                </span>
+              </button>
+            </th>
+            <th v-if="canAbortJobs">{{ t('admin.actions') }}</th></tr></thead><tbody>
             <template v-for="job in visibleRunningJobs" :key="job.metadata?.uid || job.metadata?.name">
-              <tr><td><button v-if="job.metadata?.name" class="job-name-link job-name-button" type="button" :aria-expanded="expandedRunningJobName === job.metadata.name" :aria-label="t('jobLog.open', { name: job.metadata.name })" @click="toggleRunningJobLog(job.metadata.name)">{{ job.metadata.name }}</button><span v-else>{{ t("common.emptyValue") }}</span></td><td>{{ job.metadata?.labels?.["ebs.io/build-name"] || t("common.emptyValue") }}</td><td>{{ displayEncodedName(job.metadata?.labels?.["ebs.io/spec-name"]) || t("common.emptyValue") }}</td><td>{{ displayEncodedName(job.metadata?.labels?.[PACKAGE_NAME_LABEL]) || t('common.emptyValue') }}</td><td><StatusBadge :value="job.status?.phase" /></td><td>{{ job.status?.runner || t("common.emptyValue") }}</td><td>{{ formatDate(job.status?.startTime || job.metadata?.creationTimestamp) }}</td><td v-if="canAbortJobs"><button v-if="job.metadata?.uid && abortableJob(job)" class="text-button danger-link" type="button" :disabled="abortingJob" @click="openJobAbortDialog(job)">{{ t('jobControl.abort') }}</button></td></tr>
+              <tr><td><button v-if="job.metadata?.name" class="job-name-link job-name-button" type="button" :aria-expanded="expandedRunningJobName === job.metadata.name" :aria-label="t('jobLog.open', { name: job.metadata.name })" @click="toggleRunningJobLog(job.metadata.name)">{{ job.metadata.name }}</button><span v-else>{{ t("common.emptyValue") }}</span></td><td>{{ runningBuildLabel(job) || t("common.emptyValue") }}</td><td>{{ displayEncodedName(job.metadata?.labels?.["ebs.io/spec-name"]) || t("common.emptyValue") }}</td><td>{{ displayEncodedName(job.metadata?.labels?.[PACKAGE_NAME_LABEL]) || t('common.emptyValue') }}</td><td><StatusBadge :value="job.status?.phase" /></td><td>{{ job.status?.runner || t("common.emptyValue") }}</td><td>{{ formatDate(job.status?.startTime || job.metadata?.creationTimestamp) }}</td><td v-if="canAbortJobs"><button v-if="job.metadata?.uid && abortableJob(job)" class="text-button danger-link" type="button" :disabled="abortingJob" @click="openJobAbortDialog(job)">{{ t('jobControl.abort') }}</button></td></tr>
               <tr v-if="expandedRunningJobName === job.metadata?.name && job.metadata?.name" class="spec-jobs-row"><td :colspan="canAbortJobs ? 8 : 7"><JobLogInline :project="name" :job-name="job.metadata.name" /></td></tr>
             </template>
           </tbody></table></div>
@@ -430,7 +440,7 @@
 </template>
 
 <script setup lang="ts">
-import { ArrowLeft, ArrowRight, Check, CircleCheckFilled, Delete, DocumentCopy, Download, Edit, Operation, Plus, Search, Tickets, WarningFilled } from "@element-plus/icons-vue";
+import { ArrowLeft, ArrowRight, CaretBottom, CaretTop, Check, CircleCheckFilled, Delete, DocumentCopy, Download, Edit, Operation, Plus, Search, Tickets, WarningFilled } from "@element-plus/icons-vue";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import { useI18n } from "vue-i18n";
@@ -510,7 +520,7 @@ const selectedRunningBuilds = ref<string[]>([]);
 const selectedRunningSpecs = ref<string[]>([]);
 const selectedRunningPackages = ref<string[]>([]);
 const selectedRunningPhases = ref<string[]>([]);
-const runningBuildOptions = computed(() => [...new Set(nonTerminalJobs.value.map((job) => job.metadata?.labels?.["ebs.io/build-name"] || ""))]
+const runningBuildOptions = computed(() => [...new Set(nonTerminalJobs.value.map(runningBuildLabel))]
   .sort((left, right) => left.localeCompare(right))
   .map((value) => ({ value, label: value || t("common.emptyValue") })));
 const displayEncodedName = (value?: string) => value ? decodeSpecName(value) || value : "";
@@ -526,12 +536,13 @@ const runningPhaseOptions = computed(() => [...new Set(nonTerminalJobs.value.map
     const key = `status.${value.toLowerCase()}`;
     return { value, label: value && te(key) ? t(key) : value || t("common.unknown") };
   }));
-const filteredRunningJobs = computed(() => nonTerminalJobs.value.filter((job) =>
-  (!selectedRunningBuilds.value.length || selectedRunningBuilds.value.includes(job.metadata?.labels?.["ebs.io/build-name"] || "")) &&
+const runningJobsAscending = ref(false);
+const filteredRunningJobs = computed(() => sortJobsByStartTime(nonTerminalJobs.value.filter((job) =>
+  (!selectedRunningBuilds.value.length || selectedRunningBuilds.value.includes(runningBuildLabel(job))) &&
   (!selectedRunningSpecs.value.length || selectedRunningSpecs.value.includes(job.metadata?.labels?.["ebs.io/spec-name"] || "")) &&
   (!selectedRunningPackages.value.length || selectedRunningPackages.value.includes(job.metadata?.labels?.[PACKAGE_NAME_LABEL] || "")) &&
   (!selectedRunningPhases.value.length || selectedRunningPhases.value.includes(job.status?.phase || "")),
-));
+), runningJobsAscending.value));
 const runningJobsPage = ref(1);
 const runningJobsPageSize = 20;
 const runningJobsTotalPages = computed(() => Math.max(1, Math.ceil(filteredRunningJobs.value.length / runningJobsPageSize)));
@@ -931,7 +942,7 @@ watch(packageSearch, () => {
   packageCurrentPage.value = 1;
 });
 
-watch([selectedRunningBuilds, selectedRunningSpecs, selectedRunningPackages, selectedRunningPhases], () => {
+watch([selectedRunningBuilds, selectedRunningSpecs, selectedRunningPackages, selectedRunningPhases, runningJobsAscending], () => {
   runningJobsPage.value = 1;
 });
 
@@ -1014,7 +1025,7 @@ async function loadResources(): Promise<void> {
   let runningJobs: Job[] = [];
   let pendingJobs: Job[] = [];
   const updateJobs = () => {
-    nonTerminalJobs.value = sortJobsByStartTime([...runningJobs, ...pendingJobs]);
+    nonTerminalJobs.value = [...runningJobs, ...pendingJobs];
     runningJobsPage.value = Math.min(runningJobsPage.value, runningJobsTotalPages.value);
   };
   void listJobsByPhase(base, "Running").then((jobs) => {
@@ -1142,9 +1153,17 @@ async function listJobsByPhase(base: string, phase: "Pending" | "Running"): Prom
   return jobs;
 }
 
-function sortJobsByStartTime(jobs: Job[]): Job[] {
+function runningBuildLabel(job: Job): string {
+  const labels = job.metadata?.labels;
+  const arch = labels?.["ebs.io/target-arch"];
+  const build = labels?.["ebs.io/build-name"] || "";
+  return arch && build ? `${arch}/${build}` : build;
+}
+
+function sortJobsByStartTime(jobs: Job[], ascending: boolean): Job[] {
   const startedAt = (job: Job) => Date.parse(job.status?.startTime || job.metadata?.creationTimestamp || "") || 0;
-  return jobs.sort((left, right) => startedAt(right) - startedAt(left));
+  const direction = ascending ? 1 : -1;
+  return jobs.sort((left, right) => direction * (startedAt(left) - startedAt(right)));
 }
 
 function toggleRunningJobs(): void {

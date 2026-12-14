@@ -169,7 +169,7 @@ onBeforeUnmount(() => {
 .app-select-trigger[aria-expanded="true"] .app-select-chevron { transform: rotate(180deg); }
 .compact .app-select-trigger { min-width: 150px; height: 34px; padding: 0 10px; color: #45546a; background: #fff; font-size: 13px; }
 .app-select.columnHeader { width: auto; }
-.columnHeader .app-select-trigger { height: auto; padding: 0; border: 0; border-radius: 0; color: inherit; background: transparent; font: inherit; justify-content: flex-start; gap: 6px; }
+.columnHeader .app-select-trigger { height: auto; padding: 0; border: 0; border-radius: 0; color: inherit; background: transparent; box-shadow: none; font: inherit; justify-content: flex-start; gap: 6px; }
 .columnHeader .app-select-trigger:focus-visible { outline: 2px solid #68aaf4; outline-offset: 4px; }
 .app-select-menu { position: fixed; z-index: 120; padding: 5px; overflow-y: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 12px 28px rgb(25 54 96 / 14%); }
 .app-select-search { position: sticky; top: -5px; padding: 4px 0 8px; background: var(--surface); }
