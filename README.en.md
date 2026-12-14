@@ -163,3 +163,5 @@ When opening an issue, choose the [bug report](.atomgit/ISSUE_TEMPLATE/bug_repor
 Projects support `spec.packageURLTemplate`, for example `https://atomgit.com/src-openeuler/{name}.git`. Build Controller expands omitted repository URLs when creating a Snapshot. Explicit URLs take precedence, and template changes do not affect existing Snapshots.
 
 Runner enforces Job CPU and memory limits for Docker/containerd build containers. See the [Runner design](docs/en/design/runner.md) for resource units and upgrade requirements.
+
+Runner collects Job memory summaries through Docker/containerd APIs, identifies kernel and sampled peaks, leaves unknown OOM counts absent, and persists observations before container cleanup. See the [Runner design](docs/en/design/runner.md).

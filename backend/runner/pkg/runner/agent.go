@@ -109,6 +109,7 @@ func NewAgent(cfg options.Config) (*Agent, error) {
 		if err != nil {
 			return nil, err
 		}
+		containers = containerruntime.WithMemory(containers, cfg.RootDir)
 	}
 	return &Agent{
 		cfg:            cfg,

@@ -981,6 +981,29 @@ Runner 不为签名增加恢复记录。重启先按 8.7 停止受管旧容器�
 
 自动化测试覆盖本地 Socket 代理、Python 客户端、执行器生命周期及两种运行时的只读挂载配置；真实 Docker/containerd 容器的 root/非 root 调用，以及 EFI/KO/IMA 签名文件可用性仍需部署验收。默认构建脚本的临时适配及边界见 [Script 契约](data-models~script.md#构建阶段文件签名)。Runner、Script 和 Artifact Manager 须配套部署，已有 `Script/rpmbuild` 须更新内容，仅升级 Runner 不会改变旧脚本的调用方式。
 
+### 8.9 构建容器内存统计
+
+CT 执行器使用现有运行时连接采集每次 Job 执行的内存摘要。Docker 使用 Engine Stats、Inspect 和退出时可查询到的容器 OOM 事件（事件历史可能截断），containerd 使用 `Task.Metrics()`。沿用现有部署模板和 socket 权限。
+
+| 指标 | Docker | containerd |
+| --- | --- | --- |
+| 内存峰值 | cgroup v1 使用可用的 `memory_stats.max_usage`。v2 使用有效 `memory_stats.usage` 样本的最大值 | v1 使用可用的 `memory.usage.max`，v2 使用可用的 `memory.max_usage`。缺少内核峰值时使用有效样本的最大值 |
+| OOM kill 次数 | 留空。用 `OOMKilled=true` 或 OOM 事件记录 `oomObserved=true` | v2 使用 `memory_events.oom_kill`，v1 使用正值的 `memory_oom_control.oom_kill`，零值因协议无法区分缺失而留空 |
+
+完成记录与 Job API 在 `status.resourceUsage.memory` 保存以下摘要：
+
+- `peakBytes` 以字节计，`peakSource` 取 `kernel` 或 `sampled`。采样峰值是观测下界；内核峰值截至最后一次成功读取。
+- `oomKills` 记录该次执行容器中已观测到的 OOM 被杀进程累计数。计数无法确认时省略字段，确认的零值保留。用 `oomObserved` 保存运行时的正向 OOM 信号。事件条数、`failcnt` 和退出码均不用于推算进程数。
+- `collectionStatus` 标记 `complete`、`partial` 或 `unavailable`。`complete` 要求最终快照中的内核峰值和 OOM kill 次数均可用。快照缺失、使用采样峰值或计数能力未知时，已有数据标为 `partial`，完全缺失时标为 `unavailable` 并记录原因。
+
+容器启动后立即发起首次采集，再按 2 秒间隔读取指标（单次读取最多 3 秒）。运行期间用原子写入保存最新摘要至 `${rootDir}/memory/{project}/{jobName}/{jobUID}.json`，记录容器 ID 并在新容器创建时重置摘要。重启后按受管容器身份恢复检查点，避免将上一次执行的计数累加到新容器。
+
+正常退出、失败、超时或取消时，使用独立的有界 context 尝试最终采集。containerd 在 `observeExit` 删除 task 前补采并持久化；Docker 退出后若无法读取指标，使用最后成功的运行期快照。短任务可能缺少有效样本，后端也可能在最终读取前释放统计数据。恢复清理遗留容器时同样先保存可用摘要，再移除容器。
+
+最终摘要在移除容器前原子落盘并同步文件与父目录。写入失败时按独立期限重试，耗尽期限后保留已停止的容器、已有检查点及诊断，由恢复流程继续保存和移除。正常完成时摘要随已有 PostRun 和最终状态写入上报，采集错误单独记录，沿用 UID、归属、终态保护和重试规则。Job 已中止、终态或删除时仍先保存本地摘要，并按现有规则保护服务端状态。
+
+部署验收时应覆盖两个运行时的成功、失败、超时与取消路径，以及短任务、指标缺失、重启恢复和写入重试。用受控内存负载与 cgroup 原始指标核对峰值和计数，验证普通 SIGKILL 不产生 OOM 计数，且统计保存先于运行时清理。
+
 ## 九、故障处理
 
 | 场景 | 处理方式 |

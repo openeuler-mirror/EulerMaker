@@ -57,6 +57,14 @@ func (a *Agent) recoverContainer(ctx context.Context, id string) error {
 	stopCtx, cancelStop := context.WithTimeout(ctx, 15*time.Second)
 	stopErr := a.containers.Stop(stopCtx, id, 10*time.Second)
 	cancelStop()
+	if stopErr != nil {
+		killCtx, cancelKill := context.WithTimeout(ctx, 10*time.Second)
+		killErr := a.containers.Kill(killCtx, id)
+		cancelKill()
+		if killErr != nil {
+			return fmt.Errorf("stop recovered container before memory snapshot: %w", errors.Join(stopErr, killErr))
+		}
+	}
 	removeCtx, cancelRemove := context.WithTimeout(ctx, 15*time.Second)
 	removeErr := a.containers.Remove(removeCtx, id)
 	cancelRemove()

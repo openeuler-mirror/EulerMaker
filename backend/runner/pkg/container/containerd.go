@@ -36,6 +36,8 @@ type Containerd struct {
 	cancel      context.CancelFunc
 	mu          sync.Mutex
 	tasks       map[string]*containerdExecution
+
+	beforeDelete func(context.Context, string) error
 }
 
 type containerdExecution struct {
@@ -189,6 +191,14 @@ func (r *Containerd) observeExit(task containerd.Task, exits <-chan containerd.E
 		}
 		// Task deletion drains shim IO before Logs reads the final bytes. Keep the
 		// container metadata/snapshot until the executor finishes log uploading.
+		if r.beforeDelete != nil {
+			saveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			execution.cleanupErr = r.beforeDelete(saveCtx, task.ID())
+			cancel()
+			if execution.cleanupErr != nil {
+				return
+			}
+		}
 		execution.cleanupErr = deleteExitedTask(r.ctx, task, 30*time.Second, time.Second)
 		if execution.cleanupErr != nil {
 			log.Printf("containerd task %s exited with code %d; cleanup warning: %v", task.ID(), code, execution.cleanupErr)

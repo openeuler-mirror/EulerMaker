@@ -13,6 +13,7 @@ import (
 
 	"ebs-runner/pkg/artifact"
 	"ebs-runner/pkg/gateway"
+	"ebs-runner/pkg/memory"
 )
 
 type completionRecord struct {
@@ -128,6 +129,13 @@ func loadCompletion(root string, job gateway.JobResource) (*completionRecord, er
 
 func recordExecution(root string, job gateway.JobResource, executionErr error, logsPending bool) error {
 	status := job.Status
+	usage, usageErr := memory.Load(root, job.Metadata.Namespace, job.Metadata.Name, job.Metadata.UID)
+	if usageErr != nil {
+		log.Printf("load Job memory: %v", usageErr)
+	}
+	if usage != nil {
+		status.ResourceUsage = &memory.ResourceUsage{Memory: &usage.Memory}
+	}
 	result, resultErr := readJobResult(filepath.Join(workDir(root), job.Metadata.Namespace, job.Metadata.Name, "job-result.json"))
 	status.Result = result
 	executionErr = errors.Join(executionErr, resultErr)

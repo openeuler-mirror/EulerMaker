@@ -3,6 +3,8 @@ package gateway
 import (
 	"encoding/json"
 	"time"
+
+	"ebs-runner/pkg/memory"
 )
 
 type ServiceEndpoints struct {
@@ -150,6 +152,8 @@ type JobStatus struct {
 	StartTime *time.Time `json:"startTime,omitempty"`
 	EndTime   *time.Time `json:"endTime,omitempty"`
 	Message   string     `json:"message,omitempty"`
+
+	ResourceUsage *memory.ResourceUsage `json:"resourceUsage,omitempty"`
 }
 
 // JobResult is the script verdict; MissingDeps is only valid for InstallFailed.
