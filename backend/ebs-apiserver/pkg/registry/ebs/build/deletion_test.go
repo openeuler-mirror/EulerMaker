@@ -2,15 +2,16 @@ package build
 
 import (
 	"context"
-	"ebs-apiserver/pkg/storage/es"
-	"k8s.io/apimachinery/pkg/apis/meta/internalversion"
 	"testing"
 
-	ebsv1 "ebs-api/ebs/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/apis/meta/internalversion"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	request "k8s.io/apiserver/pkg/endpoints/request"
+
+	ebsv1 "ebs-api/ebs/v1"
+	"ebs-apiserver/pkg/storage/es"
 )
 
 func TestDeletionEligibility(t *testing.T) {
@@ -39,12 +40,12 @@ func TestDeletionEligibility(t *testing.T) {
 			}
 			f.persist(other)()
 			err := testManager(f).validateDeletion(request.WithNamespace(context.Background(), b.Namespace), b)
-			allowed := scenario == "last" || scenario == "other-arch"
+			allowed := scenario == "last" || scenario == "other-arch" || scenario == "deleting"
 			if allowed && err != nil || !allowed && !apierrors.IsConflict(err) {
 				t.Fatalf("allowed=%v error=%v", allowed, err)
 			}
 			if !allowed {
-				expected := map[string]string{"previous": "BuildNotLatestPublished", "dependency": "BuildDependency", "active": "BuildTargetBusy", "deleting": "BuildTargetBusy"}[scenario]
+				expected := map[string]string{"previous": "BuildNotLatestPublished", "dependency": "BuildDependency", "active": "BuildTargetBusy"}[scenario]
 				status := err.(*apierrors.StatusError).ErrStatus
 				if len(status.Details.Causes) != 1 || string(status.Details.Causes[0].Type) != expected {
 					t.Fatalf("missing structured deletion cause: %+v", status.Details)
@@ -54,7 +55,7 @@ func TestDeletionEligibility(t *testing.T) {
 	}
 }
 
-func TestDeleteGateSurvivesRestartAndBlocksAllBuildTypes(t *testing.T) {
+func TestDeleteGateSurvivesRestartUntilDetachmentOrPhysicalDeletion(t *testing.T) {
 	f := newCoordinationFake()
 	b := testBuild("b", "full")
 	b.Status.Phase = ebsv1.BuildSuccess
@@ -212,5 +213,94 @@ func TestOverlappingDeleteConflictCannotReleaseAcceptedDeletion(t *testing.T) {
 	next := testBuild("next", "single")
 	if _, err := m.createWithGate(context.Background(), next, false, f.persist(next)); !apierrors.IsConflict(err) {
 		t.Fatalf("stale DELETE released gate: %v", err)
+	}
+}
+
+func TestSingleDeletionIgnoresOtherTargetActivity(t *testing.T) {
+	for _, typ := range []string{"full", "incremental", "specified"} {
+		for _, state := range []string{creating, deletingGate} {
+			for _, dryRun := range []bool{false, true} {
+				t.Run(typ+"/"+state+map[bool]string{false: "/delete", true: "/dry-run"}[dryRun], func(t *testing.T) {
+					f := newCoordinationFake()
+					m := testManager(f)
+					single := testBuild("single", "single")
+					single.Status.Phase = ebsv1.BuildSuccess
+					f.persist(single)()
+					other := testBuild("other", typ)
+					other.Status.Phase = ebsv1.BuildProcessing
+					if state == deletingGate {
+						other.Status.Phase = ebsv1.BuildSuccess
+						now := metav1.Now()
+						other.DeletionTimestamp = &now
+					}
+					f.persist(other)()
+					gate, err := m.reserve(context.Background(), other, admissionGate)
+					if err != nil {
+						t.Fatal(err)
+					}
+					gate, err = m.transition(context.Background(), gate, state, "")
+					if err != nil {
+						t.Fatal(err)
+					}
+					seq := f.seq
+					persisted := false
+					_, _, err = m.deleteWithGate(context.Background(), single, dryRun, func() (runtime.Object, bool, error) {
+						persisted = true
+						return single, false, nil
+					})
+					if err != nil || !persisted {
+						t.Fatalf("single deletion blocked by unrelated target activity: %v", err)
+					}
+					current, err := m.get(context.Background(), gate.id())
+					if err != nil || current.ClaimID != gate.ClaimID || current.State != state || f.seq != seq {
+						t.Fatalf("single deletion modified target admission: %+v, %v", current, err)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestSingleDeletionDoesNotBlockNewBuilds(t *testing.T) {
+	f := newCoordinationFake()
+	single := testBuild("single", "single")
+	single.Status.Phase = ebsv1.BuildSuccess
+	f.persist(single)()
+	m := testManager(f)
+	_, _, err := m.deleteWithGate(context.Background(), single, false, func() (runtime.Object, bool, error) {
+		now := metav1.Now()
+		single.DeletionTimestamp = &now
+		f.builds[single.Namespace+"/"+single.Name] = single.DeepCopy()
+		// Another apiserver can admit builds while the single build is still cleaning up.
+		for _, typ := range []string{"full", "single"} {
+			next := testBuild("next-"+typ, typ)
+			if _, err := testManager(f).createWithGate(context.Background(), next, false, f.persist(next)); err != nil {
+				t.Fatalf("%s creation blocked by single cleanup: %v", typ, err)
+			}
+		}
+		return single, false, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.get(context.Background(), coordinationID(admissionGate, single.Namespace, single.Spec.Arch)); !es.IsStatus(err, 404) {
+		t.Fatalf("single cleanup retained target admission: %v", err)
+	}
+}
+
+func TestSingleDeletionNeedsNoCoordinationOrBuildQueries(t *testing.T) {
+	for _, dryRun := range []bool{false, true} {
+		single := testBuild("single", "single")
+		single.Status.Phase = ebsv1.BuildSuccess
+		// No coordination store or build lister is needed for single deletion.
+		m := &ClaimManager{}
+		persisted := false
+		_, _, err := m.deleteWithGate(context.Background(), single, dryRun, func() (runtime.Object, bool, error) {
+			persisted = true
+			return single, false, nil
+		})
+		if err != nil || !persisted {
+			t.Fatalf("single deletion failed: %v", err)
+		}
 	}
 }

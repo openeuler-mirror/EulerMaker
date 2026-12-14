@@ -153,7 +153,11 @@ func (s coordinationBuilds) List(ctx context.Context, opts *internalversion.List
 	defer s.f.mu.Unlock()
 	list := &ebsv1.BuildList{}
 	for _, b := range s.f.builds {
-		if b.Namespace == ns && opts.LabelSelector.Matches(labels.Set(b.Labels)) && (opts.FieldSelector == nil || opts.FieldSelector.Matches(fields.Set{"metadata.name": b.Name, "status.phase": string(b.Status.Phase), "status.stage": string(b.Status.Stage)})) {
+		deletion := "null"
+		if b.DeletionTimestamp != nil {
+			deletion = b.DeletionTimestamp.Format(time.RFC3339Nano)
+		}
+		if b.Namespace == ns && opts.LabelSelector.Matches(labels.Set(b.Labels)) && (opts.FieldSelector == nil || opts.FieldSelector.Matches(fields.Set{"metadata.deletionTimestamp": deletion, "metadata.name": b.Name, "status.phase": string(b.Status.Phase), "status.stage": string(b.Status.Stage)})) {
 			list.Items = append(list.Items, *b.DeepCopy())
 		}
 	}

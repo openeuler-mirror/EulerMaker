@@ -39,7 +39,7 @@ func (l *latestBuildLister) List(ctx context.Context, opts *internalversion.List
 	if ns, _ := request.NamespaceFrom(ctx); ns != "project-a" {
 		l.t.Fatalf("namespace = %q", ns)
 	}
-	if opts.Limit != 1 || (opts.FieldSelector != nil && !opts.FieldSelector.Empty()) {
+	if opts.Limit != 1 || (opts.FieldSelector == nil || opts.FieldSelector.String() != "metadata.deletionTimestamp=null") {
 		l.t.Fatal("must query latest without phase filtering")
 	}
 	for _, test := range []struct {
@@ -119,7 +119,7 @@ func (l *fullBuildLister) Exists(ctx context.Context, opts *internalversion.List
 		{ebsv1.BuildFailed, ebsv1.BuildStagePublish, false},
 		{ebsv1.BuildSuccess, "", false},
 	} {
-		if got := opts.FieldSelector.Matches(fields.Set{"status.phase": string(tc.phase), "status.stage": string(tc.stage)}); got != tc.match {
+		if got := opts.FieldSelector.Matches(fields.Set{"metadata.deletionTimestamp": "null", "status.phase": string(tc.phase), "status.stage": string(tc.stage)}); got != tc.match {
 			l.t.Fatalf("published baseline selector mismatch for %+v", tc)
 		}
 	}

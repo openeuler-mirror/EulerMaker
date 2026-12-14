@@ -1872,11 +1872,11 @@ RpmRepo Controller 调用 `POST /internal/v1/projects/{project}/builds/{build}/r
 正文为 `{"targetArch":"aarch64","previousBuild":"上一版构建名"}`；previousBuild 为空时撤销发布。
 接口沿用内部受信任组件网络边界，不向 Gateway 用户开放。
 先持久停止待删除构建的新提交与激活并等待排空，再在发布锁内校验 current。
-current 必须指向待删除构建或已完成回滚的目标；其它版本返回 409 ReleaseCurrentConflict。
-目标必须属于同 Project/Arch、处于 Ready、未停止且 repomd.xml 可用；否则返回 409 RollbackReleaseUnavailable，
+仅当 current 指向待删除构建时执行回滚；指向其它版本或不存在时保持不变，并确认当前目录持久化后成功返回。删除重试不会覆盖后续的新发布。
+需要实际回滚时，目标必须属于同 Project/Arch、处于 Ready、未停止且 repomd.xml 可用；否则返回 409 RollbackReleaseUnavailable，
 保留 current 和构建数据。历史发布仓已被保留策略清理时不会自动重建或跳过该版本。
 使用临时链接 rename 原子切换；最后一版移除 current，稳定仓库入口返回未发布。
-目录 fsync 后返回 204；等待排空返回 202。重试及重启不覆盖意外的新 current。
+目录 fsync 后返回 204；等待排空返回 202。Controller 收到 204 后可请求释放删除准入占用，再继续产物清理。重试及重启不覆盖意外的新 current。
 普通发布仓 DELETE 仍保留 ReleaseInUse 检查，只有回滚/撤销确认后才删除当前构建的发布仓与过程仓。
 
 ## 11.1 Runner 认证与访问边界

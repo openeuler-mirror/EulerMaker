@@ -23,6 +23,7 @@ const maxListPages = 1000
 // Client is the typed API surface this controller depends on. It is implemented on top of the shared
 // controller-manager client so write errors keep the NotSent / Rejected / Unknown classification.
 type Client interface {
+	ReleaseBuildAdmission(context.Context, *ebsv1.Build) error
 	GetProject(ctx context.Context, project string) (*ebsv1.Project, error)
 	GetBuild(ctx context.Context, project, name string) (*ebsv1.Build, error)
 	GetBuildInfo(ctx context.Context, project, name string) (*ebsv1.BuildInfo, error)
@@ -210,4 +211,19 @@ func notSentWrite(operation string, gvr schema.GroupVersionResource, err error) 
 
 func unknownWrite(operation string, gvr schema.GroupVersionResource, err error) error {
 	return &clientpkg.WriteError{Operation: operation, Resource: gvr.GroupResource(), Outcome: clientpkg.WriteUnknown, Err: err}
+}
+
+// ReleaseBuildAdmission follows Artifact Manager's durable publication-detachment confirmation.
+func (c *apiClient) ReleaseBuildAdmission(ctx context.Context, build *ebsv1.Build) error {
+	pre := metav1.Preconditions{UID: &build.UID, ResourceVersion: &build.ResourceVersion}
+	obj, err := c.client.PostSubresource(ctx, source.BuildsGVR, build.Namespace, build.Name, "release-admission", pre)
+	if err != nil {
+		return err
+	}
+	value, ok := obj.(*ebsv1.Build)
+	if !ok || value == nil || value.UID != build.UID || value.ResourceVersion != build.ResourceVersion ||
+		value.Name != build.Name || value.Namespace != build.Namespace || value.DeletionTimestamp == nil {
+		return contractErrorf("unexpected admission release response for %s/%s", build.Namespace, build.Name)
+	}
+	return nil
 }

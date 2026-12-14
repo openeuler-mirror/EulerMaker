@@ -343,6 +343,7 @@ single 与非 single 的 `publish=false` 分支均不写 `PublishSucceed`，不�
 - DELETE 只标记 `metadata.deletionTimestamp`；不把 Build 改为 Aborted/Failed，不改原 phase/stage，不清空 finalizers。重复 DELETE 幂等。清理优先于业务终态守卫。
 - Build Controller 只清理自己创建的 BuildInfo、Snapshot、RpmRepo，顺序见下文。BuildInfo 缺失按该直接子资源已完成处理，不跨级扫描或清理 Job、OldJob、BuildGraph。single 未创建的 RpmRepo 按 NotFound 处理。Project、Config、Script、Runner、基准 Build 及其子资源不在清理范围。
 - Build/BuildInfo Controller 不直接调用 Artifact Manager 或移除子对象 finalizer。Job Controller 负责 archive 和 OldJob 数据清理，见 [Job Controller 6.4](controller-manager~job-controller.md#64-oldjob-数据清理)。RpmRepo Controller 按构建作用域清理过程仓和发布仓；Artifact Manager 的普通 DELETE 仍保护 current；RpmRepo Controller 先显式回滚或撤销发布，再清理发布仓。
+- 服务端先通过 `metadata.deletionTimestamp=null` 排除删除中的 Build，再选取最新发布基线。RpmRepo Controller 确认 `current` 不再指向待删除构建后即可请求释放准入占用，随后继续清理旧构建的子资源和 finalizer。
 
 **直接子资源归属**
 
@@ -729,7 +730,7 @@ type Client interface {
 删除分支复用已有的 `GetBuildInfo`、`GetSnapshot`、`GetRpmRepo`，仅增加条件删除直接子资源的方法；DELETE 携带所观察的 UID/resourceVersion。Build Controller 不提供 Job、OldJob、BuildGraph 的清理接口。
 
 - Project：`GET /apis/ebs/v1/projects/{project}`（Project 为集群级资源，namespace 段为空；共享 client 的 `Get` 对 `projects` 要求空 namespace）；
-- 最后一个发布成功的 Build：`GET /apis/ebs/v1/projects/{project}/builds?labelSelector=ebs.io/target-arch={arch}&fieldSelector=status.phase=Success,status.stage=publish&limit=1`（apiserver 默认降序，路径即项目作用域）；
+- 最后一个发布成功的 Build：`GET /apis/ebs/v1/projects/{project}/builds?labelSelector=ebs.io/target-arch={arch}&fieldSelector=status.phase=Success,status.stage=publish,metadata.deletionTimestamp=null&limit=1`（apiserver 默认降序，路径即项目作用域）；
   - `arch` 取 `Build.spec.arch`，`{project}` 取 `Build.metadata.namespace`；
   - 通过共享 client 的项目级 List 发起，由路径把查询限定在该 Project 内；否则 `limit=1` 会取到其他 Project 的最新 Build，导致 base 误判。
 - 子资源单对象：`GET /apis/ebs/v1/projects/{project}/{resource}/{name}`；

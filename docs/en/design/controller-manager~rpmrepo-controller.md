@@ -383,7 +383,11 @@ Paths/types are in A.3. See [RPM materialization](../../zh/design/artifact-manag
 
 ## 7. Deletion convergence and parent coordination
 
-For a deleting published Build, roll back to Build.status.baseBuildRef (withdraw if empty) before draining releases and confirming CleanupReady. Poll deleting Builds as well as BuildInfos and RpmRepos; the nonterminal RpmRepo stream alone is insufficient. Rollback failures preserve children and finalizers without acknowledging CleanupReady.
+For a deleting published Build, ask Artifact Manager to roll back to `Build.status.baseBuildRef` or withdraw publication if the reference is empty. A 202 or rollback failure preserves admission, children and finalizers. A 204 confirms that the old publisher has stopped and that `current` no longer points to the Build on disk. Send the Build UID and resourceVersion to API Server via `POST builds/{name}/release-admission` before cleaning up releases.
+
+If the release response is lost, retry rollback and admission release on the next pass. Rollback leaves a missing pointer or another version untouched. A repeated release cannot affect a newer admission owner.
+
+For an unpublished Build, request admission release after pending release operations drain and release deletion completes. Both paths require release cleanup before confirming `CleanupReady`. Job and staging repository cleanup can then continue. Poll deleting Builds alongside BuildInfos and RpmRepos to include RpmRepos that have already reached a terminal state.
 
 Apiserver creates RpmRepo with ebs.io/rpmrepo-cleanup. DELETE marks deletionTimestamp; this controller drains operations, asks Artifact Manager to clean this Build's process/release repositories, and removes only its own finalizer after confirmation. Direct RpmRepo deletion works regardless of parent existence/deletion.
 

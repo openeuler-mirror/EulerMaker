@@ -77,8 +77,8 @@ func TestRollbackBuildAndWithdraw(t *testing.T) {
 	}
 }
 
-func TestRollbackRefusesUnexpectedCurrentAndMissingPrevious(t *testing.T) {
-	for _, current := range []string{"newer", "latest"} {
+func TestRollbackPreservesOtherCurrentAndRequiresPreviousWhenNeeded(t *testing.T) {
+	for _, current := range []string{"newer", "latest", ""} {
 		t.Run(current, func(t *testing.T) {
 			root := t.TempDir()
 			repos, err := repository.NewManager(root, repository.Config{WorkTTL: time.Hour}, nil, "")
@@ -91,15 +91,24 @@ func TestRollbackRefusesUnexpectedCurrentAndMissingPrevious(t *testing.T) {
 			if err := os.MkdirAll(dir, 0750); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Symlink("releases/"+current, filepath.Join(dir, "current")); err != nil {
-				t.Fatal(err)
+			if current != "" {
+				if err := os.Symlink("releases/"+current, filepath.Join(dir, "current")); err != nil {
+					t.Fatal(err)
+				}
 			}
 			done, err := m.RollbackBuild("project", "latest", "arch", "missing")
 			var typed *Error
-			if done || !errors.As(err, &typed) || typed.Status != 409 {
+			if current == "latest" && (done || !errors.As(err, &typed) || typed.Status != 409) {
 				t.Fatalf("unexpected result: %v %v", done, err)
 			}
-			if got, _ := os.Readlink(filepath.Join(dir, "current")); got != "releases/"+current {
+			if current != "latest" && (!done || err != nil) {
+				t.Fatalf("safe retry: %v %v", done, err)
+			}
+			want := ""
+			if current != "" {
+				want = "releases/" + current
+			}
+			if got, _ := os.Readlink(filepath.Join(dir, "current")); got != want {
 				t.Fatal("pointer changed on rejected rollback")
 			}
 		})

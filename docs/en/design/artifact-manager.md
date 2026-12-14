@@ -1657,12 +1657,14 @@ RpmRepo Controller calls `POST /internal/v1/projects/{project}/builds/{build}/re
 with `{"targetArch":"aarch64","previousBuild":"previous-build"}`; an empty previousBuild withdraws publication.
 This uses the trusted internal component network boundary and is not exposed through Gateway.
 The manager durably fences the deleted build and waits for accepted work, then checks current under its release lock.
-The pointer must reference the deleted build or the already completed rollback target; another version returns
-409 ReleaseCurrentConflict. The previous release must belong to the same Project/Arch, be Ready, active and have
-a usable repomd.xml; otherwise 409 RollbackReleaseUnavailable preserves the pointer and build data.
+The manager only changes `current` when it still points to the deleted build. If `current` points elsewhere
+or is absent, the manager syncs the directory and returns success. When a rollback needs to restore a previous
+release, that release must belong to the same Project/Arch, be Ready and active, and have
+a usable repomd.xml. Otherwise, 409 RollbackReleaseUnavailable preserves the pointer and build data.
 A historical release removed by retention is not automatically rebuilt or skipped.
 Switching uses an atomic symlink rename; withdrawal removes current and the stable endpoint reports unpublished.
-Directory fsync precedes 204; draining returns 202. Retries and restart never overwrite an unexpected newer current.
+The manager returns 202 while draining and 204 after directory fsync. After 204, the controller can release
+admission before artifact cleanup. Rollback retries preserve newer publications even after a restart.
 Ordinary release DELETE retains ReleaseInUse protection; cleanup follows confirmed rollback/withdrawal.
 
 ## 11. Authentication, quotas and security
