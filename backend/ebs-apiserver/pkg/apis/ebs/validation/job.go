@@ -165,7 +165,7 @@ func jobSourcePlan(raw string) (*ebsv1.SourcePlan, error) {
 }
 
 func ValidateJobStatusUpdate(newObj, oldObj *ebsv1.Job) field.ErrorList {
-	var allErrs field.ErrorList
+	allErrs := validateMemoryUsage(newObj.Status.ResourceUsage)
 	switch oldObj.Status.Phase {
 	case ebsv1.JobSucceeded, ebsv1.JobFailed, ebsv1.JobAborted:
 		if !apiequality.Semantic.DeepEqual(newObj.Status, oldObj.Status) {
@@ -189,4 +189,31 @@ func ValidateJobStatusUpdate(newObj, oldObj *ebsv1.Job) field.ErrorList {
 		}
 	}
 	return allErrs
+}
+
+func validateMemoryUsage(usage *ebsv1.ResourceUsage) field.ErrorList {
+	var errs field.ErrorList
+	if usage == nil || usage.Memory == nil {
+		return errs
+	}
+	m := usage.Memory
+	p := field.NewPath("status", "resourceUsage", "memory")
+	switch m.CollectionStatus {
+	case "complete", "partial", "unavailable":
+	default:
+		errs = append(errs, field.NotSupported(p.Child("collectionStatus"), m.CollectionStatus, []string{"complete", "partial", "unavailable"}))
+	}
+	if m.PeakBytes != nil && m.PeakSource != "kernel" && m.PeakSource != "sampled" {
+		errs = append(errs, field.NotSupported(p.Child("peakSource"), m.PeakSource, []string{"kernel", "sampled"}))
+	}
+	if m.PeakBytes == nil && m.PeakSource != "" {
+		errs = append(errs, field.Invalid(p.Child("peakSource"), m.PeakSource, "requires peakBytes"))
+	}
+	if m.CollectionStatus == "complete" && (m.PeakBytes == nil || m.PeakSource != "kernel" || m.OOMKills == nil) {
+		errs = append(errs, field.Invalid(p.Child("collectionStatus"), m.CollectionStatus, "requires kernel peak and OOM count"))
+	}
+	if len(m.Reason) > 4096 {
+		errs = append(errs, field.TooLong(p.Child("reason"), "", 4096))
+	}
+	return errs
 }

@@ -317,3 +317,47 @@ func TestValidateJobStatusUpdate(t *testing.T) {
 func validJob() *ebsv1.Job {
 	return &ebsv1.Job{Status: ebsv1.JobStatus{Phase: ebsv1.JobPending, Stage: ebsv1.JobStagePending}}
 }
+
+func TestMemoryUsageStatusValidation(t *testing.T) {
+	value, zero := uint64(100), uint64(0)
+	for _, test := range []struct {
+		name    string
+		memory  ebsv1.MemoryUsage
+		invalid bool
+	}{
+		{"unknown", ebsv1.MemoryUsage{CollectionStatus: "unavailable"}, false},
+		{"sampled", ebsv1.MemoryUsage{CollectionStatus: "partial", PeakBytes: &value, PeakSource: "sampled"}, false},
+		{"incomplete marked complete", ebsv1.MemoryUsage{CollectionStatus: "complete", PeakBytes: &value, PeakSource: "sampled"}, true},
+		{"kernel final", ebsv1.MemoryUsage{CollectionStatus: "complete", PeakBytes: &value, PeakSource: "kernel", OOMKills: &zero}, false},
+		{"missing status", ebsv1.MemoryUsage{}, true},
+		{"invalid status", ebsv1.MemoryUsage{CollectionStatus: "unknown"}, true},
+		{"missing source", ebsv1.MemoryUsage{CollectionStatus: "partial", PeakBytes: &value}, true},
+		{"invalid source", ebsv1.MemoryUsage{CollectionStatus: "partial", PeakBytes: &value, PeakSource: "unknown"}, true},
+		{"source without peak", ebsv1.MemoryUsage{CollectionStatus: "partial", PeakSource: "kernel"}, true},
+		{"unknown OOM count", ebsv1.MemoryUsage{CollectionStatus: "complete", PeakBytes: &value, PeakSource: "kernel"}, true},
+		{"reason at limit", ebsv1.MemoryUsage{CollectionStatus: "unavailable", Reason: strings.Repeat("x", 4096)}, false},
+		{"reason too long", ebsv1.MemoryUsage{CollectionStatus: "unavailable", Reason: strings.Repeat("x", 4097)}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			old := validJob()
+			old.Status.Phase, old.Status.Stage = ebsv1.JobRunning, ebsv1.JobStagePostRun
+			candidate := old.DeepCopy()
+			candidate.Status.Phase = ebsv1.JobSucceeded
+			candidate.Status.ResourceUsage = &ebsv1.ResourceUsage{Memory: &test.memory}
+			errs := ValidateJobStatusUpdate(candidate, old)
+			if (len(errs) > 0) != test.invalid {
+				t.Fatalf("errors: %v", errs)
+			}
+		})
+	}
+}
+
+func TestTerminalJobMemoryUsageIsImmutable(t *testing.T) {
+	old := validJob()
+	old.Status.Phase, old.Status.Stage = ebsv1.JobSucceeded, ebsv1.JobStagePostRun
+	candidate := old.DeepCopy()
+	candidate.Status.ResourceUsage = &ebsv1.ResourceUsage{Memory: &ebsv1.MemoryUsage{CollectionStatus: "unavailable"}}
+	if errs := ValidateJobStatusUpdate(candidate, old); len(errs) == 0 {
+		t.Fatal("terminal Job accepted a resource usage change")
+	}
+}

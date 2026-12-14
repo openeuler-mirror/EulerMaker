@@ -766,6 +766,7 @@ key matches a Runner taint; operator is Equal or Exists, default Equal; value wo
 ```go
 
 type JobStatus struct {
+    ResourceUsage *ResourceUsage `json:"resourceUsage,omitempty"`
     Phase      JobPhase    `json:"phase,omitempty"`
     Stage      JobStage    `json:"stage,omitempty"`
     Result     *JobResult `json:"result,omitempty"`
@@ -784,6 +785,19 @@ type JobStatus struct {
 | runner | string | Executing Runner name |
 | startTime / endTime | metav1.Time | Start/end timestamps |
 | message | string | Execution/upload error, not structured install-check results |
+
+### Job memory usage
+
+`status.resourceUsage.memory` is optional. Gateway allows only the assigned Runner to report it through Job status updates; terminal Job status remains immutable. Existing Jobs without a summary remain valid. This API contract does not enable runtime collection by itself; Runner collection and reporting are implemented separately.
+
+| Field | Go type | Meaning |
+|-------|---------|---------|
+| peakBytes | *uint64 | Peak memory usage in bytes; omitted when unknown |
+| peakSource | string | `kernel` for a kernel-recorded peak exposed by the runtime API; `sampled` for the largest observed sample, which may miss short spikes. Required with peakBytes and absent without it |
+| oomKills | *uint64 | Observed OOM kill count; omitted when unavailable, explicit zero means a known zero |
+| oomObserved | *bool | Runtime evidence that OOM occurred; omitted when unknown. Does not substitute for an OOM kill count |
+| collectionStatus | string | Required: `complete`, `partial`, or `unavailable`. `complete` requires both a kernel peak and an OOM kill count; sampled peaks or missing metrics use `partial`; no usable metrics use `unavailable` |
+| reason | string | Optional collection limitation or failure explanation, at most 4096 bytes |
 
 ### JobResult
 

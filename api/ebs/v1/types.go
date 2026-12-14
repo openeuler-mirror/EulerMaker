@@ -354,13 +354,14 @@ type JobSpec struct {
 }
 
 type JobStatus struct {
-	Phase     JobPhase    `json:"phase,omitempty"`
-	Stage     JobStage    `json:"stage,omitempty"`
-	Result    *JobResult  `json:"result,omitempty"`
-	Runner    string      `json:"runner,omitempty"`
-	StartTime metav1.Time `json:"startTime,omitempty"`
-	EndTime   metav1.Time `json:"endTime,omitempty"`
-	Message   string      `json:"message,omitempty"`
+	ResourceUsage *ResourceUsage `json:"resourceUsage,omitempty"`
+	Phase         JobPhase       `json:"phase,omitempty"`
+	Stage         JobStage       `json:"stage,omitempty"`
+	Result        *JobResult     `json:"result,omitempty"`
+	Runner        string         `json:"runner,omitempty"`
+	StartTime     metav1.Time    `json:"startTime,omitempty"`
+	EndTime       metav1.Time    `json:"endTime,omitempty"`
+	Message       string         `json:"message,omitempty"`
 }
 
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
@@ -483,4 +484,18 @@ type VersionConstraint struct {
 	EQ string `json:"eq,omitempty"`
 	LE string `json:"le,omitempty"`
 	LT string `json:"lt,omitempty"`
+}
+
+// ResourceUsage records observed build container resource usage.
+type ResourceUsage struct {
+	Memory *MemoryUsage `json:"memory,omitempty"`
+}
+
+type MemoryUsage struct {
+	PeakBytes        *uint64 `json:"peakBytes,omitempty"`
+	PeakSource       string  `json:"peakSource,omitempty"`
+	OOMKills         *uint64 `json:"oomKills,omitempty"`
+	OOMObserved      *bool   `json:"oomObserved,omitempty"`
+	CollectionStatus string  `json:"collectionStatus"`
+	Reason           string  `json:"reason,omitempty"`
 }

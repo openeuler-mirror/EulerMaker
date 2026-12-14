@@ -129,7 +129,7 @@ func validateStatusUpdate(who identity.Principal, route Route, old, candidate mu
 		if oldStatus["runner"] != who.Subject || newStatus["runner"] != who.Subject {
 			return deny("Job is not assigned to Runner")
 		}
-		allowed = map[string]bool{"phase": true, "stage": true, "result": true, "startTime": true, "endTime": true, "message": true}
+		allowed = map[string]bool{"phase": true, "stage": true, "result": true, "resourceUsage": true, "startTime": true, "endTime": true, "message": true}
 	default:
 		return deny("Runner cannot update this status")
 	}
