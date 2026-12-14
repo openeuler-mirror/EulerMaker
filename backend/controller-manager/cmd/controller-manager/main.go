@@ -51,12 +51,14 @@ func main() {
 	initializers := map[string]manager.InitFunc{
 		buildcontroller.Name: buildcontroller.Initializer(buildcontroller.Config{PollPeriod: o.Source.PollPeriod, MaxRetries: o.Manager.ControllerMaxRetries}),
 		jobcontroller.Name: jobcontroller.Initializer(jobcontroller.Config{
-			RunnerLostGracePeriod:  o.Job.RunnerLostGracePeriod,
-			HistoryGCEnabled:       o.Job.HistoryGCEnabled,
-			HistoryRetention:       o.Job.HistoryRetention,
-			HistoryAction:          o.Job.HistoryAction,
-			MaxRetries:             o.Manager.ControllerMaxRetries,
-			ArtifactManagerTimeout: o.ArtifactManager.Timeout,
+			RunnerLostGracePeriod:    o.Job.RunnerLostGracePeriod,
+			RunnerHeartbeatTimeout:   o.Runner.HeartbeatTimeout,
+			RunnerStartupGracePeriod: o.Runner.StartupGracePeriod,
+			HistoryGCEnabled:         o.Job.HistoryGCEnabled,
+			HistoryRetention:         o.Job.HistoryRetention,
+			HistoryAction:            o.Job.HistoryAction,
+			MaxRetries:               o.Manager.ControllerMaxRetries,
+			ArtifactManagerTimeout:   o.ArtifactManager.Timeout,
 		}, services),
 		runnercontroller.Name: runnercontroller.Initializer(runnercontroller.Config{HeartbeatTimeout: o.Runner.HeartbeatTimeout, StartupGracePeriod: o.Runner.StartupGracePeriod, MaxRetries: o.Manager.ControllerMaxRetries}),
 		rpmrepocontroller.Name: rpmrepocontroller.Initializer(rpmrepocontroller.Config{

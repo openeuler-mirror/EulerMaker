@@ -165,3 +165,5 @@ Projects support `spec.packageURLTemplate`, for example `https://atomgit.com/src
 Runner enforces Job CPU and memory limits for Docker/containerd build containers. See the [Runner design](docs/en/design/runner.md) for resource units and upgrade requirements.
 
 Runner collects Job memory summaries through Docker/containerd APIs, identifies kernel and sampled peaks, leaves unknown OOM counts absent, and persists observations before container cleanup. See the [Runner design](docs/en/design/runner.md).
+
+Evicting a Runner stops new assignments. Existing Jobs continue while heartbeats are fresh. After a heartbeat timeout, Job Controller waits for the grace period and checks the Runner again through the API before marking a Job as failed.

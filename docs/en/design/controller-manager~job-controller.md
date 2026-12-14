@@ -137,7 +137,7 @@ Handlers only check types, maintain indexes, and enqueue. They neither call exte
 
 ### 3.3 Runner events
 
-Maintain a concurrency-safe `runnerName -> set(JobKey)` reverse index. Relevant Runner phase, UID, or deletion changes enqueue associated Jobs. Ordinary heartbeats must not repeatedly enqueue all Jobs: trigger on entering/leaving Offline, UID changes, or deletion.
+Maintain a concurrency-safe `runnerName -> set(JobKey)` reverse index. Relevant Runner phase, UID, or deletion changes enqueue associated Jobs. Online heartbeats do not enqueue associated Jobs. A heartbeat change on an Evicted Runner enqueues its Jobs so the controller can clear the grace period when the Runner recovers.
 
 Handle informer tombstones. Store string keys, not mutable Job pointers, in index sets.
 
@@ -164,6 +164,8 @@ Scheduler owns Pending Jobs. Skip terminal Jobs; do not issue new status writes 
 | Runner state | Action |
 | --- | --- |
 | Exists, Online | Leave Job unchanged; clear local grace-period observation |
+| Evicted with a fresh heartbeat | Continue existing Jobs, clear grace observations, and recheck at the heartbeat deadline |
+| Evicted with an expired heartbeat | Start or continue grace without changing eviction status |
 | Exists, Offline | Start or continue the grace period |
 | Absent | Start or continue the grace period |
 | Recreated with the same name and Online | Treat the logical Runner as recovered; leave Job unchanged |
@@ -176,7 +178,7 @@ Operations must keep Runner names logically stable. While old Running Jobs remai
 
 ### 4.3 Offline grace period
 
-Default: `--job-runner-lost-grace-period=5m`. On the first observation of an absent/Offline Runner, record:
+The grace period defaults to five minutes (`--job-runner-lost-grace-period=5m`). Record the first observation of a missing or Offline Runner, or an Evicted Runner whose heartbeat has expired.
 
 ```go
 type LostRunnerObservation struct {
@@ -193,7 +195,7 @@ This state is in memory under a controller lock:
 - Before expiry, return ReconcileResult{RequeueAfter: remaining}.
 - At expiry, perform authoritative confirmation under section 5.
 
-The grace period absorbs normal Runner restarts and temporary watch inconsistency; it does not detect heartbeat timeouts. Runner health management first persists confirmed loss as Offline.
+The grace period absorbs normal Runner restarts and temporary watch inconsistency. Runner Controller persists Online heartbeat loss as Offline. For Evicted Runners, Job Controller preserves eviction and checks the same --runner-heartbeat-timeout (default 2 minutes), falling back to creation time and --runner-startup-grace-period before the first heartbeat. Only after expiry does the Job loss grace period (default 5 minutes) begin. Missing both timestamps returns an error rather than authorizing failure.
 
 Restart loses FirstSeen and can restart the grace period, including for an absent Runner. This delays failure convergence rather than incorrectly terminating a still-running Job; the initial version accepts that tradeoff. Persisting exact deadlines across restarts would require a Job Condition, not inference from process-local time.
 
@@ -233,12 +235,12 @@ For one queue key, Sync(ctx, key) proceeds as follows:
 1. Read Job cache. If absent, clear index/observation state and succeed.
 2. Deep-copy and check eligibility (section 4); otherwise clear the observation and succeed.
 3. Read job.status.runner from Runner cache.
-4. If available, clear the observation and succeed.
-5. If absent/Offline, establish or reuse the observation for this Job UID and Runner.
+4. If available, clear the observation and succeed. For Evicted Runners, return RequeueAfter at the heartbeat deadline so expiry is detected even without further events.
+5. If absent/Offline or Evicted with an expired heartbeat, establish or reuse the observation for this Job UID and Runner.
 6. Before expiry, return ReconcileResult{RequeueAfter: remaining}, nil. Scheduled reentry is not an error and does not increase rate-limit counts.
 7. After expiry, GET the latest Job from apiserver; never write cached status directly.
 8. Recheck name, namespace, UID, deletionTimestamp, phase, and runner. Stop if terminal, replaced, no longer Running, or rebound.
-9. Check the latest Runner cache again and stop if recovered. If still absent/Offline, GetRunner from apiserver is mandatory before Failed: Online means recovery and success; Offline or 404 permits the update; 401/403 returns PermanentError and logs authentication/authorization failure; 429, 5xx, timeouts, or other failures to obtain authority return errors under the matrix in 6.4.1, without updating Job.
+9. Check the latest Runner cache again and stop if recovered. If still unavailable, GetRunner from apiserver is mandatory before Failed: Online or Evicted with a fresh heartbeat means recovery; Offline, Evicted with an expired heartbeat, or 404 permits the update; 401/403 returns PermanentError and logs authentication/authorization failure; 429, 5xx, timeouts, or other failures to obtain authority return errors under the matrix in 6.4.1, without updating Job.
 10. Deep-copy the latest Job, preserve unowned status, and change only:
 
 ```yaml
@@ -337,7 +339,7 @@ Runner may finish as grace expires. resourceVersion ensures that at most one con
 - Controller writes Failed first: a conforming Runner rereads after conflict and stops on terminal state; it must not change Failed back to Running or Succeeded.
 - Runner recovered but its Watch event is delayed: mandatory authoritative GET after grace prevents failure caused solely by stale cache.
 
-A race remains between Runner GET and Job status update. Runner may recover after GET confirms absence/Offline but before the Controller successfully writes Failed. GET eliminates stale-cache decisions; it is not a transactional precondition linking Runner state to the Job write, and does not guarantee unavailability at the instant of writing.
+A race remains between Runner GET and Job status update. Runner may recover after GET confirms the Runner is unavailable but before the Controller successfully writes Failed. GET eliminates stale-cache decisions; it is not a transactional precondition linking Runner state to the Job write, and does not guarantee unavailability at the instant of writing.
 
 Once Failed is persisted, recovery cannot revert it. Do not GET Runner after writing and compensate the Job, or reschedule automatically: the controller cannot prove the old execution stopped. If Runner recovery is observed after a status Conflict, reconcile current Job/Runner state without overwriting concurrent results.
 
@@ -358,7 +360,7 @@ Never infer outcomes from error strings. Return the queue results defined in 6.5
 | Cache ErrCacheNotSynced | Transient error; AddRateLimited |
 | Wrong cache type/internal invariant violation | Internal transient error and metric; AddRateLimited |
 | Valid Job GET 2xx with object, UID, resourceVersion | Continue with returned object |
-| Valid Runner GET 2xx with name, UID, resourceVersion | Decide recovery/Offline from authoritative phase |
+| Valid Runner GET 2xx with name, UID, resourceVersion | Check the returned phase and, for Evicted Runners, the heartbeat or startup deadline |
 | Job GET 404 | Job absent; succeed |
 | Runner GET 404 | Authoritative absence; Failed is permitted after grace |
 | GET 401/403 | PermanentError; count authentication/authorization failure without changing health |
@@ -368,7 +370,7 @@ Never infer outcomes from error strings. Return the queue results defined in 6.5
 | GET 2xx with empty/undecodable/wrong-type response or missing UID/resourceVersion | Internal transient error; record unexpected-read-response and AddRateLimited |
 | Manager context canceled | Return the context error unchanged; BaseController stops workers without requeueing |
 
-Only a valid 2xx non-Offline object, valid 2xx Offline object, or 404 can establish authoritative Runner availability. Other errors never authorize Job status updates.
+Only a valid Runner response with enough information to determine availability or a 404 can establish Runner availability. Read errors and missing timestamps required for eviction checks prevent a Job status update.
 
 #### 6.4.2 Definite write responses
 
@@ -436,7 +438,7 @@ Validate static addresses, TLS, and authentication during initialization. Invali
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| --job-runner-lost-grace-period | 5m | Grace before failing Jobs after Runner deletion or explicit Offline |
+| --job-runner-lost-grace-period | 5m | Grace before failing Jobs when the Runner is absent, Offline, or Evicted with an expired heartbeat |
 | --job-history-gc-enabled | true | Select expired terminal Jobs for cleanup |
 | --job-history-retention | 720h | Retention from terminal Job endTime; must be positive |
 | --job-history-action | delete | Both modes archive and remove the source. delete also deletes OldJob/data; archive retains them. Other values fail startup |
@@ -509,9 +511,10 @@ After restart, initial List restores nonterminal Job/Runner views; paginated sca
 ### 10.1 Unit tests
 
 - Runner-loss handling skips Pending, terminal, unbound, and deleting Jobs; lifecycle handling still processes terminal deletion and registered archival.
-- Available Runner clears old grace observations; Offline/absent Runner starts grace and returns correct RequeueAfter before expiry.
+- Recovery clears the grace period. An absent or Offline Runner starts the grace period and returns the remaining time in `RequeueAfter`.
+- Eviction regression tests cover sustained heartbeats beyond the loss grace period, heartbeat expiry followed by grace, recovery through cache and authoritative reads, and scheduled checks without subsequent events.
 - FakeClock deterministically drives grace/history GC without real sleep. Each Sync reads Clock once; failure endTime equals that now in UTC.
-- Expiry always performs Runner GET. Authoritative recovery clears observations; only Offline/404 permits failure. 401/403, 429, 5xx, and unavailable authoritative results never mark Failed and take their specified branches.
+- If the cache still shows the Runner as unavailable after grace expires, confirm with a Runner GET. A fresh heartbeat clears the observation. Only Offline, an expired Evicted heartbeat, or 404 permits failure. 401/403, 429, 5xx, and unavailable authoritative results never mark Failed and take their specified branches.
 - After grace, only owned status fields change. Job UID/runner/phase changes invalidate old observations.
 - Job/Runner tombstones are handled correctly; same-name Runner recreation with a new UID still means recovery, without binding-UID branches.
 - Job/Runner GET covers 2xx, 404, 401/403, 408/429, all 5xx, other 4xx, network errors, and anomalous 2xx under 6.4.1.

@@ -139,7 +139,7 @@ UID 不编码在字符串键中。`Sync` 每次从缓存取得最新对象，并
 
 控制器维护并发安全的 `runnerName -> set(JobKey)` 反向索引。Runner 的 `phase`、UID 或删除状态发生变化时，把索引中绑定到该 Runner 的 Job 全部入队。
 
-Runner 的普通心跳更新不应导致所有 Job 反复入队。只有 Runner 进入或离开 `Offline`、对象 UID 改变、对象删除时才触发关联 Job。
+Runner phase、对象 UID 或删除状态变化时触发关联 Job。`Online` 的普通心跳不触发关联 Job；`Evicted` 的心跳变化触发关联 Job，以清除已经恢复的失联宽限期。
 
 删除事件必须兼容 informer tombstone。索引集合只保存字符串键，不保存可变 Job 指针。
 
@@ -166,6 +166,8 @@ metadata.deletionTimestamp == nil
 | Runner 情况 | Job Controller 行为 |
 |-------------|---------------------|
 | 对象存在且 phase 为 `Online` | Job 保持不变，清除本地宽限期记录 |
+| `Evicted` 且心跳正常 | 已有 Job 继续执行，清除宽限期，并在心跳截止时定时复查 |
+| `Evicted` 且心跳超时 | 进入或继续离线宽限期，保留驱逐状态 |
 | 对象存在且 phase 为 `Offline` | 进入或继续离线宽限期 |
 | Runner 对象不存在 | 进入或继续离线宽限期 |
 | Runner 删除后以相同名称重建且 phase 为 `Online` | 视为同一个逻辑 Runner 已恢复，Job 保持不变 |
@@ -178,7 +180,7 @@ metadata.deletionTimestamp == nil
 
 ### 4.3 离线宽限期 <a id="53-离线宽限期"></a>
 
-默认 `--job-runner-lost-grace-period=5m`。首次观察到 Runner 不存在或 `Offline` 时记录：
+默认 `--job-runner-lost-grace-period=5m`。首次发现 Runner 不存在、处于 `Offline` 状态或处于 `Evicted` 状态且心跳超时时，控制器记录失联时间。
 
 ```go
 type LostRunnerObservation struct {
@@ -195,7 +197,7 @@ type LostRunnerObservation struct {
 - 宽限期未到时返回 `ReconcileResult{RequeueAfter: remaining}`；
 - 宽限期到期后执行第 5 节的权威确认。
 
-该宽限期用于吸收 Runner 正常重启和 watch 暂时不一致，不用于判断心跳超时。Runner 健康管理必须先把确认失联的 Runner 持久化为 `Offline`。
+该宽限期用于吸收 Runner 正常重启和 watch 暂时不一致。`Online` Runner 由 Runner Controller 判定超时并写入 `Offline`。`Evicted` 保留管理状态，由 Job Controller 使用相同的 `--runner-heartbeat-timeout`（默认 2 分钟）判断心跳；尚无心跳时使用创建时间及 `--runner-startup-grace-period`。超时后才进入 Job 失联宽限期（默认 5 分钟）。缺少两种时间时返回错误，不能凭驱逐状态判定 Job 失败。
 
 Runner 对象不存在时，controller-manager 重启会丢失 `FirstSeen`，宽限期会重新开始一次。这会延迟失败收敛，但不会错误终止仍在运行的 Job，首版接受这一取舍。若将来要求跨重启保留精确截止时间，应增加 Job Condition，而不是使用进程内时间猜测。
 
@@ -237,14 +239,14 @@ remaining    = deadline - now
 1. 从 Job cache 读取对象。不存在时清理索引和宽限期记录并成功返回。
 2. 深拷贝对象，检查是否为第 4 节定义的可处理 Job；否则清理宽限期记录并成功返回。
 3. 从 Runner cache 读取 `job.status.runner`。
-4. Runner 可用时清理宽限期记录并成功返回。
-5. Runner 不存在或为 `Offline` 时建立或读取相同 Job UID、Runner 的宽限期记录。
+4. Runner 可用时清理宽限期记录并成功返回；`Evicted` 同时返回心跳截止时间对应的 `RequeueAfter`，即使没有后续事件也能检测超时。
+5. Runner 不存在、为 `Offline` 或 `Evicted` 心跳超时时建立或读取相同 Job UID、Runner 的宽限期记录。
 6. 宽限期未到时返回 `ReconcileResult{RequeueAfter: remaining}, nil`；定时重入不是错误，不增加 rate-limit 次数。
 7. 宽限期到期后，通过 apiserver GET 读取最新 Job，不能直接以 cache 对象写 status。
 8. 再次检查 name、namespace、UID、deletionTimestamp、phase 和 runner。对象已经终态、删除重建、不再 Running 或 runner 变化时停止处理。
-9. 再通过最新 Runner cache 检查一次；若 Runner 已恢复则停止处理。缓存仍显示 Runner 不存在或为 `Offline` 时，必须调用 `GetRunner` 从 apiserver 读取权威对象，不能仅凭缓存把 Job 置为 `Failed`：
-   - 返回同名 Runner 且 phase 为 `Online`：视为已经恢复，清除宽限期记录并成功结束；
-   - 返回同名 Runner 且 phase 为 `Offline`：确认 Runner 不可用，继续状态更新；
+9. 再通过最新 Runner cache 检查一次；若 Runner 已恢复则停止处理。缓存仍显示 Runner 不可用时，必须调用 `GetRunner` 从 apiserver 读取权威对象，不能仅凭缓存把 Job 置为 `Failed`：
+   - 返回同名 Runner 且 phase 为 `Online`，或为 `Evicted` 且心跳正常：视为已经恢复，清除宽限期记录并成功结束；
+   - 返回同名 Runner 且 phase 为 `Offline`，或为 `Evicted` 且心跳仍超时：确认 Runner 不可用，继续状态更新；
    - 返回 404：确认 Runner 不存在，继续状态更新；
    - 返回 401/403：返回 PermanentError，记录鉴权失败；
    - 429、5xx、超时或其他无法取得权威结果的错误：返回临时错误，由 BaseController 限速重试，不更新 Job。
@@ -348,7 +350,7 @@ Job、Runner 和上层 Controller 都可能更新对象。Job Controller 必须�
 - Job Controller 先写 Failed：遵守本设计的 Runner 在冲突后读取最新 Job，发现终态后停止写入，不得把 Failed 改回 Running 或 Succeeded；
 - Runner 恢复但其状态事件尚未到达本地缓存：宽限期到期后的强制 Runner GET 读取权威状态并阻止错误的 Failed 更新。
 
-首版明确接受强制 Runner GET 与 Job status 更新之间仍存在不可消除的竞态窗口：Controller 可能在 GET 确认 Runner 不存在或为 `Offline` 后、提交 Job status 前遇到 Runner 恢复，并最终成功把 Job 写为 `Failed`。该 GET 只用于排除 Watch 缓存陈旧造成的误判，不构成 Runner 状态与 Job status 更新之间的事务前置条件，也不承诺写入瞬间 Runner 仍不可用。
+首版明确接受强制 Runner GET 与 Job status 更新之间仍存在不可消除的竞态窗口：Controller 可能在 GET 确认 Runner 不可用后、提交 Job status 前遇到 Runner 恢复，并最终成功把 Job 写为 `Failed`。该 GET 只用于排除 Watch 缓存陈旧造成的误判，不构成 Runner 状态与 Job status 更新之间的事务前置条件，也不承诺写入瞬间 Runner 仍不可用。
 
 一旦 Job 成功进入 `Failed`，后续 Runner 恢复不得把它回退为 Running 或 Succeeded。实现不在 status 更新后再次 GET Runner 并补偿 Job，也不自动重新调度，因为无法证明旧执行是否已经停止。若在 Job status 写入返回 Conflict 后观察到 Runner 已恢复，只按最新 Job 和 Runner 状态重新调谐，不覆盖并发结果。
 
@@ -369,7 +371,7 @@ Job Controller 不从错误字符串推断结果。所有分支最终只返回�
 | cache 返回 `ErrCacheNotSynced` | 临时错误，`AddRateLimited` |
 | cache 对象类型错误或违反内部不变量 | 内部临时错误并记录指标，`AddRateLimited` |
 | Job GET 2xx 且对象、UID、resourceVersion 合法 | 使用返回对象继续调谐 |
-| Runner GET 2xx 且对象名称、UID、resourceVersion 合法 | 根据权威 phase 判断恢复或 Offline |
+| Runner GET 2xx 且对象名称、UID、resourceVersion 合法 | 按返回的 phase 判断可用性，`Evicted` 还需检查心跳或启动期限 |
 | Job GET 404 | 目标 Job 已不存在，本周期成功结束 |
 | Runner GET 404 | 权威确认 Runner 不存在；宽限期到期后允许把 Job 置为 Failed |
 | GET 401/403 | PermanentError，记录鉴权失败指标，不改变健康状态 |
@@ -379,7 +381,7 @@ Job Controller 不从错误字符串推断结果。所有分支最终只返回�
 | GET 2xx 但响应为空、解码失败、类型错误或缺少 UID/resourceVersion | 内部临时错误，记录 `unexpected-read-response` 并 `AddRateLimited` |
 | Manager context 已取消 | 原样返回 context 错误，由 BaseController 停止 worker，不重入队 |
 
-Runner GET 只有 2xx 的非 Offline 对象、2xx 的 Offline 对象和 404 能形成 Runner 可用性的权威结论。其他任何错误都不得触发 Job status 更新。
+只有 Runner GET 返回足以判定可用性的有效对象或 404 时，控制器才能完成确认。读取失败或缺少判断所需的时间戳时不更新 Job 状态。
 
 #### 6.4.2 明确收到写响应 <a id="742-明确收到写响应"></a>
 
@@ -451,7 +453,7 @@ apiserver 写方法应返回可由 `errors.As` 取得的 `*apiserver.WriteError`
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
-| `--job-runner-lost-grace-period` | `5m` | Runner 已删除或明确 Offline 后，Job 失败收敛前的宽限期 |
+| `--job-runner-lost-grace-period` | `5m` | Runner 不存在、处于 Offline 或被驱逐后心跳超时时，判定 Job 失败前的宽限期 |
 | `--job-history-gc-enabled` | `true` | 是否清理超过保留期的终态 Job |
 | `--job-history-retention` | `720h` | 从终态 Job 的 `status.endTime` 起计算的历史保留时长，必须大于 0 |
 | `--job-history-action` | `delete` | 两者都先归档并移除源 Job；delete 继续删除 OldJob 和数据，archive 保留；其他值启动时报错 |
@@ -526,9 +528,10 @@ Job API 终态不能证明 Runner 已停止上传。停止写入、停止使用�
 - Runner 丢失分支跳过 Pending、终态、未绑定和删除中的 Job；生命周期分支仍处理终态删除和已登记归档；
 - Runner 可用时清除旧宽限期；
 - Runner Offline 和删除进入宽限期，到期前返回正确的 `RequeueAfter`；
+- 驱逐回归测试覆盖持续心跳超过失联宽限期、心跳超时后的宽限期、缓存与权威读取中的心跳恢复，以及无后续事件时的定时复查。
 - FakeClock 推进能够确定性触发宽限期和历史 GC，不依赖真实 sleep；
 - 一次 Sync 只读取一次 Clock，Runner 丢失状态的 `endTime` 与该次调谐的 `now` 一致并转换为 UTC；
-- 宽限期到期后必须执行 Runner GET；权威对象已恢复时清除观察，Offline 或 404 时才允许更新 Job；
+- 宽限期到期且缓存仍显示 Runner 不可用时，必须执行 Runner GET。确认已恢复时清除观察，仅在 Offline、Evicted 心跳超时或 404 时允许将 Job 标为失败；
 - Runner GET 的 401/403、429、5xx 和结果未知不会把 Job 标记为 Failed，并分别进入约定的错误分支；
 - 宽限期到期后只修改拥有的 status 字段；
 - Job UID、runner 或 phase 变化后旧观察失效；
