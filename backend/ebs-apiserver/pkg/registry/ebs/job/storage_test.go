@@ -50,8 +50,12 @@ func TestJobStorageStrategies(t *testing.T) {
 	}
 	old.Spec.Payload = "payload"
 	updated := old.DeepCopy()
+	updated.Spec.Resources.Limits = map[string]string{"memory": "4Gi"}
 	updated.Status = ebsv1.JobStatus{}
 	store.UpdateStrategy.PrepareForUpdate(ctx, updated, old)
+	if updated.Spec.Resources.Requests["memory"] != "4Gi" {
+		t.Fatalf("updated resources=%+v", updated.Spec.Resources)
+	}
 	if !reflect.DeepEqual(updated.Status, old.Status) {
 		t.Fatalf("ordinary update status=%+v", updated.Status)
 	}

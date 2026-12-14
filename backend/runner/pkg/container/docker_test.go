@@ -38,7 +38,7 @@ func TestDockerCreate(t *testing.T) {
 	for _, script := range []bool{false, true} {
 		t.Run(fmt.Sprintf("script=%v", script), func(t *testing.T) {
 			spec := Spec{
-				CPUQuota: 250000, CPUPeriod: 100000, MemoryLimit: 8589934592,
+				CPUShares: 2048, CPUQuota: 250000, CPUPeriod: 100000, MemoryLimit: 8589934592,
 				Name: "test-job", Image: "example.test/build:latest", NetworkMode: "host",
 				WorkingDir: "/workspace", Privileged: true,
 				Env:            map[string]string{"B": "two", "A": "one"},
@@ -69,7 +69,7 @@ func TestDockerCreate(t *testing.T) {
 					!reflect.DeepEqual(body.HostConfig.Binds, []string{"/host/results:/results", "/host/work:/workspace:ro"}) {
 					t.Errorf("env or binds = %v, %v", body.Env, body.HostConfig.Binds)
 				}
-				if body.HostConfig.CPUQuota != 250000 || body.HostConfig.CPUPeriod != 100000 || body.HostConfig.Memory != 8589934592 {
+				if body.HostConfig.CPUShares != 2048 || body.HostConfig.CPUQuota != 250000 || body.HostConfig.CPUPeriod != 100000 || body.HostConfig.Memory != 8589934592 {
 					t.Errorf("resources = %+v", body.HostConfig.Resources)
 				}
 				if body.HostConfig.NetworkMode != "host" || !body.HostConfig.Privileged ||

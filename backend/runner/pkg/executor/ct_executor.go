@@ -8,7 +8,6 @@ import (
 	"io"
 	"log"
 	"math"
-	"math/big"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -77,7 +76,7 @@ func (e *CTExecutor) Execute(ctx context.Context, job gateway.JobResource) (stri
 	if err != nil {
 		return "", err
 	}
-	cpuQuota, memoryLimit, err := jobResourceLimits(job.Spec.Resources)
+	shares, cpuQuota, memoryLimit, err := jobResources(job.Spec.Resources)
 	if err != nil {
 		return "", err
 	}
@@ -178,7 +177,9 @@ func (e *CTExecutor) Execute(ctx context.Context, job gateway.JobResource) (stri
 	}
 
 	containerSpec := containerruntime.Spec{
-		CPUQuota: cpuQuota, CPUPeriod: 100000, MemoryLimit: memoryLimit,
+		CPUShares:   shares,
+		CPUQuota:    cpuQuota,
+		MemoryLimit: memoryLimit,
 		Name:        containerName,
 		Image:       spec.Image,
 		Privileged:  spec.Privileged,
@@ -194,6 +195,9 @@ func (e *CTExecutor) Execute(ctx context.Context, job gateway.JobResource) (stri
 		},
 		Command: spec.Command,
 		Args:    spec.Args,
+	}
+	if cpuQuota > 0 {
+		containerSpec.CPUPeriod = cpuPeriodUS
 	}
 	if scriptPath != "" {
 		if containerSpec.Mounts[workDir] != defaultCTWorkingDir {
@@ -487,39 +491,56 @@ func valueOrDefault(value, defaultValue string) string {
 	return value
 }
 
-// Use the same quantity syntax as the API; reject overflow rather than disabling limits.
-func jobResourceLimits(resources gateway.ResourceRequirements) (cpuQuota, memory int64, err error) {
-	for _, key := range []string{"cpu", "memory"} {
-		value := resources.Limits[key]
-		if value == "" {
-			value = resources.Requests[key]
+const (
+	cpuPeriodUS  = 100000
+	sharesPerCPU = 1024
+	minCPUShares = 2
+	maxCPUShares = 262144
+)
+
+func jobResources(resources gateway.ResourceRequirements) (shares, cpuQuota, memory int64, err error) {
+	request, ok := resources.Requests["cpu"]
+	if !ok {
+		request = resources.Limits["cpu"]
+	}
+	// Match kubelet's milliCPU to CFS shares conversion, including the minimum for unrequested CPU.
+	shares = minCPUShares
+	if request != "" {
+		q, err := resource.ParseQuantity(request)
+		if err != nil || q.Sign() < 0 {
+			return 0, 0, 0, fmt.Errorf("invalid CPU request %q", request)
 		}
-		if value == "" {
-			continue
-		}
-		q, e := resource.ParseQuantity(value)
-		if e != nil || q.Sign() <= 0 {
-			return 0, 0, fmt.Errorf("invalid %s resource limit %q", key, value)
-		}
-		r, ok := new(big.Rat).SetString(q.AsDec().String())
-		if !ok {
-			return 0, 0, fmt.Errorf("invalid %s resource limit %q", key, value)
-		}
-		if key == "cpu" {
-			r.Mul(r, big.NewRat(100000, 1))
-		}
-		n := new(big.Int).Quo(r.Num(), r.Denom())
-		if !n.IsInt64() || n.Sign() <= 0 || n.Int64() == math.MaxInt64 {
-			return 0, 0, fmt.Errorf("%s resource limit out of range", key)
-		}
-		if key == "cpu" {
-			if n.Int64() < 1000 {
-				return 0, 0, fmt.Errorf("CPU limit must be at least 10m")
-			}
-			cpuQuota = n.Int64()
+		if q.CmpInt64(maxCPUShares/sharesPerCPU) >= 0 {
+			shares = maxCPUShares
 		} else {
-			memory = n.Int64()
+			shares = max(minCPUShares, q.MilliValue()*sharesPerCPU/1000)
 		}
 	}
-	return
+
+	for _, key := range []string{"cpu", "memory"} {
+		value, ok := resources.Limits[key]
+		if !ok {
+			continue
+		}
+		q, err := resource.ParseQuantity(value)
+		if err != nil || q.Sign() < 0 {
+			return 0, 0, 0, fmt.Errorf("invalid %s resource limit %q", key, value)
+		}
+		if q.IsZero() {
+			continue
+		}
+		if key == "cpu" {
+			if q.CmpInt64(math.MaxInt64/cpuPeriodUS) > 0 {
+				return 0, 0, 0, fmt.Errorf("CPU limit out of range")
+			}
+			// CFS accepts a minimum quota of one millisecond.
+			cpuQuota = max(1000, q.MilliValue()*(cpuPeriodUS/1000))
+		} else {
+			if q.CmpInt64(math.MaxInt64) >= 0 {
+				return 0, 0, 0, fmt.Errorf("memory limit out of range")
+			}
+			memory = q.Value()
+		}
+	}
+	return shares, cpuQuota, memory, nil
 }

@@ -130,3 +130,19 @@ func TestRunnerDefaults(t *testing.T) {
 		})
 	}
 }
+
+func TestJobResourceDefaults(t *testing.T) {
+	job := &Job{}
+	job.Spec.Resources.Limits = map[string]string{"cpu": "4", "memory": "8Gi"}
+	SetDefaults_Job(job)
+	r := &job.Spec.Resources
+	if r.Requests["cpu"] != "4" || r.Requests["memory"] != "8Gi" {
+		t.Fatalf("missing requests: %+v", r)
+	}
+	r.Requests["cpu"] = "0"
+	delete(r.Limits, "memory")
+	SetDefaults_Job(job)
+	if r.Requests["cpu"] != "0" || r.Limits["cpu"] != "4" || r.Requests["memory"] != "8Gi" || len(r.Limits) != 1 {
+		t.Fatalf("unexpected resource defaults: %+v", r)
+	}
+}

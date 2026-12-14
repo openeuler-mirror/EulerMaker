@@ -201,10 +201,16 @@ func TestResolveResourcesMerge(t *testing.T) {
 	if merged.Requests["cpu"] != "2" || merged.Requests["memory"] != "4Gi" {
 		t.Fatalf("requests = %v, want cpu=2 memory=4Gi (three-level merge)", merged.Requests)
 	}
-	// Each level's unset limits take the same level's requests.
-	if merged.Limits["cpu"] != "2" || merged.Limits["memory"] != "4Gi" {
-		t.Fatalf("limits = %v, want cpu=2 memory=4Gi", merged.Limits)
+	if len(merged.Limits) != 0 {
+		t.Fatalf("limits = %v, want no limits", merged.Limits)
 	}
+
+	resource.Default.Limits = map[string]string{"cpu": "6", "memory": "8Gi"}
+	merged = resolveResources(resource, "a", testArch)
+	if merged.Limits["cpu"] != "6" || merged.Limits["memory"] != "8Gi" {
+		t.Fatalf("expected inherited CPU and memory limits, got %v", merged.Limits)
+	}
+
 	// An arch miss stops at the package default level.
 	merged = resolveResources(resource, "a", "aarch64")
 	if merged.Requests["cpu"] != "2" || merged.Requests["memory"] != "2Gi" {
@@ -212,8 +218,24 @@ func TestResolveResourcesMerge(t *testing.T) {
 	}
 	// A package without an entry gets the table default.
 	merged = resolveResources(resource, "b", testArch)
-	if merged.Requests["cpu"] != "1" || merged.Limits["memory"] != "2Gi" {
-		t.Fatalf("default requests/limits = %+v, want cpu=1 memory=2Gi", merged)
+	if merged.Requests["cpu"] != "1" || merged.Limits["memory"] != "8Gi" {
+		t.Fatalf("default requests/limits = %+v, want cpu=1 memory limit=8Gi", merged)
+	}
+}
+
+func TestResolveLimitOnlyResources(t *testing.T) {
+	resource := &ebsv1.BuildResourceContent{
+		Default: ebsv1.ResourceRequirements{Limits: map[string]string{"cpu": "8", "memory": "16Gi"}},
+		Packages: map[string]ebsv1.PackageResourceConfig{
+			"gcc": {Default: ebsv1.ResourceRequirements{Limits: map[string]string{"cpu": "4"}, Requests: map[string]string{"memory": "2Gi"}}},
+		},
+	}
+	merged := resolveResources(resource, "gcc", testArch)
+	if merged.Requests["cpu"] != "4" || merged.Requests["memory"] != "2Gi" || merged.Limits["memory"] != "16Gi" {
+		t.Fatalf("resources after overrides: %+v", merged)
+	}
+	if resource.Default.Requests != nil || resource.Default.Limits["cpu"] != "8" {
+		t.Fatal("resource resolution modified the source config")
 	}
 }
 
@@ -244,10 +266,10 @@ func TestJobResourcesMatchPackageName(t *testing.T) {
 			snapshot.Status.PackageRepoStatuses[tc.repo] = snapshot.Status.PackageRepoStatuses["repo1"]
 			job := c.jobForSpec(round, tc.spec, &depend, snapshot, testImage, testRepoURL,
 				resource, testScriptRef(), "job-resource", 1, nil)
-			for _, level := range []map[string]string{job.Spec.Resources.Requests, job.Spec.Resources.Limits} {
-				if level["cpu"] != tc.cpu || level["memory"] != tc.memory {
-					t.Fatalf("resources = %+v, want cpu=%s memory=%s", job.Spec.Resources, tc.cpu, tc.memory)
-				}
+			resources := job.Spec.Resources
+			if resources.Requests["cpu"] != tc.cpu || resources.Requests["memory"] != tc.memory ||
+				len(resources.Limits) != 0 {
+				t.Fatalf("resources = %+v, want cpu request=%s memory=%s", resources, tc.cpu, tc.memory)
 			}
 		})
 	}

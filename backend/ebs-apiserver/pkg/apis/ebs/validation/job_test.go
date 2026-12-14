@@ -103,6 +103,21 @@ func TestValidateJob(t *testing.T) {
 	assertErrorList(t, errs, 0, nil)
 }
 
+func TestValidateJobResources(t *testing.T) {
+	job := validJob()
+	job.Spec.Resources = ebsv1.ResourceRequirements{
+		Requests: map[string]string{"cpu": "500m", "memory": "2Gi"},
+		Limits:   map[string]string{"cpu": "1", "memory": "1Gi"},
+	}
+	if errs := ValidateJob(job); len(errs) != 1 || errs[0].Field != "spec.resources.limits.memory" {
+		t.Fatalf("expected memory limit error: %v", errs)
+	}
+	delete(job.Spec.Resources.Limits, "memory")
+	if errs := ValidateJob(job); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+}
+
 func TestValidateJobRuntimePrivileges(t *testing.T) {
 	for _, tt := range []struct {
 		name, raw string

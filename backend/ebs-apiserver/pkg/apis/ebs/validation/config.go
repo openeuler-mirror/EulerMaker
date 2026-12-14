@@ -70,11 +70,6 @@ func ValidateConfig(obj *ebsv1.Config) field.ErrorList {
 func validateBuildResourceContent(obj *ebsv1.BuildResourceContent) field.ErrorList {
 	path := field.NewPath("spec", "content")
 	var errs field.ErrorList
-	for _, key := range []string{"cpu", "memory"} {
-		if obj.Default.Requests[key] == "" {
-			errs = append(errs, field.Required(path.Child("default", "requests", key), "default request is required"))
-		}
-	}
 	errs = append(errs, validateResourceLevel(obj.Default, path.Child("default"))...)
 	errs = append(errs, validateEffectiveResourceLevels(path.Child("default"), obj.Default)...)
 	for name, pkg := range obj.Packages {
@@ -109,15 +104,14 @@ func validateResourceLevel(level ebsv1.ResourceRequirements, path *field.Path) f
 				continue
 			}
 			quantity, err := resource.ParseQuantity(value)
-			if err != nil || quantity.Sign() <= 0 {
-				errs = append(errs, field.Invalid(p, value, "must be a positive resource quantity"))
+			if err != nil || quantity.Sign() < 0 {
+				errs = append(errs, field.Invalid(p, value, "must be a non-negative resource quantity"))
 			}
 		}
 	}
 	return errs
 }
 
-// Each level's missing limits inherit its own requests before overriding the less specific level.
 func validateEffectiveResourceLevels(path *field.Path, levels ...ebsv1.ResourceRequirements) field.ErrorList {
 	var errs field.ErrorList
 	for _, key := range []string{"cpu", "memory"} {
@@ -126,13 +120,12 @@ func validateEffectiveResourceLevels(path *field.Path, levels ...ebsv1.ResourceR
 			if value, exists := level.Requests[key]; exists {
 				request = value
 			}
-			value := level.Limits[key]
-			if value == "" {
-				value = level.Requests[key]
-			}
-			if value != "" {
+			if value, exists := level.Limits[key]; exists {
 				limit = value
 			}
+		}
+		if request == "" || limit == "" {
+			continue
 		}
 		req, reqErr := resource.ParseQuantity(request)
 		lim, limErr := resource.ParseQuantity(limit)

@@ -1012,8 +1012,10 @@ Unit tests, race checks, and real-runtime integration provide different evidence
 
 ### Build container resource limits
 
-The CT executor passes Job CPU and memory limits to Docker and containerd, falling back to the matching request when a limit is absent. Docker uses CFS quota/period and a memory byte limit; containerd uses OCI Linux resources. Unspecified resources retain runtime defaults. Invalid or out-of-range quantities fail the Job. The CPU period is 100000 microseconds and the minimum supported CPU limit is 10m. Memory requires appropriate units: `64Gi` means 64 GiB, while `64` means 64 bytes.
+The CT executor applies the same CPU and memory rules to Docker and containerd. Scheduling uses requests. CPU requests determine relative CPU shares at 1024 per CPU, clamped to 2–262144. Without a CPU request the container receives the minimum shares. A memory request alone does not cap memory use.
 
-Runner exposes the CPU quota as `EBS_CPU_QUOTA_US` for container scripts without changing script or tool parallelism. CPU quota does not constrain the cpuset; tools may still see all host CPUs.
+A positive `limits.cpu` sets a CFS quota with a 100000 microsecond period and a minimum quota of 1000 microseconds. A positive `limits.memory` sets a byte limit. For example, `64Gi` means 64 GiB and `64` means 64 bytes. Host and parent cgroup constraints still apply when limits are omitted.
 
-Before upgrading, stop new assignments and wait for running builds and uploads to finish. Preserve rootDir and instance ID. Limits apply only to newly created containers. This change does not require a rpmbuild Script update. Enforcing limits may expose resource shortages or incorrect units, so verify per-package resource configuration.
+Runner sets `EBS_CPU_QUOTA_US` only when a quota applies. A quota does not change tool parallelism or the cpuset. Tools may still see all host CPUs.
+
+Before upgrading, review `Config/build-resource`. Set explicit caps where needed and check architecture requests against inherited limits. The built-in configuration sets requests only, so concurrent builds can exhaust host memory. Stop new assignments, drain builds and uploads, and preserve rootDir and instance ID. Upgrade the API server and Runners before Controller Manager. Limits stored in existing Jobs remain effective. Running containers are not reconfigured.

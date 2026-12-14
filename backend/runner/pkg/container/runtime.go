@@ -7,6 +7,7 @@ import (
 )
 
 type Spec struct {
+	CPUShares      int64
 	CPUQuota       int64
 	CPUPeriod      uint64
 	MemoryLimit    int64
