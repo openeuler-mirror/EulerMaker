@@ -376,6 +376,7 @@ func CreateAPIGroupInfo(restOptionsGetter generic.RESTOptionsGetter, esClient *e
 	v1Storage["builds"] = buildES
 	v1Storage["builds/status"] = buildStatusES
 	v1Storage["builds/abort"] = buildstore.NewAbortStorage(buildES, buildStatusES)
+	v1Storage["builds/release-admission"] = buildstore.NewReleaseAdmissionStorage(buildClaims)
 
 	buildInfoStorage := buildinfostore.NewStorage()
 	buildInfoES := esstore.New(esClient, "buildinfo", "BuildInfo", buildInfoStorage.Resource.(*genericregistry.Store))

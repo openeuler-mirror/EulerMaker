@@ -152,7 +152,7 @@ func TestGetLastPublishedBuildScopesTheQueryToTheProject(t *testing.T) {
 	if call.options.Limit != 1 {
 		t.Fatalf("limit = %d", call.options.Limit)
 	}
-	if call.options.FieldSelector != lastPublishedBuildFieldSelector {
+	if call.options.FieldSelector != "status.phase=Success,status.stage=publish,metadata.deletionTimestamp=null" {
 		t.Fatalf("field selector = %q", call.options.FieldSelector)
 	}
 	for _, label := range []string{ebsv1.BuildTargetArchLabel + "=aarch64"} {

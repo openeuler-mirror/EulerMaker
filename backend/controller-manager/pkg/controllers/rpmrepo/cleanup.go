@@ -84,7 +84,9 @@ func (r *reconciler) drainCheckpoints(repo *ebsv1.RpmRepo) (controller.Reconcile
 	if err != nil && !apierrors.IsNotFound(err) {
 		return controller.ReconcileResult{}, classifyReadError(err)
 	}
-	if err == nil && build.DeletionTimestamp != nil && build.Status.Phase == ebsv1.BuildSuccess && build.Status.Stage == ebsv1.BuildStagePublish {
+	deleting := err == nil && build.DeletionTimestamp != nil
+	published := deleting && build.Status.Phase == ebsv1.BuildSuccess && build.Status.Stage == ebsv1.BuildStagePublish
+	if published {
 		if build.Status.BaseBuildRef == nil {
 			return controller.ReconcileResult{}, fmt.Errorf("published Build baseline is not recorded")
 		}
@@ -95,6 +97,9 @@ func (r *reconciler) drainCheckpoints(repo *ebsv1.RpmRepo) (controller.Reconcile
 		if !done {
 			return controller.ReconcileResult{RequeueAfter: 5 * time.Second}, nil
 		}
+		if err := r.controller.client.ReleaseBuildAdmission(r.ctx, build); err != nil {
+			return controller.ReconcileResult{}, err
+		}
 	}
 	done, err := r.artifactClient().DeleteBuildReleases(r.ctx, r.project, repo.Name)
 	if err != nil {
@@ -102,6 +107,11 @@ func (r *reconciler) drainCheckpoints(repo *ebsv1.RpmRepo) (controller.Reconcile
 	}
 	if !done {
 		return controller.ReconcileResult{RequeueAfter: 5 * time.Second}, nil
+	}
+	if deleting && !published {
+		if err := r.controller.client.ReleaseBuildAdmission(r.ctx, build); err != nil {
+			return controller.ReconcileResult{}, err
+		}
 	}
 	target := repo.DeepCopy()
 	if target.Status.Repository != nil {

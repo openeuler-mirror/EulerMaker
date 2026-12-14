@@ -226,6 +226,7 @@ func TestDeletingBuildWaitsForSubmissionFence(t *testing.T) {
 func TestDeletingBuildRetainsCheckpointUntilReleaseDeletionConfirmed(t *testing.T) {
 	client, artifacts := NewFakeClient(), NewFakeArtifactManager()
 	build := newBuild(testBuild)
+	build.Status.Phase = ebsv1.BuildFailed
 	now := metav1.Now()
 	build.DeletionTimestamp = &now
 	client.Builds[key(testProject, testBuild)] = build
@@ -251,6 +252,9 @@ func TestDeletingBuildRetainsCheckpointUntilReleaseDeletionConfirmed(t *testing.
 	if client.RpmRepos[key(testProject, testBuild)].Status.Release.Transition == nil {
 		t.Fatal("unresolved release checkpoint disappeared")
 	}
+	if client.ReleaseAdmissionCalls != 0 {
+		t.Fatal("unpublished build released admission before release cleanup finished")
+	}
 	// A restarted controller can discard even a never-submitted request after the fence is confirmed.
 	c = newTestController(t, client, artifacts, testConfig())
 	drained = true
@@ -259,6 +263,9 @@ func TestDeletingBuildRetainsCheckpointUntilReleaseDeletionConfirmed(t *testing.
 	}
 	if client.RpmRepos[key(testProject, testBuild)].Status.Release.Transition != nil {
 		t.Fatal("stopped release checkpoint not drained")
+	}
+	if client.ReleaseAdmissionCalls != 1 {
+		t.Fatal("unpublished build did not release admission after release cleanup")
 	}
 	if len(artifacts.SubmitReleaseRequests) != 0 || len(artifacts.SubmitRepositoryRequests) != 0 {
 		t.Fatal("deletion must not submit work")
@@ -279,6 +286,9 @@ func TestDeletingBuildInfoDrainsFailedRelease(t *testing.T) {
 	}
 	if current := client.RpmRepos[key(testProject, testBuild)]; current.Status.Release.Transition != nil || !meta.IsStatusConditionTrue(current.Status.Conditions, ebsv1.RpmRepoConditionCleanupReady) {
 		t.Fatal("BuildInfo deletion did not drain checkpoint")
+	}
+	if client.ReleaseAdmissionCalls != 0 {
+		t.Fatal("BuildInfo deletion released admission for a live Build")
 	}
 	if len(artifacts.SubmitReleaseRequests) != 0 || len(artifacts.SubmitRepositoryRequests) != 0 {
 		t.Fatal("cleanup created external work")
@@ -346,18 +356,40 @@ func TestPublishedDeletionRollsBackBeforeDraining(t *testing.T) {
 		return ready, nil
 	}
 	drained := false
-	artifacts.DeleteBuildReleasesFunc = func(context.Context, string, string) (bool, error) {
+	cleanupDone := false
+	client.ReleaseAdmissionHook = func(*ebsv1.Build) error {
 		if !ready {
-			t.Fatal("release deleted before rollback")
+			t.Fatal("admission released before current detachment")
+		}
+		return client.ReleaseAdmissionErr
+	}
+	artifacts.DeleteBuildReleasesFunc = func(context.Context, string, string) (bool, error) {
+		if !ready || client.ReleaseAdmissionCalls == 0 {
+			t.Fatal("release cleanup started before rollback and admission release")
 		}
 		drained = true
-		return true, nil
+		return cleanupDone, nil
 	}
 	c := newTestController(t, client, artifacts, testConfig())
 	if result, err := c.sync(context.Background(), key(testProject, testBuild)); err != nil || result.RequeueAfter == 0 || drained {
 		t.Fatalf("pending rollback: %v %v", result, err)
 	}
+	if client.ReleaseAdmissionCalls != 0 {
+		t.Fatal("pending rollback released admission")
+	}
 	ready = true
+	client.ReleaseAdmissionErr = fmt.Errorf("admission write response lost")
+	if _, err := c.sync(context.Background(), key(testProject, testBuild)); err == nil || drained {
+		t.Fatal("cleanup continued without admission acknowledgement")
+	}
+	client.ReleaseAdmissionErr = nil
+	if result, err := c.sync(context.Background(), key(testProject, testBuild)); err != nil || result.RequeueAfter == 0 || !drained {
+		t.Fatalf("release cleanup should still be pending: %+v %v", result, err)
+	}
+	if client.ReleaseAdmissionCalls != 2 || meta.IsStatusConditionTrue(client.RpmRepos[key(testProject, testBuild)].Status.Conditions, ebsv1.RpmRepoConditionCleanupReady) {
+		t.Fatal("admission must be released before cleanup completes")
+	}
+	cleanupDone = true
 	if _, err := c.sync(context.Background(), key(testProject, testBuild)); err != nil {
 		t.Fatal(err)
 	}

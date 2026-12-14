@@ -19,7 +19,7 @@ The project uses a multi-module Go backend and a Vue 3 / TypeScript frontend. Ku
 Controllers continuously reconcile persisted resource state, using checkpoints, idempotent operations, and retries to recover unfinished work.
 Runner supports upload recovery, and finalizers coordinate resource cleanup. Component and deployment guides describe operating constraints and security considerations.
 
-The latest published build per project and architecture can be deleted: roll back to the previous release, or withdraw publication when none exists. Dependency and concurrency checks still apply; an unavailable rollback release blocks cleanup and preserves data.
+Deleting the latest published build for a project and architecture restores the previous release or withdraws publication if none exists. Dependency and concurrency checks still apply. If the rollback target is unavailable, cleanup stops and preserves the data. Terminal single-package builds can be deleted independently without blocking new builds.
 
 ## Architecture overview
 
@@ -167,3 +167,5 @@ Runner enforces Job CPU and memory limits for Docker/containerd build containers
 Runner collects Job memory summaries through Docker/containerd APIs, identifies kernel and sampled peaks, leaves unknown OOM counts absent, and persists observations before container cleanup. See the [Runner design](docs/en/design/runner.md).
 
 Evicting a Runner stops new assignments. Existing Jobs continue while heartbeats are fresh. After a heartbeat timeout, Job Controller waits for the grace period and checks the Runner again through the API before marking a Job as failed.
+
+Once Artifact Manager stops the old publisher and durably switches or removes `current`, new builds can start while cleanup continues. Baseline selection skips deleting builds. Upgrade Artifact Manager first, then all API Servers, then Controller Manager.

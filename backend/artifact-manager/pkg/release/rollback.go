@@ -35,46 +35,37 @@ func (m *Manager) RollbackBuild(project, build, arch, previous string) (bool, er
 		return false, releaseStorageError()
 	}
 	if dir == nil {
-		if previous == "" {
-			return true, nil
-		}
-		return false, &Error{Code: "RollbackReleaseUnavailable", Status: http.StatusConflict}
+		return true, nil
 	}
 	defer dir.Close()
 	current, err := dir.Readlink("current")
 	if err != nil && !os.IsNotExist(err) {
 		return false, releaseStorageError()
 	}
-	target := ""
-	if previous != "" {
-		target = "releases/" + previous
-	}
-	if current != "releases/"+build && current != target {
-		return false, &Error{Code: "ReleaseCurrentConflict", Status: http.StatusConflict}
-	}
-	if previous != "" {
-		record, err := m.recordLocked(previous)
-		if err != nil {
-			return false, err
-		}
-		if record == nil || record.State != ReleaseReady || record.Project != project || record.TargetArch != arch ||
-			m.cleaningBuilds[previous] || m.running[previous] {
-			return false, &Error{Code: "RollbackReleaseUnavailable", Status: http.StatusConflict}
-		}
-		if err := repository.CheckBuildActive(m.root, project, previous); err != nil {
-			return false, releaseStopError(err)
-		}
-		info, err := dir.Stat(filepath.Join(target, "repodata", "repomd.xml"))
-		if err != nil || !info.Mode().IsRegular() {
-			return false, &Error{Code: "RollbackReleaseUnavailable", Status: http.StatusConflict}
-		}
-	}
-	if current != target {
-		if target == "" {
+	// A retry may arrive after a newer publication or withdrawal. Only change
+	// the pointer if this Build still owns it, then sync even on a no-op retry.
+	if current == "releases/"+build {
+		if previous == "" {
 			if err := dir.Remove("current"); err != nil && !os.IsNotExist(err) {
 				return false, releaseStorageError()
 			}
 		} else {
+			target := "releases/" + previous
+			record, err := m.recordLocked(previous)
+			if err != nil {
+				return false, err
+			}
+			if record == nil || record.State != ReleaseReady || record.Project != project || record.TargetArch != arch ||
+				m.cleaningBuilds[previous] || m.running[previous] {
+				return false, &Error{Code: "RollbackReleaseUnavailable", Status: http.StatusConflict}
+			}
+			if err := repository.CheckBuildActive(m.root, project, previous); err != nil {
+				return false, releaseStopError(err)
+			}
+			info, err := dir.Stat(filepath.Join(target, "repodata", "repomd.xml"))
+			if err != nil || !info.Mode().IsRegular() {
+				return false, &Error{Code: "RollbackReleaseUnavailable", Status: http.StatusConflict}
+			}
 			temporary := ".current-" + fileutil.NewID("r")
 			if err := dir.Symlink(target, temporary); err != nil {
 				return false, releaseStorageError()

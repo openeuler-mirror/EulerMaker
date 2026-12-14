@@ -15,7 +15,7 @@ import (
 )
 
 // lastPublishedBuildFieldSelector narrows the search to Builds that finished the publish stage successfully.
-const lastPublishedBuildFieldSelector = "status.phase=Success,status.stage=publish"
+const lastPublishedBuildFieldSelector = "status.phase=Success,status.stage=publish,metadata.deletionTimestamp=null"
 
 // Client is the typed API surface the Build controller depends on.
 // It is implemented by wrapping the shared controller-manager API client, so write errors keep the

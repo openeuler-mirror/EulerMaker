@@ -18,13 +18,16 @@ import (
 // FakeClient is an in-memory Client for unit tests. It records the request options and status writes so a test
 // can assert selector pass-through and that no intermediate status was persisted.
 type FakeClient struct {
-	Projects          map[string]*ebsv1.Project
-	ArtifactEndpoints map[string]string
-	Builds            map[string]*ebsv1.Build
-	BuildInfos        map[string]*ebsv1.BuildInfo
-	RpmRepos          map[string]*ebsv1.RpmRepo
-	Jobs              map[string][]ebsv1.Job
-	RpmRepoSet        map[string][]ebsv1.RpmRepo
+	ReleaseAdmissionCalls int
+	ReleaseAdmissionErr   error
+	ReleaseAdmissionHook  func(*ebsv1.Build) error
+	Projects              map[string]*ebsv1.Project
+	ArtifactEndpoints     map[string]string
+	Builds                map[string]*ebsv1.Build
+	BuildInfos            map[string]*ebsv1.BuildInfo
+	RpmRepos              map[string]*ebsv1.RpmRepo
+	Jobs                  map[string][]ebsv1.Job
+	RpmRepoSet            map[string][]ebsv1.RpmRepo
 
 	GetBuildErr     error
 	GetBuildInfoErr error
@@ -200,4 +203,12 @@ func (f *FakeClient) UpdateRpmRepoStatus(_ context.Context, obj *ebsv1.RpmRepo) 
 	f.RpmRepos[key(obj.Namespace, obj.Name)] = updated
 	f.StatusWrites = append(f.StatusWrites, updated.DeepCopy())
 	return updated.DeepCopy(), nil
+}
+
+func (f *FakeClient) ReleaseBuildAdmission(_ context.Context, b *ebsv1.Build) error {
+	f.ReleaseAdmissionCalls++
+	if f.ReleaseAdmissionHook != nil {
+		return f.ReleaseAdmissionHook(b)
+	}
+	return f.ReleaseAdmissionErr
 }

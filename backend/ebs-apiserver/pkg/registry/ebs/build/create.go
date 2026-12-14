@@ -44,7 +44,7 @@ func validateLatestBuild(ctx context.Context, builds rest.Lister, build *ebsv1.B
 	// ES lists newest creationTimestamp first. Do not filter phase: only the
 	// latest non-single Build is the gate, not all historical active Builds.
 	ctx = esstore.WithSourceFilter(ctx, es.SourceFilter{Includes: []string{"data.metadata.name", "data.status.phase"}})
-	obj, err := builds.List(ctx, &internalversion.ListOptions{LabelSelector: selector.Add(*nonSingle), Limit: 1})
+	obj, err := builds.List(ctx, &internalversion.ListOptions{LabelSelector: selector.Add(*nonSingle), FieldSelector: fields.OneTermEqualSelector("metadata.deletionTimestamp", "null"), Limit: 1})
 	if err != nil {
 		return err
 	}
@@ -70,8 +70,9 @@ func validateFullBuildBaseline(ctx context.Context, builds buildQueries, build *
 			ebsv1.BuildTypeLabel:       string(ebsv1.BuildTypeFull),
 		}),
 		FieldSelector: fields.SelectorFromSet(fields.Set{
-			"status.phase": string(ebsv1.BuildSuccess),
-			"status.stage": string(ebsv1.BuildStagePublish),
+			"status.phase":               string(ebsv1.BuildSuccess),
+			"status.stage":               string(ebsv1.BuildStagePublish),
+			"metadata.deletionTimestamp": "null",
 		}),
 	})
 	if err != nil {

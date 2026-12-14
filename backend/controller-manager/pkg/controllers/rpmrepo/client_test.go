@@ -19,6 +19,7 @@ import (
 
 // testAPIClient scripts responses and records requests made by the typed adapter.
 type testAPIClient struct {
+	post func(context.Context, schema.GroupVersionResource, string, string, string, any) (runtime.Object, error)
 	clientpkg.Interface
 	getResults  []runtime.Object
 	getCalls    int
@@ -349,5 +350,32 @@ func TestListAllStopsAtPageBudget(t *testing.T) {
 	}
 	if shared.pages != maxListPages {
 		t.Fatalf("expected the read to stop after %d pages, got %d", maxListPages, shared.pages)
+	}
+}
+
+func (s *testAPIClient) PostSubresource(ctx context.Context, gvr schema.GroupVersionResource, project, name, subresource string, body any) (runtime.Object, error) {
+	return s.post(ctx, gvr, project, name, subresource, body)
+}
+
+func TestReleaseBuildAdmissionUsesConditionalInternalAction(t *testing.T) {
+	now := metav1.Now()
+	build := &ebsv1.Build{ObjectMeta: metav1.ObjectMeta{Name: "build", Namespace: "project", UID: "uid", ResourceVersion: "7", DeletionTimestamp: &now}}
+	shared := &testAPIClient{}
+	shared.post = func(_ context.Context, gvr schema.GroupVersionResource, project, name, action string, body any) (runtime.Object, error) {
+		pre, ok := body.(metav1.Preconditions)
+		if gvr != source.BuildsGVR || project != build.Namespace || name != build.Name || action != "release-admission" || !ok || pre.UID == nil || *pre.UID != build.UID || pre.ResourceVersion == nil || *pre.ResourceVersion != build.ResourceVersion {
+			t.Fatalf("invalid admission release: %v %s %s %s %+v", gvr, project, name, action, body)
+		}
+		return build.DeepCopy(), nil
+	}
+	client := newAPIClient(shared)
+	if err := client.ReleaseBuildAdmission(context.Background(), build); err != nil {
+		t.Fatal(err)
+	}
+	shared.post = func(context.Context, schema.GroupVersionResource, string, string, string, any) (runtime.Object, error) {
+		return &ebsv1.Build{ObjectMeta: metav1.ObjectMeta{UID: "replacement"}}, nil
+	}
+	if err := client.ReleaseBuildAdmission(context.Background(), build); err == nil {
+		t.Fatal("accepted mismatched response")
 	}
 }

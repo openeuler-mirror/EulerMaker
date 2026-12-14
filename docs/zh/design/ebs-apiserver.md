@@ -611,15 +611,23 @@ Content-Type: application/json
 
 单个 DELETE、DeleteCollection 的逐对象删除及 dry-run 共用该校验；拒绝返回 `409 Conflict`，不写 deletionTimestamp、不触发派生资源清理。批量删除不是原子操作，遇到拒绝时停止，之前已受理的对象不回滚。校验与删除标记使用同一次 GET 的对象及 ES 版本 CAS，状态并发变化时返回冲突，调用方重新读取后决策。删除资格与权限分离，Gateway 不重复实现状态门卫。
 
-所有构建（含 single）创建和删除共用 Project/Arch 准入占用；创建持有至写入确认，删除持有至物理删除。占用通过 ES create-only/CAS 协调多个 apiserver，重启后扫描恢复；dry-run 仅读取。删除校验分页检查同目标其它 Build：非终态、删除中或 baseBuildRef 引用待删除构建时返回 409。终态的 stage 与 baseBuildRef 不可变。最新已发布构建删除后按冻结的 baseBuildRef 回滚；空引用撤销发布，最后一版也允许删除。
+所有构建（含 single）的创建，以及非 single 构建的删除，共用 Project/Arch 准入占用；创建持有至写入确认；非 single 删除在发布入口安全脱离后可提前释放，剩余物理清理继续。占用通过 ES create-only/CAS 协调多个 apiserver，重启后扫描恢复；dry-run 仅读取。非 single 删除校验分页检查同目标其它未删除 Build：非终态或 baseBuildRef 引用待删除构建时返回 409；删除中的 Build 不参与最新发布版及依赖判断，其尚未完成的入口切换由准入占用保护。终态的 stage 与 baseBuildRef 不可变。最新已发布构建删除后按冻结的 baseBuildRef 回滚；空引用撤销发布，最后一版也允许删除。
+
+内部 `POST /apis/ebs/v1/projects/{project}/builds/{name}/release-admission` 接受 `uid`、`resourceVersion`。仅受信任 Controller 在 Artifact Manager 确认旧构建停止提交/激活且 current 已不再指向它后调用，Gateway 不开放该路由。API Server 校验 Build 身份、版本、终态和删除标记，确认 ES 搜索不再把它视为未删除对象，再按 claimID/ES 版本释放本构建的 Deleting 占用。查询失败或删除标记尚未被搜索观察到时保留占用重试。占用不存在或已属于另一构建时幂等成功，不释放新拥有者的占用。释放 CAS 响应丢失时沿用 Releasing 扫描恢复，无需新增回滚完成标记。
+
+基线选择、成功 full 基线存在性检查及最新非 single 准入查询均在查询阶段添加 `metadata.deletionTimestamp=null`，先过滤再取最新记录，避免删除中的新版遮蔽更早有效基线。
+
+single 不参与发布基线选择，终态 single 删除不读取或创建目标准入占用，不因同目标其它构建正在创建、运行或删除而拒绝，也不在清理期间阻止新构建创建。无需查询其他构建或检查基线引用；自身终态、UID/resourceVersion、dry-run、finalizer 和子任务排空保护保持不变。单包创建仍经过准入占用，在发布入口脱离确认后可以与旧构建清理并行。已标记删除的请求重试不重新申请占用，也不触碰新构建的占用。
 
 删除拒绝保留 HTTP 409/Conflict，通过标准 Status.details.causes[].reason 返回稳定原因：BuildNotLatestPublished（非最新发布）、BuildDependency（仍被引用）、BuildTargetBusy（目标占用）。message 保留涉及的构建名；UID/resourceVersion 冲突仍使用通用 Conflict。
 
-升级时先更新 Artifact Manager 和 Controller Manager，再整体更新 apiserver；所有 apiserver 实例都支持准入占用后才能使用发布构建删除，避免旧实例绕过并发保护。
+先升级 Artifact Manager，再升级全部 API Server 实例，最后升级 Controller Manager。新 Controller 依赖 `release-admission`，旧 Artifact Manager 会在新版本发布后拒绝旧构建的回滚重试。
+
+升级前已进入删除流程的 Build 若已标记 RpmRepo `CleanupReady=True` 或 RpmRepo 已不存在，将跳过提前释放步骤。清理完成、Build 物理删除时会释放其仍持有的准入占用。若释放回调失败，API Server 会通过扫描恢复。
 
 Build 创建时由服务端加入 `ebs.io/build-cleanup` finalizer，保留调用方其它合法 finalizer；DELETE 和 DeleteCollection 的逐对象删除只设置 deletionTimestamp，含该 finalizer 时不物理删除。重复删除不改变原构建结果；带删除标记的成功响应表示受理，不表示派生资源已清理。
 
-Controller Manager 通过带 resourceVersion 的 Build 主资源更新移除自身 finalizer，保留 spec/status 与其它 metadata；普通更新仍禁止修改 status。删除中禁止更改 spec、清除 deletionTimestamp 或新增 finalizer。最后一个 finalizer 被移除时走实际删除及占用释放回调；仅标记删除不能释放非终态 Build 的目标占用。已终态 Build 的运行占用此前按终态规则释放；删除另持有持久化准入占用，直到 Build 物理删除。Gateway 不开放 Build PUT/PATCH，所以用户不能借该入口绕过清理。
+Controller Manager 通过带 resourceVersion 的 Build 主资源更新移除自身 finalizer，保留 spec/status 与其它 metadata；普通更新仍禁止修改 status。删除中禁止更改 spec、清除 deletionTimestamp 或新增 finalizer。最后一个 finalizer 被移除时走实际删除及占用释放回调；仅标记删除不能释放非终态 Build 的目标占用。已终态 Build 的运行占用此前按终态规则释放；非 single 删除另持有持久化准入占用，发布入口脱离确认后提前释放；物理删除仍兜底释放自己的占用。Gateway 不开放 Build PUT/PATCH，所以用户不能借该入口绕过清理。
 
 完整清理流程由 [Build Controller 7.7](controller-manager~build-controller.md#77-build-删除与派生-api-资源清理) 定义：服务端不在 DELETE 请求中同步遍历子对象，也不调用 Artifact Manager。没有通用 ownerReferences 垃圾回收能力，不把 propagationPolicy 解释为已实现的级联承诺。
 

@@ -472,7 +472,11 @@ Manager context 已取消时返回零值 + `ctx.Err()`，停止后续请求，�
 
 ## 7. 删除收敛与父资源协作
 
-已发布 Build 删除时，先按 Build.status.baseBuildRef 回滚（空引用则撤销发布），再排空发布仓并确认 CleanupReady。删除中的 Build 与 BuildInfo、RpmRepo 一起加入轮询源；不能仅依赖非终态 RpmRepo 轮询。回滚失败时不确认 CleanupReady，保留子资源与 finalizer。
+删除已发布 Build 时，先调用 Artifact Manager 按 `Build.status.baseBuildRef` 回滚，引用为空则撤销发布。返回 202 或回滚失败时保留准入占用、子资源和 finalizer。返回 204 表示旧构建已停止发布，且已持久化确认 `current` 不再指向它。此时携带 Build 的 UID 和 resourceVersion 调用 API Server 的 `POST builds/{name}/release-admission`，成功后再清理发布仓。
+
+如果释放请求的响应丢失，下一轮可以重试回滚和释放。`current` 指向其他版本或不存在时，回滚保留现状。重复释放不会影响新构建的准入占用。
+
+未发布 Build 在发布操作排空、发布仓删除确认后请求释放准入占用。两种路径都必须完成发布仓清理才能确认 `CleanupReady`，之后继续清理 Job 和过程仓。轮询源包括删除中的 Build、BuildInfo 和 RpmRepo，以覆盖已进入终态的 RpmRepo。
 
 apiserver 创建 RpmRepo 时加入 `ebs.io/rpmrepo-cleanup` finalizer。上层 DELETE 只设置 `deletionTimestamp`；RpmRepo Controller 排空在途操作，调用 Artifact Manager 清理本 Build 的过程仓和发布仓，确认完成后移除自身 finalizer，其他 finalizer 保持不变。直接删除 RpmRepo 同样适用，不依赖父 Build/BuildInfo 是否存在或删除中。
 

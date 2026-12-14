@@ -281,6 +281,7 @@ Deletion is a separate reconciliation branch within Build Controller, using Sect
 - DELETE only marks `metadata.deletionTimestamp`; it does not change phase/stage to Aborted/Failed or clear finalizers. Repeated DELETE is idempotent. Cleanup precedes the business terminal guard.
 - Build Controller cleans only its own BuildInfo, Snapshot, and RpmRepo in the order below. Missing BuildInfo means that direct child is finished; do not scan or clean Job, OldJob, or BuildGraph across ownership levels. Treat a single Build's uncreated RpmRepo as NotFound. Project, Config, Script, Runner, the baseline Build, and its children are outside scope.
 - Build/BuildInfo Controllers never call Artifact Manager directly or remove child finalizers. Job Controller owns archive and OldJob data cleanup; see [Job Controller 6.4](../../zh/design/controller-manager~job-controller.md#64-oldjob-数据清理). RpmRepo Controller cleans build-scoped staging and release repositories. Artifact Manager ordinary DELETE still protects current. RpmRepo Controller explicitly rolls back or withdraws publication first.
+- The server filters out deleting Builds with `metadata.deletionTimestamp=null` before selecting the latest published baseline. Once `current` no longer points to the deleting Build, RpmRepo Controller can request admission release while child and finalizer cleanup continues.
 
 **Direct-child ownership**
 
@@ -620,7 +621,7 @@ type Client interface {
 Deletion reuses GetBuildInfo, GetSnapshot, and GetRpmRepo, adding only conditional deletion methods for direct children. DELETE carries observed UID/resourceVersion. Build Controller exposes no Job, OldJob, or BuildGraph cleanup interfaces.
 
 - Project: `GET /apis/ebs/v1/projects/{project}`. Project is cluster-scoped; the shared client's Get requires an empty namespace for projects.
-- Last successfully published Build: `GET /apis/ebs/v1/projects/{project}/builds?labelSelector=ebs.io/target-arch={arch}&fieldSelector=status.phase=Success,status.stage=publish&limit=1`. Apiserver defaults to descending order; the path defines project scope.
+- Last successfully published Build: `GET /apis/ebs/v1/projects/{project}/builds?labelSelector=ebs.io/target-arch={arch}&fieldSelector=status.phase=Success,status.stage=publish,metadata.deletionTimestamp=null&limit=1`. Apiserver defaults to descending order; the path defines project scope.
   - `arch` comes from Build.spec.arch, and `{project}` from Build.metadata.namespace.
   - Use the shared client's project-scoped List; otherwise limit=1 could select another Project's latest Build and derive the wrong baseline.
 - Single child: `GET /apis/ebs/v1/projects/{project}/{resource}/{name}`.

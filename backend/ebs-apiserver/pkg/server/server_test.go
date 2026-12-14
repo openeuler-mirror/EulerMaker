@@ -423,6 +423,9 @@ func TestStorageCapabilitiesFollowPrimaryStore(t *testing.T) {
 			t.Errorf("%s unexpectedly implements delete", resource)
 		}
 	}
+	if _, ok := storageMap["builds/release-admission"].(rest.Connecter); !ok {
+		t.Error("builds/release-admission must implement rest.Connecter")
+	}
 	if _, ok := storageMap["builds/abort"].(rest.Connecter); !ok {
 		t.Error("builds/abort must implement rest.Connecter")
 	}

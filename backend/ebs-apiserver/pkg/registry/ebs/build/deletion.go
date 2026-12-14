@@ -20,7 +20,7 @@ const admissionGate = "target-admission"
 const deletingGate = "Deleting"
 
 // The durable gate serializes admission across apiservers, including single builds.
-// Creation releases it after persistence; deletion holds it through physical cleanup.
+// Creation releases it after persistence; deletion holds it until publication has been detached.
 func (m *ClaimManager) createWithGate(ctx context.Context, obj runtime.Object, dryRun bool, persist func() (runtime.Object, error)) (runtime.Object, error) {
 	b := obj.(*ebsv1.Build)
 	if dryRun {
@@ -53,15 +53,20 @@ func (m *ClaimManager) deleteWithGate(ctx context.Context, obj runtime.Object, d
 	b := obj.(*ebsv1.Build)
 	ctx = request.WithNamespace(ctx, b.Namespace)
 
+	// Single builds never become publication baselines, so deletion needs neither
+	// target-wide admission nor cross-build dependency checks. Accepted deletion
+	// retries also bypass admission: cleanup may already have released its gate.
+	if b.Spec.BuildType == ebsv1.BuildTypeSingle || b.DeletionTimestamp != nil {
+		return persist()
+	}
+
 	gate, err := m.get(ctx, coordinationID(admissionGate, b.Namespace, b.Spec.Arch))
 	if err == nil && gate.State == deletingGate && gate.BuildName == b.Name {
 		// An earlier DELETE may have lost its response before marking deletion.
 		// Retry under the same durable gate, without releasing it on a CAS conflict:
 		// the earlier request may still be in flight.
-		if b.DeletionTimestamp == nil {
-			if err := m.validateDeletion(ctx, b); err != nil {
-				return nil, false, err
-			}
+		if err := m.validateDeletion(ctx, b); err != nil {
+			return nil, false, err
 		}
 		return persist()
 	}
@@ -114,6 +119,9 @@ func (m *ClaimManager) validateDeletion(ctx context.Context, b *ebsv1.Build) err
 			return apierrors.NewInternalError(fmt.Errorf("expected BuildList, got %T", obj))
 		}
 		for _, other := range list.Items {
+			if other.DeletionTimestamp != nil {
+				continue
+			}
 			published := other.Status.Phase == ebsv1.BuildSuccess && other.Status.Stage == ebsv1.BuildStagePublish
 			if published && !latestSeen {
 				latestSeen = true
@@ -124,8 +132,8 @@ func (m *ClaimManager) validateDeletion(ctx context.Context, b *ebsv1.Build) err
 			if other.Name == b.Name {
 				continue
 			}
-			if !other.Status.Phase.IsTerminal() || other.DeletionTimestamp != nil {
-				return buildDeletionConflict(b.Name, "BuildTargetBusy", fmt.Sprintf("build %s is still active or deleting on this target", other.Name))
+			if !other.Status.Phase.IsTerminal() {
+				return buildDeletionConflict(b.Name, "BuildTargetBusy", fmt.Sprintf("build %s is still active on this target", other.Name))
 			}
 			if other.Status.BaseBuildRef != nil && other.Status.BaseBuildRef.Name == b.Name {
 				return buildDeletionConflict(b.Name, "BuildDependency", fmt.Sprintf("build %s references this baseline", other.Name))
