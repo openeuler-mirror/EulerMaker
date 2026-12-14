@@ -1144,8 +1144,10 @@ secrets:
 
 ### 构建容器资源限制
 
-CT 执行器将 Job CPU、内存 limits 传递到 Docker 和 containerd；缺少 limit 时使用同项 request。Docker 使用 CFS quota/period 和内存字节限制，containerd 使用对应 OCI Linux resources。未配置的资源保持运行时默认行为；无效或超出范围的数量导致任务失败。CPU 配额周期为 100000 微秒，最小支持 10m；内存必须使用正确单位，例如 `64Gi`，裸值 `64` 表示 64 字节。
+CT 执行器对 Docker 和 containerd 使用相同的 CPU 和内存规则。调度按请求计算资源。CPU 请求按每核 1024 shares 转换为相对权重，范围为 2 到 262144。未请求 CPU 时使用最小权重。内存请求不设置容器内存上限。
 
-Runner 通过 `EBS_CPU_QUOTA_US` 将 CPU 配额提供给容器内脚本，但不自动修改脚本或工具并发。CPU quota 不等同于 cpuset，工具仍可能看到整机 CPU 数量。
+仅正数 `limits.cpu` 设置 CFS 配额，周期为 100000 微秒，配额下限为 1000 微秒。仅正数 `limits.memory` 设置内存字节上限，例如 `64Gi` 表示 64 GiB，裸值 `64` 表示 64 字节。缺省限额时容器仍受宿主机及父级 cgroup 约束。
 
-升级前停止分配新任务，等待在途构建和上传完成，保留原 rootDir 与 instance ID 后升级 Runner。限制只应用于新创建的容器。本变更不要求更新 rpmbuild Script；硬限制可能暴露此前的资源不足或单位配置错误，应核对包级资源配置。
+Runner 仅在设置配额时向脚本提供 `EBS_CPU_QUOTA_US`。配额不改变 cpuset 或工具并行度，工具仍可能看到整机 CPU 数量。
+
+升级前检查 `Config/build-resource`。需要硬上限的包须显式设置限额，并确认各架构请求不超过继承的限额。内置配置只设置请求，多任务并发时可能耗尽宿主机内存。停止分配新任务，等待在途构建和上传完成，保留原 rootDir 与 instance ID。先升级 API Server 和 Runner，再升级 Controller Manager。已有 Job 中写入的限额继续生效，运行中容器不会重新配置。

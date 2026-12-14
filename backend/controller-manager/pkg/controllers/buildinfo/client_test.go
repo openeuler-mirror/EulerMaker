@@ -265,7 +265,7 @@ func TestAPIClientGetBuildResourceContent(t *testing.T) {
 				t.Fatalf("unexpected content: %+v", content)
 			}
 			resolved := resolveResources(content, "gcc", "x86_64")
-			if resolved.Requests["cpu"] != "8" || resolved.Limits["cpu"] != "8" || resolved.Requests["memory"] != "8Gi" {
+			if resolved.Requests["cpu"] != "8" || len(resolved.Limits) != 0 || resolved.Requests["memory"] != "8Gi" {
 				t.Fatalf("unexpected resources: %+v", resolved)
 			}
 		})

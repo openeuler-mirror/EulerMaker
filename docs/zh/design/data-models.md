@@ -719,7 +719,7 @@ type PackageResourceConfig struct {
 }
 ```
 
-`default.requests` 必须同时包含 CPU 和 memory；`packages` 可为空。仅允许 CPU、memory 资源键；包名和架构名按 [构建资源内容](./data-models~config.md#3-构建资源内容) 的规则校验。按表级默认值、包级默认值、架构专属值逐字段合并，同一级 request 未给 limit 时取该级 request；最终 limits 均不得低于 requests。内容解析器需拒绝未知字段和重复 YAML key，不能静默丢失规则。
+仅允许 CPU、memory 资源键。按表级默认值、包级默认值、架构专属值逐字段合并。合并后缺失的请求取对应限额，缺失的限额保持未设置。请求不得超过对应限额。包名和架构名遵循[构建资源内容](./data-models~config.md#3-构建资源内容)的规则。解析器拒绝未知字段和重复 YAML 键。
 
 Build Controller 读取 `Config/build-target` 固化镜像到 BuildInfo；BuildInfo Controller 复用该镜像，并读取 `Config/build-resource` 固化资源到 Job；已有对象不随配置变化回写。Script 是独立资源，不复用 Config 内容。
 
@@ -815,7 +815,7 @@ type ResourceRequirements struct {
 
 | 字段 | Go 类型 | 说明 |
 |------|---------|------|
-| `requests` | map[string]string | 资源需求，如 `{"cpu": "4", "memory": "8Gi"}`。调度器用于匹配 Runner 的可分配容量 |
+| `requests` | map[string]string | 调度资源需求，如 `{"cpu": "4", "memory": "8Gi"}`。仅配置限额时，API Server 将对应请求补为限额值。CPU 请求还决定容器竞争时的相对权重 |
 | `limits` | map[string]string | 资源上限，如 `{"cpu": "8", "memory": "16Gi"}`。用于限制 Job 最大资源使用量 |
 
 ### Toleration

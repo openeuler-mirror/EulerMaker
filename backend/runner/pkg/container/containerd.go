@@ -503,6 +503,9 @@ func containerdSpecOptions(image oci.Image, spec Spec) ([]oci.SpecOpts, error) {
 	if spec.Privileged {
 		opts = append(opts, oci.WithPrivileged, oci.WithHostDevices, oci.WithAllDevicesAllowed)
 	}
+	if spec.CPUShares > 0 {
+		opts = append(opts, oci.WithCPUShares(uint64(spec.CPUShares)))
+	}
 	if spec.CPUQuota > 0 {
 		opts = append(opts, oci.WithCPUCFS(spec.CPUQuota, spec.CPUPeriod))
 	}

@@ -22,7 +22,21 @@ func SetDefaults_Build(obj *Build) {
 	}
 }
 
+// DefaultRequests fills missing requests only after all resource overrides have been applied.
+func (r *ResourceRequirements) DefaultRequests() {
+	for key, limit := range r.Limits {
+		if _, ok := r.Requests[key]; ok {
+			continue
+		}
+		if r.Requests == nil {
+			r.Requests = make(map[string]string)
+		}
+		r.Requests[key] = limit
+	}
+}
+
 func SetDefaults_Job(obj *Job) {
+	obj.Spec.Resources.DefaultRequests()
 	if len(obj.Spec.Runtime) == 0 {
 		obj.Spec.Runtime = "ct"
 	}

@@ -1140,7 +1140,7 @@ spec:
     requests:
       cpu: "8"
       memory: 16Gi
-    limits:                                         # 各级 limit 缺省取同级 request（data-models~config.md 3.2）
+    limits:                                         # 可选，合并后仅用显式限额补齐缺失的请求
       cpu: "16"
       memory: 32Gi
   nodeSelector:

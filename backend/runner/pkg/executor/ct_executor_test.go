@@ -220,7 +220,8 @@ func TestCTExecutorCreatesContainerWithPayloadFile(t *testing.T) {
 	if string(payload) != `{"build":{"target":"rpm"}}` {
 		t.Fatalf("payload = %q", string(payload))
 	}
-	if container.created.CPUQuota != 250000 || container.created.CPUPeriod != 100000 || container.created.MemoryLimit != 8589934592 || container.created.Env["EBS_CPU_QUOTA_US"] != "250000" {
+	if container.created.CPUShares != 2560 || container.created.CPUQuota != 250000 || container.created.CPUPeriod != 100000 ||
+		container.created.MemoryLimit != 8589934592 || container.created.Env["EBS_CPU_QUOTA_US"] != "250000" {
 		t.Fatalf("container resource propagation failed: %+v", container.created)
 	}
 	if container.created.Image != "openeuler:22.03" {
@@ -247,6 +248,29 @@ func TestCTExecutorCreatesContainerWithPayloadFile(t *testing.T) {
 	}
 	if !strings.HasSuffix(string(logData), "] container log\n") {
 		t.Fatalf("container log = %q", string(logData))
+	}
+}
+
+func TestCTExecutorRequestsWithoutLimits(t *testing.T) {
+	dir := t.TempDir()
+	runtime := &fakeContainerRuntime{}
+	executor := &CTExecutor{WorkDir: filepath.Join(dir, "work"), ResultRoot: filepath.Join(dir, "results"), Runtime: runtime}
+	job := gateway.JobResource{
+		Metadata: gateway.ObjectMeta{Name: "job-a", Namespace: "project-a"},
+		Spec: gateway.JobSpec{
+			Resources:   gateway.ResourceRequirements{Requests: map[string]string{"cpu": "4", "memory": "8Gi"}},
+			RuntimeSpec: mustJSON(t, ContainerRuntimeSpec{Image: "image", Env: map[string]string{"EBS_CPU_QUOTA_US": "123"}}),
+		},
+	}
+	if _, err := executor.Execute(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+	spec := runtime.created
+	if _, ok := spec.Env["EBS_CPU_QUOTA_US"]; ok {
+		t.Fatal("unexpected CPU quota in container environment")
+	}
+	if spec.CPUShares != 4096 || spec.CPUQuota != 0 || spec.CPUPeriod != 0 || spec.MemoryLimit != 0 {
+		t.Fatalf("unexpected container resources: %+v", spec)
 	}
 }
 
@@ -633,24 +657,31 @@ func mustJSON(t *testing.T, value any) json.RawMessage {
 	return data
 }
 
-func TestJobResourceLimits(t *testing.T) {
+func TestJobResources(t *testing.T) {
 	for _, tt := range []struct {
-		name        string
-		resources   gateway.ResourceRequirements
-		cpu, memory int64
-		invalid     bool
+		name                  string
+		requests, limits      map[string]string
+		shares, quota, memory int64
+		invalid               bool
 	}{
-		{name: "unset"},
-		{name: "requests fallback", resources: gateway.ResourceRequirements{Requests: map[string]string{"cpu": "4", "memory": "8Gi"}}, cpu: 400000, memory: 8589934592},
-		{name: "limits override", resources: gateway.ResourceRequirements{Requests: map[string]string{"cpu": "4"}, Limits: map[string]string{"cpu": "1500m", "memory": "512Mi"}}, cpu: 150000, memory: 536870912},
-		{name: "invalid", resources: gateway.ResourceRequirements{Limits: map[string]string{"cpu": "bad"}}, invalid: true},
-		{name: "overflow", resources: gateway.ResourceRequirements{Limits: map[string]string{"memory": "100Ei"}}, invalid: true},
-		{name: "negative", resources: gateway.ResourceRequirements{Limits: map[string]string{"cpu": "-1"}}, invalid: true},
+		{name: "unset", shares: 2},
+		{name: "requests only", requests: map[string]string{"cpu": "4", "memory": "8Gi"}, shares: 4096},
+		{name: "limits only", limits: map[string]string{"cpu": "1500m", "memory": "512Mi"}, shares: 1536, quota: 150000, memory: 536870912},
+		{name: "explicit request", requests: map[string]string{"cpu": "500m"}, limits: map[string]string{"cpu": "4"}, shares: 512, quota: 400000},
+		{name: "zero request", requests: map[string]string{"cpu": "0"}, limits: map[string]string{"cpu": "1"}, shares: 2, quota: 100000},
+		{name: "minimum", limits: map[string]string{"cpu": "1m", "memory": "1.5"}, shares: 2, quota: 1000, memory: 2},
+		{name: "maximum shares", requests: map[string]string{"cpu": "512"}, shares: 262144},
+		{name: "zero limits", limits: map[string]string{"cpu": "0", "memory": "0"}, shares: 2},
+		{name: "invalid request", requests: map[string]string{"cpu": "bad"}, invalid: true},
+		{name: "invalid limit", limits: map[string]string{"cpu": "bad"}, invalid: true},
+		{name: "overflow", limits: map[string]string{"memory": "100Ei"}, invalid: true},
+		{name: "CPU overflow", limits: map[string]string{"cpu": "100E"}, invalid: true},
+		{name: "negative", limits: map[string]string{"cpu": "-1"}, invalid: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			cpu, memory, err := jobResourceLimits(tt.resources)
-			if (err != nil) != tt.invalid || (!tt.invalid && (cpu != tt.cpu || memory != tt.memory)) {
-				t.Fatalf("limits = %d, %d, %v", cpu, memory, err)
+			shares, quota, memory, err := jobResources(gateway.ResourceRequirements{Requests: tt.requests, Limits: tt.limits})
+			if (err != nil) != tt.invalid || (!tt.invalid && (shares != tt.shares || quota != tt.quota || memory != tt.memory)) {
+				t.Fatalf("shares=%d quota=%d memory=%d err=%v", shares, quota, memory, err)
 			}
 		})
 	}

@@ -225,15 +225,17 @@ spec:
 
 ### 3.2 匹配与校验
 
-按 `content.default` → `content.packages[packageName].default` → `content.packages[packageName].arches[arch]` 逐字段覆盖 `requests` 和 `limits` 的 `cpu`、`memory`。同一级声明 request 而未声明对应 limit 时，limit 取该级 request；该级没有声明该项 request 时，request 和 limit 均继承上一级。最终有效结果必须包含 CPU、内存的 requests 与 limits，且每项 limit ≥ request。资源单位使用现有 Kubernetes quantity 语义，数值须大于 0。
+按 `content.default` → `content.packages[packageName].default` → `content.packages[packageName].arches[arch]` 逐字段覆盖。CPU 和内存各自独立合并 `requests`、`limits`。只改请求时继承上级显式限额。合并后某项只有限额时，用该限额补齐请求。只有请求时不设置硬上限。两者均省略时该项调度请求为零，也不设置硬上限。
+
+内置配置只设置请求。以上例为例，bash 请求 4 核和 12Gi 内存，无硬上限。aarch64 上的 gcc 请求 12 核和 16Gi 内存，继承 16 核和 32Gi 的限额。
 
 apiserver 创建、更新 `Config/build-resource` 时完整校验：
 
-- 顶层 `default.requests` 必须同时包含 `cpu`、`memory`；`limits` 可缺省。
+- CPU 和内存的请求、限额均可省略。
 - 仅允许 `cpu`、`memory`，未知字段或资源键（如 `memroy`）报错，不静默忽略。
 - 软件包名匹配 `^[A-Za-z0-9][A-Za-z0-9+._-]*$`；不支持 `kernel:kernel-rt` 形式的 spec 专属规则。
 - 架构 key 满足 `^[a-z0-9][a-z0-9._-]{0,62}$`，与 Build Target/Runner 使用的名称精确匹配，不做别名转换。
-- 每层 quantity 可解析且大于 0；合并后的 limits 不小于 requests。
+- 各层使用非负的 Kubernetes quantity。合并后同一资源的请求不得超过显式限额。
 
 以上规则仅用于具名 `Config/build-resource`，创建、更新时严格解析 YAML/JSON，拒绝未知字段、重复键和非法资源规则，返回 422。未知的其他 Config 名称可存储不同格式的 `content`。运维 UI 和 ebsctl 可提供保存前预检。BuildInfo Controller 信任 apiserver 保存的资源规则，只读取、反序列化并按继承规则合并，不重复校验包名、架构、quantity 或最终 requests/limits。新规则仅影响后续创建的 Job，已有 Job 的资源不回写。
 

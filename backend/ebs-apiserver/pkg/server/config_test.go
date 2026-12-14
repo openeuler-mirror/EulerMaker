@@ -151,6 +151,9 @@ func testConfigHTTPCreateUpdateAndRead(t *testing.T, name, initialContent, updat
 	}
 	invalid := candidate
 	invalid.Spec.Content = "{}"
+	if name == ebsv1.BuildResourceConfigName {
+		invalid.Spec.Content = "default: {requests: {memory: '-1Gi'}}"
+	}
 	call(http.MethodPost, encode(invalid), http.StatusUnprocessableEntity)
 	obj := call(http.MethodPost, encode(candidate), http.StatusCreated)
 	if obj.UID == "" || obj.ResourceVersion == "" || obj.Generation != 1 {
@@ -273,7 +276,7 @@ func TestEnsureDefaultConfigs(t *testing.T) {
 	if err := yaml.UnmarshalStrict([]byte(resource.Spec.Content), &resources); err != nil {
 		t.Fatal(err)
 	}
-	if resources.Default.Requests["cpu"] != "4" || resources.Default.Requests["memory"] != "8Gi" {
+	if len(resources.Default.Limits) != 0 || resources.Default.Requests["cpu"] != "4" || resources.Default.Requests["memory"] != "8Gi" {
 		t.Fatalf("default resources: %+v", resources.Default)
 	}
 	var services ebsv1.ServiceConfigContent

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -692,69 +693,23 @@ func (c *Controller) marshalPayload(round *reconcileRound, fields map[string]any
 	return string(payload)
 }
 
-// resolveResources overlays table defaults, package defaults, then architecture settings. Missing limits inherit
-// requests from the same level.
 func resolveResources(resource *ebsv1.BuildResourceContent, packageName, arch string) ebsv1.ResourceRequirements {
-	merged := normalizeResourceLevel(resource.Default)
+	merged := ebsv1.ResourceRequirements{
+		Requests: make(map[string]string),
+		Limits:   make(map[string]string),
+	}
+	apply := func(level ebsv1.ResourceRequirements) {
+		maps.Copy(merged.Requests, level.Requests)
+		maps.Copy(merged.Limits, level.Limits)
+	}
+
+	apply(resource.Default)
 	if pkg, ok := resource.Packages[packageName]; ok {
-		merged = overlayResources(merged, pkg.Default)
-		if archLevel, ok := pkg.Arches[arch]; ok {
-			merged = overlayResources(merged, archLevel)
-		}
+		apply(pkg.Default)
+		apply(pkg.Arches[arch])
 	}
+	merged.DefaultRequests()
 	return merged
-}
-
-// normalizeResourceLevel fills a level's missing limits from its own requests.
-func normalizeResourceLevel(level ebsv1.ResourceRequirements) ebsv1.ResourceRequirements {
-	out := deepCopyResources(level)
-	for _, key := range []string{"cpu", "memory"} {
-		if out.Limits[key] == "" {
-			if request := out.Requests[key]; request != "" {
-				if out.Limits == nil {
-					out.Limits = map[string]string{}
-				}
-				out.Limits[key] = request
-			}
-		}
-	}
-	return out
-}
-
-// overlayResources applies one more specific level over the merged base.
-func overlayResources(base, over ebsv1.ResourceRequirements) ebsv1.ResourceRequirements {
-	over = normalizeResourceLevel(over)
-	out := deepCopyResources(base)
-	for key, value := range over.Requests {
-		if out.Requests == nil {
-			out.Requests = map[string]string{}
-		}
-		out.Requests[key] = value
-	}
-	for key, value := range over.Limits {
-		if out.Limits == nil {
-			out.Limits = map[string]string{}
-		}
-		out.Limits[key] = value
-	}
-	return out
-}
-
-func deepCopyResources(in ebsv1.ResourceRequirements) ebsv1.ResourceRequirements {
-	out := ebsv1.ResourceRequirements{}
-	if in.Requests != nil {
-		out.Requests = make(map[string]string, len(in.Requests))
-		for key, value := range in.Requests {
-			out.Requests[key] = value
-		}
-	}
-	if in.Limits != nil {
-		out.Limits = make(map[string]string, len(in.Limits))
-		for key, value := range in.Limits {
-			out.Limits[key] = value
-		}
-	}
-	return out
 }
 
 // --- Job backfill ---

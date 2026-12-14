@@ -217,15 +217,17 @@ default, packages, and arches are YAML fields inside content, not separate Confi
 
 ### 3.2 Matching and validation
 
-Merge content.default → content.packages[packageName].default → content.packages[packageName].arches[arch], overriding cpu/memory requests and limits per field. A request declared without a corresponding limit at that level supplies that level's limit. Where no request is declared, the request and unspecified limit inherit from the previous level. Final CPU/memory requests/limits must all exist, with each limit ≥ request. Use Kubernetes quantity semantics and strictly positive values.
+Merge `content.default` → `content.packages[packageName].default` → `content.packages[packageName].arches[arch]` per field. CPU and memory requests and limits are independent. A request override retains an inherited explicit limit. After merging, a missing request defaults to the corresponding limit. A request alone sets no hard cap. Omitting both gives a zero scheduling request and no hard cap for that resource.
+
+The built-in configuration sets only requests. In the example above, bash requests 4 CPUs and 12Gi of memory without hard limits. On aarch64, gcc requests 12 CPUs and 16Gi and inherits limits of 16 CPUs and 32Gi.
 
 API Server fully validates build-resource writes:
 
-- Top-level default.requests includes cpu and memory; limits may be omitted.
+- CPU and memory requests and limits are optional.
 - Only cpu/memory keys; unknown fields or misspellings such as memroy fail rather than disappear.
 - Package names match `^[A-Za-z0-9][A-Za-z0-9+._-]*$`; spec-specific keys such as kernel:kernel-rt are not supported.
 - Architecture keys match `^[a-z0-9][a-z0-9._-]{0,62}$` and exactly match Build Target/Runner names without alias conversion.
-- Every quantity parses and is positive; merged limits cover requests.
+- Use nonnegative Kubernetes quantities. A merged request must not exceed its corresponding explicit limit.
 
 These rules apply to named build-resource only. Strict YAML/JSON parsing rejects unknown fields, duplicate keys, and invalid rules with 422. Other Config names may store different content formats. UI/ebsctl may preflight. BuildInfo Controller trusts API Server-validated rules: read, deserialize, and merge, without repeating package/architecture/quantity/final-resource validation. New rules affect only subsequently created Jobs.
 

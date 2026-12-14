@@ -75,6 +75,7 @@ func TestContainerdSpec(t *testing.T) {
 		{"script entrypoint", Spec{Entrypoint: "/workspace/scripts/rpmbuild"}, []string{"/workspace/scripts/rpmbuild"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			tt.spec.CPUShares = 2048
 			tt.spec.CPUQuota, tt.spec.CPUPeriod, tt.spec.MemoryLimit = 250000, 100000, 8589934592
 			tt.spec.Env = map[string]string{"VALUE": "job"}
 			tt.spec.Mounts = map[string]string{"/srv/work": "/workspace", "/srv/sub": "/workspace/sub"}
@@ -89,7 +90,8 @@ func TestContainerdSpec(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if *spec.Linux.Resources.CPU.Quota != 250000 || *spec.Linux.Resources.CPU.Period != 100000 || *spec.Linux.Resources.Memory.Limit != 8589934592 {
+			if *spec.Linux.Resources.CPU.Shares != 2048 ||
+				*spec.Linux.Resources.CPU.Quota != 250000 || *spec.Linux.Resources.CPU.Period != 100000 || *spec.Linux.Resources.Memory.Limit != 8589934592 {
 				t.Fatalf("resources = %+v", spec.Linux.Resources)
 			}
 			if !reflect.DeepEqual(spec.Process.Args, tt.args) || spec.Process.Cwd != "/image" {

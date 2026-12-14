@@ -652,7 +652,7 @@ type PackageResourceConfig struct {
 }
 ```
 
-default.requests requires both cpu and memory; packages may be empty. Only cpu/memory keys are supported. Package/architecture names follow [resource configuration](data-models~config.md#3-build-resource-content). Merge table defaults → package defaults → architecture overrides per field. At each level, a request without a limit supplies that level's limit; final limits must cover requests. Reject unknown fields and duplicate YAML keys instead of silently losing rules.
+Only cpu and memory keys are supported. Merge table defaults, package defaults and architecture overrides per field. Missing requests default to their corresponding limits after merging. Missing limits remain unset. Requests must not exceed corresponding limits. Package and architecture names follow the [resource configuration rules](data-models~config.md#3-build-resource-content). Reject unknown fields and duplicate YAML keys.
 
 Build Controller pins the image from build-target into BuildInfo. BuildInfo Controller reuses it and pins build-resource quantities into Job. Existing objects do not follow configuration updates. Script is a separate resource, not Config content.
 
@@ -746,7 +746,7 @@ type ResourceRequirements struct {
 }
 ```
 
-requests, e.g. {"cpu":"4","memory":"8Gi"}, match Runner allocatable capacity. limits, e.g. {"cpu":"8","memory":"16Gi"}, cap Job resource usage. Both are map[string]string.
+The scheduler uses requests such as {"cpu":"4","memory":"8Gi"}. CPU requests also determine relative CPU shares. Explicit limits such as {"cpu":"8","memory":"16Gi"} cap container usage. The API server defaults each missing request to its corresponding limit. Both maps use string keys and values.
 
 ### Toleration
 

@@ -15,7 +15,9 @@ import (
 )
 
 func ValidateJob(obj *ebsv1.Job) field.ErrorList {
-	var allErrs field.ErrorList
+	resources := field.NewPath("spec", "resources")
+	allErrs := validateResourceLevel(obj.Spec.Resources, resources)
+	allErrs = append(allErrs, validateEffectiveResourceLevels(resources, obj.Spec.Resources)...)
 	if _, err := jobSourcePlan(obj.Spec.Payload); err != nil {
 		allErrs = append(allErrs, field.Invalid(field.NewPath("spec", "payload", "source_plan"), nil, err.Error()))
 	}

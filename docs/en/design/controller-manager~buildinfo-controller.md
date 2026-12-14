@@ -961,7 +961,7 @@ spec:
     requests:
       cpu: "8"
       memory: 16Gi
-    limits:                                        # omitted limit defaults to same-level request
+    limits:                                        # optional, supplies missing requests after merging
       cpu: "16"
       memory: 32Gi
   nodeSelector:

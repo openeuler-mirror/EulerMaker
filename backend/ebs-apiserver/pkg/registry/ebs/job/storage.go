@@ -31,7 +31,9 @@ func NewStorage() *scopedresource.Storage {
 			delete(j.Annotations, ebsv1.JobArchiveActionAnnotation)
 		},
 		CopyStatus: func(obj, old runtime.Object) {
-			obj.(*ebsv1.Job).Status = old.(*ebsv1.Job).Status
+			j := obj.(*ebsv1.Job)
+			j.Spec.Resources.DefaultRequests()
+			j.Status = old.(*ebsv1.Job).Status
 		},
 		CopySpec: func(obj, old runtime.Object) {
 			newJ, oldJ := obj.(*ebsv1.Job), old.(*ebsv1.Job)
