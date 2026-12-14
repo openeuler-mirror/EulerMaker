@@ -170,8 +170,24 @@ spec:
         echo "failed to clean cloned source files" >&2
     }
 
+    pull_source_lfs() {
+      local attempt=$1
+      while (( attempt <= 10 )); do
+        if (( attempt > 1 )); then
+          echo "Source main: retrying LFS download (attempt $attempt/10) in 2s" >&2
+          sleep 2
+        fi
+        if git -C "$source_dir" lfs pull >/dev/null 2>&1; then
+          return 0
+        fi
+        attempt=$((attempt + 1))
+      done
+      echo "Source main: LFS download failed after 10 attempts" >&2
+      return 1
+    }
+
     checkout_source_commit() {
-      local attempt
+      local attempt diagnostic
       # A normal clone may omit commits reachable only through PR refs.
       if ! git -C "$source_dir" cat-file -e "$commit_id^{commit}" 2>/dev/null; then
         for attempt in 1 2 3; do
@@ -186,7 +202,17 @@ spec:
         done
       fi
       git -C "$source_dir" cat-file -e "$commit_id^{commit}"
-      git -C "$source_dir" checkout --detach "$commit_id"
+      # A configured smudge filter can download LFS even without use_git_lfs.
+      if diagnostic=$(LC_ALL=C git -C "$source_dir" checkout --detach "$commit_id" 2>&1); then
+        printf '%s\n' "$diagnostic"
+      elif [[ ${GIT_LFS_SKIP_SMUDGE:-} != 1 && ( "$diagnostic" == *"smudge filter lfs failed"* || "$diagnostic" == *"git-lfs filter-process"* ) ]]; then
+        # A failed smudge leaves untracked files in this fresh clone. Replace them at the same commit.
+        GIT_LFS_SKIP_SMUDGE=1 git -C "$source_dir" checkout --force --detach "$commit_id"
+        pull_source_lfs 2
+      else
+        echo "failed to check out fixed commit: $commit_id" >&2
+        return 1
+      fi
     }
 
     cancel_source_preparation() {
@@ -390,7 +416,16 @@ spec:
                 # Git Server mirrors Git objects, not LFS storage. Keep the fixed checkout, use its origin for LFS.
                 git(tree, 'remote', 'set-url', 'origin', address(source['origin_url']))
                 # Honor .lfsconfig's endpoint, but never let include/exclude filters leave partial sources.
-                git(tree, 'lfs', 'pull', '--include=', '--exclude=', 'origin')
+                for attempt in range(1, 11):
+                    try:
+                        git(tree, 'lfs', 'pull', '--include=', '--exclude=', 'origin')
+                        break
+                    except PreparationError as error:
+                        if attempt == 10:
+                            raise PreparationError('LFS download failed after 10 attempts') from error
+                        print(f'Source {source_name}: retrying LFS download (attempt {attempt + 1}/10) in 2s',
+                              file=sys.stderr, flush=True)
+                        time.sleep(2)
                 print(f'Source {source_name}: LFS download completed in {time.monotonic() - step_started:.1f}s', flush=True)
             stage = 'validate source tree'
             print(f'Source {source_name}: validating source tree', flush=True)
@@ -506,7 +541,7 @@ spec:
         lfs_url="https://atomgit.com/src-openeuler/${package_name}.git"
         GIT_LFS_SKIP_SMUDGE=1 git clone --no-checkout -- "$lfs_url" "$source_dir"
         GIT_LFS_SKIP_SMUDGE=1 checkout_source_commit
-        git -C "$source_dir" lfs pull
+        pull_source_lfs 1
       else
         git clone --no-checkout -- "$clone_url" "$source_dir"
         checkout_source_commit

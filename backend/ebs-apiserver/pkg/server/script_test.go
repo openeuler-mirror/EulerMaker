@@ -33,6 +33,7 @@ func TestDefaultRpmbuildSourcePlan(t *testing.T) {
 		t.Fatal(err)
 	}
 	script, _, _ := strings.Cut(storage.object.Spec.Content, "\nmain \"$@\"")
+	script = strings.ReplaceAll(script, "time.sleep(2)", "time.sleep(0)")
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	env := append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
@@ -385,7 +386,8 @@ PY
   https://lfs.example/extra.git) name=extra ;;
   *) exit 1 ;;
 esac
-touch "$TEST_DIR/lfs-$name"
+echo pull >> "$TEST_DIR/lfs-$name"
+if [ "$(wc -l < "$TEST_DIR/lfs-$name")" -lt 10 ]; then exit 1; fi
 `
 			switch mode {
 			case "download":
@@ -404,8 +406,8 @@ touch "$TEST_DIR/lfs-$name"
 			tail := `touch "$TEST_DIR/build-started"`
 			if mode == "download" {
 				tail += `
-test -f "$TEST_DIR/lfs-main"
-test -f "$TEST_DIR/lfs-extra"
+test "$(wc -l < "$TEST_DIR/lfs-main")" -eq 10
+test "$(wc -l < "$TEST_DIR/lfs-extra")" -eq 10
 python3 - "$topdir/SOURCES" <<'PY'
 from pathlib import Path
 import sys
@@ -447,6 +449,12 @@ PY
 			if strings.Contains(string(out), "Source plan preparation completed") ||
 				(mode == "failed" && strings.Contains(string(out), "LFS download completed")) {
 				t.Fatalf("failure logged a successful completion: %s", out)
+			}
+			if mode == "failed" {
+				attempts, readErr := os.ReadFile(filepath.Join(dir, "lfs-main"))
+				if readErr != nil || strings.Count(string(attempts), "pull\n") != 10 {
+					t.Fatalf("unexpected LFS attempts: %q %v", attempts, readErr)
+				}
 			}
 			if mode == "pointer remains" && !strings.Contains(string(out), "Git LFS content is missing") {
 				t.Fatalf("missing pointer diagnostic: %s", out)
@@ -1619,6 +1627,75 @@ prepare_sources
 				if _, err := os.Stat(filepath.Join(dir, "lfs-pulled")); err != nil {
 					t.Fatal(err)
 				}
+			}
+		})
+	}
+}
+
+func TestDefaultRpmbuildLFSRetries(t *testing.T) {
+	storage := &bootstrapScriptStorage{}
+	if err := ensureDefaultScript(context.Background(), storage); err != nil {
+		t.Fatal(err)
+	}
+	script, _, _ := strings.Cut(storage.object.Spec.Content, "\nmain \"$@\"")
+	for _, tc := range []struct {
+		mode                string
+		successAt, attempts int
+	}{
+		{"explicit", 2, 2},
+		{"explicit", 11, 10},
+		{"smudge", 10, 10},
+		{"smudge", 11, 10},
+		{"checkout-error", 0, 0},
+	} {
+		t.Run(fmt.Sprintf("%s-%d", tc.mode, tc.successAt), func(t *testing.T) {
+			dir := t.TempDir()
+			cmd := exec.Command("bash")
+			cmd.Env = append(os.Environ(), "TEST_DIR="+dir, "MODE="+tc.mode, fmt.Sprintf("SUCCESS_AT=%d", tc.successAt))
+			cmd.Stdin = strings.NewReader(script + `
+source_dir=$TEST_DIR/source
+commit_id=abc
+unset GIT_LFS_SKIP_SMUDGE
+if [[ "$MODE" == smudge ]]; then
+  export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+  git init -q "$TEST_DIR/origin"
+  echo 'z.tar filter=lfs' > "$TEST_DIR/origin/.gitattributes"
+  echo pointer > "$TEST_DIR/origin/z.tar"
+  git -C "$TEST_DIR/origin" add .
+  git -C "$TEST_DIR/origin" -c user.name=test -c user.email=test@example.org commit -qm source
+  git clone -qn "$TEST_DIR/origin" "$source_dir"
+  commit_id=$(git -C "$source_dir" rev-parse HEAD)
+  git -C "$source_dir" config filter.lfs.required true
+  git -C "$source_dir" config filter.lfs.smudge 'if test "$GIT_LFS_SKIP_SMUDGE" = 1; then cat; else echo attempt >> "$TEST_DIR/calls"; exit 1; fi'
+fi
+sleep() { echo wait >> "$TEST_DIR/waits"; }
+git() {
+  case "$3" in
+    cat-file) return 0 ;;
+    checkout)
+      if [[ "$MODE" == checkout-error ]]; then return 1; fi
+      command git "$@" ;;
+    lfs)
+      echo attempt >> "$TEST_DIR/calls"
+      echo 'sensitive LFS diagnostic' >&2
+      [[ "$4" == pull && $(wc -l < "$TEST_DIR/calls") -eq "$SUCCESS_AT" ]] ;;
+    *) exit 2 ;;
+  esac
+}
+if [[ "$MODE" == explicit ]]; then
+  pull_source_lfs 1
+else
+  checkout_source_commit
+fi
+`)
+			out, err := cmd.CombinedOutput()
+			calls, _ := os.ReadFile(filepath.Join(dir, "calls"))
+			waits, _ := os.ReadFile(filepath.Join(dir, "waits"))
+			if (err == nil) != (tc.successAt > 0 && tc.successAt <= 10) ||
+				strings.Count(string(calls), "attempt\n") != tc.attempts ||
+				strings.Count(string(waits), "wait\n") != max(0, tc.attempts-1) ||
+				strings.Contains(string(out), "sensitive") {
+				t.Fatalf("calls=%q waits=%q err=%v output=%s", calls, waits, err, out)
 			}
 		})
 	}
