@@ -232,7 +232,14 @@ func newTestController(t *testing.T, now time.Time, job *ebsv1.Job, cachedRunner
 		runners.objects[cachedRunner.Name] = cachedRunner
 	}
 	clk := clocktesting.NewFakeClock(now)
-	c, err := New(jobs, runners, client, clk, Config{RunnerLostGracePeriod: 5 * time.Minute, HistoryGCEnabled: gc, HistoryRetention: 30 * 24 * time.Hour, MaxRetries: 3})
+	c, err := New(jobs, runners, client, clk, Config{
+		RunnerHeartbeatTimeout:   2 * time.Minute,
+		RunnerStartupGracePeriod: 5 * time.Minute,
+		RunnerLostGracePeriod:    5 * time.Minute,
+		HistoryGCEnabled:         gc,
+		HistoryRetention:         30 * 24 * time.Hour,
+		MaxRetries:               3,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,12 +322,12 @@ func TestJobEventsUseReconcileScope(t *testing.T) {
 	}
 }
 
-func TestRunnerAvailableOnlyWhenOnline(t *testing.T) {
+func TestNonEvictedRunnerAvailabilityByPhase(t *testing.T) {
 	for _, phase := range []ebsv1.RunnerPhase{ebsv1.RunnerOnline, ebsv1.RunnerOffline, "Unknown", ""} {
 		t.Run(string(phase), func(t *testing.T) {
 			job := runningJob()
 			c, _, _, _ := newTestController(t, time.Unix(1000, 0), job, runner(phase), &fakeClient{}, false)
-			available, err := c.runnerAvailableFromCache("runner")
+			available, _, err := c.runnerAvailableFromCache("runner", time.Unix(1000, 0))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1235,7 +1242,14 @@ func TestSyncReadsClockOnce(t *testing.T) {
 		deleteFn:    func(context.Context, string, string, clientpkg.DeletePreconditions) error { return nil },
 	}
 	clk := &countingClock{Clock: clocktesting.NewFakeClock(now)}
-	c, err := New(sourceJobs, sourceRunners, client, clk, Config{RunnerLostGracePeriod: time.Minute, HistoryGCEnabled: true, HistoryRetention: time.Hour, MaxRetries: 1})
+	c, err := New(sourceJobs, sourceRunners, client, clk, Config{
+		RunnerHeartbeatTimeout:   2 * time.Minute,
+		RunnerStartupGracePeriod: 5 * time.Minute,
+		RunnerLostGracePeriod:    time.Minute,
+		HistoryGCEnabled:         true,
+		HistoryRetention:         time.Hour,
+		MaxRetries:               1,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1244,5 +1258,125 @@ func TestSyncReadsClockOnce(t *testing.T) {
 	}
 	if clk.calls != 1 {
 		t.Fatalf("Now called %d times", clk.calls)
+	}
+}
+
+func TestEvictedRunnerHeartbeatDeadline(t *testing.T) {
+	now := time.Unix(10000, 0)
+	for _, tc := range []struct {
+		name          string
+		beat, created time.Time
+		available     bool
+		recheck       time.Duration
+		wantError     bool
+	}{
+		{"fresh", now.Add(-time.Minute), time.Time{}, true, time.Minute, false},
+		{"expired", now.Add(-2 * time.Minute), time.Time{}, false, 0, false},
+		{"startup", time.Time{}, now.Add(-time.Minute), true, 4 * time.Minute, false},
+		{"startup expired", time.Time{}, now.Add(-5 * time.Minute), false, 0, false},
+		{"missing timestamps", time.Time{}, time.Time{}, false, 0, true},
+		{"future heartbeat", now.Add(time.Hour), time.Time{}, true, 2 * time.Minute, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := runner(ebsv1.RunnerEvicted)
+			r.Status.Heartbeat, r.CreationTimestamp = metav1.NewTime(tc.beat), metav1.NewTime(tc.created)
+			c, _, _, _ := newTestController(t, now, runningJob(), r, &fakeClient{}, false)
+			defer c.Queue().ShutDown()
+			available, recheck, err := c.runnerAvailableFromCache("runner", now)
+			if available != tc.available || recheck != tc.recheck || (err != nil) != tc.wantError {
+				t.Fatalf("available=%v recheck=%v err=%v", available, recheck, err)
+			}
+		})
+	}
+}
+
+func TestEvictedRunnerContinuesUntilHeartbeatTimeoutAndGrace(t *testing.T) {
+	now := time.Unix(10000, 0)
+	job := runningJob()
+	r := runner(ebsv1.RunnerEvicted)
+	r.Status.Heartbeat = metav1.NewTime(now)
+	client := &fakeClient{
+		getJobFn:    func(context.Context, string, string) (*ebsv1.Job, error) { return job.DeepCopy(), nil },
+		getRunnerFn: func(context.Context, string) (*ebsv1.Runner, error) { return r.DeepCopy(), nil },
+		updateFn: func(_ context.Context, value *ebsv1.Job) (*ebsv1.Job, error) {
+			if value.Status.Phase != ebsv1.JobFailed {
+				t.Fatalf("phase=%s", value.Status.Phase)
+			}
+			return value.DeepCopy(), nil
+		},
+	}
+	c, clk, _, runners := newTestController(t, now, job, r, client, false)
+	defer c.Queue().ShutDown()
+	// Healthy eviction must remain safe beyond the original five-minute failure window.
+	for i := 0; i < 12; i++ {
+		r = r.DeepCopy()
+		r.Status.Heartbeat = metav1.NewTime(clk.Now())
+		runners.objects["runner"] = r
+		result, err := c.sync(context.Background(), "project/job")
+		if err != nil || result.RequeueAfter != 2*time.Minute || len(c.observations) != 0 || client.updateCalls != 0 {
+			t.Fatalf("healthy eviction: result=%+v err=%v updates=%d", result, err, client.updateCalls)
+		}
+		clk.Step(time.Minute)
+	}
+	clk.Step(time.Minute)
+	result, err := c.sync(context.Background(), "project/job")
+	if err != nil || result.RequeueAfter != 5*time.Minute || client.updateCalls != 0 {
+		t.Fatalf("timeout must start grace: %+v %v", result, err)
+	}
+	clk.Step(5 * time.Minute)
+	if _, err := c.sync(context.Background(), "project/job"); err != nil || client.updateCalls != 1 || client.getRunnerCalls != 1 {
+		t.Fatalf("confirmed timeout: err=%v updates=%d GETs=%d", err, client.updateCalls, client.getRunnerCalls)
+	}
+	if r.Status.Phase != ebsv1.RunnerEvicted {
+		t.Fatal("eviction was cleared")
+	}
+}
+
+func TestEvictedRunnerRecoveryClearsGrace(t *testing.T) {
+	for _, authoritativeOnly := range []bool{false, true} {
+		t.Run(fmt.Sprint("authoritativeOnly=", authoritativeOnly), func(t *testing.T) {
+			now := time.Unix(10000, 0)
+			job := runningJob()
+			r := runner(ebsv1.RunnerEvicted)
+			r.Status.Heartbeat = metav1.NewTime(now.Add(-3 * time.Minute))
+			client := &fakeClient{
+				getJobFn:    func(context.Context, string, string) (*ebsv1.Job, error) { return job.DeepCopy(), nil },
+				getRunnerFn: func(context.Context, string) (*ebsv1.Runner, error) { return r.DeepCopy(), nil },
+			}
+			c, clk, _, runners := newTestController(t, now, job, r, client, false)
+			defer c.Queue().ShutDown()
+			if _, err := c.sync(context.Background(), "project/job"); err != nil {
+				t.Fatal(err)
+			}
+			clk.Step(5 * time.Minute)
+			r = r.DeepCopy()
+			r.Status.Heartbeat = metav1.NewTime(clk.Now())
+			if !authoritativeOnly {
+				runners.objects["runner"] = r
+			}
+			result, err := c.sync(context.Background(), "project/job")
+			if err != nil || result.RequeueAfter != 2*time.Minute || len(c.observations) != 0 || client.updateCalls != 0 {
+				t.Fatalf("recovery: result=%+v err=%v observations=%v", result, err, c.observations)
+			}
+		})
+	}
+}
+
+func TestEvictedRunnerEventsEnqueueJobs(t *testing.T) {
+	for _, phase := range []ebsv1.RunnerPhase{ebsv1.RunnerOffline, ebsv1.RunnerOnline, ebsv1.RunnerEvicted} {
+		t.Run(string(phase), func(t *testing.T) {
+			job := runningJob()
+			c, _, _, _ := newTestController(t, time.Unix(10000, 0), job, nil, &fakeClient{}, false)
+			defer c.Queue().ShutDown()
+			c.updateIndex("project/job", job)
+			old := runner(phase)
+			current := old.DeepCopy()
+			current.Status.Phase = ebsv1.RunnerEvicted
+			current.Status.Heartbeat = metav1.NewTime(time.Unix(10000, 0))
+			c.onRunnerUpdate(old, current)
+			if c.Queue().Len() != 1 {
+				t.Fatal("eviction transition or heartbeat did not enqueue bound Job")
+			}
+		})
 	}
 }

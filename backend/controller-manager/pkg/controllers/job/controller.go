@@ -22,20 +22,23 @@ import (
 const Name = "job"
 
 type Config struct {
-	ArtifactManagerTimeout time.Duration
-	RunnerLostGracePeriod  time.Duration
-	HistoryGCEnabled       bool
-	HistoryAction          string
-	HistoryRetention       time.Duration
-	MaxRetries             int
+	ArtifactManagerTimeout   time.Duration
+	RunnerLostGracePeriod    time.Duration
+	RunnerHeartbeatTimeout   time.Duration
+	RunnerStartupGracePeriod time.Duration
+	HistoryGCEnabled         bool
+	HistoryAction            string
+	HistoryRetention         time.Duration
+	MaxRetries               int
 }
 
 func (c Config) validate() error {
 	if c.HistoryAction != "delete" && c.HistoryAction != "archive" {
 		return fmt.Errorf("Job history action must be delete or archive")
 	}
-	if c.RunnerLostGracePeriod <= 0 || c.MaxRetries < 0 || (c.HistoryGCEnabled && c.HistoryRetention <= 0) {
-		return fmt.Errorf("Job controller grace period, retention and retry count are invalid")
+	if c.RunnerHeartbeatTimeout <= 0 || c.RunnerStartupGracePeriod <= 0 ||
+		c.RunnerLostGracePeriod <= 0 || c.MaxRetries < 0 || (c.HistoryGCEnabled && c.HistoryRetention <= 0) {
+		return fmt.Errorf("Job controller health timeouts, grace period, retention and retry count are invalid")
 	}
 	return nil
 }
@@ -176,7 +179,8 @@ func (c *Controller) onRunnerUpdate(oldObj, newObj runtime.Object) {
 	if !oldOK || !newOK || oldRunner == nil || newRunner == nil {
 		return
 	}
-	if oldRunner.UID != newRunner.UID || (oldRunner.Status.Phase == ebsv1.RunnerOnline) != (newRunner.Status.Phase == ebsv1.RunnerOnline) {
+	if oldRunner.UID != newRunner.UID || oldRunner.Status.Phase != newRunner.Status.Phase ||
+		(newRunner.Status.Phase == ebsv1.RunnerEvicted && !oldRunner.Status.Heartbeat.Equal(&newRunner.Status.Heartbeat)) {
 		c.enqueueRunnerJobs(newRunner.Name)
 	}
 }

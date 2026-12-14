@@ -421,6 +421,9 @@ Runner 的启动、初始化和忙闲状态不写入 `status.phase`。具体执�
 ### Runner 驱逐状态
 
 `status.phase=Evicted` 表示暂停向该 Runner 分配新 Job。Scheduler 的 PhaseFilter 仅接受 Online；已绑定 Job 继续执行，不因驱逐自动中止或迁移。Runner Controller 不把 Evicted 改为 Offline。
+
+Job Controller 根据心跳判断被驱逐的 Runner 是否存活。心跳超时后进入失联宽限期，期满后向 API Server 确认 Runner 仍不可用，才将 Job 标记为失败。
+
 Runner agent 上报心跳或主动下线前读取最新 Runner，保留 Evicted，并携带该对象的 resourceVersion 写入；发生冲突时不重放旧状态，下一次上报重新读取。解除驱逐需显式更新 phase 为 Online 或 Offline，后者由后续心跳恢复在线。此状态不代替 spec.unschedulable，恢复后仍需通过其他调度过滤。
 
 

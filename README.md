@@ -162,3 +162,5 @@ Project 支持 `spec.packageURLTemplate`（例如 `https://atomgit.com/src-opene
 Runner 对 Docker/containerd 构建容器实施 Job CPU、内存限制；资源单位和升级要求见 [Runner 设计](docs/zh/design/runner.md)。
 
 Runner 支持通过 Docker/containerd API 采集 Job 内存摘要，区分内核峰值与采样峰值，未知 OOM 次数留空，并在容器清理前持久化。详见 [Runner 设计](docs/zh/design/runner.md)。
+
+驱逐 Runner 后，调度器停止分配新任务，心跳正常时已有 Job 继续执行。心跳超时后，Job Controller 等待宽限期结束，再向 API Server 确认 Runner 仍不可用，才将 Job 标记为失败。

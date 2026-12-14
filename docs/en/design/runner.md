@@ -384,6 +384,8 @@ Job phase/stage expresses execution progress. Bound Jobs determine Runner load. 
 
 Scheduler PhaseFilter accepts only Online. Evicted does not abort/migrate bound Jobs, and Runner Controller does not turn it Offline. Agent GETs the latest Runner before heartbeat/offline reporting, preserves Evicted, and uses resourceVersion. On conflict, reread next report without replaying stale status. Explicitly change phase to Online or Offline to lift eviction; later heartbeat restores Offline to Online. This does not replace unschedulable or other scheduling filters.
 
+Job Controller checks heartbeat freshness for Evicted Runners. After a heartbeat timeout, Job Controller waits for the grace period and checks the Runner again through the API before marking a Job as failed.
+
 ## 6. Heartbeats and Status Reports
 
 Report through /status, with a recommended default 30-second interval:

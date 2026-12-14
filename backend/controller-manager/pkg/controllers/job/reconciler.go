@@ -46,13 +46,13 @@ func (c *Controller) sync(ctx context.Context, key string) (controller.Reconcile
 		return controller.ReconcileResult{}, nil
 	}
 
-	runnerAvailable, err := c.runnerAvailableFromCache(job.Status.Runner)
+	runnerAvailable, recheck, err := c.runnerAvailableFromCache(job.Status.Runner, now)
 	if err != nil {
 		return controller.ReconcileResult{}, err
 	}
 	if runnerAvailable {
 		c.clearObservation(key)
-		return controller.ReconcileResult{}, nil
+		return controller.ReconcileResult{RequeueAfter: recheck}, nil
 	}
 	observation := c.observation(key, job, now)
 	remaining := observation.FirstSeen.Add(c.config.RunnerLostGracePeriod).Sub(now)
@@ -62,16 +62,39 @@ func (c *Controller) sync(ctx context.Context, key string) (controller.Reconcile
 	return c.failLostRunnerJob(ctx, key, job, now)
 }
 
-func (c *Controller) runnerAvailableFromCache(name string) (bool, error) {
+// Eviction prevents new assignments, but does not stop an existing execution.
+// Recheck at the heartbeat deadline even when no further Runner events arrive.
+func (c *Controller) runnerAvailability(runner *ebsv1.Runner, now time.Time) (bool, time.Duration, error) {
+	if runner.Status.Phase != ebsv1.RunnerEvicted {
+		return runner.Status.Phase == ebsv1.RunnerOnline, 0, nil
+	}
+	base, timeout := runner.Status.Heartbeat.Time, c.config.RunnerHeartbeatTimeout
+	if runner.Status.Heartbeat.IsZero() {
+		base, timeout = runner.CreationTimestamp.Time, c.config.RunnerStartupGracePeriod
+	}
+	if base.IsZero() {
+		return false, 0, fmt.Errorf("evicted Runner %s has neither heartbeat nor creation timestamp", runner.Name)
+	}
+	remaining := base.Add(timeout).Sub(now)
+	if remaining <= 0 {
+		return false, 0, nil
+	}
+	if remaining > timeout {
+		remaining = timeout
+	}
+	return true, remaining, nil
+}
+
+func (c *Controller) runnerAvailableFromCache(name string, now time.Time) (bool, time.Duration, error) {
 	obj, exists, err := c.runners.GetByKey(name)
 	if err != nil || !exists {
-		return false, err
+		return false, 0, err
 	}
 	runner, ok := obj.(*ebsv1.Runner)
 	if !ok || runner == nil {
-		return false, fmt.Errorf("unexpected Runner cache object %T for %s", obj, name)
+		return false, 0, fmt.Errorf("unexpected Runner cache object %T for %s", obj, name)
 	}
-	return runner.Status.Phase == ebsv1.RunnerOnline, nil
+	return c.runnerAvailability(runner, now)
 }
 
 func (c *Controller) failLostRunnerJob(ctx context.Context, key string, cached *ebsv1.Job, now time.Time) (controller.ReconcileResult, error) {
@@ -87,20 +110,26 @@ func (c *Controller) failLostRunnerJob(ctx context.Context, key string, cached *
 		c.clearObservation(key)
 		return controller.ReconcileResult{}, nil
 	}
-	if available, err := c.runnerAvailableFromCache(latest.Status.Runner); err != nil {
+	if available, recheck, err := c.runnerAvailableFromCache(latest.Status.Runner, now); err != nil {
 		return controller.ReconcileResult{}, err
 	} else if available {
 		c.clearObservation(key)
-		return controller.ReconcileResult{}, nil
+		return controller.ReconcileResult{RequeueAfter: recheck}, nil
 	}
 	authoritative, err := c.client.GetRunner(ctx, latest.Status.Runner)
 	if err != nil && !apierrors.IsNotFound(err) {
 		return controller.ReconcileResult{}, classifyReadError(err)
 	}
-	if err == nil && authoritative.Status.Phase == ebsv1.RunnerOnline {
-		c.clearObservation(key)
-		log.Printf("controller=%s key=%s uid=%s runner=%s reason=RunnerRecovered", Name, key, latest.UID, latest.Status.Runner)
-		return controller.ReconcileResult{}, nil
+	if err == nil {
+		available, recheck, healthErr := c.runnerAvailability(authoritative, now)
+		if healthErr != nil {
+			return controller.ReconcileResult{}, healthErr
+		}
+		if available {
+			c.clearObservation(key)
+			log.Printf("controller=%s key=%s uid=%s runner=%s reason=RunnerRecovered", Name, key, latest.UID, latest.Status.Runner)
+			return controller.ReconcileResult{RequeueAfter: recheck}, nil
+		}
 	}
 
 	request := latest.DeepCopy()
