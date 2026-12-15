@@ -434,7 +434,7 @@ type SpecResult struct {
 
 依赖推进中的“构建成功”包括 `Succeeded` 和 `InstallFailed`；它们均需经过过程仓发布确认及有效派发次数门禁。
 Build Controller 对 Completed 的整体成功判定要求结果非空且全部为 `Succeeded`。
-下一轮增量构建从其他终态结果的 key 归集仓库名、去重排序，不持久化重复的失败仓库列表或 spec→仓库映射。
+失败包列表按结果 key 归集仓库名、去重排序，不持久化重复的列表或 spec→仓库映射。`InstallFailed` 和 `ArchUnsupported` 均保留原始终态，不计入失败包或增量失败种子。
 
 Job 回填从 `Job.spec.payload.package_name` 和 `spec_file_name` 拼接 key，核验 Job 创建身份及条目中的 specName 后更新；
 不从可能截断的 label 反推仓库，不从 RPM Name 推断文件名。准备失败条目不创建 Job。

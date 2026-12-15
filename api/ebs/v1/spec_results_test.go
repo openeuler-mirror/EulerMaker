@@ -21,8 +21,9 @@ func TestSpecResultRepo(t *testing.T) {
 
 func TestSpecResultsFailedPackages(t *testing.T) {
 	results := SpecResults{
-		"gcc/gcc.spec":         {SpecName: "gcc", Status: SpecInstallFailed},
+		"gcc/gcc.spec":         {SpecName: "gcc", Status: SpecBuildFailed},
 		"gcc/gcc-extra.spec":   {SpecName: "gcc-extra", Status: SpecBuildFailed},
+		"install/install.spec": {SpecName: "install", Status: SpecInstallFailed},
 		"bash/bash.spec":       {Status: SpecPrepareFailed},
 		"missing/missing.spec": {SpecName: "missing", Status: SpecRpmDependsMissing},
 		"unreadable/":          {Status: SpecBuildFailed},
@@ -32,7 +33,7 @@ func TestSpecResultsFailedPackages(t *testing.T) {
 		"ready/ready.spec":     {SpecName: "ready", Status: SpecPrepared},
 		"running/run.spec":     {SpecName: "running", Status: SpecRunning},
 	}
-	want := []string{"arch", "bash", "gcc", "missing", "unreadable"}
+	want := []string{"bash", "gcc", "missing", "unreadable"}
 	if got := results.FailedPackages(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("failed repositories = %v, want sorted unique names %v", got, want)
 	}

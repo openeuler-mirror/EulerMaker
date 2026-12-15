@@ -347,7 +347,7 @@ specDepends 的组装与缓存见 B.11；构建集只在 Pending 阶段判定，
 
 **增量输入边界**：Build Controller 在 Snapshot Active 后，与 `Build.status.baseBuildRef` 指向的直接基准比较源码变化，并沿指定构建的基线链继承尚未解决的失败 spec；成功消除和回查边界见 [Build Pending](controller-manager~build-controller.md#52-pending)。去重结果固化到本轮 `Build.spec.packages`，进入 Prepared 后才创建 BuildInfo。BuildInfo Controller 不选择历史轮次、不比较历史 commit、不读取历史 BuildInfo。`incremental` 即使 `packages=[]` 也可表示合法的无种子结果；BuildInfo 只消费已进入 Prepared 的父 Build 输入。
 
-**失败仓库归属**：准备失败按真实来源 key 持久化。Build Controller 从非 Succeeded 的终态结果 key 提取仓库名、去重排序，作为下一轮增量种子；不从 condition message 或 Job label 反推。最终恢复成功的条目不再计为失败。
+**失败仓库归属**：准备失败按真实来源 key 持久化。Build Controller 按[增量种子规则](controller-manager~build-controller.md)从结果 key 提取仓库名并去重排序，不从 condition message 或 Job label 反推。`InstallFailed` 和 `ArchUnsupported` 保留各自终态，不计入失败统计和历史失败包。
 
 **specDepends 全量组装（per-BuildInfo 缓存查找 + specFileCache/git-server 补源 + 写回）**：先以 `<namespace>/<buildinfo.name>` 查 per-BuildInfo 缓存（B.11）：命中且 phase=Processing → 直接复用全量视图（本轮不下载不解析）；Pending 重入 / miss（首次组装 / 进程重启后丢失）→ 遍历当前 Snapshot 的每个包仓库 R（以 `packageRepoStatuses` 键集合为枚举基准——构建门禁为 build 级判断、恒通过无 repo 级过滤，见下文）：
 

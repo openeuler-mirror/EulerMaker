@@ -138,8 +138,12 @@ func (s SpecResultPhase) BuildSucceeded() bool {
 }
 
 func (s SpecResultPhase) IsTerminal() bool {
-	return s.BuildSucceeded() || s == SpecPrepareFailed || s == SpecBuildFailed ||
-		s == SpecRpmDependsMissing || s == SpecArchUnsupported
+	return s.BuildSucceeded() || s.IsPackageFailure() || s == SpecArchUnsupported
+}
+
+// IsPackageFailure identifies failures counted in package summaries and retried by incremental builds.
+func (s SpecResultPhase) IsPackageFailure() bool {
+	return s == SpecPrepareFailed || s == SpecBuildFailed || s == SpecRpmDependsMissing
 }
 
 type ProjectPhase string
