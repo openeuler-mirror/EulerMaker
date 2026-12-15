@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	ebs-api v0.0.0
-	github.com/klauspost/compress v1.18.7
+	github.com/klauspost/compress v1.21.0
 	golang.org/x/sync v0.25.0
 	gopkg.in/yaml.v2 v2.4.0
 	gopkg.in/yaml.v3 v3.0.1
