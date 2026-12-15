@@ -15,7 +15,7 @@ func SpecResultRepo(key string) string {
 func (s SpecResults) FailedPackages() []string {
 	repos := map[string]bool{}
 	for key, result := range s {
-		if result.Status.IsTerminal() && result.Status != SpecSucceeded {
+		if result.Status.IsPackageFailure() {
 			repos[SpecResultRepo(key)] = true
 		}
 	}

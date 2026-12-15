@@ -237,21 +237,28 @@ func TestIncrementalInheritsUnresolvedFailuresAcrossSpecifiedRounds(t *testing.T
 			api := newFakeAPI()
 			api.storeBuild(unresolvedIncremental("specified-2"))
 			commits := map[string]string{}
-			for _, repo := range []string{"unresolved", "fixed", "failed-again", "siblings", "discovery", "mixed", "new-failure", "changed", "install"} {
+			for _, repo := range []string{
+				"unresolved", "fixed", "failed-again", "siblings", "discovery", "mixed", "new-failure", "changed", "install",
+				"unsupported", "now-unsupported", "unsupported-changed",
+			} {
 				commits[repo] = "same"
 			}
 			api.storeSnapshot(snapshotWithCommits("specified-2", commits))
 			commits["changed"] = "new"
+			commits["unsupported-changed"] = "new"
 			api.storeSnapshot(snapshotWithCommits("build-a", commits))
 			seedBaselineRound(api, "normal", baselineType, "must-not-read", ebsv1.SpecResults{
-				"unresolved/a.spec":   {Status: ebsv1.SpecPrepareFailed},
-				"fixed/a.spec":        {Status: ebsv1.SpecBuildFailed},
-				"failed-again/a.spec": {Status: ebsv1.SpecBuildFailed},
-				"siblings/a.spec":     {Status: ebsv1.SpecBuildFailed},
-				"siblings/b.spec":     {Status: ebsv1.SpecBuildFailed},
-				"discovery/":          {Status: ebsv1.SpecPrepareFailed},
-				"removed/a.spec":      {Status: ebsv1.SpecBuildFailed},
-				"changed/a.spec":      {Status: ebsv1.SpecBuildFailed},
+				"unresolved/a.spec":      {Status: ebsv1.SpecPrepareFailed},
+				"fixed/a.spec":           {Status: ebsv1.SpecBuildFailed},
+				"failed-again/a.spec":    {Status: ebsv1.SpecBuildFailed},
+				"siblings/a.spec":        {Status: ebsv1.SpecBuildFailed},
+				"siblings/b.spec":        {Status: ebsv1.SpecBuildFailed},
+				"discovery/":             {Status: ebsv1.SpecPrepareFailed},
+				"removed/a.spec":         {Status: ebsv1.SpecBuildFailed},
+				"changed/a.spec":         {Status: ebsv1.SpecBuildFailed},
+				"unsupported/a.spec":     {Status: ebsv1.SpecArchUnsupported},
+				"now-unsupported/a.spec": {Status: ebsv1.SpecBuildFailed},
+				"install/a.spec":         {Status: ebsv1.SpecBuildFailed},
 			})
 			seedBaselineRound(api, "specified-1", ebsv1.BuildTypeSpecified, "normal", ebsv1.SpecResults{
 				"fixed/a.spec":        {Status: ebsv1.SpecSucceeded},
@@ -261,17 +268,20 @@ func TestIncrementalInheritsUnresolvedFailuresAcrossSpecifiedRounds(t *testing.T
 				"changed/a.spec":      {Status: ebsv1.SpecSucceeded},
 			})
 			seedBaselineRound(api, "specified-2", ebsv1.BuildTypeSpecified, "specified-1", ebsv1.SpecResults{
-				"mixed/":              {Status: ebsv1.SpecPrepareFailed},
-				"mixed/a.spec":        {Status: ebsv1.SpecSucceeded},
-				"failed-again/a.spec": {Status: ebsv1.SpecBuildFailed},
-				"new-failure/a.spec":  {Status: ebsv1.SpecRpmDependsMissing},
-				"install/a.spec":      {Status: ebsv1.SpecInstallFailed},
+				"mixed/":                     {Status: ebsv1.SpecPrepareFailed},
+				"mixed/a.spec":               {Status: ebsv1.SpecSucceeded},
+				"failed-again/a.spec":        {Status: ebsv1.SpecBuildFailed},
+				"new-failure/a.spec":         {Status: ebsv1.SpecRpmDependsMissing},
+				"install/a.spec":             {Status: ebsv1.SpecInstallFailed},
+				"now-unsupported/a.spec":     {Status: ebsv1.SpecArchUnsupported},
+				"unsupported-changed/a.spec": {Status: ebsv1.SpecArchUnsupported},
+				"siblings/c.spec":            {Status: ebsv1.SpecArchUnsupported},
 			})
 			c := newTestController(t, api, newTestClock())
 			if _, err := c.sync(context.Background(), "project-a/build-a"); err != nil {
 				t.Fatal(err)
 			}
-			want := []string{"changed", "failed-again", "install", "mixed", "new-failure", "siblings", "unresolved"}
+			want := []string{"changed", "failed-again", "mixed", "new-failure", "siblings", "unresolved", "unsupported-changed"}
 			stored := api.build("project-a", "build-a")
 			if !slices.Equal(stored.Spec.Packages, want) || stored.Status.Phase != ebsv1.BuildPrepared {
 				t.Fatalf("packages=%v phase=%s, want %v Prepared", stored.Spec.Packages, stored.Status.Phase, want)

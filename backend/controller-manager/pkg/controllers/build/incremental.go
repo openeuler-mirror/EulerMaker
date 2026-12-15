@@ -96,7 +96,7 @@ func (r *reconciler) historicalFailedPackages(name string) ([]string, error) {
 				continue
 			}
 			seenSpecs[key] = true
-			if result.Status != ebsv1.SpecSucceeded {
+			if result.Status.IsPackageFailure() {
 				failed[repo] = true
 			}
 		}

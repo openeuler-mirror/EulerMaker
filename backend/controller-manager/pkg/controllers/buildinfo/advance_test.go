@@ -450,16 +450,12 @@ func TestAdvanceCompletionRecordsFailedPackage(t *testing.T) {
 	}
 }
 
-func TestAdvanceCompletionRecordsInstallFailureRepository(t *testing.T) {
+func TestAdvanceCompletionExcludesInstallFailedFromFailedPackages(t *testing.T) {
 	c, client, _, _ := newTestController(t)
 	bi := testBuildInfoObj(ebsv1.BuildInfoProcessing)
 	client.SeedBuildGraph(bi, map[string]ebsv1.BuildGraphNode{"a": {Version: "1.0-1"}})
 	bi.Status.SpecResults = testSpecResults(map[string]ebsv1.SpecResult{
-		"a": {
-			Status: ebsv1.SpecInstallFailed,
-
-			DispatchCount: 1,
-		},
+		"a": {Status: ebsv1.SpecInstallFailed, DispatchCount: 1},
 	})
 	seedProcessingRound(client, c, bi, map[string]specparse.SpecDepend{"a": dependEntry("a")}, testSources())
 
@@ -467,8 +463,11 @@ func TestAdvanceCompletionRecordsInstallFailureRepository(t *testing.T) {
 
 	persisted := getBuildInfo(t, client)
 	requirePhase(t, persisted, ebsv1.BuildInfoCompleted)
-	if got := persisted.Status.SpecResults.FailedPackages(); len(got) != 1 || got[0] != "repo1" {
-		t.Fatalf("failedPackages = %v, want [repo1]", got)
+	if got := persisted.Status.SpecResults.Entry("a").Status; got != ebsv1.SpecInstallFailed {
+		t.Fatalf("spec status = %s, want InstallFailed", got)
+	}
+	if got := persisted.Status.SpecResults.FailedPackages(); len(got) != 0 {
+		t.Fatalf("installation failure counted as a failed package: %v", got)
 	}
 }
 
@@ -656,7 +655,7 @@ func TestStopConvergenceRecordsFailedAndUnfinishedPackages(t *testing.T) {
 	reconcileOnce(t, c)
 	persisted := getBuildInfo(t, client)
 	requirePhase(t, persisted, ebsv1.BuildInfoCompleted)
-	want := []string{"parse-failed", "repo-failed", "repo-install", "repo-undispatched", "repo-unfinished"}
+	want := []string{"parse-failed", "repo-failed", "repo-undispatched", "repo-unfinished"}
 	if !slices.Equal(persisted.Status.SpecResults.FailedPackages(), want) {
 		t.Fatalf("failedPackages = %v, want %v", persisted.Status.SpecResults.FailedPackages(), want)
 	}

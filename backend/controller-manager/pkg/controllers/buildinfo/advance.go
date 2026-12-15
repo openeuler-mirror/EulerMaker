@@ -376,8 +376,8 @@ func (c *Controller) checkCompletion(
 	if dcg != nil {
 		required = dcg.DispatchRequirements()
 	}
-	var failed []string
-	for key, result := range round.current.Status.SpecResults {
+	failed := 0
+	for _, result := range round.current.Status.SpecResults {
 		if !result.Status.IsTerminal() {
 			return controller.ReconcileResult{}, nil
 		}
@@ -385,8 +385,8 @@ func (c *Controller) checkCompletion(
 			result.DispatchCount < effectiveRequired(dcg, round, result.SpecName, required) {
 			return controller.ReconcileResult{}, nil
 		}
-		if result.Status != ebsv1.SpecSucceeded {
-			failed = append(failed, key)
+		if result.Status.IsPackageFailure() {
+			failed++
 		}
 	}
 	next := round.current.DeepCopy()
@@ -399,7 +399,7 @@ func (c *Controller) checkCompletion(
 			"BuildInfoCompleted",
 			"completed: %d specs, %d failed",
 			round.current.Status.SpecResults.Len(),
-			len(failed),
+			failed,
 		)
 		c.invalidateCaches(round.key)
 	}

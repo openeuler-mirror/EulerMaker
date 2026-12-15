@@ -396,7 +396,7 @@ Repository ownership is the portion before the first slash; keys never change wi
 | Succeeded | Build/install checks succeeded; terminal |
 | ArchUnsupported | Unsupported architecture; terminal without Job |
 
-Dependency advancement treats Succeeded and InstallFailed as build success, subject to confirmed process-repository publication and valid dispatch-count gates. Build Controller requires nonempty, all-Succeeded results for overall Completed success. Next incremental build derives deduplicated sorted repository names from other terminal result keys, without storing duplicate failure lists or spec-to-repository maps.
+Dependency advancement treats Succeeded and InstallFailed as build success, subject to confirmed process-repository publication and valid dispatch-count gates. Build Controller requires nonempty, all-Succeeded results for overall Completed success. Derive sorted, unique failed repositories from result keys without storing duplicate failure lists or spec-to-repository maps. `InstallFailed` and `ArchUnsupported` retain their terminal status but neither counts as a failed package or triggers an incremental retry.
 
 Job feedback constructs keys from payload.package_name and spec_file_name, verifies Job creation identity and entry specName, then updates. Never reverse truncated labels into repository names or RPM Name into filename. Preparation failures create no Job.
 

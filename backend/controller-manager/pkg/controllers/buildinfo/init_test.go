@@ -1071,8 +1071,8 @@ func TestSingleDeterministicFailures(t *testing.T) {
 		reconcileOnce(t, c)
 		bi = getBuildInfo(t, client)
 		requirePhase(t, bi, ebsv1.BuildInfoCompleted)
-		if len(bi.Status.SpecResults.FailedPackages()) != 1 || bi.Status.SpecResults.FailedPackages()[0] != "repo1" {
-			t.Fatalf("failedPackages = %v, want [repo1]", bi.Status.SpecResults.FailedPackages())
+		if got := bi.Status.SpecResults.FailedPackages(); len(got) != 0 {
+			t.Fatalf("unsupported architecture counted as a failure: %v", got)
 		}
 	})
 
