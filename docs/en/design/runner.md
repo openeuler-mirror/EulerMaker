@@ -278,7 +278,7 @@ For clone_url:
 - internal resolves git-server:///git/... against gitServer.runnerInternalURL, retaining proxy prefixes/path escaping without adding another /git. Ordinary clone URLs remain unchanged. Missing/invalid endpoints fail without mode/management-address fallback.
 - external replaces any clone_url with origin_url and does not use gitServer.runnerExternalURL. Missing, non-string, or blank origin_url fails before startup. Custom Jobs without clone_url are unaffected.
 
-Keep origin_url, origin_ref, and commit_id unchanged and never modify server Job. Scripts checkout the pinned commit. Unreachable/auth-failing upstreams or unavailable commits fail without Git Server/default-branch/other-commit fallback. use_git_lfs may coexist with multiple sources: after checkout, scripts fetch LFS per source using origin_url and .lfsconfig, not mirror LFS. Without a manifest, no source_plan is supplied; use_git_lfs uses the fixed src-openeuler package URL after commit_id checkout. Build images own Git access/HTTPS trust, not Runner's Artifact CA. See [Script contract](data-models~script.md#8-multiple-source-manifests-and-script-consumption).
+Keep origin_url, origin_ref, and commit_id unchanged and never modify server Job. Scripts checkout the pinned commit. Unreachable/auth-failing upstreams or unavailable commits fail without Git Server/default-branch/other-commit fallback. After checkout, the default script detects LFS files per repository and downloads objects via `.lfsconfig` or the repository’s `origin_url`, independently of the Git mirror. Build images own Git access/HTTPS trust, not Runner's Artifact CA. See [Script contract](data-models~script.md#source-inputs-and-retrieval).
 
 ## 4. Runner Resource Model
 

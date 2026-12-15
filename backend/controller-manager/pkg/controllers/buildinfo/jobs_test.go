@@ -493,30 +493,28 @@ func TestJobForSpecConstruction(t *testing.T) {
 
 func TestJobPayloadOriginURL(t *testing.T) {
 	for _, buildType := range []string{"full", "incremental", "specified", "single"} {
-		for _, useLFS := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/lfs=%t", buildType, useLFS), func(t *testing.T) {
-				c, _, _, _ := newTestController(t)
-				bi := testBuildInfoObj(ebsv1.BuildInfoProcessing)
-				bi.Spec.BuildPayload = "origin_url: https://override.example/repo.git\n"
-				if useLFS {
-					bi.Spec.BuildPayload += "use_git_lfs: [repo1]\n"
+		t.Run(buildType, func(t *testing.T) {
+			c, _, _, _ := newTestController(t)
+			bi := testBuildInfoObj(ebsv1.BuildInfoProcessing)
+			bi.Spec.BuildPayload = "origin_url: https://override.example/repo.git\nuse_git_lfs: [repo1]\n"
+			round := &reconcileRound{key: testNS + "/" + testBuild, current: bi, build: testBuildObj(buildType)}
+			const originURL = "https://atomgit.com/src-openeuler/example.git"
+			const cloneURL = "git-server:///git/atomgit.com/src-openeuler/example.git"
+			snapshot := testSnapshotObj(
+				repoEntry{name: "other", originURL: "https://example.com/other.git", declare: true},
+				repoEntry{name: "repo1", originURL: originURL, cloneURL: cloneURL, commitID: "1111111111111111111111111111111111111111", declare: true},
+			)
+			depend := dependEntry("a")
+			payload := payloadFields(t, c.jobPayload(round, "a", &depend, snapshot, "", nil))
+			if _, ok := payload["use_git_lfs"]; ok {
+				t.Fatal("obsolete LFS flag must not be forwarded")
+			}
+			for key, want := range map[string]any{"origin_url": originURL, "clone_url": cloneURL, "commit_id": "1111111111111111111111111111111111111111"} {
+				if got := payload[key]; got != want {
+					t.Errorf("payload[%s] = %v, want %v", key, got, want)
 				}
-				round := &reconcileRound{key: testNS + "/" + testBuild, current: bi, build: testBuildObj(buildType)}
-				const originURL = "https://atomgit.com/src-openeuler/example.git"
-				const cloneURL = "git-server:///git/atomgit.com/src-openeuler/example.git"
-				snapshot := testSnapshotObj(
-					repoEntry{name: "other", originURL: "https://example.com/other.git", declare: true},
-					repoEntry{name: "repo1", originURL: originURL, cloneURL: cloneURL, commitID: "1111111111111111111111111111111111111111", declare: true},
-				)
-				depend := dependEntry("a")
-				payload := payloadFields(t, c.jobPayload(round, "a", &depend, snapshot, "", nil))
-				for key, want := range map[string]any{"origin_url": originURL, "clone_url": cloneURL, "commit_id": "1111111111111111111111111111111111111111"} {
-					if got := payload[key]; got != want {
-						t.Errorf("payload[%s] = %v, want %v", key, got, want)
-					}
-				}
-			})
-		}
+			}
+		})
 	}
 }
 
@@ -602,7 +600,6 @@ func TestJobRepositoryReferenceNormalizesArtifactPath(t *testing.T) {
 
 func TestJobPayloadPackageFlagsMatchRepository(t *testing.T) {
 	for _, flag := range []string{
-		"use_git_lfs",
 		"use_root",
 		"use_xz",
 		"unuse_gcc_secure",
@@ -647,7 +644,7 @@ func TestJobPayloadPackageFlagsMatchRepository(t *testing.T) {
 						t.Fatalf("%s = %v (present=%t), want present=%t and true when present",
 							flag, value, present, tt.wantPresent)
 					}
-					if flag == "use_git_lfs" && payload["package_name"] != tt.repoName {
+					if payload["package_name"] != tt.repoName {
 						t.Fatalf("package_name = %v, want %s", payload["package_name"], tt.repoName)
 					}
 				})

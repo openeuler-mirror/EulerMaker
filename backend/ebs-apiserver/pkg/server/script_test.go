@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,6 +35,7 @@ func TestDefaultRpmbuildSourcePlan(t *testing.T) {
 	}
 	script, _, _ := strings.Cut(storage.object.Spec.Content, "\nmain \"$@\"")
 	script = strings.ReplaceAll(script, "time.sleep(2)", "time.sleep(0)")
+	script = strings.Replace(script, "/results/packages", "\"$TEST_DIR/results/packages\"", 1)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	env := append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
@@ -81,7 +83,12 @@ func TestDefaultRpmbuildSourcePlan(t *testing.T) {
 	}
 	unsafe := commit()
 	git("-C", origin, "rm", "unsafe")
-	write("pointer", "version https://git-lfs.github.com/spec/v1\noid sha256:"+strings.Repeat("a", 64)+"\nsize 1\n")
+	const content = "real LFS content\n"
+	oid := fmt.Sprintf("%x", sha256.Sum256([]byte(content)))
+	pointer := fmt.Sprintf("version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize %d\n", oid, len(content))
+	write("pointer", pointer)
+	write(".gitattributes", "pointer filter=lfs diff=lfs merge=lfs -text\n")
+	withoutConfig := commit()
 	write(".lfsconfig", "[lfs]\nurl = https://lfs.example/objects\nfetchinclude = omitted\n")
 	lfs := commit()
 	git("-C", origin, "rm", "pointer", ".lfsconfig")
@@ -115,17 +122,95 @@ func TestDefaultRpmbuildSourcePlan(t *testing.T) {
 			t.Fatal(err)
 		}
 		cmd := exec.CommandContext(ctx, "bash")
-		cmd.Env = append(env, "TEST_DIR="+dir)
+		pinned, _ := payload["commit_id"].(string)
+		_, planned := payload["source_plan"]
+		cmd.Env = append(env, "TEST_DIR="+dir, "TEST_CLONE="+url, "TEST_COMMIT="+pinned, fmt.Sprintf("TEST_PLAN=%t", planned))
 		cmd.Stdin = strings.NewReader(script + `
 payload=$TEST_DIR/payload.json
 source_dir=$TEST_DIR/source
 topdir=$TEST_DIR/rpmbuild
 spec_file=example.spec
 use_xz=false
-prepare_source_plan
+clone_url=$TEST_CLONE
+commit_id=$TEST_COMMIT
+source_plan_present=$TEST_PLAN
+prepare_sources
 ` + tail)
 		return cmd.CombinedOutput()
 	}
+	t.Run("single source without git-lfs installed", func(t *testing.T) {
+		bin := t.TempDir()
+		for _, tool := range []string{"git", "python3", "mkdir", "cp"} {
+			path, err := exec.LookPath(tool)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(path, filepath.Join(bin, tool)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		originalEnv := env
+		env = append(append([]string(nil), env...), "PATH="+bin)
+		defer func() { env = originalEnv }()
+		if out, err := run(t, t.TempDir(), map[string]any{"commit_id": fixed}, ""); err != nil {
+			t.Fatalf("plain Git failed without git-lfs: %v\n%s", err, out)
+		}
+		dir := t.TempDir()
+		out, err := run(t, dir, map[string]any{"commit_id": withoutConfig}, "")
+		if err == nil || !strings.Contains(string(out), "git-lfs is required") {
+			t.Fatalf("expected missing tool diagnostic: %v\n%s", err, out)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "rpmbuild/SOURCES")); !os.IsNotExist(err) {
+			t.Fatalf("staged a pointer without git-lfs: %v", err)
+		}
+	})
+	t.Run("LFS endpoint", func(t *testing.T) {
+		if _, err := exec.LookPath("git-lfs"); err != nil {
+			t.Skip("requires git-lfs")
+		}
+		for _, withConfig := range []bool{false, true} {
+			t.Run(fmt.Sprintf("lfsconfig=%t", withConfig), func(t *testing.T) {
+				endpoint := "/upstream.git/info/lfs"
+				if withConfig {
+					endpoint = "/custom"
+				}
+				mux := http.NewServeMux()
+				lfsServer := httptest.NewServer(mux)
+				defer lfsServer.Close()
+				mux.HandleFunc("POST "+endpoint+"/objects/batch", func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/vnd.git-lfs+json")
+					fmt.Fprintf(w, `{"objects":[{"oid":"%s","size":%d,"actions":{"download":{"href":"%s/content"}}}]}`,
+						oid, len(content), lfsServer.URL)
+				})
+				mux.HandleFunc("GET /content", func(w http.ResponseWriter, r *http.Request) {
+					io.WriteString(w, content)
+				})
+				pinned := withoutConfig
+				if withConfig {
+					write("pointer", pointer)
+					write(".lfsconfig", "[lfs]\nurl = "+lfsServer.URL+endpoint+"\nfetchinclude = omitted\n")
+					pinned = commit()
+				}
+				upstream := lfsServer.URL + "/upstream.git"
+				single := map[string]any{"commit_id": pinned, "origin_url": upstream}
+				multi := makePayload()
+				plan := multi["source_plan"].(map[string]any)
+				extra := plan["sources"].([]map[string]any)[1]
+				extra["commit_id"], extra["origin_url"] = pinned, upstream
+				plan["exports"] = []map[string]any{{"source": "extra", "directory": "vendor"}}
+				for output, payload := range map[string]map[string]any{"pointer": single, "vendor/pointer": multi} {
+					dir := t.TempDir()
+					out, err := run(t, dir, payload, "")
+					if err != nil {
+						t.Fatalf("prepare %s: %v\n%s", output, err, out)
+					}
+					if got, err := os.ReadFile(filepath.Join(dir, "rpmbuild/SOURCES", output)); err != nil || string(got) != content {
+						t.Fatalf("LFS content for %s = %q, err = %v", output, got, err)
+					}
+				}
+			})
+		}
+	})
 	t.Run("repository name with underscore", func(t *testing.T) {
 		payload := makePayload()
 		plan := payload["source_plan"].(map[string]any)
@@ -207,7 +292,7 @@ PY
 				t.Fatalf("prepare: %v\n%s", err, out)
 			}
 			for _, message := range []string{
-				"Source plan: sources=2, exports=5, LFS=False",
+				"Source plan: sources=2, exports=5",
 				"Preparing source main: fetch fixed commit " + fixed,
 				"Source main: fetch completed in ",
 				"Source main: checkout verified, commit=" + fixed,
@@ -327,44 +412,13 @@ PY
 			}
 		})
 	}
-	t.Run("LFS keeps fixed checkout and uses source origin", func(t *testing.T) {
-		dir := t.TempDir()
-		payload := makePayload()
-		payload["use_git_lfs"] = true
-		plan := payload["source_plan"].(map[string]any)
-		plan["manifest_present"] = false
-		plan["sources"] = plan["sources"].([]map[string]any)[:1]
-		plan["sources"].([]map[string]any)[0]["origin_url"] = "https://lfs.example/source.git"
-		bin := filepath.Join(dir, "bin")
-		if err := os.Mkdir(bin, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		// No external LFS storage is needed: verify the exact checkout and origin seen by git-lfs.
-		stub := "#!/bin/sh\nset -eu\ntest \"$1\" = pull\n" +
-			"test \"$(git rev-parse HEAD)\" = " + fixed + "\n" +
-			"test \"$(git remote get-url origin)\" = https://lfs.example/source.git\n" +
-			"touch \"$TEST_DIR/lfs-pulled\"\n"
-		if err := os.WriteFile(filepath.Join(bin, "git-lfs"), []byte(stub), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-		// run uses the captured Git environment; add only this test's executable search path.
-		originalEnv := env
-		env = append(append([]string(nil), env...), "PATH="+os.Getenv("PATH"))
-		defer func() { env = originalEnv }()
-		out, err := run(t, dir, payload, `test -f "$TEST_DIR/lfs-pulled"`)
-		if err != nil {
-			t.Fatalf("LFS preparation: %v\n%s", err, out)
-		}
-	})
-	for _, mode := range []string{"download", "failed", "pointer remains", "unavailable", "disabled", "no pointers"} {
+	for _, mode := range []string{"download", "mixed", "failed", "pointer remains", "detection error", "no pointers"} {
 		t.Run("manifest LFS "+mode, func(t *testing.T) {
 			dir := t.TempDir()
 			payload := makePayload()
-			payload["use_git_lfs"] = mode != "disabled" && mode != "no pointers"
 			plan := payload["source_plan"].(map[string]any)
 			for _, source := range plan["sources"].([]map[string]any) {
-				if mode != "no pointers" {
+				if mode != "no pointers" && (mode != "mixed" || source["name"] == "extra") {
 					source["commit_id"] = lfs
 				}
 				source["origin_url"] = "https://lfs.example/" + source["name"].(string) + ".git"
@@ -377,8 +431,17 @@ PY
 			if err := os.Mkdir(bin, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			stub := "#!/bin/sh\nset -eu\n" +
-				"test \"$*\" = 'pull --include= --exclude= origin'\n" +
+			stub := `#!/bin/sh
+set -eu
+test -z "${GIT_LFS_SKIP_SMUDGE:-}"
+if [ "$*" = 'install --local --skip-repo' ]; then exit 0; fi
+if [ "$1" = ls-files ]; then
+  test "$*" = 'ls-files --include= --exclude= HEAD'
+  if [ -f pointer ]; then echo pointer; fi
+  exit 0
+fi
+test "$*" = 'pull --include= --exclude= origin'
+` +
 				"test \"$(git rev-parse HEAD)\" = " + lfs + "\n" +
 				"test \"$(git config -f .lfsconfig lfs.url)\" = https://lfs.example/objects\n" +
 				`case "$(git remote get-url origin)" in
@@ -390,12 +453,12 @@ echo pull >> "$TEST_DIR/lfs-$name"
 if [ "$(wc -l < "$TEST_DIR/lfs-$name")" -lt 10 ]; then exit 1; fi
 `
 			switch mode {
-			case "download":
+			case "download", "mixed":
 				stub += "printf 'downloaded %s content\\n' \"$name\" > pointer\n"
 			case "failed":
 				stub += "echo 'sensitive LFS diagnostic' >&2\nexit 1\n"
-			case "unavailable", "disabled", "no pointers":
-				stub = "#!/bin/sh\ntouch \"$TEST_DIR/lfs-invoked\"\nexit 127\n"
+			case "detection error":
+				stub = "#!/bin/sh\necho 'sensitive LFS diagnostic' >&2\nexit 1\n"
 			}
 			if err := os.WriteFile(filepath.Join(bin, "git-lfs"), []byte(stub), 0o755); err != nil {
 				t.Fatal(err)
@@ -420,8 +483,14 @@ for name in ('main', 'extra'):
 PY
 `
 			}
+			if mode == "mixed" {
+				tail += `
+test ! -e "$TEST_DIR/lfs-main"
+test "$(tar -xOzf "$topdir/SOURCES/extra.tar.gz" extra/pointer)" = 'downloaded extra content'
+`
+			}
 			out, err := run(t, dir, payload, tail)
-			if mode == "download" || mode == "no pointers" {
+			if mode == "download" || mode == "mixed" || mode == "no pointers" {
 				if err != nil {
 					t.Fatalf("prepare: %v\n%s", err, out)
 				}
@@ -438,8 +507,8 @@ PY
 				if strings.Contains(string(out), "https://lfs.example") {
 					t.Fatalf("progress exposed LFS URL: %s", out)
 				}
-				if _, err := os.Stat(filepath.Join(dir, "lfs-invoked")); !os.IsNotExist(err) {
-					t.Fatalf("plain Git source invoked LFS: %v", err)
+				if mode == "no pointers" && strings.Contains(string(out), "LFS download started") {
+					t.Fatalf("plain Git source attempted an LFS download: %s", out)
 				}
 				return
 			}
@@ -459,13 +528,8 @@ PY
 			if mode == "pointer remains" && !strings.Contains(string(out), "Git LFS content is missing") {
 				t.Fatalf("missing pointer diagnostic: %s", out)
 			}
-			if mode == "disabled" {
-				if !strings.Contains(string(out), "enable use_git_lfs") {
-					t.Fatalf("missing enablement diagnostic: %s", out)
-				}
-				if _, err := os.Stat(filepath.Join(dir, "lfs-invoked")); !os.IsNotExist(err) {
-					t.Fatalf("disabled LFS was invoked: %v", err)
-				}
+			if mode == "detection error" && !strings.Contains(string(out), "detect LFS objects") {
+				t.Fatalf("unexpected detection failure: %s", out)
 			}
 			for _, path := range []string{"build-started", ".ebs-sources", "rpmbuild/SOURCES"} {
 				if _, err := os.Lstat(filepath.Join(dir, path)); !os.IsNotExist(err) {
@@ -506,7 +570,7 @@ payload=$TEST_DIR/payload.json
 source_dir=$TEST_DIR/source
 topdir=$TEST_DIR/rpmbuild
 trap 'cancel_source_preparation; exit 143' TERM
-prepare_source_plan
+prepare_source_trees
 touch "$TEST_DIR/build-started"
 `)
 		var output bytes.Buffer
@@ -1645,127 +1709,42 @@ func TestDefaultRpmbuildScriptFetchesPRCommit(t *testing.T) {
 	git("-C", origin, "checkout", "main")
 	git("-C", origin, "branch", "-D", "pr")
 
-	for _, lfs := range []string{"false", "true"} {
-		t.Run("lfs="+lfs, func(t *testing.T) {
-			dir := t.TempDir()
-			// Use a real transport clone; local clones would copy unrequested PR objects too.
-			setup := `
+	dir := t.TempDir()
+	// Use a real transport clone; local clones would copy unrequested PR objects too.
+	setup := `
 source_dir=$TEST_DIR/source
 topdir=$TEST_DIR/rpmbuild
 clone_url=$TEST_ORIGIN
 commit_id=$TEST_COMMIT
-package_name=example
 spec_file=example.spec
-use_git_lfs=$TEST_LFS
+payload=$TEST_DIR/payload.json
+printf '{"commit_id":"%s"}' "$commit_id" > "$payload"
 git() {
-  if [[ "$1" == lfs && "$2" == version ]]; then return 0; fi
   if [[ "$1" == clone ]]; then
-    if [[ "$use_git_lfs" == true ]]; then
-      test "$4" = https://atomgit.com/src-openeuler/example.git
-      test "$GIT_LFS_SKIP_SMUDGE" = 1
-    fi
-    command git clone --no-checkout -- "$TEST_ORIGIN" "$source_dir"
+    test "$4" = "$TEST_ORIGIN"
+    command git "$@"
     if command git -C "$source_dir" cat-file -e "$commit_id^{commit}" 2>/dev/null; then
       echo 'test requires a PR-only commit absent from clone' >&2
       exit 1
     fi
-  elif [[ "$3" == lfs && "$4" == pull ]]; then
-    test "$(command git -C "$source_dir" rev-parse HEAD)" = "$commit_id"
-    touch "$TEST_DIR/lfs-pulled"
   else
-    if [[ "$use_git_lfs" == true && "$3" == checkout ]]; then test "$GIT_LFS_SKIP_SMUDGE" = 1; fi
+    if [[ "$3" == checkout ]]; then test "$GIT_LFS_SKIP_SMUDGE" = 1; fi
     command git "$@"
   fi
 }
 prepare_sources
 `
-			cmd := exec.CommandContext(ctx, "bash")
-			cmd.Env = append(env, "TEST_DIR="+dir, "TEST_ORIGIN=file://"+origin, "TEST_COMMIT="+commit, "TEST_LFS="+lfs)
-			cmd.Stdin = strings.NewReader(strings.Replace(script, "/results/packages", "\"$TEST_DIR/results/packages\"", 1) + setup)
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("prepare sources: %v\n%s", err, out)
-			}
-			if head := git("-C", filepath.Join(dir, "source"), "rev-parse", "HEAD"); head != commit {
-				t.Fatalf("HEAD = %s, want %s", head, commit)
-			}
-			if _, err := os.Stat(filepath.Join(dir, "rpmbuild", "SPECS", "example.spec")); err != nil {
-				t.Fatal(err)
-			}
-			if lfs == "true" {
-				if _, err := os.Stat(filepath.Join(dir, "lfs-pulled")); err != nil {
-					t.Fatal(err)
-				}
-			}
-		})
+	cmd := exec.CommandContext(ctx, "bash")
+	cmd.Env = append(env, "TEST_DIR="+dir, "TEST_ORIGIN=file://"+origin, "TEST_COMMIT="+commit)
+	cmd.Stdin = strings.NewReader(strings.Replace(script, "/results/packages", "\"$TEST_DIR/results/packages\"", 1) + setup)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("prepare sources: %v\n%s", err, out)
 	}
-}
-
-func TestDefaultRpmbuildLFSRetries(t *testing.T) {
-	storage := &bootstrapScriptStorage{}
-	if err := ensureDefaultScript(context.Background(), storage); err != nil {
+	if head := git("-C", filepath.Join(dir, "source"), "rev-parse", "HEAD"); head != commit {
+		t.Fatalf("HEAD = %s, want %s", head, commit)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "rpmbuild", "SPECS", "example.spec")); err != nil {
 		t.Fatal(err)
-	}
-	script, _, _ := strings.Cut(storage.object.Spec.Content, "\nmain \"$@\"")
-	for _, tc := range []struct {
-		mode                string
-		successAt, attempts int
-	}{
-		{"explicit", 2, 2},
-		{"explicit", 11, 10},
-		{"smudge", 10, 10},
-		{"smudge", 11, 10},
-		{"checkout-error", 0, 0},
-	} {
-		t.Run(fmt.Sprintf("%s-%d", tc.mode, tc.successAt), func(t *testing.T) {
-			dir := t.TempDir()
-			cmd := exec.Command("bash")
-			cmd.Env = append(os.Environ(), "TEST_DIR="+dir, "MODE="+tc.mode, fmt.Sprintf("SUCCESS_AT=%d", tc.successAt))
-			cmd.Stdin = strings.NewReader(script + `
-source_dir=$TEST_DIR/source
-commit_id=abc
-unset GIT_LFS_SKIP_SMUDGE
-if [[ "$MODE" == smudge ]]; then
-  export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
-  git init -q "$TEST_DIR/origin"
-  echo 'z.tar filter=lfs' > "$TEST_DIR/origin/.gitattributes"
-  echo pointer > "$TEST_DIR/origin/z.tar"
-  git -C "$TEST_DIR/origin" add .
-  git -C "$TEST_DIR/origin" -c user.name=test -c user.email=test@example.org commit -qm source
-  git clone -qn "$TEST_DIR/origin" "$source_dir"
-  commit_id=$(git -C "$source_dir" rev-parse HEAD)
-  git -C "$source_dir" config filter.lfs.required true
-  git -C "$source_dir" config filter.lfs.smudge 'if test "$GIT_LFS_SKIP_SMUDGE" = 1; then cat; else echo attempt >> "$TEST_DIR/calls"; exit 1; fi'
-fi
-sleep() { echo wait >> "$TEST_DIR/waits"; }
-git() {
-  case "$3" in
-    cat-file) return 0 ;;
-    checkout)
-      if [[ "$MODE" == checkout-error ]]; then return 1; fi
-      command git "$@" ;;
-    lfs)
-      echo attempt >> "$TEST_DIR/calls"
-      echo 'sensitive LFS diagnostic' >&2
-      [[ "$4" == pull && $(wc -l < "$TEST_DIR/calls") -eq "$SUCCESS_AT" ]] ;;
-    *) exit 2 ;;
-  esac
-}
-if [[ "$MODE" == explicit ]]; then
-  pull_source_lfs 1
-else
-  checkout_source_commit
-fi
-`)
-			out, err := cmd.CombinedOutput()
-			calls, _ := os.ReadFile(filepath.Join(dir, "calls"))
-			waits, _ := os.ReadFile(filepath.Join(dir, "waits"))
-			if (err == nil) != (tc.successAt > 0 && tc.successAt <= 10) ||
-				strings.Count(string(calls), "attempt\n") != tc.attempts ||
-				strings.Count(string(waits), "wait\n") != max(0, tc.attempts-1) ||
-				strings.Contains(string(out), "sensitive") {
-				t.Fatalf("calls=%q waits=%q err=%v output=%s", calls, waits, err, out)
-			}
-		})
 	}
 }
 
