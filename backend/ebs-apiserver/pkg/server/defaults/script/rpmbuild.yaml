@@ -109,7 +109,6 @@ spec:
       if [[ -n "$preinstall_lines" ]]; then
         mapfile -t preinstall_packages <<< "$preinstall_lines"
       fi
-      use_git_lfs=$(boolean_field use_git_lfs)
       use_root=$(boolean_field use_root)
       use_xz=$(boolean_field use_xz)
       unuse_gcc_secure=$(boolean_field unuse_gcc_secure)
@@ -170,24 +169,8 @@ spec:
         echo "failed to clean cloned source files" >&2
     }
 
-    pull_source_lfs() {
-      local attempt=$1
-      while (( attempt <= 10 )); do
-        if (( attempt > 1 )); then
-          echo "Source main: retrying LFS download (attempt $attempt/10) in 2s" >&2
-          sleep 2
-        fi
-        if git -C "$source_dir" lfs pull >/dev/null 2>&1; then
-          return 0
-        fi
-        attempt=$((attempt + 1))
-      done
-      echo "Source main: LFS download failed after 10 attempts" >&2
-      return 1
-    }
-
     checkout_source_commit() {
-      local attempt diagnostic
+      local attempt
       # A normal clone may omit commits reachable only through PR refs.
       if ! git -C "$source_dir" cat-file -e "$commit_id^{commit}" 2>/dev/null; then
         for attempt in 1 2 3; do
@@ -202,14 +185,7 @@ spec:
         done
       fi
       git -C "$source_dir" cat-file -e "$commit_id^{commit}"
-      # A configured smudge filter can download LFS even without use_git_lfs.
-      if diagnostic=$(LC_ALL=C git -C "$source_dir" checkout --detach "$commit_id" 2>&1); then
-        printf '%s\n' "$diagnostic"
-      elif [[ ${GIT_LFS_SKIP_SMUDGE:-} != 1 && ( "$diagnostic" == *"smudge filter lfs failed"* || "$diagnostic" == *"git-lfs filter-process"* ) ]]; then
-        # A failed smudge leaves untracked files in this fresh clone. Replace them at the same commit.
-        GIT_LFS_SKIP_SMUDGE=1 git -C "$source_dir" checkout --force --detach "$commit_id"
-        pull_source_lfs 2
-      else
+      if ! GIT_LFS_SKIP_SMUDGE=1 git -C "$source_dir" checkout --detach "$commit_id" 2>/dev/null; then
         echo "failed to check out fixed commit: $commit_id" >&2
         return 1
       fi
@@ -223,7 +199,7 @@ spec:
       fi
     }
 
-    prepare_source_plan() {
+    prepare_source_trees() {
       # Python owns its Git children and staging files; Bash forwards cancellation before cleanup.
       python3 - "$payload" "$source_dir" "$topdir" <<'PY' &
     import gzip
@@ -242,6 +218,7 @@ spec:
     payload_path, source_path, top_path = map(Path, sys.argv[1:])
     preparation_started = time.monotonic()
     work = source_path.parent / '.ebs-sources'
+    has_git_lfs = shutil.which('git-lfs') is not None
     child = None
     stage = 'read plan'
     source_name = 'main'
@@ -267,9 +244,14 @@ spec:
         if repo is not None:
             command += ['-C', str(repo)]
         # Never emit Git diagnostics containing remote URLs or credentials.
+        env = dict(os.environ, GIT_TERMINAL_PROMPT='0')
+        if args[0] == 'lfs':
+            env.pop('GIT_LFS_SKIP_SMUDGE', None)
+        else:
+            env['GIT_LFS_SKIP_SMUDGE'] = '1'
         child = subprocess.Popen(command + list(args), stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, start_new_session=True,
-                                 env=dict(os.environ, GIT_LFS_SKIP_SMUDGE='1', GIT_TERMINAL_PROMPT='0'))
+                                 env=env)
         try:
             output, _ = child.communicate()
             if child.returncode:
@@ -314,21 +296,69 @@ spec:
             for name in sorted(dirs + [f for f in files if f != '.git']):
                 yield Path(directory) / name
 
-    def check_tree(root, reject_lfs):
+    def check_tree(root, *, planned=True, reject_lfs=True):
         boundary = root.resolve()
         for path in entries(root):
-            mode = path.lstat().st_mode
-            if stat.S_ISLNK(mode):
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                if not planned:
+                    continue
                 target = os.readlink(path)
                 if os.path.isabs(target) or not path.resolve().is_relative_to(boundary):
                     raise PreparationError('source symlink escapes selected tree')
-            elif stat.S_ISREG(mode):
-                if reject_lfs:
-                    with path.open('rb') as stream:
-                        if stream.read(128).startswith(b'version https://git-lfs.github.com/spec/v1'):
-                            raise PreparationError('Git LFS content is missing; enable use_git_lfs and ensure all objects are available')
-            elif not stat.S_ISDIR(mode):
+            elif stat.S_ISREG(info.st_mode):
+                # LFS pointers are smaller than 1 KiB. Never read large source files to identify them.
+                if not reject_lfs or info.st_size >= 1024:
+                    continue
+                with path.open('rb') as stream:
+                    data = stream.read(1024)
+                if data.startswith(b'version https://git-lfs.github.com/spec/v1') and b'\noid sha256:' in data:
+                    if not has_git_lfs:
+                        raise PreparationError('git-lfs is required for this source')
+                    raise PreparationError('Git LFS content is missing after checkout')
+            elif not stat.S_ISDIR(info.st_mode):
                 raise PreparationError('unsupported source file type')
+
+    def prepare_checkout(tree, source, *, planned, reject_submodules=False):
+        global stage
+        stage = 'verify checkout'
+        commit = source['commit_id']
+        if git(tree, 'rev-parse', 'HEAD', capture=True).decode().strip() != commit:
+            raise PreparationError('checked out commit differs from plan')
+        print(f'Source {source_name}: checkout verified, commit={commit}', flush=True)
+        if reject_submodules and any(line.startswith(b'160000 ') for line in git(tree, 'ls-files', '--stage', capture=True).splitlines()):
+            raise PreparationError('Git submodules are unsupported for declared manifests')
+
+        stage = 'detect LFS objects'
+        # Plain Git images can still build ordinary repositories. Never stage a pointer as content.
+        if (tree / '.lfsconfig').is_symlink():
+            raise PreparationError('LFS configuration must not be a symbolic link')
+        if not has_git_lfs or not git(tree, 'lfs', 'ls-files', '--include=', '--exclude=', 'HEAD', capture=True):
+            check_tree(tree, planned=planned)
+            return
+
+        stage = 'validate source tree'
+        check_tree(tree, planned=planned, reject_lfs=False)
+        stage = 'fetch LFS objects'
+        started = time.monotonic()
+        print(f'Source {source_name}: LFS download started', flush=True)
+        # Git Server mirrors only Git objects. Resolve LFS via .lfsconfig or the upstream URL.
+        git(tree, 'remote', 'set-url', 'origin', address(source['origin_url']))
+        # Without configured filters, git-lfs can fetch objects without updating the worktree.
+        git(tree, 'lfs', 'install', '--local', '--skip-repo')
+        for attempt in range(1, 11):
+            try:
+                git(tree, 'lfs', 'pull', '--include=', '--exclude=', 'origin')
+                break
+            except PreparationError as error:
+                if attempt == 10:
+                    raise PreparationError('LFS download failed after 10 attempts') from error
+                print(f'Source {source_name}: retrying LFS download (attempt {attempt + 1}/10) in 2s',
+                      file=sys.stderr, flush=True)
+                time.sleep(2)
+        stage = 'validate LFS content'
+        check_tree(tree, planned=planned)
+        print(f'Source {source_name}: LFS download completed in {time.monotonic() - started:.1f}s', flush=True)
 
     def copy_tree(source, destination):
         shutil.copytree(source, destination, symlinks=True, ignore=shutil.ignore_patterns('.git'))
@@ -361,8 +391,8 @@ spec:
             with tarfile.open(destination, mode, format=tarfile.PAX_FORMAT) as stream:
                 write(stream)
 
-    try:
-        payload = json.loads(payload_path.read_text())
+    def prepare_plan(payload):
+        global source_name, source_label, stage
         plan = payload['source_plan']
         if not isinstance(plan, dict) or type(plan.get('version')) is not int or plan['version'] != 1:
             raise PreparationError('unsupported source plan version')
@@ -372,7 +402,7 @@ spec:
         exports = plan.get('exports', [])
         if top_path.is_symlink() or top_path.parent.resolve() != source_path.parent.resolve():
             raise PreparationError('unsafe build directory')
-        print(f'Source plan: sources={len(sources)}, exports={len(exports)}, LFS={bool(payload.get("use_git_lfs", False))}', flush=True)
+        print(f'Source plan: sources={len(sources)}, exports={len(exports)}', flush=True)
         # Clean only this script's private preparation directories, never a repository-provided path.
         remove_owned(work)
         remove_owned(source_path)
@@ -401,35 +431,7 @@ spec:
             stage = 'checkout fixed commit'
             print(f'Source {source_name}: checkout fixed commit', flush=True)
             git(tree, 'checkout', '--detach', commit)
-            if git(tree, 'rev-parse', 'HEAD', capture=True).decode().strip() != commit:
-                raise PreparationError('checked out commit differs from plan')
-            print(f'Source {source_name}: checkout verified, commit={commit}', flush=True)
-            if present and any(line.startswith(b'160000 ') for line in git(tree, 'ls-files', '--stage', capture=True).splitlines()):
-                raise PreparationError('Git submodules are unsupported for declared manifests')
-            stage = 'validate source tree'
-            check_tree(tree, False)
-            fetch_lfs = payload.get('use_git_lfs', False)
-            if fetch_lfs:
-                stage = 'fetch LFS objects'
-                step_started = time.monotonic()
-                print(f'Source {source_name}: LFS download started', flush=True)
-                # Git Server mirrors Git objects, not LFS storage. Keep the fixed checkout, use its origin for LFS.
-                git(tree, 'remote', 'set-url', 'origin', address(source['origin_url']))
-                # Honor .lfsconfig's endpoint, but never let include/exclude filters leave partial sources.
-                for attempt in range(1, 11):
-                    try:
-                        git(tree, 'lfs', 'pull', '--include=', '--exclude=', 'origin')
-                        break
-                    except PreparationError as error:
-                        if attempt == 10:
-                            raise PreparationError('LFS download failed after 10 attempts') from error
-                        print(f'Source {source_name}: retrying LFS download (attempt {attempt + 1}/10) in 2s',
-                              file=sys.stderr, flush=True)
-                        time.sleep(2)
-                print(f'Source {source_name}: LFS download completed in {time.monotonic() - step_started:.1f}s', flush=True)
-            stage = 'validate source tree'
-            print(f'Source {source_name}: validating source tree', flush=True)
-            check_tree(tree, present or fetch_lfs)
+            prepare_checkout(tree, source, planned=True, reject_submodules=present)
             trees[source_name] = tree
             print(f'Source {source_name}: ready in {time.monotonic() - source_started:.1f}s', flush=True)
         stage = 'stage main files'
@@ -462,7 +464,7 @@ spec:
             selected = root / relative(export['subdir']) if export.get('subdir') else root
             if not selected.is_dir() or not selected.resolve().is_relative_to(root.resolve()):
                 raise PreparationError('invalid source subdirectory')
-            check_tree(selected, True)
+            check_tree(selected)
             directory, spec_archive = export.get('directory'), export.get('archive')
             output = relative(directory or spec_archive['path'])
             if any(output == other or output in other.parents or other in output.parents for other in outputs):
@@ -502,6 +504,17 @@ spec:
             remove_owned(top_path / name)
             (work / name).rename(top_path / name)
         print(f'Source plan preparation completed in {time.monotonic() - preparation_started:.1f}s', flush=True)
+
+    try:
+        payload = json.loads(payload_path.read_text())
+        if 'source_plan' in payload:
+            try:
+                prepare_plan(payload)
+            finally:
+                if work.is_dir() and not work.is_symlink():
+                    shutil.rmtree(work)
+        else:
+            prepare_checkout(source_path, payload, planned=False)
     except PreparationError as error:
         print(f'Source {source_label} preparation failed at {stage}: {error}', file=sys.stderr)
         sys.exit(1)
@@ -509,45 +522,38 @@ spec:
         # Repository URLs, raw plan, Git output and filesystem exception details may contain secrets.
         print(f'Source {source_label} preparation failed at {stage}: invalid input or filesystem operation failed', file=sys.stderr)
         sys.exit(1)
-    finally:
-        if work.is_dir() and not work.is_symlink():
-            shutil.rmtree(work)
     PY
       source_prepare_pid=$!
       local status=0
       wait "$source_prepare_pid" || status=$?
       source_prepare_pid=
       (( status == 0 )) || return "$status"
-      source_manifest_present=$(python3 - "$payload" <<'PY'
+      if [[ "$source_plan_present" == true ]]; then
+        source_manifest_present=$(python3 - "$payload" <<'PY'
     import json
     import sys
     with open(sys.argv[1], encoding='utf-8') as source:
         print('true' if json.load(source)['source_plan']['manifest_present'] else 'false')
     PY
-      )
+        )
+      fi
       spec="$topdir/SPECS/$spec_file"
     }
 
     prepare_sources() {
-      local lfs_url source
-      mkdir -p "$topdir"/{SOURCES,SPECS,BUILD,BUILDROOT,RPMS,SRPMS} /results/packages
-      if [[ "$source_plan_present" == true ]]; then
-        prepare_source_plan
-        return
-      fi
-      if [[ "$use_git_lfs" == true ]]; then
-        [[ "$package_name" =~ ^[[:alnum:]][[:alnum:]_.+-]*$ ]] || { echo "invalid payload.package_name for Git LFS" >&2; exit 1; }
-        git lfs version >/dev/null || { echo "git-lfs is required for payload.use_git_lfs" >&2; exit 1; }
-        lfs_url="https://atomgit.com/src-openeuler/${package_name}.git"
-        GIT_LFS_SKIP_SMUDGE=1 git clone --no-checkout -- "$lfs_url" "$source_dir"
-        GIT_LFS_SKIP_SMUDGE=1 checkout_source_commit
-        pull_source_lfs 1
-      else
-        git clone --no-checkout -- "$clone_url" "$source_dir"
+      local source
+      mkdir -p "$topdir"/{BUILD,BUILDROOT,RPMS,SRPMS} /results/packages
+      if [[ "$source_plan_present" != true ]]; then
+        GIT_LFS_SKIP_SMUDGE=1 git clone --no-checkout -- "$clone_url" "$source_dir"
         checkout_source_commit
+      fi
+      prepare_source_trees
+      if [[ "$source_plan_present" == true ]]; then
+        return
       fi
       test -f "$source_dir/$spec_file" || { echo "spec not found: $spec_file" >&2; exit 1; }
 
+      mkdir -p "$topdir"/{SOURCES,SPECS}
       shopt -s dotglob nullglob
       for source in "$source_dir"/*; do
         case "${source##*/}" in .git|*.spec) continue ;; esac

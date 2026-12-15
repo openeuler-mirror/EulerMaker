@@ -98,8 +98,8 @@ Preparation failures with a manifest never fall back to the no-manifest flow.
 
 ## Git LFS and supported scope
 
-Build configuration can enable `use_git_lfs` per package. With a plan, this applies to main and all associated sources: check out and verify pinned commits, download LFS contents, then export.
-Build images require Git LFS and connectivity to each source's LFS service. A manifest does not enable LFS automatically.
+No project or package setting is needed. After checking out each pinned commit, the default script detects LFS files per repository and downloads their content before staging sources or processing `exports`.
+`.gitattributes` marks LFS files. `.lfsconfig` can specify the LFS endpoint; otherwise Git LFS derives it from that repository’s `origin_url`. Builds using LFS require `git-lfs` in the build image and access to the endpoint.
 
 Manifests currently do not support recursive manifests, automatic Git submodule initialization, or arbitrary source-preparation commands.
 They also do not take over every remote download in a spec; pinning additional downloads still depends on the package's packaging rules.

@@ -522,11 +522,7 @@ func (c *Controller) jobPayload(
 	if matched := jobPrefer(depend, sources, configuredPrefer); len(matched) > 0 {
 		payload["prefer"] = strings.Join(matched, " ")
 	}
-	// The project-level list names package repositories, not spec files. Only a matching Job receives the flag; otherwise
-	// omit the base list.
-	if packageRepoListed(configured["use_git_lfs"], depend.RepoName) {
-		payload["use_git_lfs"] = true
-	}
+	// Project flags match repository names, not spec filenames.
 	if packageRepoListed(configured["use_root"], depend.RepoName) {
 		payload["use_root"] = true
 	}

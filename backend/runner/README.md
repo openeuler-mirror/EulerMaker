@@ -89,7 +89,7 @@ Runner 写入本地 `payload.json` 前，按访问模式解析 `repo[].url` 中�
 - `internal`：将 `clone_url` 中的 `git-server:///git/...` 转换为 Git Server 内网 HTTP(S) 地址；普通克隆 URL 保持不变。服务基础地址不附加 `/git`，可以包含代理前缀；地址缺失或逻辑路径非法时明确报错。
 - `external`：存在 `clone_url` 时，用 `origin_url` 替换它，包括原值为普通 URL 的情况；`origin_url` 必须为非空字符串，否则不启动构建容器。没有 `clone_url` 的自定义任务不受影响。
 
-两种模式均保留 `origin_url`、`commit_id`，只修改本地 payload，不修改 Job 对象。上传与 Git 服务地址在 Job 启动时固定，刷新只影响新 Job。脚本仍检出固定提交；上游不可达、私有仓库认证缺失或 PR 提交无法获取时明确失败，不回退到 Git Server、默认分支或其他提交。Git 克隆及 HTTPS 信任由构建镜像负责；无清单计划启用 `use_git_lfs` 时，由脚本从 main.origin_url 获取固定提交的 LFS 对象。
+两种模式均保留 `origin_url`、`commit_id`，只修改本地 payload，不修改 Job 对象。上传与 Git 服务地址在 Job 启动时固定，刷新只影响新 Job。脚本仍检出固定提交；上游不可达、私有仓库认证缺失或 PR 提交无法获取时明确失败，不回退到 Git Server、默认分支或其他提交。Git 克隆及 HTTPS 信任由构建镜像负责。默认脚本在检出固定提交后逐仓识别 LFS 文件，按 `.lfsconfig` 或该仓库的 `origin_url` 下载对象。
 
 Runner 在启动时读取一次凭据文件；替换凭据后需要重启。凭据和签发的 Token 不应写入日志或 Runner 状态。
 

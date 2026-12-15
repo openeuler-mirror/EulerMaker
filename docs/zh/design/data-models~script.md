@@ -16,6 +16,10 @@ BuildInfo Controller 从空对象组装 Job payload，只下发已识别的配�
 
 携带 `source_plan` 时，默认脚本按[多源码流程](#8-多源码清单与脚本消费)逐源拉取固定提交。未携带计划的原有主包路径先执行 `git clone --no-checkout`；本地不存在目标 commit 时，执行 `git fetch --no-tags origin <commit_id>`，最多尝试 3 次，失败后间隔 2 秒再试，再执行 detached checkout。获取成功仍依赖远端允许按 SHA 读取且保留目标对象，本流程不提供远端 commit 保留能力。
 
+单源码与多源码均不需要工程开关。脚本检出时设置 `GIT_LFS_SKIP_SMUDGE=1`，核验 `HEAD` 后逐仓执行 `git lfs ls-files --include= --exclude= HEAD`，仅在该提交有 LFS 文件时下载。`.gitattributes` 标记 LFS 路径，不提供下载地址。Git Server 仅镜像 Git 对象；下载时将当前仓库的 `origin` 设为其 `origin_url`，遵循固定提交中 `.lfsconfig` 指定的服务地址，未指定时从原站推导。不得改用其他提交或按包名拼接仓库地址。
+
+脚本用 `git lfs install --local --skip-repo` 初始化当前仓库的过滤器，再执行 `git lfs pull --include= --exclude= origin`，清空路径过滤以避免漏文件。每仓最多尝试 10 次，失败间隔 2 秒。普通仓库无需安装 Git LFS；涉及 LFS 时构建镜像须提供 `git-lfs` 并能访问服务。识别失败、下载失败或工作区仍有指针时，输出脱敏诊断并停止，不复制、不导出、不执行构建。
+
 源码复制到 `rpmbuild/SOURCES` 和 `SPECS` 后，脚本安装构建依赖、完成下述软件包源码适配，再以容器内 root 身份清空 `/workspace/source` 的内容（含 `.git` 等隐藏文件），保留空目录。退出时再次清理，覆盖克隆失败、源码适配失败、后续构建失败和可处理的 INT/TERM；清理失败记录错误但不覆盖原执行结果。不跟随源码目录或其内部的符号链接，不删除构建目录和产物。SIGKILL、容器或宿主机故障无法保证执行退出清理，仍由 Runner 工作目录回收兜底。
 
 PR 引用在 Snapshot 阶段解析，完整引用保留在 Job payload 的 `origin_ref` 中，不额外携带 `build_type`。默认脚本在 `load_payload` 中将该字段读取为同名 shell 变量，缺省或空字符串保持为空，非字符串报错，不将字段内容作为 shell 代码执行。默认脚本不使用 `origin_ref` 替代 `commit_id` 检出源码；自定义 Script 应遵循相同的固定提交契约，实际检出的 commit 可记录到日志。
@@ -48,11 +52,7 @@ PR 引用在 Snapshot 阶段解析，完整引用保留在 Job payload 的 `orig
 
 默认 `rpmbuild` 脚本读取 Job payload 中的 `preinstall` 字符串数组（来自已固化的 `BuildInfo.spec.buildPayload`），使用 Job 配置的 RPM 仓库先执行 `dnf install`，再执行 `dnf builddep`。未配置、值为 null 或数组为空时跳过预装；其他非数组值或包含空包名时构建失败。此能力只处理工程级预装列表，不解释旧架构的 `exclude_*` 条件规则。
 
-`BuildInfo.spec.buildPayload.use_git_lfs` 是包仓库名列表，命中时 Job 携带 `use_git_lfs: true` 与 `package_name`。该开关可与 `.ebs-sources.yaml` 并存：携带 source_plan 时，先按计划检出固定提交，再对 main 和所有关联源码执行 LFS 下载，随后按 exports 打包，详见[多源码流程](#8-多源码清单与脚本消费)。未携带计划的旧主包路径从固定地址 `https://atomgit.com/src-openeuler/${package_name}.git` 获取源码，检出 Snapshot 的 commit_id 后执行 `git lfs pull`，非命中 Job 使用 clone_url。启用该开关时构建镜像必须预装 Git LFS；无法获取该 commit 或 LFS 对象时明确失败，不切换引用。
-
-默认脚本对每个源码仓库的 LFS 下载最多尝试 10 次（含首次），失败后间隔 2 秒再试。单源码使用 clone_url 时，若自动 smudge 失败，脚本在新克隆目录中跳过 smudge 重新检出同一提交，再用剩余的 9 次机会执行 `git lfs pull`。多源码按来源独立计数。尝试耗尽后终止构建。
-
-`BuildInfo.spec.buildPayload.use_root` 也是包仓库名列表。命中时 Job 携带 `use_root: true`，默认脚本直接以 root 运行 `rpmbuild -ba`；未命中时，在安装构建依赖和准备源码后，将 `/workspace/rpmbuild` 交给 `eulermaker` 用户，并以该用户运行 `rpmbuild -ba`。执行 `rpmbuild` 前，脚本为实际构建用户写入 Maven `settings.xml`：root 使用 `/root/.m2`，普通构建使用 `/home/eulermaker/.m2`；默认将全部 Maven 仓库请求转向华为云镜像，本地仓库位于对应的 `.m2/repository`，目录归构建用户所有。其他准备、产物拷贝和安装检查步骤仍以 root 运行。构建镜像需提供 `useradd` 和 `runuser`。
+`BuildInfo.spec.buildPayload.use_root` 是包仓库名列表。命中时 Job 携带 `use_root: true`，默认脚本直接以 root 运行 `rpmbuild -ba`；未命中时，在安装构建依赖和准备源码后，将 `/workspace/rpmbuild` 交给 `eulermaker` 用户，并以该用户运行 `rpmbuild -ba`。执行 `rpmbuild` 前，脚本为实际构建用户写入 Maven `settings.xml`：root 使用 `/root/.m2`，普通构建使用 `/home/eulermaker/.m2`；默认将全部 Maven 仓库请求转向华为云镜像，本地仓库位于对应的 `.m2/repository`，目录归构建用户所有。其他准备、产物拷贝和安装检查步骤仍以 root 运行。构建镜像需提供 `useradd` 和 `runuser`。
 
 `BuildInfo.spec.buildPayload.use_xz` 也是包仓库名列表。命中时 Job 携带 `use_xz: true`；默认脚本在执行 `rpmbuild` 前，将 `SOURCES` 下每个非隐藏目录另打包为同名 `.tar.xz`，未命中时打包为 `.tar.gz`，原目录不删除。构建镜像需提供 `tar`，使用 `use_xz` 时还需提供 `xz`。
 
@@ -289,16 +289,14 @@ Build 的 PR annotation 只影响 `main`。若要同时测试关联仓库的 PR�
 
 1. 读取 version、manifest_present、sources 和 exports。API Server 负责完整业务校验，脚本不重复校验来源名称的字符规则和长度、来源/导出数量以及清单与导出的声明关系。脚本保留协议版本检查、执行地址与 Git 参数安全检查、固定提交检出确认，以及实际文件系统的路径边界、符号链接和目录/输出冲突检查；来源名和 spec 文件名只能作为安全的单个路径组件使用。未知版本、缺失固定提交或尚未转换的逻辑 clone_url 必须明确失败，不能忽略计划后回退旧包名适配，不通过 eval 或拼接 shell 执行清单值。
 2. 使用各来源的 clone_url 拉取固定 commit_id，detached checkout 后核验实际 HEAD 与计划完全一致。main 放在 `/workspace/source`，关联源及中间输出放在本 Job 的 `/workspace/.ebs-sources` 下并按来源名隔离。不得按 origin_ref、远端默认分支或 SOURCE 重新选版本；指定提交无法获取时失败，不切换到另一个提交。
-3. 校验源码树的符号链接和文件类型；声明清单时拒绝 submodule。Job 设置 use_git_lfs=true 时，对 main 和所有关联来源下载该固定提交的 LFS 内容；清单本身不隐式开启 LFS。下载完成后再次检查源码完整性、subdir、符号链接及输出冲突，不能仅依赖准入时对路径字符串的校验。声明清单但未启用 LFS 时，若仍有指针文件则明确失败并提示启用开关。
+3. 校验源码树的符号链接和文件类型；声明清单时拒绝 submodule。主仓和每个关联源分别遵循[源码输入与获取](#源码输入与获取)的 LFS 规则，全部就绪后再暂存和导出。导出前复核 subdir、符号链接及输出冲突。
 4. 将主包 spec/普通文件分别复制到本 Job 的 SPECS/SOURCES 暂存目录，按 exports 生成目录或归档，检查与主包已有文件的冲突后再发布准备结果。归档过滤 Git 元数据，按相对路径排序，uid/gid/mtime 设为 0，uname/gname 置空；gzip 不记录原文件名或当前时间，保留源码文件模式和树内相对符号链接。压缩工具版本仍属于构建环境约束。全部来源与导出完成后，才进入依赖安装、Source/Patch 下载及 rpmbuild 等后续流程。
 
-Git 拉取和检出阶段禁用 LFS 自动 smudge，先核验 HEAD，再下载 LFS。Git Server 只镜像 Git 对象；LFS 阶段将该来源的 origin 设置为计划中的 origin_url，执行 `git lfs pull --include= --exclude= origin`，遵循固定提交中的 `.lfsconfig` 下载地址，并清空 include/exclude 过滤以避免遗漏。主包和关联源分别使用自己的地址，不切换分支、不更新固定提交。构建镜像须安装 Git LFS，并能访问对应 LFS 服务；下载失败、工具缺失或下载后仍有指针残留均终止准备，不执行 exports 或 rpmbuild，不输出 Git/LFS 原始错误中的敏感信息。
-
-无清单的普通包不下发 source_plan，按顶层 clone_url、commit_id 走原有主包拉取路径，保留既有 Git LFS、临时包名适配和目录打包行为，仍须检出固定 commit。声明了清单的包始终下发计划，包括空清单和仅导出 main 的清单；这些任务不启用隐式额外归档，也不回退旧包名适配。已有任务携带 manifest_present=false 的计划仍按原计划执行。自定义命令 Job 不自动执行本流程；声明消费该协议的自定义 Script 必须实现相同约束。
+无清单的普通包不下发 source_plan，按顶层 clone_url、commit_id 走原有主包拉取路径，保留临时包名适配和目录打包行为，仍须检出固定 commit。声明了清单的包始终下发计划，包括空清单和仅导出 main 的清单；这些任务不启用隐式额外归档，也不回退旧包名适配。已有任务携带 manifest_present=false 的计划仍按原计划执行。自定义命令 Job 不自动执行本流程；声明消费该协议的自定义 Script 必须实现相同约束。
 
 准备步骤与正常构建共用容器内的 Git、CA、归档工具和 Job 执行超时；不要求宿主机安装 Git，不额外提供 Runner 准备程序或 `/workspace/prepared-sources` 只读挂载。首版不缓存或恢复部分准备结果，不增加 ready 文件或摘要检查点；重新执行脚本时先清理本次脚本拥有的临时内容，再从固定计划完整准备，不能仅凭目录或归档存在跳过。Runner 恢复已有运行中容器时不得重跑脚本，PostRun 上传重试也不执行此步骤。
 
-准备日志输出来源数、导出数及 LFS 开关；逐源记录固定 commit、fetch 完成耗时、checkout 核验、LFS 下载开始/完成和源码树检查。每项 exports 记录序号、来源名、转义后的相对输出路径、开始/完成及耗时；归档额外记录输出字节数。主包文件暂存、最终发布和总耗时也有独立日志，便于区分拉取、LFS 下载与打包耗时。不输出仓库/LFS URL、凭据或文件正文，不逐文件打印进度，也不将阶段日志视为下载百分比；失败步骤不打印对应成功完成日志。
+准备日志输出来源数和导出数；逐源记录固定 commit、fetch 完成耗时、checkout 核验、按需下载 LFS 的开始和完成时间。每项 exports 记录序号、来源名、转义后的相对输出路径、开始/完成及耗时；归档额外记录输出字节数。主包文件暂存、最终发布和总耗时也有独立日志，便于区分拉取、LFS 下载与打包耗时。不输出仓库/LFS URL、凭据或文件正文，不逐文件打印进度，也不将阶段日志视为下载百分比；失败步骤不打印对应成功完成日志。
 
 任一拉取、检出、核验或导出失败，脚本记录来源名、阶段和脱敏诊断，沿用现有结果文件契约报告构建失败并非零退出，不进入 rpmbuild。不得输出 Token、凭据、完整清单或源码正文。源码准备和 RPM 构建进入同一容器日志流，不新增 Job phase。可处理的 INT/TERM 先终止并等待子进程，再清理临时文件；SIGKILL 或节点故障由 Runner 现有工作目录回收兜底。
 
@@ -316,7 +314,7 @@ Git 拉取和检出阶段禁用 LFS 自动 smudge，先核验 HEAD，再下载 L
 
 1. 已实现公共 API/Snapshot 校验，以及 Snapshot Controller 通过通用 Git Server 客户端完成的清单读取、解析、分阶段持久化和完整成功判定；同步了 DeepCopy、OpenAPI 和测试。Snapshot ES status 使用 dynamic=false，无需新增可检索 mapping。
 2. Job source_plan 的结构、固定提交、主包字段一致性及不可变性校验已实现，Project/BuildInfo 禁止通过 buildPayload 指定该字段。Build 的增量源码比较、BuildInfo 的失败/就绪判定及 source_plan 下发已实现，字段投影包含完整源码输入。
-3. Runner 只实现 source_plan 的逐源地址转换；默认 rpmbuild 脚本实现计划读取、Git 拉取、固定提交检出、LFS 下载、exports 和失败清理，不增加准备容器或 Runner 源码检查点。构建镜像需包含所用 Git、CA、归档工具；启用 use_git_lfs 时还需安装 Git LFS。
+3. Runner 只实现 source_plan 的逐源地址转换；默认 rpmbuild 脚本实现计划读取、Git 拉取、固定提交检出、LFS 下载、exports 和失败清理，不增加准备容器或 Runner 源码检查点。构建镜像需包含所用 Git、CA、归档工具；源码包含 LFS 文件时还需安装 Git LFS。
 4. 包仓库提交清单并验证 kernel/Kata/kuasar；已有环境须更新 Script/rpmbuild，不能依赖重启 apiserver 覆盖现有 Script。
 
 正式启用前需要协调 Controller、Runner、Script 的协议升级，不允许旧 Runner 遗漏关联源地址转换，或旧 Script 忽略 source_plan 后执行不完整构建；部署时暂停派发、完成或取消旧任务，统一升级并以新 Snapshot 作为构建基准。具体存量处置在实施前确认，不自动增加旧对象兼容或批量改写逻辑。
@@ -326,7 +324,7 @@ Git 拉取和检出阶段禁用 LFS 自动 smudge，先核验 HEAD，再下载 L
 ### 8.5 验证要求与参考
 
 - 清单：不存在、非法 YAML、重复字段、未知版本、尺寸超限、重复来源、无效 URL/commit/ref、分支继承及非分支上下文拒绝、commitID 优先且失败不回退 ref、refFrom 依赖链、循环、文件限制、引用歧义及检查点恢复、输出冲突、越界路径及符号链接。
-- 脚本：固定提交与实际 HEAD 一致；同 URL 不同提交隔离；来源缺失、检出失败或任一导出失败均不执行 rpmbuild；拒绝越界链接和 gitlink；清单与 use_git_lfs 可并存，LFS 下载使用各来源原站和固定提交中的 .lfsconfig，先下载再导出，工具缺失、下载失败或指针残留不得进入构建；未启用开关不调用 LFS。导出目录、各压缩后缀、prefix、exclude 和主包文件冲突按契约处理。清单输入不得执行任意命令。
+- 脚本：固定提交与实际 HEAD 一致；同 URL 不同提交隔离；来源缺失、检出失败或任一导出失败均不执行 rpmbuild；拒绝越界链接和 gitlink；覆盖仅关联源含 LFS 文件的混合清单，验证下载发生在导出前，普通仓库不发起 LFS 下载。导出目录、各压缩后缀、prefix、exclude 和主包文件冲突按契约处理。清单输入不得执行任意命令。
 - 恢复与清理：部分目录、半成品归档不能视为准备成功；重新执行从固定计划重新准备；取消与超时终止子进程，普通失败保留原错误结果；Runner 重启不重复执行运行中的脚本，上传重试不重新拉取源码。
 - RPM：本地 Git fixture 验证四类包无需读取 SOURCE 即可准备源码；真实镜像端到端验证固定提交获取、归档名称、spec 消费、SRPM 内容以及普通包、无清单和多源码 Git LFS 流程。单元测试通过不等同于实际 RPM 构建成功。
 
