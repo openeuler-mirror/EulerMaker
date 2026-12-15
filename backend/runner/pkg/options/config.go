@@ -6,6 +6,7 @@ import (
 	"os"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,6 +22,8 @@ type Config struct {
 	Labels            map[string]string
 	Taints            []gateway.RunnerTaint
 	RootDir           string
+	BuildUIDStart     uint32
+	BuildUIDEnd       uint32
 	ServiceAccessMode string
 	HeartbeatInterval time.Duration
 
@@ -124,6 +127,20 @@ func LoadConfig(args []string) (Config, error) {
 		return nil
 	})
 	fs.StringVar(&cfg.RootDir, "root-dir", cfg.RootDir, "runner root directory")
+	fs.Func("build-uid-range", "reserved build UIDs, inclusive start-end (empty disables allocation)", func(value string) error {
+		if value == "" {
+			cfg.BuildUIDStart, cfg.BuildUIDEnd = 0, 0
+			return nil
+		}
+		first, last, ok := strings.Cut(value, "-")
+		start, startErr := strconv.ParseUint(first, 10, 31)
+		end, endErr := strconv.ParseUint(last, 10, 31)
+		if !ok || startErr != nil || endErr != nil || start == 0 || start > end || start <= 65534 && end >= 65534 {
+			return fmt.Errorf("expected 1 <= start <= end <= 2147483647, excluding UID 65534")
+		}
+		cfg.BuildUIDStart, cfg.BuildUIDEnd = uint32(start), uint32(end)
+		return nil
+	})
 	fs.StringVar(&cfg.Container.Runtime, "container-runtime", cfg.Container.Runtime, "CT runtime: docker or containerd")
 	fs.StringVar(&cfg.Container.Containerd.Address, "containerd-address", cfg.Container.Containerd.Address, "containerd socket address")
 	fs.StringVar(&cfg.Container.Containerd.Namespace, "containerd-namespace", cfg.Container.Containerd.Namespace, "containerd namespace for Runner containers")

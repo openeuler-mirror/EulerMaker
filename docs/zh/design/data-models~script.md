@@ -62,6 +62,18 @@ PR 引用在 Snapshot 阶段解析，完整引用保留在 Job payload 的 `orig
 
 缓存未命中时，尚未拉取脚本的 Job 可以使用更新后的内容；缓存命中时复用先前拉取的内容。已经启动的执行尝试使用本地副本，不热更新。同一 Build 的不同 Job，以及同一 Job 的不同执行尝试，可能使用不同内容，不承诺历史脚本可重放。
 
+<a id="build-uid"></a>
+
+### 非 root 构建 UID
+
+[Runner 分配并回收构建 UID](runner.md#build-uid)，默认脚本只负责在当前容器中使用，不自行选取 UID，也不负责归还。
+
+1. `use_root: true` 仍直接使用 root。非 root 路径使用 Runner 注入的 `EBS_BUILD_UID`，不重复校验格式和范围。变量缺失或为空时，保留已有用户的 UID；新建用户时由系统自动分配 UID，不保证并发 Job 的 UID 不同。
+2. 在安装依赖、准备源码后，使用 `useradd` 创建 `eulermaker`；已有账号仅在指定 UID 且与当前值不同时执行 `usermod -u`。拒绝 UID 为 0 的已有账号。UID 冲突由系统命令检查，命令失败即终止，不回退到 root。
+3. 确保 `/home/eulermaker`、Maven 配置、RPM 宏和 `/workspace/rpmbuild` 可由该用户读写，再以 `runuser -u eulermaker` 执行 `rpmbuild`。不得跟随符号链接跨目录修改归属，不递归修改整个 `/workspace` 或共享挂载。依赖安装、产物拷贝和安装检查仍以 root 运行。
+
+测试覆盖关闭分配、root 路径、新建和复用用户、已有 UID 调整、账号冲突、变量缺失及目录符号链接保护。
+
 ### 构建目录、环境与产物结果
 
 默认构建目录为 `/workspace/rpmbuild`。`dnf builddep`、`rpmspec -P` 和 `rpmbuild` 均显式传入 `--define "_topdir $topdir"`，保证依赖解析、Source/Patch 展开与实际构建使用同一目录，不依赖构建用户的 `$HOME/rpmbuild`。执行构建前设置 `TERM=xterm-256color`。

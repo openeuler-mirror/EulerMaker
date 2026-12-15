@@ -37,7 +37,8 @@ func (a *Agent) registerExecution(parent context.Context, job gateway.JobResourc
 	// Scheduler accounting can release an aborted Job before its process exits.
 	// Hold new local starts while any cancelled execution is still stopping.
 	for _, execution := range a.executions {
-		if execution.ctx.Err() != nil {
+		sameWorkspace := execution.job.Metadata.Namespace == job.Metadata.Namespace && execution.job.Metadata.Name == job.Metadata.Name
+		if execution.ctx.Err() != nil || sameWorkspace {
 			return nil, key, false
 		}
 	}

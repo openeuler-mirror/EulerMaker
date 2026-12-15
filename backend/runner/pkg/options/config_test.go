@@ -11,6 +11,27 @@ import (
 	"ebs-runner/pkg/gateway"
 )
 
+func TestBuildUIDRange(t *testing.T) {
+	for _, tc := range []struct {
+		value      string
+		start, end uint32
+	}{
+		{"", 0, 0},
+		{"20000-29999", 20000, 29999},
+		{"2147483647-2147483647", 2147483647, 2147483647},
+	} {
+		cfg, err := LoadConfig([]string{"--machine-credential-file=creds", "--build-uid-range=" + tc.value})
+		if err != nil || cfg.BuildUIDStart != tc.start || cfg.BuildUIDEnd != tc.end {
+			t.Errorf("range %q: %d-%d, %v", tc.value, cfg.BuildUIDStart, cfg.BuildUIDEnd, err)
+		}
+	}
+	for _, value := range []string{"1", "0-1", "-1-2", "3-2", "1-65534", "65533-65535", "1-x", "2147483647-2147483648"} {
+		if _, err := LoadConfig([]string{"--machine-credential-file=creds", "--build-uid-range=" + value}); err == nil {
+			t.Errorf("accepted %q", value)
+		}
+	}
+}
+
 func TestRegistrationTaints(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

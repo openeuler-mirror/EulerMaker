@@ -34,6 +34,25 @@ func (a *Agent) recoverContainers(ctx context.Context) error {
 	return nil
 }
 
+// A lost Create response or failed Remove can leave a container behind after Execute returns.
+func (a *Agent) removeBuildContainers(ctx context.Context, lease buildUIDLease) error {
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	ids, err := a.containers.List(ctx, map[string]string{
+		"ebs.io/runner":  a.cfg.Name,
+		"ebs.io/job-uid": lease.JobUID,
+	})
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := a.recoverContainer(ctx, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (a *Agent) recoverContainer(ctx context.Context, id string) error {
 	inspectCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	labels, err := a.containers.Labels(inspectCtx, id)
@@ -42,6 +61,12 @@ func (a *Agent) recoverContainer(ctx context.Context, id string) error {
 		return err
 	}
 	project, name, uid := labels["ebs.io/project"], labels["ebs.io/job"], labels["ebs.io/job-uid"]
+	lease, reserved := a.buildUIDs.lookup(localJobKey{project, name})
+	if buildUID := labels["ebs.io/build-uid"]; buildUID != "" || reserved {
+		if !reserved || lease.JobUID != uid || lease.value() != buildUID || labels["ebs.io/runner"] != a.cfg.Name {
+			return fmt.Errorf("container %s build UID %q does not match reservation for %s/%s", id, buildUID, project, name)
+		}
+	}
 	if labels["ebs.io/runner"] != a.cfg.Name || project == "" || name == "" || uid == "" {
 		return nil
 	}

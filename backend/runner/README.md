@@ -66,6 +66,10 @@ go run ./cmd/runner \
 
 `--insecure-skip-verify` 仅用于本地测试。生产环境应使用 HTTPS，并通过 `--gateway-ca` 和 `--artifact-manager-ca` 配置信任的 CA。
 
+可选 `--build-uid-range=20000-29999`：为并发容器 Job 分配独立构建 UID，默认关闭。同一宿主机上为每个 Runner 预留互不重叠、未被其他账号使用的区间；容量需覆盖运行、上传和失败保留中的任务。持久化 `rootDir`，不要手动删除 `build-uids/`。
+
+Runner 和 `Script/rpmbuild` 可独立升级。`EBS_BUILD_UID` 缺失或为空时，脚本复用已有用户或由系统自动分配 UID，不保证并发 Job 的 UID 不同。确认 Runner 和集群中的脚本均已更新后再启用区间。修改区间或关闭前先排空占用。详见[构建 UID 分配和回收](../../docs/zh/design/runner.md#build-uid)。
+
 使用 `--labels=ebs.io/runner-capability.kvm=true,ebs.io/runner-capability.network=internal` 注册能力标签，
 参数可重复传入，只接受 `ebs.io/runner-capability.*`，仅首次创建 Runner 时写入。
 已存在对象重新注册时不新增、修改或删除能力标签；修改参数、未传参数或传空值均不影响已有标签。

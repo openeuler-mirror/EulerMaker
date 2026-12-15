@@ -70,6 +70,12 @@ func (a *Agent) sweepJobData(ctx context.Context) {
 			_ = os.Remove(projectPath)
 		}
 	}
+	// A crash between removing the last directory and releasing the UID leaves only the lease.
+	for _, key := range a.buildUIDs.keys() {
+		if ctx.Err() == nil && !seen[key] {
+			a.cleanupInactiveJob(ctx, key.project, key.name)
+		}
+	}
 }
 
 func (a *Agent) cleanupInactiveJob(ctx context.Context, project, name string) {
@@ -93,6 +99,11 @@ func (a *Agent) cleanupInactiveJob(ctx context.Context, project, name string) {
 	if !missing && (job == nil || !terminalJob(job.Status.Phase)) {
 		return
 	}
+	lease, reserved := a.buildUIDs.lookup(key)
+	if reserved && !missing && lease.JobUID != job.Metadata.UID {
+		log.Printf("skip cleanup of %s/%s: Job UID does not match build UID reservation", project, name)
+		return
+	}
 	if err := os.RemoveAll(filepath.Join(a.cfg.RootDir, "executions", project, name)); err != nil {
 		log.Printf("clean inactive Job completion %s/%s: %v", project, name, err)
 		return
@@ -104,10 +115,17 @@ func (a *Agent) cleanupInactiveJob(ctx context.Context, project, name string) {
 	if missing || job.Status.Phase == "Aborted" {
 		err = cleaner.Remove(project, name)
 	} else {
+		// A crash after artifact cleanup may leave only the reservation.
+		// Do not recreate a failed-upload retention marker for an empty workspace.
+		if reserved && job.Status.Phase == "Failed" && a.tryReleaseBuildUID(lease) {
+			return
+		}
 		err = errors.Join(os.RemoveAll(filepath.Join(workDir(a.cfg.RootDir), project, name)), cleaner.RecoverTerminal(*job))
 	}
 	if err != nil {
 		log.Printf("clean inactive Job %s/%s: %v", project, name, err)
+	} else if reserved {
+		a.tryReleaseBuildUID(lease)
 	}
 }
 

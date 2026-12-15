@@ -53,6 +53,7 @@ type Agent struct {
 	artifacts      *artifact.Processor
 	cleanup        *artifact.CleanupManager
 	instanceID     string
+	buildUIDs      *buildUIDPool
 
 	mu         sync.Mutex
 	executions map[string]*jobExecution
@@ -111,42 +112,44 @@ func NewAgent(cfg options.Config) (*Agent, error) {
 		}
 		containers = containerruntime.WithMemory(containers, cfg.RootDir)
 	}
-	return &Agent{
+	agent := &Agent{
 		cfg:            cfg,
 		client:         client,
 		endpointClient: client,
 		serviceRoutes:  serviceRoutes,
 		tokens:         tokens,
 		containers:     containers,
-		executor: &execution.Manager{
-			RunnerType: cfg.Type,
-			Executors: map[string]execution.Executor{
-				"ct": &execution.CTExecutor{
-					Runtime:         containers,
-					WorkDir:         workDir(cfg.RootDir),
-					ResultRoot:      resultRoot(cfg.RootDir),
-					RunnerName:      cfg.Name,
-					Scripts:         execution.NewScriptCache(client),
-					LogFactory:      logFactory,
-					ResolvePayload:  serviceRoutes.ResolvePayload,
-					LogDrainTimeout: cfg.Artifact.Log.DrainTimeout,
-					RecordCompletion: func(job gateway.JobResource, executionErr error) error {
-						return recordExecution(cfg.RootDir, job, executionErr, true)
-					},
-					StartSigning: func(ctx context.Context, job gateway.JobResource) (*signing.Session, error) {
-						target, err := serviceRoutes.SigningURL(job)
-						if err != nil {
-							return nil, err
-						}
-						return signer.Start(ctx, cfg.RootDir, target)
-					},
+		logFactory:     logFactory,
+		artifacts:      artifactProcessor,
+		cleanup:        cleanupManager,
+	}
+	agent.executor = &execution.Manager{
+		RunnerType: cfg.Type,
+		Executors: map[string]execution.Executor{
+			"ct": &execution.CTExecutor{
+				Runtime:         containers,
+				WorkDir:         workDir(cfg.RootDir),
+				ResultRoot:      resultRoot(cfg.RootDir),
+				RunnerName:      cfg.Name,
+				Scripts:         execution.NewScriptCache(client),
+				LogFactory:      logFactory,
+				ResolvePayload:  serviceRoutes.ResolvePayload,
+				ReserveBuildUID: agent.reserveBuildUID,
+				LogDrainTimeout: cfg.Artifact.Log.DrainTimeout,
+				RecordCompletion: func(job gateway.JobResource, executionErr error) error {
+					return recordExecution(cfg.RootDir, job, executionErr, true)
+				},
+				StartSigning: func(ctx context.Context, job gateway.JobResource) (*signing.Session, error) {
+					target, err := serviceRoutes.SigningURL(job)
+					if err != nil {
+						return nil, err
+					}
+					return signer.Start(ctx, cfg.RootDir, target)
 				},
 			},
 		},
-		logFactory: logFactory,
-		artifacts:  artifactProcessor,
-		cleanup:    cleanupManager,
-	}, nil
+	}
+	return agent, nil
 }
 
 func (a *Agent) Close() error {
@@ -168,6 +171,13 @@ func (a *Agent) Run(ctx context.Context) error {
 		return fmt.Errorf("initialize runner instance ID: %w", err)
 	}
 	a.instanceID = instanceID
+	a.buildUIDs, err = loadBuildUIDPool(a.cfg, instanceID)
+	if err != nil {
+		return fmt.Errorf("initialize build UID pool: %w", err)
+	}
+	if a.buildUIDs != nil {
+		a.cleanup.OnCleaned = a.releaseCleanedBuildUID
+	}
 	if err := a.waitForInitialToken(ctx); err != nil {
 		return err
 	}
@@ -539,6 +549,18 @@ func (a *Agent) handleEvent(ctx context.Context, event gateway.WatchEvent) {
 			}
 			a.finishJob(key)
 			return
+		}
+		if lease, ok := a.buildUIDs.lookup(localJobKey{current.Metadata.Namespace, current.Metadata.Name}); ok {
+			if lease.JobUID != current.Metadata.UID {
+				log.Printf("cannot reuse Job directory %s/%s: previous build UID %d still reserved", lease.Project, lease.JobName, lease.UID)
+				a.finishJob(key)
+				return
+			}
+			if err := a.removeBuildContainers(execCtx, lease); err != nil {
+				log.Printf("cannot resume Job %s with build UID %d: %v", key, lease.UID, err)
+				a.finishJob(key)
+				return
+			}
 		}
 		if a.serviceRoutes != nil {
 			if err := a.serviceRoutes.Pin(execCtx, *current); err != nil {

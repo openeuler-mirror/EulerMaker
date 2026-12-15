@@ -176,6 +176,37 @@ func TestCTExecutorWritesResolvedServiceURLs(t *testing.T) {
 	}
 }
 
+func TestCTExecutorReservesBuildUIDBeforeWorkspaceSetup(t *testing.T) {
+	for _, uid := range []string{"", "20001"} {
+		dir := t.TempDir()
+		container := &fakeContainerRuntime{}
+		e := &CTExecutor{WorkDir: filepath.Join(dir, "work"), ResultRoot: filepath.Join(dir, "results"), Runtime: container}
+		job := gateway.JobResource{
+			Metadata: gateway.ObjectMeta{Namespace: "project", Name: "job", UID: "uid"},
+			Spec: gateway.JobSpec{RuntimeSpec: mustJSON(t, ContainerRuntimeSpec{
+				Image: "image", Env: map[string]string{"EBS_BUILD_UID": "0"},
+			})},
+		}
+		if uid != "" {
+			e.ReserveBuildUID = func(_ context.Context, got gateway.JobResource) (string, error) {
+				if _, err := os.Stat(e.WorkDir); !os.IsNotExist(err) || got.Metadata.UID != "uid" {
+					t.Fatal("reservation must precede workspace preparation")
+				}
+				return uid, nil
+			}
+		}
+		if _, err := e.Execute(t.Context(), job); err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := container.created.Env["EBS_BUILD_UID"]; !ok || got != uid {
+			t.Fatalf("environment = %v", container.created.Env)
+		}
+		if got, ok := container.created.Labels["ebs.io/build-uid"]; ok != (uid != "") || got != uid {
+			t.Fatalf("labels = %v", container.created.Labels)
+		}
+	}
+}
+
 func TestCTExecutorCreatesContainerWithPayloadFile(t *testing.T) {
 	dir := t.TempDir()
 	container := &fakeContainerRuntime{exitCode: 0}
