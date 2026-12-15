@@ -36,6 +36,7 @@ type CTExecutor struct {
 	Scripts          *ScriptCache
 	LogFactory       artifact.JobLogSinkFactory
 	ResolvePayload   func(gateway.JobResource) (string, error)
+	ReserveBuildUID  func(context.Context, gateway.JobResource) (string, error)
 	LogDrainTimeout  time.Duration
 	StopGracePeriod  time.Duration
 	RecordCompletion func(gateway.JobResource, error) error
@@ -81,8 +82,11 @@ func (e *CTExecutor) Execute(ctx context.Context, job gateway.JobResource) (stri
 		return "", err
 	}
 	// Copy the environment so resource-derived values cannot mutate the Job.
-	env := make(map[string]string, len(spec.Env)+1)
+	env := make(map[string]string, len(spec.Env)+2)
 	for k, v := range spec.Env {
+		if strings.ContainsAny(k, "=\x00") {
+			return "", fmt.Errorf("invalid container environment key")
+		}
 		env[k] = v
 	}
 	delete(env, "EBS_CPU_QUOTA_US")
@@ -114,6 +118,15 @@ func (e *CTExecutor) Execute(ctx context.Context, job gateway.JobResource) (stri
 		seenScripts[ref.Name] = struct{}{}
 	}
 
+	// Always override both image and Job defaults, even when allocation is disabled.
+	env["EBS_BUILD_UID"] = ""
+	if e.ReserveBuildUID != nil {
+		uid, err := e.ReserveBuildUID(ctx, job)
+		if err != nil {
+			return "", fmt.Errorf("reserve build UID: %w", err)
+		}
+		env["EBS_BUILD_UID"] = uid
+	}
 	workDir := filepath.Join(e.WorkDir, project, jobName)
 	resultRoot := filepath.Join(e.ResultRoot, project, jobName)
 	if err := os.RemoveAll(workDir); err != nil {
@@ -198,6 +211,9 @@ func (e *CTExecutor) Execute(ctx context.Context, job gateway.JobResource) (stri
 	}
 	if cpuQuota > 0 {
 		containerSpec.CPUPeriod = cpuPeriodUS
+	}
+	if uid := env["EBS_BUILD_UID"]; uid != "" {
+		containerSpec.Labels["ebs.io/build-uid"] = uid
 	}
 	if scriptPath != "" {
 		if containerSpec.Mounts[workDir] != defaultCTWorkingDir {

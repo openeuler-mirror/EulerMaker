@@ -782,6 +782,25 @@ spec:
       fi
     }
 
+    prepare_build_user() {
+      local user=$1 current path home="/home/$1"
+      local uid=${EBS_BUILD_UID:-}
+      for path in /home "$home" "$home/.m2" "$home/.m2/repository" "$home/.m2/settings.xml" "$home/.rpmmacros" "$topdir"; do
+        [[ ! -L "$path" ]] || { echo "unexpected symlink: $path" >&2; exit 1; }
+      done
+      current=$(id -u "$user" 2>/dev/null) || current=
+      [[ "$current" != 0 ]] || { echo "refusing root build account: $user" >&2; exit 1; }
+      if [[ -z "$current" ]]; then
+        useradd ${uid:+--uid "$uid"} --create-home --shell /bin/bash "$user"
+      elif [[ -n "$uid" && "$current" != "$uid" ]]; then
+        usermod -u "$uid" "$user"
+      fi
+      if [[ -n "$uid" ]]; then
+        mkdir -p "$home"
+        chown -h "$user" "$home"
+      fi
+    }
+
     build_rpm() {
       local build_user
       export TERM=xterm-256color
@@ -790,12 +809,9 @@ spec:
         rpmbuild --define "_topdir $topdir" -ba "$spec"
       else
         build_user=eulermaker
-        if ! id -u "$build_user" >/dev/null 2>&1; then
-          command -v useradd >/dev/null || { echo "useradd is required for non-root rpmbuild" >&2; exit 1; }
-          useradd --create-home --shell /bin/bash "$build_user"
-        fi
+        prepare_build_user "$build_user"
         command -v runuser >/dev/null || { echo "runuser is required for non-root rpmbuild" >&2; exit 1; }
-        chown -R "$build_user" "$topdir"
+        chown -hR -P "$build_user" "$topdir"
         configure_maven "$build_user"
         configure_rpm_macros "/home/$build_user"
         if [[ -f "/home/$build_user/.rpmmacros" ]]; then

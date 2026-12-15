@@ -1135,6 +1135,73 @@ cat "$TEST_COMMAND" | grep -E 'gcc.spec|gdb.spec' >/dev/null
 	}
 }
 
+func TestDefaultRpmbuildBuildUID(t *testing.T) {
+	storage := &bootstrapScriptStorage{}
+	if err := ensureDefaultScript(context.Background(), storage); err != nil {
+		t.Fatal(err)
+	}
+	script, _, _ := strings.Cut(storage.object.Spec.Content, "\nmain \"$@\"")
+	for _, tc := range []struct {
+		name, uid, current, want string
+		fail                     bool
+	}{
+		{"create", "20001", "", "add:20001 run:20001", false},
+		{"reuse", "20001", "20001", "run:20001", false},
+		{"change", "20001", "1000", "modify:20001 run:20001", false},
+		{"disabled", "", "", "add:auto run:1000", false},
+		{"disabled-reuse", "", "1001", "run:1001", false},
+		{"root", "missing", "", "root", false},
+		{"missing-create", "missing", "", "add:auto run:1000", false},
+		{"missing-reuse", "missing", "1001", "run:1001", false},
+		{"create-conflict", "20002", "", "useradd: UID already in use", true},
+		{"change-conflict", "20002", "1000", "usermod: UID already in use", true},
+		{"root-alias", "20001", "0", "refusing root", true},
+		{"symlink", "20001", "1000", "unexpected symlink", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			localScript := strings.ReplaceAll(script, "/home/", dir+"/home/")
+			cmd := exec.Command("bash")
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(), "TEST_CASE="+tc.name, "EBS_BUILD_UID="+tc.uid, "ACCOUNT="+tc.current)
+			cmd.Stdin = strings.NewReader(localScript + `
+topdir=$PWD/rpmbuild
+spec=demo.spec
+use_root=false
+if [[ "$TEST_CASE" == root ]]; then use_root=true; fi
+if [[ "$TEST_CASE" == symlink ]]; then ln -s "$PWD" "$topdir"; fi
+if [[ "$EBS_BUILD_UID" == missing ]]; then unset EBS_BUILD_UID; fi
+id() {
+  [[ "$2" == eulermaker && -n "$ACCOUNT" ]] || return 1
+  echo "$ACCOUNT"
+}
+useradd() {
+  if [[ "$2" == 20002 ]]; then echo "useradd: UID already in use" >&2; return 4; fi
+  if [[ "$1" == --uid ]]; then ACCOUNT=$2; printf 'add:%s ' "$2"
+  else ACCOUNT=1000; printf 'add:auto '; fi
+}
+usermod() {
+  [[ "$1" == -u && "$3" == eulermaker ]]
+  if [[ "$2" == 20002 ]]; then echo "usermod: UID already in use" >&2; return 4; fi
+  ACCOUNT=$2
+  printf 'modify:%s ' "$2"
+}
+chown() { [[ "$*" == *eulermaker* ]]; }
+configure_maven() { :; }
+configure_rpm_macros() { :; }
+rpmbuild() { echo root; }
+runuser() { [[ "$1 $2 $3 $4" == '-u eulermaker -- rpmbuild' ]]; echo "run:$ACCOUNT"; }
+build_rpm
+`)
+			out, err := cmd.CombinedOutput()
+			got := strings.TrimSpace(string(out))
+			if (err != nil) != tc.fail || tc.fail && !strings.Contains(got, tc.want) || !tc.fail && got != tc.want {
+				t.Fatalf("build_rpm = %q, %v; want %q (fail=%t)", got, err, tc.want, tc.fail)
+			}
+		})
+	}
+}
+
 func TestDefaultRpmbuildScriptLoadsMacros(t *testing.T) {
 	storage := &bootstrapScriptStorage{}
 	if err := ensureDefaultScript(context.Background(), storage); err != nil {
@@ -1186,6 +1253,7 @@ payload=$TEST_DIR/payload.json
 topdir=$TEST_DIR/rpmbuild
 spec=$TEST_DIR/example.spec
 macro_home=$TEST_DIR/root
+EBS_BUILD_UID=
 check_environment() { :; }
 prepare_sources() { :; }
 install_file_signing_compatibility() { :; }

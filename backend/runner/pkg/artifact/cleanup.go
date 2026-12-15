@@ -32,6 +32,7 @@ type CleanupManager struct {
 	FailedRetention time.Duration
 	Now             func() time.Time
 	DiskUsage       func(string) (float64, error)
+	OnCleaned       func(project, name string)
 	writeMarker     func(string, []byte) error
 }
 
@@ -321,6 +322,9 @@ func (m *CleanupManager) clean(marker cleanupMarker, markerPath string, now time
 		return err
 	}
 	_ = os.Remove(filepath.Dir(markerPath))
+	if m.OnCleaned != nil {
+		m.OnCleaned(marker.Project, name)
+	}
 	return nil
 }
 

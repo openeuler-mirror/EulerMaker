@@ -261,7 +261,7 @@ PUT /apis/ebs/v1/projects/{project}/jobs/{name}/status
 
 `{project}` 来自 Job 对象的 `metadata.namespace`。Job spec 中不重复保存 `projectName`。
 
-Runner 仍从 Job 的 `metadata.uid` 获取执行实例标识，并用它核验 Watch/GET 所见的对象；本地结果、日志及上传目录按 Project 和 Job 名组织。归档流程假定同一 Project 下 Job 名不复用，不再用 UID 阻止目录复用。
+Runner 仍从 Job 的 `metadata.uid` 获取执行实例标识，并用它核验 Watch/GET 所见的对象；本地结果、日志及上传目录按 Project 和 Job 名组织。归档流程假定同一 Project 下 Job 名不复用。Job UID 与[Linux 构建 UID](#build-uid)是不同的标识。
 
 CT Job 的 `spec.scriptRefs` 非空时，Runner 使用自身 token 经 Gateway 按名称读取每个全局 Script：
 
@@ -1007,6 +1007,34 @@ CT 执行器使用现有运行时连接采集每次 Job 执行的内存摘要。
 
 部署验收时应覆盖两个运行时的成功、失败、超时与取消路径，以及短任务、指标缺失、重启恢复和写入重试。用受控内存负载与 cgroup 原始指标核对峰值和计数，验证普通 SIGKILL 不产生 OOM 计数，且统计保存先于运行时清理。
 
+<a id="build-uid"></a>
+
+### 8.10 为并发 Job 分配独立构建 UID
+
+在多个容器的构建用户映射到同一宿主机真实 UID 时，其他构建的线程也可能占用该用户的 `RLIMIT_NPROC` 额度。由 Runner 分配数值 UID，[默认 rpmbuild 脚本](data-models~script.md#build-uid)在容器内使用它。保留 spec 自行设置的限制（如 ksh 的 `ulimit -u 1024`），不改变容器入口用户、PID 限制或调度策略。该方案不提供容器间安全隔离，也不能解决宿主机或 cgroup 的进程数限制。
+
+#### 分配范围与传递
+
+- 运维为每个 Runner 预留 `--build-uid-range`，例如 `20000-29999`（十进制，含两端）。空值关闭分配；非空时要求 `1 ≤ start ≤ end ≤ 2147483647`，格式错误或范围包含 65534 时拒绝启动。区间容量需覆盖并发执行、上传及失败保留中的 Job。
+- 同一节点上的各 Runner 必须使用独立持久化根目录和互不重叠的宿主机 UID 区间，避开已有账号和其他工作负载。启用用户命名空间时，须确认整个区间可映射且映射后的宿主机 UID 仍互不冲突。Runner 不在宿主机创建用户，也不跨实例协调。
+- Docker 和 containerd 共用同一分配逻辑。启用后，每个新执行的容器 Job 占用一个 UID；Runner 不解析脚本名或 `use_root`。保留环境变量 `EBS_BUILD_UID`，由 Runner 覆盖镜像和 Job 中的同名值，启用时写十进制 UID，关闭时显式写空串。不新增 API 字段或修改 Job payload。root 构建和不使用该变量的自定义命令不获得此隔离效果。
+
+#### 占用、恢复与回收
+
+1. **先占用，再创建容器。** 在初始化工作目录前，按 Job `metadata.uid` 查重，从空闲区间取一个 UID。将 `instanceID`、工程名、Job 名、Job UID、构建 UID 和本次分配 ID 写入 `${rootDir}/build-uids/{uid}.json`。仅 Runner 可读写，原子创建且不覆盖，同步文件和父目录后才允许创建容器。容器在现有归属标签外记录 `ebs.io/build-uid`，不把占用目录挂入容器。
+2. **并发与耗尽。** 同一 Job 的重复事件不重复分配或并行启动。分配和回收互斥，等待时不持有 Agent 全局锁。池满时等待回收，最长 30 秒且受 Job 剩余期限及取消约束；耗尽时报 `BuildUIDExhausted`，沿用执行失败路径，不借用其他 Job 的 UID，不回退到共享用户或 root。
+3. **重启先核对。** 接收新任务前，读取占用记录并与受管容器标签核对，沿用既有遗留容器停止和移除流程。创建结果未知、停止或移除未确认时保留占用；记录损坏、缺失或归属冲突且无法确定占用范围时，停止新分配并告警。恢复 PostRun 不重新分配；同一 Job 需重新执行时，先确认旧容器已移除且上次执行目录可安全重建，再复用原占用。同名不同 Job UID 不继承占用或目录。
+4. **清理完成才归还。** 正常结束、创建失败、中止、删除和重启恢复共用回收检查。确认容器从未创建或已移除，执行、签名代理、日志和上传已停止，且按 8.5 清理完该 Job 的 `work`、`results`、`logs`、`uploads`、`executions` 和清理标记后，在该 Job 的清理互斥区内复核 Job UID 和分配 ID，最后删除占用记录并同步父目录。过期回调不得释放新占用。
+5. **失败可重试。** 进入 PostRun、仅删除 `work`、写入终态或标记保留均不代表可归还 UID。上传失败保留期内继续占用，磁盘压力提前清理也遵循同一检查。启动及每 10 分钟扫描时将占用记录也作为候选，覆盖目录已删但记录未删的中断窗口。删除失败保留占用并告警重试，不按时间强制回收，不更改 Job 终态。
+
+#### 部署与验收
+
+Runner 必须能遍历并删除构建 UID 在绑定挂载中创建的私有目录（包括权限为 `0700` 的子目录）。部署前用预留 UID 验证实际存储卷的读写和清理权限；不依赖脚本退出时改回文件归属，也不按 UID 扫描或删除宿主机文件。
+
+Runner 和 Script 可独立升级。`EBS_BUILD_UID` 缺失或为空时，默认脚本不指定 UID。启用区间前，确认 Runner、集群中实际生效的 Script 和构建镜像均已就绪。变更区间、关闭或回滚前先停止接单，排空占用并核对本地目录；不得直接删除记录。诊断日志记录 Job、构建 UID 和占用或回收失败原因。
+
+在两个运行时分别验证并发构建的宿主机真实 UID 不同、重复事件幂等、环境变量覆盖、池耗尽及取消、创建响应丢失、重启恢复、同名 Job 重建、延迟回调和目录清理失败重试。用相同 spec 对照共享与独立 UID 下的线程计数和构建结果，并检查产物是否意外记录动态 UID。
+
 ## 九、故障处理
 
 | 场景 | 处理方式 |
@@ -1047,6 +1075,7 @@ Runner 作为独立组件容器化部署，至少需要以下配置：
 | `--taints` | 空 | 逗号分隔的 `key[=value]:effect`，可重复传入；仅首次创建对象时写入，重新注册和心跳保留已有污点 |
 | `--type` | `ct` | Runner 类型：`ct` / `vm` / `hw` |
 | `--root-dir` | `/var/lib/ebs-runner` | Runner 工作目录和结果目录的根路径 |
+| `--build-uid-range` | 空 | [构建 UID 区间](#build-uid)，留空关闭分配 |
 | `--container-runtime` | `docker` | CT 后端：`docker` 或 `containerd` |
 | `--containerd-address` | `/run/containerd/containerd.sock` | containerd socket 地址 |
 | `--containerd-namespace` | `eulermaker` | containerd 对象 namespace |

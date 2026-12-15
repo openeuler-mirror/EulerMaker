@@ -62,6 +62,18 @@ After payload validation but before source preparation or dependency installatio
 
 On a cache miss, a Job that has not fetched its script may receive updated content; cache hits reuse previously fetched content. Started execution attempts use local copies without hot updates. Different Jobs in one Build, and different attempts of one Job, may use different contents; historical script replay is not guaranteed.
 
+<a id="build-uid"></a>
+
+### Non-root build UID
+
+[Runner allocates and releases the build UID](runner.md#build-uid). The default script uses it only inside the current container and never selects or releases a UID itself.
+
+1. `use_root: true` still runs as root. Non-root builds use Runner's `EBS_BUILD_UID` without repeating format or range checks. If it is unset or empty, keep the existing account's UID or let the system assign one when creating the account. Concurrent Jobs may then share a UID.
+2. After installing dependencies and preparing sources, create `eulermaker` with `useradd`. For an existing account, run `usermod -u` only if an assigned UID differs from the current one. Reject an existing account with UID 0. Let the system commands detect UID conflicts and fail the build on any command error without falling back to root.
+3. Ensure the account can read and write `/home/eulermaker`, Maven settings, RPM macros, and `/workspace/rpmbuild`, then execute `rpmbuild` via `runuser -u eulermaker`. Do not follow symlinks outside these directories or recursively change ownership of all of `/workspace` or shared mounts. Dependency installation, artifact copying, and installation checks still run as root.
+
+Tests cover disabled allocation, root builds, new and existing accounts, UID changes, account conflicts, missing variables, and symlink protection.
+
 ### Build directories, environment, and artifact results
 
 The default build directory is `/workspace/rpmbuild`. `dnf builddep`, `rpmspec -P`, and `rpmbuild` explicitly receive `--define "_topdir $topdir"`, keeping dependency parsing, Source/Patch expansion, and building in the same directory instead of relying on `$HOME/rpmbuild`. Set `TERM=xterm-256color` before building.

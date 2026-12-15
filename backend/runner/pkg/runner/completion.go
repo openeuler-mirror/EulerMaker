@@ -268,6 +268,15 @@ func (a *Agent) cleanCompletion(job gateway.JobResource, uploadFailed bool) {
 	if err == nil {
 		if err = os.Remove(path); err != nil && !os.IsNotExist(err) {
 			log.Printf("remove Job completion: %v", err)
+			return
+		}
+		lease, ok := a.buildUIDs.lookup(localJobKey{job.Metadata.Namespace, job.Metadata.Name})
+		if ok && lease.JobUID == job.Metadata.UID {
+			if err := os.Remove(filepath.Dir(path)); err != nil && !os.IsNotExist(err) {
+				log.Printf("remove Job completion directory: %v", err)
+				return
+			}
+			a.tryReleaseBuildUID(lease)
 		}
 	}
 }

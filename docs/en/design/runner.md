@@ -241,7 +241,7 @@ GET /apis/ebs/v1/projects/{project}/jobs/{name}
 PUT /apis/ebs/v1/projects/{project}/jobs/{name}/status
 ```
 
-Job spec does not duplicate projectName. metadata.uid identifies execution for Watch/GET validation; local results/logs/uploads are organized by Project and Job name. Archival assumes Job names are not reused within a Project; directory reuse is not additionally blocked by UID.
+Job spec does not duplicate projectName. metadata.uid identifies execution for Watch/GET validation; local results/logs/uploads are organized by Project and Job name. Archival assumes Job names are not reused within a Project. The Job UID is distinct from the [Linux build UID](#build-uid).
 
 Nonempty CT spec.scriptRefs uses Runner Token to GET each global Script by name:
 
@@ -879,6 +879,34 @@ Persist the final summary atomically and sync the file and parent directory befo
 
 For deployment acceptance, exercise success, failure, timeout, and cancellation on both runtimes, including short tasks, missing metrics, restart recovery, and write retries. Compare peaks and counts against raw cgroup metrics under a controlled memory load. Verify that a regular SIGKILL leaves the OOM count unchanged and that the runtime cleanup follows persistence.
 
+<a id="build-uid"></a>
+
+### 8.10 Independent Build UIDs for Concurrent Jobs
+
+When build accounts in multiple containers map to the same real host UID, threads from other builds can count against that user's `RLIMIT_NPROC`. Runner assigns a numeric UID and the [default rpmbuild script](data-models~script.md#build-uid) uses it inside the container. Keep spec-defined limits such as ksh's `ulimit -u 1024`. Do not change the container entry user, PID limits, or scheduling. This is not a security boundary between containers and does not address host or cgroup process limits.
+
+#### Range and propagation
+
+- Operators reserve a `--build-uid-range` per Runner, for example `20000-29999` (decimal, inclusive). An empty value disables allocation. Otherwise require `1 ≤ start ≤ end ≤ 2147483647` and reject malformed ranges or ranges containing 65534 at startup. Size the pool for concurrent execution, uploads, and retained failures.
+- Runners on the same node must have separate persistent root directories and disjoint host UID ranges that exclude existing accounts and other workloads. With user namespaces, verify that the entire range is mapped and the resulting host UIDs remain distinct. Runner neither creates host accounts nor coordinates across instances.
+- Docker and containerd share one allocator. When enabled, reserve one UID for every newly executed container Job without inspecting script names or `use_root`. Runner overrides any image or Job value of the reserved environment variable `EBS_BUILD_UID` with the decimal UID, or explicitly with an empty string when disabled. No API fields or Job payload changes are required. Root builds and custom commands that ignore the variable do not benefit from separate UIDs.
+
+#### Reservation, recovery, and release
+
+1. **Reserve before creating the container.** Before initializing the workspace, check for an existing reservation by Job `metadata.uid` and select a free UID if needed. Persist `instanceID`, project, Job name, Job UID, build UID, and a unique allocation ID in `${rootDir}/build-uids/{uid}.json`. Atomically create the record without overwriting, restrict access to Runner, and sync both file and parent directory before container creation. Add `ebs.io/build-uid` to the existing ownership labels on the container. Never mount the reservation directory into it.
+2. **Concurrency and exhaustion.** Duplicate events must not allocate twice or launch concurrent executions of one Job. Serialize allocation and release without holding the Agent's global lock while waiting. If full, wait up to 30 seconds for a release, subject to the remaining Job deadline and cancellation. On exhaustion, report `BuildUIDExhausted` through the existing execution failure path. Never borrow another Job's UID or fall back to a shared account or root.
+3. **Reconcile on restart.** Before accepting new work, compare reservations with managed container labels and follow the existing stop and removal procedure for leftover containers. Retain reservations if creation, stop, or removal is uncertain. If damaged, missing, or conflicting records make occupied UIDs indeterminate, suspend allocation and alert. PostRun recovery requires no new allocation. Re-execution of the same Job reuses its reservation only after confirming removal of the old container and safe recreation of its workspace. A different Job UID with the same name must not inherit the reservation or directories.
+4. **Release only after cleanup.** Apply one release check to completion, creation failure, abort, deletion, and restart recovery. Confirm that the container was never created or has been removed, execution, signing proxy, logging, and uploads have stopped, and Section 8.5 cleanup has removed the Job's `work`, `results`, `logs`, `uploads`, `executions`, and cleanup marker. Under the per-Job cleanup lock, recheck the Job UID and allocation ID, then delete the reservation last and sync its parent directory. A stale callback must never release a new reservation.
+5. **Retry failed cleanup.** Entering PostRun, deleting only `work`, reporting terminal status, or marking data for retention does not release a UID. Keep it through failed upload retention. Early cleanup under disk pressure uses the same checks. Include reservation records in startup and 10-minute scans so a crash after directory removal cannot strand a UID. On deletion failure, keep the reservation, warn, and retry without changing Job status. Never reclaim by age alone.
+
+#### Deployment and acceptance
+
+Runner must be able to traverse and remove private directories created by build UIDs on bind mounts, including subdirectories with mode `0700`. Before deployment, test read, write, and cleanup permissions on the actual volume using a reserved UID. Do not rely on the script restoring ownership on exit or search for and delete host files by UID.
+
+Runner and Script can be upgraded independently. The default script leaves the UID unspecified when `EBS_BUILD_UID` is unset or empty. Verify Runner, the active cluster Script, and the build images before enabling allocation. Before changing the range, disabling allocation, or rolling back, stop accepting Jobs, drain reservations, and check local directories. Do not remove records manually. Log the Job, build UID, and reasons for reservation or release failures.
+
+On both runtimes, verify distinct real host UIDs for concurrent builds, duplicate events, environment overrides, exhaustion and cancellation, lost create responses, restart recovery, same-name Job recreation, delayed callbacks, and retries after directory cleanup fails. Compare thread counts and build outcomes for the same spec with shared and separate UIDs. Check artifacts for unintended inclusion of dynamic UIDs.
+
 ## 9. Failure Handling
 
 | Scenario | Handling |
@@ -917,6 +945,7 @@ Repeated status, cleanup, or failure reporting must remain idempotent.
 | `--taints` | Empty | Comma-separated key[=value]:effect, repeatable; initial creation only, preserve existing taints afterward |
 | `--type` | `ct` | Runner type: ct / vm / hw (only CT executor currently wired) |
 | `--root-dir` | `/var/lib/ebs-runner` | Root of workspace and results |
+| `--build-uid-range` | Empty | [Build UID range](#build-uid); empty disables allocation |
 | `--container-runtime` | `docker` | CT backend: docker or containerd |
 | `--containerd-address` | `/run/containerd/containerd.sock` | containerd socket |
 | `--containerd-namespace` | `eulermaker` | containerd object namespace |
