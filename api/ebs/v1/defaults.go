@@ -1,5 +1,7 @@
 package v1
 
+const DefaultJobTimeoutSeconds = 7200
+
 func SetDefaults_Project(obj *Project) {
 	if obj.Labels == nil {
 		obj.Labels = map[string]string{}
@@ -41,7 +43,7 @@ func SetDefaults_Job(obj *Job) {
 		obj.Spec.Runtime = "ct"
 	}
 	if obj.Spec.TimeoutSeconds == 0 {
-		obj.Spec.TimeoutSeconds = 10800
+		obj.Spec.TimeoutSeconds = DefaultJobTimeoutSeconds
 	}
 }
 

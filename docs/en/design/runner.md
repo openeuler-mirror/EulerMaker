@@ -444,7 +444,7 @@ Typical execution:
 1. Observe an assigned Job; use metadata.namespace for Project.
 2. Set stage=Running; environment preparation and business execution both belong to Running.
 3. Initialize log upload and query remote status for the next sequence.
-4. Start container/log collection under timeoutSeconds, providing payload JSON to its entrypoint.
+4. Start container/log collection under timeoutSeconds, providing payload JSON to its entrypoint. If converting seconds to nanoseconds would overflow, use the longest duration representable by `time.Duration` for the execution timer.
 5. After exit, wait for log EOF, sync local body, stop/wait for realtime uploader without waiting for remote finalization.
 6. Persist execution result and PostRun intent by Job UID; keep phase=Running, stage=PostRun. Recover/upload/finalize logs even after execution failure/timeout.
 7. On business success, upload regular artifacts and complete JobUploadManifest.

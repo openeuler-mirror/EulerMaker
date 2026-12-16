@@ -364,7 +364,7 @@ Additional defaults and field rules:
 - Project displayName defaults to its requested name. Empty Project defaultRef becomes `refs/heads/master`. Project/Snapshot defaultRef and PackageRepo ref require complete `refs/...` strings, not bare branches, commit IDs, or legacy objects. Snapshot defaultRef is not defaulted; empty repository ref remains empty. Optional PackageRepo.commitID must be a full 40-character lowercase hexadecimal SHA. Both commitID and ref may be set and are validated on Project/Snapshot creation and updates; resolution follows the [data model](data-models.md).
 - Build buildType is mandatory with no default. Missing values return 422. Only non-single Builds may set publish; omission defaults to true and explicit false is retained. A single Build carrying publish returns 422. Publish follows spec immutability; Project does not store publication policy.
 - Omitted Build priority is persisted from the same Project read used during admission: community defaults to 5, personal to 0. Explicit values, including zero, are retained. Dry-run returns the same default without persisting it. Priority is immutable and not recalculated after project-type changes.
-- Job runtime defaults to `ct`, timeoutSeconds to `10800`; Runner type defaults to `ct`.
+- Job runtime defaults to `ct`, timeoutSeconds to `7200`; Runner type defaults to `ct`.
 - New Runner instanceID must be a canonical lowercase UUID v4 and cannot be changed or cleared. Duplicate-name POST remains create-only and returns 409, never an update.
 - User enabled defaults to true and scopes to `["ebs:user"]`, normalized lexicographically.
 
@@ -401,7 +401,13 @@ Job payload remains a string. Its `source_plan` uses the shared `SourcePlan` typ
 - Version is 1; manifest_present is an explicitly provided boolean. Sources contains one unique main and at most 16 uniquely named associated sources. Each requires a safe origin_url, logical `git-server:///git/...` clone_url, and full lowercase 40-character commit_id, not a runtime ref. With manifest_present=false, only main is allowed and exports must be absent.
 - Exports follow manifest directory/archive exclusivity, source references, path safety, collision, and count limits. Archive.path suffix determines compression. Top-level payload origin_url/clone_url/commit_id must match main.
 - Adding, removing, or changing source_plan after creation is forbidden. JSON whitespace/key order and fields outside the plan do not affect comparison; source/export array order does. Status cannot rewrite spec.
-- Project/BuildInfo creation and main updates reject top-level source_plan in buildPayload, including null/case variants. Other buildPayload parse failures remain in the controller failure flow; this is not full payload validation.
+
+On Project and BuildInfo creation and ordinary updates, the API Server checks these top-level fields in `spec.buildPayload`:
+
+- Reject `source_plan`, including null and case variants.
+- If present, `timeout_seconds` must be a positive integer in seconds. Invalid values return `422 Invalid` at `spec.buildPayload.timeout_seconds`.
+
+The BuildInfo Controller still handles malformed YAML and non-map roots.
 
 Return Invalid/Forbidden field errors without payloads, URLs, or credentials. Admission checks structure and self-consistency, not existence in Git or Snapshot. Controllers pin sources; rpmbuild verifies checkout. No searchable payload mapping fields are added. Tests cover input combinations/formats, explicit commit consistency, immutability, source membership, path conflicts, readiness/error completeness, generated DeepCopy/OpenAPI, and minimal-field queries.
 

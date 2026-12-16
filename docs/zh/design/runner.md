@@ -496,7 +496,7 @@ gateway 和 apiserver必须共同校验路径中的 Runner 身份。apiserver负
 3. 更新 Job.status.stage=Running
 4. 准备执行环境并开始业务执行；环境准备和业务运行统一属于 `Running` stage
 5. 创建日志上传状态，查询 Artifact Manager 的日志状态并确定恢复 sequence
-6. 启动容器和实时日志采集；按 Job.spec.timeoutSeconds 限制业务执行，将 Job.spec.payload 作为 JSON 参数提供给任务入口
+6. 启动容器和实时日志采集；按 Job.spec.timeoutSeconds 限制业务执行，将 Job.spec.payload 作为 JSON 参数提供给任务入口。若秒数转纳秒会溢出，执行计时器使用 `time.Duration` 可表示的最大时长。
 7. 容器结束后等待日志采集 EOF，同步本地日志正文；停止并等待实时上传 worker 退出，不等待远端封账
 8. 将执行结果及 PostRun 状态意图按 Job UID 持久化到本地，将 Job 保持为 phase=Running、推进到 stage=PostRun；随后从本地 spool 补传并封账日志，业务执行失败或超时也按此处理
 9. 业务执行成功时收集并上传产物，完成 JobUploadManifest

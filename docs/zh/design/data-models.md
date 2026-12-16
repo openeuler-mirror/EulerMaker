@@ -163,7 +163,11 @@ spec:
   buildArches:
     - x86_64
     - aarch64
+  buildPayload: |
+    timeout_seconds: 21600
 ```
+
+`buildPayload.timeout_seconds` 指定工程内每个 Job 的执行超时，适用于所有构建类型。取值为正整数，单位为秒，默认 7200 秒（2 小时）。示例中每个 Job 最多执行 6 小时，调度等待和执行结束后的产物上传不计入该时间。这不是整次 Build 的总时限。
 
 ### ProjectStatus
 
@@ -800,7 +804,7 @@ type JobSpec struct {
 | `runtime` | ExecutionType | 否 | `ct`（容器）/`vm`（虚拟机）/`hw`（物理机）；省略时按 `ct` 调度。与 Docker/containerd 的容器运行时实现无关 |
 | `runtimeSpec` | runtime.RawExtension | 否 | 运行时专属配置；创建和普通更新禁止解码后 `privileged=true`，其余字段由对应 runtime 解释 |
 | `scriptRefs` | []ScriptRef | 否 | 为空时使用镜像入口；非空时按顺序拉取，第一项为主脚本，名称不得重复；记录创建 Job 时观察到的 Script name、UID、resourceVersion，不锁定执行时的脚本内容，见 [Script 设计](data-models~script.md) |
-| `timeoutSeconds` | int64 | 否 | 最大运行秒数，默认 10800 |
+| `timeoutSeconds` | int64 | 否 | 最大运行秒数，默认 7200 |
 | `resources` | ResourceRequirements | 否 | Job 资源请求与限制 |
 | `nodeSelector` | map[string]string | 否 | Runner label 精确匹配条件，如通过 `ebs.io/runner-arch` 选择架构 |
 | `tolerations` | []Toleration | 否 | 可容忍的 Runner 污点 |

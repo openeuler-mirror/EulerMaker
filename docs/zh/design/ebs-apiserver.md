@@ -431,7 +431,7 @@ Runner `/status` 支持 `Evicted` 驱逐状态。该状态禁止 Scheduler 分�
 - `Project.spec.displayName` 默认为创建请求中的 Project 名称；`spec.defaultRef` 是完整 `refs/...` 字符串，为空时默认 `refs/heads/master`。Project、Snapshot 的 defaultRef 与仓库 ref 使用相同的完整引用校验；不接受裸分支名、Commit ID 或旧对象格式。Snapshot 的 defaultRef 不自动默认，仓库 ref 允许为空且创建/普通更新不补齐。PackageRepo.commitID 可选，非空时必须为完整 40 位小写十六进制 SHA；Project 和 Snapshot 创建、更新均校验，允许与 ref 同时配置。解析规则见数据模型 PackageRepo。
 - `Build.spec.buildType` 必填，不设置默认值；缺失时返回 422。
 - `Build.spec.publish` 仅非 single 允许设置，创建时省略则补为 `true`，显式 `false` 保持不变。single 携带该字段时返回 422；创建后遵循 Build spec 不可变规则。Project 的构建目标只包含 arch，不保存发布策略。
-- `Job.spec.runtime` 默认为 `ct`，`spec.timeoutSeconds` 默认为 `10800`。
+- `Job.spec.runtime` 默认为 `ct`，`spec.timeoutSeconds` 默认为 `7200`。
 - `Build.spec.priority` 省略时，复用创建阶段的 Project 查询，按 `ebs.io/project-type` 补齐并持久化：`community` 为 `5`，个人工程为 `0`；显式数值（包括 `0`）不覆盖。dry-run 返回相同的默认结果但不写入存储；该字段创建后不可修改，不随工程类型变化重算。
 - `Runner.spec.type` 默认为 `ct`。
 
@@ -479,7 +479,13 @@ Job 创建/更新时，`spec.payload` 中的 `source_plan` 使用公共 `SourceP
 - `version` 仅为 1；`manifest_present` 必须显式为布尔值。sources 必须包含唯一 main，以及最多 16 个唯一命名的关联源；每项必须有安全 origin_url、`git-server:///git/...` 逻辑 clone_url 和完整 40 位小写 commit_id，不接受执行时 ref。manifest_present=false 时只能包含 main，且不能有 exports。
 - 导出复用清单的目录/归档互斥、来源引用、路径边界、输出冲突和数量限制；压缩格式仅由 archive.path 后缀确定。payload 顶层 origin_url、clone_url、commit_id 必须与 main 一致。
 - 创建后禁止增加、删除或修改 source_plan。JSON 对象键顺序、空白和计划之外的字段修改不影响计划比较；来源和导出数组顺序属于固定计划。`/status` 仍由存储策略保留原 spec，不能改写计划。
-- Project 和 BuildInfo 创建、普通更新时，禁止在 buildPayload 顶层声明 source_plan（包括 null 和大小写变体）。其他 buildPayload 解析失败仍按 Controller 失败流程处理，此处不执行完整 payload 校验。
+
+Project 和 BuildInfo 创建、普通更新时，apiserver 对 `spec.buildPayload` 顶层字段执行以下校验：
+
+- 禁止声明 `source_plan`，包括 null 和大小写变体。
+- `timeout_seconds` 可省略；显式配置时必须为正整数，单位为秒。非法值返回 `422 Invalid`，错误字段为 `spec.buildPayload.timeout_seconds`。
+
+YAML 解析失败或顶层不是 map 时，仍由 BuildInfo Controller 处理。
 
 错误返回 Invalid/Forbidden 字段错误，不回显 payload、URL 或凭据。准入只验证输入结构和自洽性，不查询 Git 或读取 Snapshot 来证明提交真实存在；来源解析及固定由 Controller 保证，实际检出由 rpmbuild 脚本核验。Job payload 仍为字符串，不新增可检索 mapping 字段。
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"math"
 	"math/rand"
 	"net"
 	"os"
@@ -584,6 +585,14 @@ func (a *Agent) handleEvent(ctx context.Context, event gateway.WatchEvent) {
 	}()
 }
 
+func jobTimeoutDuration(seconds int64) time.Duration {
+	// Avoid wrapping a long timeout into an immediate deadline when converting to nanoseconds.
+	if seconds > math.MaxInt64/int64(time.Second) {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(seconds) * time.Second
+}
+
 func (a *Agent) runJob(parent context.Context, key string, job gateway.JobResource) {
 	defer a.finishJob(key)
 
@@ -599,7 +608,7 @@ func (a *Agent) runJob(parent context.Context, key string, job gateway.JobResour
 	execCtx := parent
 	var cancel context.CancelFunc
 	if job.Spec.TimeoutSeconds > 0 {
-		execCtx, cancel = context.WithTimeout(parent, time.Duration(job.Spec.TimeoutSeconds)*time.Second)
+		execCtx, cancel = context.WithTimeout(parent, jobTimeoutDuration(job.Spec.TimeoutSeconds))
 		defer cancel()
 	}
 	resultRoot, executionErr := a.executor.Execute(execCtx, job)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -360,6 +361,15 @@ func (f *fakeRunnerAPI) WatchAssignedJobs(context.Context, string, string) (<-ch
 	close(events)
 	close(errs)
 	return events, errs
+}
+
+func TestJobTimeoutDuration(t *testing.T) {
+	if got := jobTimeoutDuration(172800); got != 48*time.Hour {
+		t.Fatalf("two-day timeout = %v", got)
+	}
+	if got := jobTimeoutDuration(math.MaxInt64); got != time.Duration(math.MaxInt64) {
+		t.Fatalf("large timeout overflowed: %v", got)
+	}
 }
 
 func TestRunJobCompletesManifestStatusAndCleansLocalState(t *testing.T) {

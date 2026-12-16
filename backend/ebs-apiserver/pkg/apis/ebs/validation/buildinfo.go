@@ -10,7 +10,7 @@ import (
 )
 
 func ValidateBuildInfo(obj *ebsv1.BuildInfo) field.ErrorList {
-	allErrs := validateBuildPayloadSourcePlan(obj.Spec.BuildPayload)
+	allErrs := validateBuildPayload(obj.Spec.BuildPayload)
 	if strings.TrimSpace(obj.Spec.Image) == "" {
 		allErrs = append(allErrs, field.Required(field.NewPath("spec", "image"), "build image is required"))
 	}

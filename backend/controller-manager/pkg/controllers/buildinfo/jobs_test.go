@@ -340,6 +340,40 @@ func TestJobForSpecPriority(t *testing.T) {
 	}
 }
 
+func TestJobForSpecTimeout(t *testing.T) {
+	c, _, _, _ := newTestController(t)
+	depend := dependEntry("a")
+	for _, buildType := range ebsv1.BuildTypeValues() {
+		for _, tc := range []struct {
+			payload string
+			want    int64
+		}{
+			{"", 7200},
+			{"timeout_seconds: 1", 1},
+			{"timeout_seconds: 21600\nmacros: ['%dist .oe2403']", 21600},
+			{"timeout_seconds: 172800", 172800},
+			{"timeout_seconds: -1", 7200},
+		} {
+			round := &reconcileRound{
+				current: testBuildInfoObj(ebsv1.BuildInfoProcessing),
+				build:   testBuildObj(buildType),
+				project: &ebsv1.Project{Spec: ebsv1.ProjectSpec{BuildPayload: "timeout_seconds: 600"}},
+			}
+			round.current.Spec.BuildPayload = tc.payload
+			for _, generation := range []int64{1, 2} {
+				job := c.jobForSpec(round, "a", &depend, readyJobSnapshot(), testImage, testRepoURL,
+					testBuildResourceContent(), testScriptRef(), "job-timeout", generation, nil)
+				if job.Spec.TimeoutSeconds != tc.want {
+					t.Fatalf("type=%s generation=%d payload=%q: timeout=%d, want %d", buildType, generation, tc.payload, job.Spec.TimeoutSeconds, tc.want)
+				}
+				if _, ok := payloadFields(t, job.Spec.Payload)["timeout_seconds"]; ok {
+					t.Fatal("timeout_seconds must not be sent to the build script")
+				}
+			}
+		}
+	}
+}
+
 func TestJobForSpecGatingPlacement(t *testing.T) {
 	c, _, _, _ := newTestController(t)
 	for _, buildType := range ebsv1.BuildTypeValues() {
@@ -440,14 +474,8 @@ func TestJobForSpecConstruction(t *testing.T) {
 			t.Errorf("annotation %s = %q, want %q", k, job.Annotations[k], want)
 		}
 	}
-	if job.Spec.Runtime != ebsv1.ExecutionTypeContainer || job.Spec.TimeoutSeconds != jobTimeoutSeconds {
-		t.Errorf(
-			"runtime/timeout = %q/%d, want %q/%d",
-			job.Spec.Runtime,
-			job.Spec.TimeoutSeconds,
-			ebsv1.ExecutionTypeContainer,
-			jobTimeoutSeconds,
-		)
+	if job.Spec.Runtime != ebsv1.ExecutionTypeContainer {
+		t.Errorf("runtime = %q, want %q", job.Spec.Runtime, ebsv1.ExecutionTypeContainer)
 	}
 	if job.Spec.NodeSelector[runnerArchSelector] != testArch {
 		t.Errorf("nodeSelector = %v, want runner arch %q", job.Spec.NodeSelector, testArch)
@@ -505,7 +533,8 @@ func TestJobPayloadOriginURL(t *testing.T) {
 				repoEntry{name: "repo1", originURL: originURL, cloneURL: cloneURL, commitID: "1111111111111111111111111111111111111111", declare: true},
 			)
 			depend := dependEntry("a")
-			payload := payloadFields(t, c.jobPayload(round, "a", &depend, snapshot, "", nil))
+			configured := c.parseBuildPayload(round.key, bi.Spec.BuildPayload)
+			payload := payloadFields(t, c.jobPayload(round, configured, "a", &depend, snapshot, "", nil))
 			if _, ok := payload["use_git_lfs"]; ok {
 				t.Fatal("obsolete LFS flag must not be forwarded")
 			}
@@ -546,7 +575,8 @@ func TestJobPayloadOriginRef(t *testing.T) {
 				snapshot.Spec.PackageRepos[1].CommitID = test.pinnedCommit
 				before := snapshot.DeepCopy()
 				depend := dependEntry("a")
-				payload := payloadFields(t, c.jobPayload(round, "a", &depend, snapshot, "", nil))
+				configured := c.parseBuildPayload(round.key, bi.Spec.BuildPayload)
+				payload := payloadFields(t, c.jobPayload(round, configured, "a", &depend, snapshot, "", nil))
 				if payload["origin_ref"] != test.want || payload["commit_id"] != "1111111111111111111111111111111111111111" || payload["clone_url"] != gitURL1 {
 					t.Fatalf("payload = %v, want origin_ref=%q and fixed commit/clone URL", payload, test.want)
 				}

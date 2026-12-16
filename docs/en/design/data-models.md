@@ -149,7 +149,11 @@ spec:
   buildArches:
     - x86_64
     - aarch64
+  buildPayload: |
+    timeout_seconds: 21600
 ```
+
+`buildPayload.timeout_seconds` sets the execution timeout for each Job in the Project across all build types. It accepts a positive integer in seconds and defaults to 7200 seconds (2 hours). In this example, each Job can execute for up to 6 hours, excluding scheduling and post-run uploads. This is not a deadline for the entire Build.
 
 ### ProjectStatus
 
@@ -733,7 +737,7 @@ type JobSpec struct {
 | runtime | ExecutionType | No | ct/container, vm/virtual machine, hw/physical host; omitted means ct. Independent of Docker/containerd implementation |
 | runtimeSpec | runtime.RawExtension | No | Runtime-specific configuration; creation/main update rejects decoded privileged=true; runtime interprets remaining fields |
 | scriptRefs | []ScriptRef | No | Empty uses image entrypoint; otherwise fetch in order with first as main, unique names. Records observed name/UID/resourceVersion at Job creation, not execution-time content pinning; see Script design |
-| timeoutSeconds | int64 | No | Maximum runtime seconds; default 10800 |
+| timeoutSeconds | int64 | No | Maximum runtime seconds; default 7200 |
 | resources | ResourceRequirements | No | Requests/limits |
 | nodeSelector | map[string]string | No | Exact Runner label matches, such as ebs.io/runner-arch |
 | tolerations | []Toleration | No | Accepted Runner taints |
