@@ -36,6 +36,8 @@ type terminalVerdict struct {
 // specAssembly is the outcome of one step-0 assembly round.
 type specAssembly struct {
 	err error
+	// A selected repository with a nil file set seeds every root spec.
+	selected map[string]map[string]bool
 	// depends is the full view keyed by specName (nil when incomplete).
 	depends map[string]specparse.SpecDepend
 	// snapshot is the current Snapshot held for the round.
@@ -55,6 +57,7 @@ type repoParseInput struct {
 	name      string
 	originURL string
 	status    ebsv1.PackageRepoStatus
+	files     map[string]bool
 }
 
 type repoParseResult struct {
@@ -113,7 +116,8 @@ func (c *Controller) assembleSpecDepends(
 		}
 	}
 
-	repos := c.enumerateRepos(round, snapshot)
+	asm.selected = packageSelections(round.build.Spec.Packages)
+	repos := enumerateRepos(round, snapshot, asm.selected)
 	originURLs := make(map[string]string, len(snapshot.Spec.PackageRepos))
 	for _, repo := range snapshot.Spec.PackageRepos {
 		originURLs[repo.Name] = repo.URL
@@ -158,7 +162,12 @@ func (c *Controller) assembleSpecDepends(
 			commitMissing = append(commitMissing, repo+" (origin URL missing from packageRepos)")
 			continue
 		}
-		readyRepos = append(readyRepos, repoParseInput{name: repo, originURL: originURL, status: entry})
+		readyRepos = append(readyRepos, repoParseInput{
+			name:      repo,
+			originURL: originURL,
+			status:    entry,
+			files:     asm.selected[repo],
+		})
 	}
 
 	var gitClient gitserver.GitServerClient
@@ -180,17 +189,7 @@ func (c *Controller) assembleSpecDepends(
 			for index := range indices {
 				input := readyRepos[index]
 				local := &specAssembly{}
-				specs, ok := c.fetchRepoSpecs(
-					ctx,
-					gitClient,
-					round,
-					input.name,
-					input.originURL,
-					input.status,
-					arch,
-					macros,
-					local,
-				)
+				specs, ok := c.fetchRepoSpecs(ctx, gitClient, round, input, arch, macros, local)
 				results[index] = repoParseResult{
 					specs:    specs,
 					failures: local.failures,
@@ -283,47 +282,43 @@ func (c *Controller) ignoreBuildRequires(round *reconcileRound, depends map[stri
 	}
 }
 
-// enumerateRepos assembles the current Snapshot. Incremental and specified also include seeds absent from the status
-// map so both report missing input repositories identically; single only assembles its selected packages.
-func (c *Controller) enumerateRepos(round *reconcileRound, snapshot *ebsv1.Snapshot) []string {
-	buildType := round.build.Spec.BuildType
-	var repos []string
-	if buildType == "single" {
-		// ebs-apiserver allows duplicate package names in Build.spec.packages; Deduplicate so one repo is assembled once per
-		// round.
-		seen := make(map[string]bool, len(round.build.Spec.Packages))
-		for _, pkg := range round.build.Spec.Packages {
-			if seen[pkg] {
-				continue
-			}
-			seen[pkg] = true
-			repos = append(repos, pkg)
+// A repository selector supersedes file selectors regardless of input order.
+func packageSelections(packages []string) map[string]map[string]bool {
+	selected := make(map[string]map[string]bool)
+	for _, seed := range packages {
+		repo, file, scoped := strings.Cut(seed, "/")
+		if !scoped {
+			selected[repo] = nil
+			continue
 		}
-		sort.Strings(repos)
-		return repos
+		files, found := selected[repo]
+		if !found {
+			files = map[string]bool{}
+			selected[repo] = files
+		}
+		if files != nil {
+			files[file] = true
+		}
 	}
-	for repo := range snapshot.Status.PackageRepoStatuses {
+	return selected
+}
+
+// Non-single builds also need unselected repositories for downstream dependency discovery.
+func enumerateRepos(round *reconcileRound, snapshot *ebsv1.Snapshot, selected map[string]map[string]bool) []string {
+	var repos []string
+	for repo := range selected {
 		repos = append(repos, repo)
 	}
-	if buildType == "incremental" || buildType == "specified" {
-		missing := make(map[string]struct{})
-		for _, pkg := range round.build.Spec.Packages {
-			if _, ok := snapshot.Status.PackageRepoStatuses[pkg]; !ok {
-				missing[pkg] = struct{}{}
+	if !round.isSingle() {
+		for repo := range snapshot.Status.PackageRepoStatuses {
+			if _, found := selected[repo]; !found {
+				repos = append(repos, repo)
 			}
-		}
-		for pkg := range missing {
-			repos = append(repos, pkg)
 		}
 	}
 	sort.Strings(repos)
 	return repos
 }
-
-// fetchRepoSpecs downloads and parses every root-level *.spec of one repository. A transient failure anywhere in the
-// repo drops the whole repo from this round (ok=false); deterministic failures skip per spec (or the whole repo on an
-// invalid commitID) and are recorded in SpecResult diagnostics. Specs within one repository are sequential; distinct
-// repositories are processed by the bounded pool above.
 
 type parsedRepoSpec struct {
 	depend     *specparse.SpecDepend
@@ -331,16 +326,17 @@ type parsedRepoSpec struct {
 	gitFailure bool
 }
 
+// Only single builds can skip unselected spec files. Keep the complete root listing for parser source lookups.
 func (c *Controller) fetchRepoSpecs(
 	ctx context.Context,
 	gitClient gitserver.GitServerClient,
 	round *reconcileRound,
-	repo, originURL string,
-	entry ebsv1.PackageRepoStatus,
+	input repoParseInput,
 	arch string,
 	macros []string,
 	asm *specAssembly,
 ) (map[string]specparse.SpecDepend, bool) {
+	repo, originURL, entry := input.name, input.originURL, input.status
 	listing, err := gitClient.ExecCommand(ctx, originURL, "git-ls-tree --name-only "+entry.CommitID)
 	if err != nil {
 		return nil, c.handleGitFailure(round, repo, "", asm, err)
@@ -354,12 +350,18 @@ func (c *Controller) fetchRepoSpecs(
 			continue
 		}
 		rootFiles[line] = struct{}{}
-		if strings.HasSuffix(line, ".spec") {
+		if strings.HasSuffix(line, ".spec") && (input.files == nil || !round.isSingle() || input.files[line]) {
 			files = append(files, line)
 		}
 	}
 	sort.Strings(files)
-	if len(files) == 0 {
+	if input.files != nil && round.build.Spec.BuildType != ebsv1.BuildTypeIncremental {
+		for file := range input.files {
+			if _, exists := rootFiles[file]; !exists {
+				asm.prepareFailed(repo, file, "requested spec file not found in repository root")
+			}
+		}
+	} else if len(files) == 0 {
 		asm.prepareFailed(repo, "", "repository contains no root spec files")
 	}
 
@@ -509,12 +511,9 @@ func (c *Controller) determineBuildSet(
 		return asm.depends, nil
 	case ebsv1.BuildTypeIncremental, ebsv1.BuildTypeSpecified:
 		seeds := map[string]specparse.SpecDepend{}
-		selected := make(map[string]struct{}, len(round.build.Spec.Packages))
-		for _, repo := range round.build.Spec.Packages {
-			selected[repo] = struct{}{}
-		}
 		for name, depend := range asm.depends {
-			if _, ok := selected[depend.RepoName]; ok {
+			files, selected := asm.selected[depend.RepoName]
+			if selected && (files == nil || files[depend.SpecFileName]) {
 				seeds[name] = depend
 			}
 		}

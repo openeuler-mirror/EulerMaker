@@ -191,7 +191,7 @@ The following applies only to E-28/E-29/E-30:
 1. Immediately stop all new Jobs, including bootstrap/rebuild, and persist ReleaseUnavailable / RpmRepoUnavailable / SnapshotUnavailable=True without changing phase. Keep the initial reason/message; recovery never clears this marker or resumes dispatch. Route writes under 8.2.2/8.2.3 and end on failure. Clear counters only after confirmation. E-31 messages also require sanitization/length limits, never the complete raw payload.
 2. Entry first excludes absent/deleting/terminal objects and runs parentAbortGuard. A stop marker bypasses Snapshot/RpmRepo reads, parsing, graph creation, and edge expansion. Restart resumes from the marker without recounting.
 3. Fully list associated Jobs and backfill each known spec's latest Job. Completion covers all generations and out-of-build-set Jobs, not only latest ones. Failed pagination forbids partial-result use or Completed; retry under 6.5.
-4. Wait for any Pending/Running/unknown/empty Job phase. Once every created Job is terminal, mark unfinished entries BuildFailed with the short message “dispatch stopped; see BuildInfo conditions,” keeping details only in Conditions, then write Completed. Preserve existing terminal entries/diagnostics. In Pending or without parsed entries, add missing repository-level BuildFailed results (`repository/`, empty specName, dispatchCount=0): use Build.spec.packages for single/specified scope; otherwise read Snapshot metadata and spec.packageRepos.name, not live Project. Failed reads retain the marker and retry. See 5.5.1 for late creation.
+4. Wait for any Pending/Running/unknown/empty Job phase. Once every created Job is terminal, mark unfinished entries BuildFailed with the short message “dispatch stopped; see BuildInfo conditions,” keeping details only in Conditions, then write Completed. Preserve existing terminal entries/diagnostics. In Pending or without parsed entries, record missing BuildFailed results for Build.spec.packages. Preserve exact file keys and use `repository/` only for whole-repository seeds without results. For non-single builds with empty packages, read Snapshot metadata and spec.packageRepos.name. Failed reads retain the marker and retry. See 5.5.1 for late creation.
 5. Do not abort/delete existing Jobs, wait for materialization/sourceJobNames, or require cycle rebuild counts. Mark undispatched specs failed without fabricating Jobs. Completed preserves the cause; Build and RpmRepo follow existing contracts.
 6. PUT only changed state while waiting; return zero + nil, with no timeout or false completion of running Jobs. Clear caches only after confirmed Completed. Failed writes retain the marker and relist next round. Parent abort/physical absence and Project Terminating still write Aborted; parent deletion takes precedence under 7.1.
 
@@ -292,18 +292,18 @@ This removes only matched specs' build edges, reverse buildRequires selection, a
 
 **Incremental boundary:** after Snapshot Active, Build Controller compares source inputs with the direct baseBuildRef and inherits unresolved failures along specified-build baseline chains. Success suppression and traversal boundaries are defined in [Build Pending](controller-manager~build-controller.md#52-pending). It deduplicates seeds into Build.spec.packages, then enters Prepared before creating BuildInfo. BuildInfo neither selects historical rounds nor compares historical commits or reads historical BuildInfo. Empty packages is a valid incremental seed set.
 
-**Failure ownership:** persist preparation errors by source key. The [Build Controller](controller-manager~build-controller.md) derives sorted, unique repository names from result keys, not condition messages or Job labels. `InstallFailed` and `ArchUnsupported` remain terminal but do not count toward package failures or historical retries.
+**Failure ownership:** persist preparation errors by source key. The [Build Controller](controller-manager~build-controller.md) derives repository or individual spec seeds from result keys, not condition messages or Job labels. `InstallFailed` and `ArchUnsupported` remain terminal but do not count toward package failures or historical retries.
 
 For each assembly, enumerate packageRepoStatuses keys, using each repository's original Snapshot.spec.packageRepos URL and pinned status commitID. Defensive observation of missing/unready status is transient; permanent failures use E-24. Removed repositories are naturally absent. If any transient fetch fails, the view is incomplete: retain Pending, do not select a build set, and reassemble next round. Successful raw files remain cached so retries reparse locally without redownloading. With no transient failures, apply unparsable_spec and replace the complete cache. There is no PUT spec. Input/environment limitations in B.11 still apply to parsing reproducibility.
 
 | buildType | Seeds | Downstream selection | Build set |
 | --- | --- | --- | --- |
 | full | Complete specDepends | None | Every parsed spec |
-| incremental | All parsed specs from persisted parent packages | Direct dependents only | Seeds ∪ direct dependents, without recursion |
-| specified | All parsed specs from named repositories | Same direct-dependent logic | Same selection as incremental; empty sets complete normally |
-| single | All root specs in every selected repository | None | Selected repositories only; no graph/order, direct dispatch under 6.2.3 |
+| incremental | Match a repository name or exact `repository/file.spec` in Build.spec.packages | Direct dependents only | Seeds ∪ direct dependents, without recursion |
+| specified | Match user-selected repositories or `repository/file.spec` against the complete view | Direct dependents only | Same expansion as incremental; empty sets complete normally |
+| single | Parse only the selected root specs | None | No graph/order, direct dispatch under 6.2.3 |
 
-Empty incremental/specified sets become Completed, preserving preparation failures and package-degradation conditions. Build Controller supplies commit-change/new-repository/previous-failure seeds; this Controller does not recompute them or compare external bootstrap repositories. Runtime install dependency reverse lookup uses the RpmRepo layer below.
+Empty incremental/specified sets become Completed, preserving preparation failures and package-degradation conditions. Build Controller supplies commit-change/new-repository/previous-failure seeds; this Controller does not recompute them or compare external bootstrap repositories. Runtime install dependency reverse lookup uses the RpmRepo layer below. Enumerate repositories using only the repository portion of each seed. Match root filenames rather than parsed RPM names. A missing file never selects the entire repository; siblings can still qualify as direct dependents. Missing explicitly requested files produce PrepareFailed under their exact keys.
 
 **Git reads and parsing:** do not submit synchronization tasks. Use original URL and pinned commit. Unready entries/transient requests keep Pending; permanent source/git-content/parse failures produce per-repository/spec PrepareFailed and skip the affected input under E-23/E-24. Single additionally applies its empty-set failure rule.
 
@@ -315,7 +315,7 @@ A deterministic file failure skips only that file; a repository read failure ski
 **One-pass direct-downstream selection for incremental/specified:** use complete specDepends and this round's held RpmRepo (6.1). Without an inherited staging version, install reverse lookup is empty but spec buildRequires selection still runs. RpmMetaSources' RpmRepo layer parses the current contentURL, initially inherited and later advanced by materialization. It supplies RPM provides/requires/specName (sourcerpm-derived). A provider is a project output only if its specName belongs to the complete view; bootstrap layers are external and excluded from reverse lookup.
 
 ```text
-buildSet = parsed specs belonging to repositories in Build.spec.packages
+buildSet = parsed specs whose repository name or repository/file.spec matches Build.spec.packages
 P        = { seed spec names, explicit seed spec.provides,
              RPM provides keys for seeds in the RpmMetaSources RpmRepo layer }
 direct   = { spec in complete specDepends, outside buildSet,
@@ -335,9 +335,9 @@ buildSet = buildSet ∪ direct   # Do not repeat lookup using direct's provides
 
 #### 6.2.3 Single builds (single)
 
-Single uses a **direct path**: assemble all selected repositories, skip graphs and dependency gates, persist all result entries, then dispatch directly in batches of at most 20 CreateJob requests. Specs have no ordering or upstream waits. This subsection governs all single exemptions.
+Single uses a **direct path**: assemble only selected specs, skip graphs and dependency gates, persist all result entries, then dispatch directly in batches of at most 20 CreateJob requests. Specs have no ordering or upstream waits. This subsection governs all single exemptions.
 
-**1. Assemble selected repositories:** use packages' current Snapshot status entries and the per-BuildInfo cache. Processing hits reuse; Pending/misses fetch all selected root specs from original URLs/pinned commits, using raw-file LRU, then replace the view. Do not traverse other repositories. Missing status/still resolving is defensive transient waiting, not permanent absence. A name absent from Snapshot.spec.packageRepos is deterministically skipped with SpecCommitMissing and a message identifying that absence. Permanently failed entries likewise skip the repository with SpecCommitMissing. Deterministic file failures skip only that spec with per-result diagnostics. A ready repository with no specs produces repository-level PrepareFailed. Empty packages writes SpecDependsFillFailed/SpecifiedBuildSetEmpty and Completed with empty results; Build's aggregation then fails. The view itself is the build set, with no expansion/PUT spec. B.11's input/environment validity still applies; URL+commit alone cannot guarantee arbitrary macro determinism.
+**1. Assemble selected repositories:** use packages' current Snapshot status entries and the per-BuildInfo cache. Processing hits reuse; Pending/misses fetch all selected root specs from original URLs/pinned commits, using raw-file LRU, then replace the view. List each selected repository once. A bare name selects every root spec; file selectors fetch only the named specs, keeping the root listing for auxiliary parser inputs. Missing selected files produce PrepareFailed under their exact keys. Missing status/still resolving is defensive transient waiting, not permanent absence. A name absent from Snapshot.spec.packageRepos is deterministically skipped with SpecCommitMissing and a message identifying that absence. Permanently failed entries likewise skip the repository with SpecCommitMissing. Deterministic file failures skip only that spec with per-result diagnostics. A whole-repository selection with no specs produces repository-level PrepareFailed. Empty packages writes SpecDependsFillFailed/SpecifiedBuildSetEmpty and Completed with empty results; Build's aggregation then fails. The view itself is the build set, with no expansion/PUT spec. B.11's input/environment validity still applies; URL+commit alone cannot guarantee arbitrary macro determinism.
 
 **2. Direct dispatch:** skip graph acquisition/creation, cycle breaking, RpmRepo readiness, and releaseFailedGuard. Read neither current nor historical RpmRepo. After persisting all result entries, create Jobs without upstream-terminal, build-dependency, repository-confirmation, or rebuild-consistency gates. Retain deterministic architecture validation (E-19 → ArchUnsupported without dispatch) and resource-configuration pause semantics (E-27 → wait without package failure). Populate fields under B.3; calculate prefer per Job when configured without enabling graph gates. Increment DispatchCount and set Running normally.
 
@@ -432,7 +432,7 @@ Repository XML covers only the physical version currently referenced by contentU
 
 #### 6.4.6 Install-result backfill and dynamic runtime edges
 
-Install edges order builds initially (C.1); runtime InstallFailed may add missing edges. Residual InstallFailed remains in Completed and becomes a next-round incremental seed via Build Controller's source-key extraction. This Controller does not query history.
+Install edges order builds initially (C.1); runtime InstallFailed may add missing edges. Residual InstallFailed remains in Completed but does not seed the next incremental build.
 
 The build script writes `/workspace/job-result.json`; Runner copies it into Job.status.result. Only install-dependency-check failures provide missingDeps, for example:
 
@@ -470,9 +470,9 @@ In advanceBuildInfo step 3.1, after latest-result backfill and graph acquisition
 4. Modify a candidate graph, not the active cache: set `installInDep[S][P] = versionRequests` and add S to outDep[P]. Apply equally inside/outside cycles. Do not write a condition or directly raise required; graph semantics determine rebuilding.
 5. Recompute SCCs over merged build/install edges. Append break nodes for newly appearing cycles using the same deterministic rule (largest internal outDep, lexicographically greatest tie); persist BootstrapBreak. Never reselect initial breaks (G-09). New cycle nodes naturally require 2; undispatched new breaks use bootstrap exemption, already dispatched ones use normal rebuild gates.
 6. Persist candidate ToState() via BuildGraph `/status` only when changed. Confirm under B.9 before replacing DcgDict and dispatching. Failure preserves memory and forbids candidate-based dispatch; Conflict discards the candidate and recalculates from latest graph.
-7. A new cycle raises required to 2, allowing count 1 → 2 through normal upstream-terminal/publication/dependency gates; the newly added nonterminal P naturally delays S. A new Job returns the result to Running and replaces the current Job association. Without a cycle, required remains 1 and **no retry occurs**; residual InstallFailed is a next-round seed.
-8. No provider, terminal provider, or provider outside the build set means no edge/retry; retain next-round incremental recovery.
-9. The intended recovery is a current-round rebuild for new-cycle residuals and next incremental selection for noncycle residuals. Initial graph decisions remain frozen despite RpmRepo/prefer changes; controlled install-edge addition is the only incremental graph update (G-02).
+7. A new cycle raises required to 2, allowing count 1 → 2 through normal upstream-terminal/publication/dependency gates; the newly added nonterminal P naturally delays S. A new Job returns the result to Running and replaces the current Job association. Without a cycle, required remains 1 and **no retry occurs**.
+8. No provider, terminal provider, or provider outside the build set means no edge/retry.
+9. Initial graph decisions remain frozen despite RpmRepo/prefer changes; controlled install-edge addition is the only incremental graph update (G-02).
 
 Section 5.3 is authoritative for install-result semantics and replacement.
 
@@ -1060,7 +1060,7 @@ RpmRepo stores no RpmMeta. This Controller downloads/parses it under B.10.
 | metadata.name | Same as BuildInfo, used for parent lookup |
 | spec.buildType | Step-0 type dispatch; single direct path |
 | spec.arch | Job runner-arch selector and exclusiveArch check; reuse held parent |
-| spec.packages | Frozen incremental seeds or user-selected single/specified repositories; no single expansion |
+| spec.packages | Frozen repository or file seeds for incremental or user-selected repositories/files for single and specified; no single expansion |
 | status.phase | Aborted triggers BuildInfo Aborted/cache invalidation; 404 similarly aborts; query failure retries |
 | status.stage / other status | Not consumed; never write Build (G-01) |
 

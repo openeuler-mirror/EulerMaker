@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
@@ -16,7 +17,7 @@ import (
 
 func (r *reconciler) incrementalPackageSeeds(snapshot *ebsv1.Snapshot) ([]string, error) {
 	current := snapshot.Status.PackageRepoStatuses
-	seeds := make(map[string]struct{}, len(snapshot.Spec.PackageRepos))
+	seeds := map[string]bool{}
 	baseName := r.current.Status.BaseBuildRef.Name
 	var baseStatuses map[string]ebsv1.PackageRepoStatus
 	baseURLs := map[string]string{}
@@ -35,12 +36,9 @@ func (r *reconciler) incrementalPackageSeeds(snapshot *ebsv1.Snapshot) ([]string
 		for _, repo := range baseSnapshot.Spec.PackageRepos {
 			baseURLs[repo.Name] = repo.URL
 		}
-		failed, err := r.historicalFailedPackages(baseName)
+		seeds, err = r.historicalFailureSeeds(baseName)
 		if err != nil {
 			return nil, err
-		}
-		for _, name := range failed {
-			seeds[name] = struct{}{}
 		}
 	}
 	if err := requirePackageStatuses(snapshot); err != nil {
@@ -50,22 +48,25 @@ func (r *reconciler) incrementalPackageSeeds(snapshot *ebsv1.Snapshot) ([]string
 		name, entry := repo.Name, current[repo.Name]
 		old, found := baseStatuses[name]
 		if !found || repo.URL != baseURLs[name] || !sameSourceInputs(entry, old) {
-			seeds[name] = struct{}{}
+			seeds[name] = true
 		}
 	}
 	packages := make([]string, 0, len(seeds))
-	for name := range seeds {
-		if _, exists := current[name]; exists {
-			packages = append(packages, name)
+	for seed := range seeds {
+		repo := ebsv1.SpecResultRepo(seed)
+		// A source change or repository-wide failure supersedes all individual retries.
+		if _, exists := current[repo]; !exists || seed != repo && seeds[repo] {
+			continue
 		}
+		packages = append(packages, seed)
 	}
 	sort.Strings(packages)
 	return packages, nil
 }
 
-// historicalFailedPackages follows specified rounds newest first. Only the latest verdict for a spec counts;
+// historicalFailureSeeds follows specified rounds newest first. Only the latest verdict for a spec counts;
 // successful siblings cannot hide an unresolved failure. A normal incremental/full round closes the history.
-func (r *reconciler) historicalFailedPackages(name string) ([]string, error) {
+func (r *reconciler) historicalFailureSeeds(name string) (map[string]bool, error) {
 	visited := map[string]bool{r.current.Name: true}
 	seenSpecs := map[string]bool{}
 	seenRepos := map[string]bool{}
@@ -97,7 +98,7 @@ func (r *reconciler) historicalFailedPackages(name string) ([]string, error) {
 			}
 			seenSpecs[key] = true
 			if result.Status.IsPackageFailure() {
-				failed[repo] = true
+				failed[strings.TrimSuffix(key, "/")] = true
 			}
 		}
 		for key, result := range info.Status.SpecResults {
@@ -117,12 +118,7 @@ func (r *reconciler) historicalFailedPackages(name string) ([]string, error) {
 			return nil, controller.NewPermanentError(fmt.Errorf("historical Build %s/%s has invalid baseline type %q", r.project, name, build.Spec.BuildType))
 		}
 	}
-	packages := make([]string, 0, len(failed))
-	for repo := range failed {
-		packages = append(packages, repo)
-	}
-	sort.Strings(packages)
-	return packages, nil
+	return failed, nil
 }
 
 func requirePackageStatuses(snapshot *ebsv1.Snapshot) error {

@@ -165,19 +165,22 @@ func TestSameSourceInputsIgnoresManifestOrder(t *testing.T) {
 	}
 }
 
-func TestIncrementalPackagesUsePublishedBaselineAndFailedPackages(t *testing.T) {
+func TestIncrementalSeedsCombineChangedRepositoriesAndFailedSpecs(t *testing.T) {
 	api := newFakeAPI()
 	api.builds[key("project-a", "build-a")] = unresolvedIncremental("build-prev")
 	api.storeBuild(newBuild("project-a", "build-prev", ebsv1.BuildTypeFull, nil))
-	api.storeSnapshot(snapshotWithCommits("build-a", map[string]string{"gcc": "a", "glibc": "b", "zlib": "c"}))
-	api.storeSnapshot(snapshotWithCommits("build-prev", map[string]string{"gcc": "a", "glibc": "old", "removed": "r"}))
+	api.storeSnapshot(snapshotWithCommits("build-a", map[string]string{"gcc": "a", "kernel": "b", "zlib": "c"}))
+	api.storeSnapshot(snapshotWithCommits("build-prev", map[string]string{"gcc": "a", "kernel": "old", "removed": "r"}))
 	api.storeBuildInfo(&ebsv1.BuildInfo{
 		ObjectMeta: metav1.ObjectMeta{Name: "build-prev", Namespace: "project-a"},
 		Status: ebsv1.BuildInfoStatus{
 			Phase: ebsv1.BuildInfoCompleted,
 			SpecResults: ebsv1.SpecResults{
-				"gcc/" + "gcc":         {SpecName: "gcc", Status: ebsv1.SpecRpmDependsMissing},
-				"removed/" + "removed": {Status: ebsv1.SpecPrepareFailed},
+				"gcc/gcc.spec":            {SpecName: "gcc", Status: ebsv1.SpecRpmDependsMissing},
+				"gcc/extra.spec":          {Status: ebsv1.SpecPrepareFailed},
+				"kernel/haoc-kernel.spec": {Status: ebsv1.SpecBuildFailed},
+				"kernel/kernel-rt.spec":   {Status: ebsv1.SpecBuildFailed},
+				"removed/removed.spec":    {Status: ebsv1.SpecPrepareFailed},
 			},
 		},
 	})
@@ -188,7 +191,8 @@ func TestIncrementalPackagesUsePublishedBaselineAndFailedPackages(t *testing.T) 
 		t.Fatalf("result=%+v err=%v", result, err)
 	}
 	stored := api.build("project-a", "build-a")
-	if !reflect.DeepEqual(stored.Spec.Packages, []string{"gcc", "glibc", "zlib"}) || stored.Status.Phase != ebsv1.BuildPrepared {
+	want := []string{"gcc/extra.spec", "gcc/gcc.spec", "kernel", "zlib"}
+	if !slices.Equal(stored.Spec.Packages, want) || stored.Status.Phase != ebsv1.BuildPrepared {
 		t.Fatalf("Build after resolution: spec=%+v status=%+v", stored.Spec, stored.Status)
 	}
 	if api.CallCount("UpdateBuild ") != 1 || api.CallCount("UpdateBuildStatus ") != 1 || api.CallCount("GetRpmRepo") == 0 {
@@ -270,6 +274,7 @@ func TestIncrementalInheritsUnresolvedFailuresAcrossSpecifiedRounds(t *testing.T
 			seedBaselineRound(api, "specified-2", ebsv1.BuildTypeSpecified, "specified-1", ebsv1.SpecResults{
 				"mixed/":                     {Status: ebsv1.SpecPrepareFailed},
 				"mixed/a.spec":               {Status: ebsv1.SpecSucceeded},
+				"mixed/b.spec":               {Status: ebsv1.SpecBuildFailed},
 				"failed-again/a.spec":        {Status: ebsv1.SpecBuildFailed},
 				"new-failure/a.spec":         {Status: ebsv1.SpecRpmDependsMissing},
 				"install/a.spec":             {Status: ebsv1.SpecInstallFailed},
@@ -281,7 +286,10 @@ func TestIncrementalInheritsUnresolvedFailuresAcrossSpecifiedRounds(t *testing.T
 			if _, err := c.sync(context.Background(), "project-a/build-a"); err != nil {
 				t.Fatal(err)
 			}
-			want := []string{"changed", "failed-again", "mixed", "new-failure", "siblings", "unresolved", "unsupported-changed"}
+			want := []string{
+				"changed", "failed-again/a.spec", "mixed", "new-failure/a.spec",
+				"siblings/b.spec", "unresolved/a.spec", "unsupported-changed",
+			}
 			stored := api.build("project-a", "build-a")
 			if !slices.Equal(stored.Spec.Packages, want) || stored.Status.Phase != ebsv1.BuildPrepared {
 				t.Fatalf("packages=%v phase=%s, want %v Prepared", stored.Spec.Packages, stored.Status.Phase, want)
@@ -379,8 +387,8 @@ func TestIncrementalSpecifiedWithoutEarlierBaseline(t *testing.T) {
 	if _, err := c.sync(context.Background(), "project-a/build-a"); err != nil {
 		t.Fatal(err)
 	}
-	if got := api.build("project-a", "build-a").Spec.Packages; !slices.Equal(got, []string{"a"}) {
-		t.Fatalf("packages=%v, want [a]", got)
+	if got := api.build("project-a", "build-a").Spec.Packages; !slices.Equal(got, []string{"a/a.spec"}) {
+		t.Fatalf("packages=%v, want [a/a.spec]", got)
 	}
 }
 
@@ -412,12 +420,20 @@ func TestIncrementalActiveSnapshotMissingPackageStatusFails(t *testing.T) {
 	}
 }
 
-func TestIncrementalUpdateUnknownConfirmsOriginalPackages(t *testing.T) {
+func TestIncrementalUpdateUnknownConfirmsSpecSeeds(t *testing.T) {
 	for _, applied := range []bool{false, true} {
 		t.Run(map[bool]string{false: "not applied", true: "applied"}[applied], func(t *testing.T) {
 			api := newFakeAPI()
-			api.builds[key("project-a", "build-a")] = unresolvedIncremental("")
-			api.storeSnapshot(snapshotWithCommits("build-a", map[string]string{"gcc": "a"}))
+			build := unresolvedIncremental("base")
+			build.Spec.Packages = []string{"kernel"}
+			api.storeBuild(build)
+			seedBaselineRound(api, "base", ebsv1.BuildTypeFull, "", ebsv1.SpecResults{
+				"kernel/kernel.spec":      {Status: ebsv1.SpecSucceeded},
+				"kernel/haoc-kernel.spec": {Status: ebsv1.SpecBuildFailed},
+			})
+			for _, name := range []string{"base", "build-a"} {
+				api.storeSnapshot(snapshotWithCommits(name, map[string]string{"kernel": "same"}))
+			}
 			api.hooks.updateBuild = func(request *ebsv1.Build) (*ebsv1.Build, error) {
 				if applied {
 					if _, err := api.commitBuild(request); err != nil {
@@ -435,11 +451,14 @@ func TestIncrementalUpdateUnknownConfirmsOriginalPackages(t *testing.T) {
 			if err != nil {
 				t.Fatalf("sync: %v", err)
 			}
+			stored := api.build("project-a", "build-a")
 			if applied {
-				if !reflect.DeepEqual(api.build("project-a", "build-a").Spec.Packages, []string{"gcc"}) || result != (controller.ReconcileResult{}) {
+				if !slices.Equal(stored.Spec.Packages, []string{"kernel/haoc-kernel.spec"}) ||
+					stored.Status.Phase != ebsv1.BuildPrepared || result != (controller.ReconcileResult{}) {
 					t.Fatalf("applied write was not confirmed: result=%+v", result)
 				}
-			} else if result.RequeueAfter != conflictRequeueDelay || len(api.build("project-a", "build-a").Spec.Packages) != 0 {
+			} else if result.RequeueAfter != conflictRequeueDelay || stored.Status.Phase != ebsv1.BuildPending ||
+				api.CallCount("CreateRpmRepo ") != 0 {
 				t.Fatalf("unapplied write was incorrectly confirmed: result=%+v", result)
 			}
 			if api.CallCount("UpdateBuild ") != 1 {

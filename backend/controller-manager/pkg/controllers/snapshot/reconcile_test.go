@@ -112,7 +112,7 @@ func TestOnlySingleBuildUsesPackages(t *testing.T) {
 		{Name: "two", Ref: "refs/tags/v1"},
 	}
 	snapshot, build := baseObjects(repos)
-	build.Spec.BuildType, build.Spec.Packages = "single", []string{"one"}
+	build.Spec.BuildType, build.Spec.Packages = "single", []string{"one/a.spec", "one/b.spec"}
 	api := &fakeClient{snapshot: snapshot, build: build}
 	c := newTestController(t, api, &fakeGitClient{}, Config{})
 	if _, err := c.sync(context.Background(), "project-a/build-a"); err != nil {

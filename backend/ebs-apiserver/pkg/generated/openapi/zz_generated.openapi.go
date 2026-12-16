@@ -658,7 +658,8 @@ func schema_ebs_api_ebs_v1_BuildSpec(ref common.ReferenceCallback) common.OpenAP
 					},
 					"packages": {
 						SchemaProps: spec.SchemaProps{
-							Type: []string{"array"},
+							Description: "Packages selects repositories or root files (repository/file.spec). A repository selects all its specs. Users select inputs for single and specified builds; the controller selects incremental seeds.",
+							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
 									SchemaProps: spec.SchemaProps{

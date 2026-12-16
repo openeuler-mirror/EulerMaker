@@ -433,14 +433,14 @@ func (c *Controller) advanceSingle(ctx context.Context, round *reconcileRound) (
 func (c *Controller) closeStoppedResults(ctx context.Context, round *reconcileRound, next *ebsv1.BuildInfo) error {
 	const message = "dispatch stopped; see BuildInfo conditions"
 	if next.Status.Phase == ebsv1.BuildInfoPending || len(next.Status.SpecResults.Entries()) == 0 {
-		repos := round.build.Spec.Packages
-		if !round.isSingle() && len(repos) == 0 {
+		seeds := round.build.Spec.Packages
+		if !round.isSingle() && len(seeds) == 0 {
 			snapshot, err := c.client.GetSnapshot(ctx, next.Namespace, next.Name, "metadata,spec.packageRepos.name")
 			if err != nil {
 				return fmt.Errorf("read stopped build repository scope: %w", err)
 			}
 			for _, repo := range snapshot.Spec.PackageRepos {
-				repos = append(repos, repo.Name)
+				seeds = append(seeds, repo.Name)
 			}
 		}
 		if next.Status.SpecResults == nil {
@@ -450,13 +450,18 @@ func (c *Controller) closeStoppedResults(ctx context.Context, round *reconcileRo
 		for key := range next.Status.SpecResults {
 			represented[ebsv1.SpecResultRepo(key)] = true
 		}
-		for _, repo := range repos {
-			if represented[repo] {
-				continue
+		failure := ebsv1.SpecResult{Status: ebsv1.SpecBuildFailed}
+		setSpecMessage(&failure, message)
+		for repo, files := range packageSelections(seeds) {
+			if files == nil && !represented[repo] {
+				next.Status.SpecResults[repo+"/"] = failure
 			}
-			result := ebsv1.SpecResult{Status: ebsv1.SpecBuildFailed}
-			setSpecMessage(&result, message)
-			next.Status.SpecResults[repo+"/"] = result
+			for file := range files {
+				key := repo + "/" + file
+				if _, exists := next.Status.SpecResults[key]; !exists {
+					next.Status.SpecResults[key] = failure
+				}
+			}
 		}
 	}
 	for key, result := range next.Status.SpecResults {

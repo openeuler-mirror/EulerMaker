@@ -296,8 +296,8 @@ func selectPackageRepos(build *ebsv1.Build, project *ebsv1.Project) []ebsv1.Pack
 		return slices.Clone(project.Spec.PackageRepos)
 	}
 	wanted := make(map[string]struct{}, len(build.Spec.Packages))
-	for _, name := range build.Spec.Packages {
-		wanted[name] = struct{}{}
+	for _, seed := range build.Spec.Packages {
+		wanted[ebsv1.SpecResultRepo(seed)] = struct{}{}
 	}
 	result := make([]ebsv1.PackageRepo, 0, len(wanted))
 	for _, repo := range project.Spec.PackageRepos {

@@ -70,7 +70,7 @@ func ValidateProject(obj *ebsv1.Project) field.ErrorList {
 		if repo.URL == "" && template == "" {
 			allErrs = append(allErrs, field.Required(packageReposPath.Index(i).Child("url"), "url or spec.packageURLTemplate is required"))
 		}
-		if repo.URL == "" && template != "" && (repo.Name == "." || repo.Name == ".." || strings.ContainsAny(repo.Name, "/\\") || strings.ContainsAny(repo.Name, "\x00\r\n")) {
+		if repo.Name == "." || repo.Name == ".." || strings.ContainsAny(repo.Name, "/\\\x00\r\n") {
 			allErrs = append(allErrs, field.Invalid(packageReposPath.Index(i).Child("name"), repo.Name, "must be a repository path segment"))
 		}
 		if _, exists := seenRepoNames[repo.Name]; exists {

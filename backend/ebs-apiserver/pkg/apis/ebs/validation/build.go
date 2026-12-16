@@ -3,6 +3,7 @@ package validation
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -29,6 +30,16 @@ func ValidateBuild(obj *ebsv1.Build) field.ErrorList {
 	}
 	if len(obj.Spec.Packages) == 0 && obj.Spec.BuildType != ebsv1.BuildTypeFull && obj.Spec.BuildType != ebsv1.BuildTypeIncremental {
 		allErrs = append(allErrs, field.Required(field.NewPath("spec", "packages"), "at least one package is required"))
+	}
+	if obj.Spec.BuildType != ebsv1.BuildTypeFull {
+		for i, seed := range obj.Spec.Packages {
+			repo, file, scoped := strings.Cut(seed, "/")
+			if repo == "" || repo == "." || repo == ".." || strings.ContainsAny(seed, "\\\x00\r\n") ||
+				scoped && (strings.Contains(file, "/") || !strings.HasSuffix(file, ".spec")) {
+				allErrs = append(allErrs, field.Invalid(field.NewPath("spec", "packages").Index(i), seed,
+					"expected repository or repository/root-filename.spec"))
+			}
+		}
 	}
 
 	if len(obj.Spec.Arch) == 0 {
@@ -87,9 +98,9 @@ func ValidateBuildPackages(build *ebsv1.Build, project *ebsv1.Project) field.Err
 		names[repo.Name] = struct{}{}
 	}
 	var errs field.ErrorList
-	for i, name := range build.Spec.Packages {
-		if _, exists := names[name]; !exists {
-			errs = append(errs, field.Invalid(field.NewPath("spec", "packages").Index(i), name,
+	for i, seed := range build.Spec.Packages {
+		if _, exists := names[ebsv1.SpecResultRepo(seed)]; !exists {
+			errs = append(errs, field.Invalid(field.NewPath("spec", "packages").Index(i), seed,
 				"package does not exist in Project.spec.packageRepos"))
 		}
 	}

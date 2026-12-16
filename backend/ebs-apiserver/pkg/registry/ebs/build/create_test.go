@@ -199,6 +199,7 @@ func TestCreateBuildGitRef(t *testing.T) {
 			wantField                   string
 		}{
 			{name: "single", typ: "single", ref: "refs/merge-requests/501/head", packageName: "gcc"},
+			{name: "single spec", typ: "single", ref: "refs/merge-requests/501/head", packageName: "gcc/gcc.spec"},
 			{name: "full", typ: "full", ref: "refs/heads/main", packageName: "gcc", wantField: "metadata.annotations[ebs.io/git-ref]"},
 			{name: "incremental", typ: "incremental", ref: "refs/heads/main", packageName: "gcc", wantField: "metadata.annotations[ebs.io/git-ref]"},
 			{name: "empty ref", typ: "single", packageName: "gcc", wantField: "metadata.annotations[ebs.io/git-ref]"},
@@ -521,7 +522,7 @@ func TestValidateProjectPackages(t *testing.T) {
 		for _, missing := range []bool{false, true} {
 			t.Run(typ+"/"+map[bool]string{true: "missing", false: "valid"}[missing], func(t *testing.T) {
 				g := &projectGetter{t: t}
-				packages := []string{"gcc", "bash", "gcc"}
+				packages := []string{"gcc/gcc.spec", "bash", "gcc/extra.spec"}
 				if missing {
 					packages = append(packages, "unknown", "")
 				}

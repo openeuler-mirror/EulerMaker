@@ -113,13 +113,13 @@ func TestValidateBuildTarget(t *testing.T) {
 
 func TestValidateBuildPackages(t *testing.T) {
 	project := &ebsv1.Project{Spec: ebsv1.ProjectSpec{PackageRepos: []ebsv1.PackageRepo{{Name: "gcc"}, {Name: "bash"}}}}
-	build := &ebsv1.Build{Spec: ebsv1.BuildSpec{Packages: []string{"gcc", "bash", "gcc"}}}
+	build := &ebsv1.Build{Spec: ebsv1.BuildSpec{Packages: []string{"gcc", "bash", "gcc/gcc.spec"}}}
 	if errs := ValidateBuildPackages(build, project); len(errs) != 0 {
 		t.Fatalf("configured packages: %v", errs)
 	}
-	build.Spec.Packages = append(build.Spec.Packages, "missing", "")
+	build.Spec.Packages = append(build.Spec.Packages, "missing", "", "unknown/gcc.spec")
 	errs := ValidateBuildPackages(build, project)
-	if len(errs) != 2 || errs[0].Field != "spec.packages[3]" || errs[1].Field != "spec.packages[4]" {
+	if len(errs) != 3 || errs[0].Field != "spec.packages[3]" || errs[1].Field != "spec.packages[4]" || errs[2].Field != "spec.packages[5]" {
 		t.Fatalf("package errors = %v", errs)
 	}
 }
@@ -282,7 +282,7 @@ func TestIncrementalPackagesMayChangeOnlyWhilePending(t *testing.T) {
 			old.Labels[ebsv1.BuildTypeLabel] = "incremental"
 			old.Status.Phase = tc.phase
 			next := old.DeepCopy()
-			next.Spec.Packages = []string{"changed"}
+			next.Spec.Packages = []string{"changed", "kernel/haoc-kernel.spec", "kernel/kernel-rt.spec"}
 			errs := ValidateBuildUpdate(next, old)
 			if tc.wantErr {
 				assertErrorList(t, errs, 1, map[string]field.ErrorType{"spec": field.ErrorTypeInvalid})
@@ -298,6 +298,20 @@ func TestIncrementalPackagesMayChangeOnlyWhilePending(t *testing.T) {
 	next.Spec.Arch = "aarch64"
 	next.Labels[ebsv1.BuildTargetArchLabel] = "aarch64"
 	assertErrorList(t, ValidateBuildUpdate(next, old), 1, map[string]field.ErrorType{"spec": field.ErrorTypeInvalid})
+}
+
+func TestBuildPackageSelectors(t *testing.T) {
+	for _, typ := range []string{"incremental", "single", "specified"} {
+		build := validBuild()
+		build.Spec.BuildType = ebsv1.BuildType(typ)
+		build.Labels[ebsv1.BuildTypeLabel] = typ
+		build.Spec.Packages = []string{"kernel/haoc-kernel.spec", "kernel/kernel-rt.spec", "gcc"}
+		assertErrorList(t, ValidateBuild(build), 0, nil)
+		for _, seed := range []string{"", "/a.spec", "kernel/", "kernel/sub/a.spec", "kernel/a", "kernel/sub\\a.spec", "kernel/a\n.spec"} {
+			build.Spec.Packages = []string{seed}
+			assertErrorList(t, ValidateBuild(build), 1, map[string]field.ErrorType{"spec.packages[0]": field.ErrorTypeInvalid})
+		}
+	}
 }
 
 func TestTerminalBuildPhaseImmutable(t *testing.T) {

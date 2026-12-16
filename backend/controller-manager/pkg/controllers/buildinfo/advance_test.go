@@ -516,6 +516,23 @@ func TestCloseStoppedResultsRetainsRootCauseInBuildInfo(t *testing.T) {
 	}
 }
 
+func TestCloseStoppedResultsPreservesSpecSeedScope(t *testing.T) {
+	c, _, _, _ := newTestController(t)
+	bi := testBuildInfoObj(ebsv1.BuildInfoPending)
+	bi.Status.SpecResults = ebsv1.SpecResults{
+		"kernel/haoc-kernel.spec": {Status: ebsv1.SpecPrepareFailed, Message: "parse failed"},
+	}
+	build := testBuildObj("incremental", "kernel/haoc-kernel.spec", "kernel/kernel-rt.spec", "other")
+	if err := c.closeStoppedResults(context.Background(), &reconcileRound{current: bi, build: build}, bi); err != nil {
+		t.Fatal(err)
+	}
+	results := bi.Status.SpecResults
+	if len(results) != 3 || results["kernel/haoc-kernel.spec"].Status != ebsv1.SpecPrepareFailed ||
+		results["kernel/kernel-rt.spec"].Status != ebsv1.SpecBuildFailed || results["other/"].Status != ebsv1.SpecBuildFailed {
+		t.Fatalf("unexpected stopped results: %+v", results)
+	}
+}
+
 func TestConvergeBackfillsCompletedJob(t *testing.T) {
 	c, client, _, _ := newTestController(t)
 	client.SeedProject(testProjectObj(ebsv1.ProjectActive))

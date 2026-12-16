@@ -181,7 +181,9 @@ type BuildSpec struct {
 	// Arch must belong to Project.spec.buildArches; the distribution comes from Project.spec.distro.
 	Arch string `json:"arch,omitempty"`
 	// Publish controls release publication. Defaults to true for non-single builds; single builds must omit it.
-	Publish  *bool    `json:"publish,omitempty"`
+	Publish *bool `json:"publish,omitempty"`
+	// Packages selects repositories or root files (repository/file.spec). A repository selects all its specs.
+	// Users select inputs for single and specified builds; the controller selects incremental seeds.
 	Packages []string `json:"packages,omitempty"`
 	// Priority is inherited by Jobs; higher values are scheduled first. Defaults to 5 for community projects, otherwise 0.
 	Priority *int64 `json:"priority,omitempty"`

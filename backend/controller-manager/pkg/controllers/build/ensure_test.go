@@ -549,7 +549,7 @@ func TestPendingWaitsForTerminatingRpmRepo(t *testing.T) {
 
 func TestNewSnapshotCopiesProjectInputWithoutSharingState(t *testing.T) {
 	project := newProject("project-a", newPackageRepo("gcc"), newPackageRepo("glibc"))
-	build := withBaseBuildRef(newBuild("project-a", "build-a", "single", []string{"glibc", "gcc", "glibc"}))
+	build := withBaseBuildRef(newBuild("project-a", "build-a", "single", []string{"glibc/a.spec", "gcc", "glibc/b.spec"}))
 	snapshot := newSnapshot(build, project)
 	if !reflect.DeepEqual(repoNames(snapshot.Spec.PackageRepos), []string{"gcc", "glibc"}) {
 		t.Fatalf("packageRepos = %v", repoNames(snapshot.Spec.PackageRepos))
@@ -590,7 +590,7 @@ func TestNewSnapshotFreezesGitRefInPackageRepo(t *testing.T) {
 	project.Spec.PackageRepos[1].CommitID = commitID
 	project.Spec.PackageRepos[1].Ref = "refs/heads/main"
 	originalProject := project.DeepCopy()
-	build := newBuild("project-a", "build-a", "single", []string{"gcc"})
+	build := newBuild("project-a", "build-a", "single", []string{"gcc/gcc.spec"})
 	if got := newSnapshot(build, project).Spec.PackageRepos[0].CommitID; got != commitID {
 		t.Fatalf("copied commitID=%q", got)
 	}
