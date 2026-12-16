@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-// SpecResultRepo extracts repository ownership from a result key.
+// SpecResultRepo extracts the repository name from a result key or Build package selector.
 func SpecResultRepo(key string) string {
 	repo, _, _ := strings.Cut(key, "/")
 	return repo

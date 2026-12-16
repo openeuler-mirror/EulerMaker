@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -432,6 +433,78 @@ func TestInitIncrementalUsesParentSeeds(t *testing.T) {
 	requireSpecNames(t, bi, "a", "b", "c")
 	if got := jobSpecNames(t, client); len(got) != 3 {
 		t.Fatalf("jobs = %v, want {a,b,c} all dispatched", got)
+	}
+}
+
+func TestInitSpecSeedsBeforeExpansion(t *testing.T) {
+	for _, tc := range []struct {
+		name, buildType string
+		seeds           []string
+		want            []string
+	}{
+		{"whole repository", "incremental", []string{"kernel"}, []string{"kernel", "haoc", "rt", "consumer", "kernel-user", "other"}},
+		{"retry by filename", "incremental", []string{"kernel/haoc-kernel.spec"}, []string{"haoc", "consumer", "other"}},
+		{"two retries", "incremental", []string{"kernel/haoc-kernel.spec", "kernel/kernel-rt.spec"}, []string{"haoc", "rt", "consumer", "other"}},
+		{"missing historical file", "incremental", []string{"kernel/removed.spec"}, []string{"other"}},
+		{"specified with downstream", "specified", []string{"kernel/haoc-kernel.spec"}, []string{"haoc", "consumer", "other"}},
+		{"repository wins", "specified", []string{"kernel/rt.spec", "kernel", "kernel/missing.spec"},
+			[]string{"kernel", "haoc", "rt", "consumer", "kernel-user", "other"}},
+		{"single without downstream", "single", []string{"kernel/haoc-kernel.spec", "kernel/kernel-rt.spec", "kernel/haoc-kernel.spec"},
+			[]string{"haoc", "rt", "other"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, client, git, _ := newTestController(t)
+			seedHealthyBasics(client, tc.buildType, append(tc.seeds, "other")...)
+			const commit = "1111111111111111111111111111111111111111"
+			client.SeedSnapshot(testSnapshotObj(
+				repoEntry{name: "kernel", cloneURL: gitURL1, commitID: commit, declare: true},
+				repoEntry{name: "other", cloneURL: gitURL2, commitID: commit, declare: true},
+				repoEntry{name: "users", cloneURL: gitURL3, commitID: commit, declare: true}))
+			client.SeedRpmRepo(testRpmRepoObj(""))
+			git.repo(gitURL1, commit, map[string]string{
+				"kernel.spec":      specText("kernel"),
+				"haoc-kernel.spec": specText("haoc"),
+				"kernel-rt.spec":   specText("rt"),
+				"consumer.spec":    specText("consumer", "haoc"),
+			})
+			git.repo(gitURL2, commit, map[string]string{"other.spec": specText("other")})
+			git.repo(gitURL3, commit, map[string]string{"user.spec": specText("kernel-user", "kernel")})
+			reconcileOnce(t, c)
+			bi := getBuildInfo(t, client)
+			requireSpecNames(t, bi, tc.want...)
+			if len(bi.Status.SpecResults) != len(tc.want) {
+				t.Fatalf("unexpected preparation failures: %+v", bi.Status.SpecResults)
+			}
+			jobs := jobSpecNames(t, client)
+			if tc.buildType == "single" && (len(jobs) != 3 || git.callCount() != 5) {
+				t.Fatalf("single must list two repositories and fetch only three specs: jobs=%v calls=%v", jobs, git.calls)
+			}
+			for _, name := range []string{"kernel", "haoc", "rt", "other"} {
+				if jobs[name] != slices.Contains(tc.want, name) {
+					t.Fatalf("unexpected dispatched jobs: %v", jobs)
+				}
+			}
+		})
+	}
+}
+
+func TestExplicitMissingSpecDoesNotSelectSibling(t *testing.T) {
+	for _, typ := range []string{"specified", "single"} {
+		t.Run(typ, func(t *testing.T) {
+			c, client, git, _ := newTestController(t)
+			seedHealthyBasics(client, typ, "kernel/haoc-kernel.spec")
+			const commit = "1111111111111111111111111111111111111111"
+			client.SeedSnapshot(testSnapshotObj(repoEntry{name: "kernel", cloneURL: gitURL1, commitID: commit, declare: true}))
+			client.SeedRpmRepo(testRpmRepoObj(""))
+			git.repo(gitURL1, commit, map[string]string{"kernel.spec": specText("kernel")})
+			reconcileOnce(t, c)
+			bi := getBuildInfo(t, client)
+			requirePhase(t, bi, ebsv1.BuildInfoCompleted)
+			if len(listJobs(t, client)) != 0 || len(bi.Status.SpecResults) != 1 ||
+				bi.Status.SpecResults["kernel/haoc-kernel.spec"].Status != ebsv1.SpecPrepareFailed {
+				t.Fatalf("missing spec must fail without dispatch: %+v", bi.Status.SpecResults)
+			}
+		})
 	}
 }
 

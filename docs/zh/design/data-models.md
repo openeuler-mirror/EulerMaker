@@ -149,7 +149,7 @@ type ProjectSpec struct {
 | `distro` | string | 是 | 工程统一的发行版标识，与 `Config/build-target.spec.content.targets` 的键精确匹配；不是镜像引用；创建后不可修改 |
 | `buildArches` | []string | 是 | 非空构建架构列表；架构非空且唯一；Project 创建或该数组修改时，全部架构须存在于 `Config/build-target` 的对应 distro 下 |
 | `packageURLTemplate` | string | 否 | HTTP(S) 仓库 URL 模板，路径中必须恰好包含一个 `{name}`；显式 URL 优先，省略 URL 时必须配置模板。API Server 校验但不展开；Build Controller 创建 Snapshot 时按路径段编码包名并补全 URL，不修改 Project，模板变更不影响已有 Snapshot。 |
-| `packageRepos` | []PackageRepo | 否 | 包仓库列表；创建和更新时各条目 name 必须非空且在本 Project 内唯一，URL 或 ref 不同也不能使用同名条目 |
+| `packageRepos` | []PackageRepo | 否 | 包仓库列表；创建和更新时各条目 name 必须是单个非空路径段且在本 Project 内唯一，URL 或 ref 不同也不能使用同名条目 |
 | `bootstrapRepos` | []BootstrapRepo | 否 | Project 默认使用的引导 RPM 仓库 |
 
 `distro` 在 Project 创建后不可修改或删除；更新后的值与原值不一致时，apiserver 返回 `422 Invalid`，错误字段为 `spec.distro`。切换发行版环境必须创建新 Project，避免复用原工程的增量基准和稳定仓库。
@@ -273,11 +273,13 @@ type BuildSpec struct {
 | `arch` | string | 是 | 必须属于 Project.spec.buildArches；创建后不可修改 |
 | `priority` | *int64 | 否 | 所有构建类型均可设置，允许负数，值越大越优先；省略时 apiserver 按 Project 类型补齐并持久化：社区工程为 `5`，个人工程为 `0`；显式 `0` 等配置值原样保留。BuildInfo Controller 将其传递给每次派发的 `Job.spec.priority`；创建后不可修改 |
 | `publish` | *bool | 否 | 仅非 single 允许设置；创建时省略由 apiserver 补为 `true`，显式 `false` 跳过正式发布但仍生成过程仓。single 必须省略，否则拒绝请求 |
-| `packages`     | []string | 条件必填 | `single`、`specified` 为用户指定的目标仓库名；`full` 为空；`incremental` 创建时为空，由 Build Controller 在当前 Snapshot Active 后写入变更仓库与上次发布成功轮次中失败 spec 所属仓库的去重集合。该集合是依赖扩散的种子，不是最终 spec 构建集 |
+| `packages` | []string | 条件必填 | `single`、`specified` 由用户指定，`incremental` 由 Build Controller 固化，`full` 为空。`仓库名` 选择全部 spec，`仓库名/文件名.spec` 仅选择该根目录文件。同仓库支持多选，重复项只构建一次，整仓优先 |
 
 Build 只记录目标架构，不重复保存发行版标识。apiserver 使用同一次 Project 读取完成架构归属校验，并以 `Project.spec.distro + Build.spec.arch` 检查 `Config/build-target` 的镜像映射。Build Controller 创建 BuildInfo 时从所属 Project 读取不可变的 `spec.distro`，解析并固化镜像至 `BuildInfo.spec.image`；镜像配置的读取时机和 tag/digest 边界见 [Config 构建流程](data-models~config.md#25-构建流程)。
 
 Build 创建后，除 `incremental` 类型在 Pending 阶段由 Build Controller 幂等更新 `spec.packages` 外，其余 `spec` 字段不可修改。`packages` 允许为空数组表示没有构建种子；仅当 Build 进入 Prepared 后，才表示本轮种子已确认。普通用户不能修改 Controller 计算结果。运行状态通过 `/status` 子资源更新。
+
+例如 `packages: [kernel/haoc-kernel.spec, kernel/kernel-rt.spec]`。`single` 只构建这两个文件；`specified` 还会纳入它们的直接下游。按文件名匹配，不使用 spec 中的 RPM `Name`。
 
 ### 单包构建的 Git ref 覆盖
 
@@ -295,7 +297,7 @@ spec:
     - gcc
 ```
 
-- 仅在 `buildType=single` 且 `len(spec.packages)==1` 时允许设置；这里是数组长度，不是去重后的数量。未设置 annotation 时普通 single 仍允许指定多个包仓库。
+- 仅在 `buildType=single` 且 `len(spec.packages)==1` 时允许设置；按原始数组长度计数，唯一一项可以是仓库名或具体 spec，同仓库的两个文件仍算两项。未设置 annotation 时普通 single 仍允许指定多个包仓库。
 - Build 创建时包名必须存在于所属 Project。Build Controller 创建 Snapshot 时，从同一次 Project GET 复制目标仓库和 defaultRef，再将 Build 的 `ebs.io/git-ref` 写入唯一目标仓库的 `packageRepos[].ref`，并清空该包的 commitID；Build annotation 保留，Snapshot 无需复制该 annotation。不修改 Project、不指定 fork URL。目标仓库缺失时报告输入错误，不回退默认分支。
 - annotation 必须非空、以 `refs/` 开头并符合完整 Git ref 名称规则；不接受 `HEAD`、`FETCH_HEAD`、refspec、通配符或 `^{commit}` 等 revision 表达式，不自动 trim 或补前缀。创建后该键的存在性和值不可变，`/status` 保留原 metadata。
 - Snapshot 创建后不重新复制 Project 或 Build 输入；Snapshot Controller 只消费 Snapshot 中固化的 packageRepos 和 defaultRef，成功写入的 commitID/cloneURL 后续不重新解析。所有批次 Job 均使用该 Snapshot 的固定提交。

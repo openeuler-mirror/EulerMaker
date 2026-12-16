@@ -125,6 +125,9 @@ func TestProjectPackageRepoNameUniqueness(t *testing.T) {
 		wantFields map[string]field.ErrorType
 	}{
 		{name: "empty list"},
+		{name: "reserved spec separator with explicit URL", repos: []ebsv1.PackageRepo{
+			{Name: "kernel/haoc-kernel.spec", URL: "https://example.com/kernel.git"},
+		}, wantFields: map[string]field.ErrorType{"spec.packageRepos[0].name": field.ErrorTypeInvalid}},
 		{name: "different names with same URL", repos: []ebsv1.PackageRepo{{Name: "a", URL: "https://example.com/repo.git"}, {Name: "b", URL: "https://example.com/repo.git"}}},
 		{name: "duplicate with empty refs", repos: []ebsv1.PackageRepo{{Name: "a"}, {Name: "a"}}, wantFields: map[string]field.ErrorType{"spec.packageRepos[1].name": field.ErrorTypeDuplicate}},
 		{name: "duplicate with different URL and ref", repos: []ebsv1.PackageRepo{

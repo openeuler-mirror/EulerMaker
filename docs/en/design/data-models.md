@@ -138,7 +138,7 @@ type ProjectSpec struct {
 | distro | string | Yes | Exact Config/build-target.spec.content.targets key; not an image; immutable after creation |
 | buildArches | []string | Yes | Nonempty, unique, nonempty architecture names; on creation/change, all must exist under the distro in Config/build-target |
 | packageURLTemplate | string | No | HTTP(S) repository URL with exactly one `{name}` in its path. Explicit URLs take precedence; omitted URLs require this template. API Server validates without expanding. Build Controller fills URLs with path-escaped package names when creating Snapshot, preserving Project and existing Snapshots. |
-| packageRepos | []PackageRepo | No | Repository entries require nonempty, Project-unique names on creation/update, even when URL/ref differ |
+| packageRepos | []PackageRepo | No | Repository entries require nonempty, Project-unique names consisting of one path segment on creation/update, even when URL/ref differ |
 | bootstrapRepos | []BootstrapRepo | No | Default bootstrap RPM repositories |
 
 Changing/removing distro returns 422 Invalid at spec.distro. Create another Project to switch distributions, avoiding reuse of old incremental baselines/stable repositories. Creation/buildArches changes validate distro/architecture mappings; unrelated updates do not depend on current target configuration. See [Project/Build configuration validation](data-models~config.md#251-project-and-build).
@@ -190,7 +190,7 @@ type SnapshotSpec struct {
 | Field | Go type | Required | Meaning |
 |-------|---------|----------|---------|
 | defaultRef | string | No | Build Controller copies Project.defaultRef from the same GET as packageRepos; nonempty must be a full refs/... string; Snapshot does not default it |
-| packageRepos | []PackageRepo | No | Copied from that Project: single keeps only Build.spec.packages; other types copy all. Omitted URLs are expanded from the Project template and frozen. Repository ref may remain empty |
+| packageRepos | []PackageRepo | No | Copied from that Project: single keeps only the repositories referenced by Build.spec.packages; other types copy all. Omitted URLs are expanded from the Project template and frozen. Repository ref may remain empty |
 
 Existing Snapshots do not follow Project changes. Snapshot Controller resolves using [PackageRepo](#packagerepo) precedence without rereading Project or writing spec.
 
@@ -249,11 +249,13 @@ type BuildSpec struct {
 | arch | string | Yes | Member of Project.spec.buildArches; immutable |
 | priority | *int64 | No | All types; negatives allowed, higher first. API Server persists community default 5/personal 0; explicit values including zero remain unchanged. Passed to every dispatched Job; immutable |
 | publish | *bool | No | Non-single only; defaults true. False skips formal publication but still builds process repositories. single must omit it |
-| packages | []string | Conditional | single/specified user-selected repository names; full empty; incremental starts empty, then Build Controller writes the deduplicated changed repositories plus repositories of failed specs in the last successfully published round after current Snapshot becomes Active. These are dependency-expansion seeds, not the final spec set |
+| packages | []string | Conditional | User-selected for single/specified, controller-selected for incremental, empty for full. A repository name selects all specs; `repository/file.spec` selects one root file. Multiple files can coexist; duplicate selections collapse and a repository seed supersedes all its file seeds |
 
 Build stores architecture, not a duplicated distro. API Server validates architecture and Config/build-target image mapping from the same Project read. Build Controller reads immutable Project.distro and pins the image reference into BuildInfo.spec.image. See [configuration workflow](data-models~config.md#25-build-workflow) for lookup timing and tag/digest boundaries.
 
 After creation, only Build Controller may idempotently update incremental packages during Pending; all other spec fields are immutable. Empty packages can mean no seeds, but only Prepared establishes that seed selection is confirmed. Ordinary users cannot change controller results. Runtime state uses /status.
+
+For example, `packages: [kernel/haoc-kernel.spec, kernel/kernel-rt.spec]` builds only these two files for single and includes their direct dependents for specified. Selection uses filenames, not RPM `Name`.
 
 ### Single-package Git ref override
 
@@ -271,7 +273,7 @@ spec:
     - gcc
 ```
 
-- Allowed only for single with len(spec.packages)==1, using array length, not deduplicated count. Without the annotation, ordinary single may name multiple repositories.
+- Allowed only for single with len(spec.packages)==1, using array length, not deduplicated count. The sole item may be a repository or a file; two files in the same repository count as two items. Without the annotation, ordinary single may name multiple repositories.
 - Package must exist in Project at Build creation. One Project GET supplies target repository/defaultRef for Snapshot; copy override into the sole packageRepos[].ref and clear its commitID. Keep the Build annotation, without duplicating it on Snapshot. Do not modify Project or select a fork URL. Missing target is an input error, never a default-branch fallback.
 - Annotation must be nonempty, start refs/, and satisfy full Git ref-name syntax. Reject HEAD, FETCH_HEAD, refspecs, wildcards, and revision expressions such as ^{commit}. Do not trim or prepend. Presence/value are immutable; /status preserves metadata.
 - Once Snapshot exists, do not recopy Project/Build input. Successful commitID/cloneURL are never re-resolved; every batch uses that pinned commit.

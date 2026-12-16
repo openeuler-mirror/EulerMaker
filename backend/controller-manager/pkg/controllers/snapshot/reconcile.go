@@ -238,8 +238,8 @@ func selectTargets(repos []ebsv1.PackageRepo, build *ebsv1.Build) ([]ebsv1.Packa
 		return append([]ebsv1.PackageRepo(nil), repos...), nil
 	}
 	wanted := make(map[string]struct{}, len(build.Spec.Packages))
-	for _, name := range build.Spec.Packages {
-		wanted[name] = struct{}{}
+	for _, seed := range build.Spec.Packages {
+		wanted[ebsv1.SpecResultRepo(seed)] = struct{}{}
 	}
 	found := make(map[string]struct{})
 	result := make([]ebsv1.PackageRepo, 0, len(wanted))

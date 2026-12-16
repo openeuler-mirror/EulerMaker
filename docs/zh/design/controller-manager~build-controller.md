@@ -101,7 +101,7 @@ GET /apis/ebs/v1/builds?fieldSelector=metadata.deletionTimestamp!=null&includeFi
 | 字段或操作 | Build Controller 的职责 |
 | --- | --- |
 | Build.status | 按子资源结果推进 phase/stage、条件及业务时间 |
-| Build.spec.packages | 仅 incremental 的 Pending 阶段固化种子仓库集合 |
+| Build.spec.packages | 仅 incremental 的 Pending 阶段固化仓库和 spec 种子 |
 | Build.metadata.finalizers | 删除完成后仅移除自身 build-cleanup |
 | Snapshot、BuildInfo、RpmRepo | 确定性名称创建、读取和条件删除；不改已有子资源 spec/status |
 | Job、OldJob、BuildGraph | 不直接清理，由 BuildInfo 与 Job Controller 负责 |
@@ -216,13 +216,14 @@ Snapshot 的创建需要先读 Project：仅当 Snapshot NotFound 时才 `GetPro
     - 否则写：
       - `Build.status.baseBuildRef.name`（上一个发布成功 Build 的 `Build.metadata.name`）
   - 写入后立即返回零值 + `nil`，`ensure Snapshot` / `ensure RpmRepo` 与后续等待从下一轮继续；`{}` 与实际值同样视为已处理。
-- 按第 4 节 Pending 行先 ensure Snapshot 并等待 Active。`incremental` 在 ensure RpmRepo 前计算并固化包仓库种子；其他类型不执行此步骤。
+- 按第 4 节 Pending 行先 ensure Snapshot 并等待 Active。`incremental` 在 ensure RpmRepo 前计算并固化增量种子；其他类型不执行此步骤。
 - `incremental` 以已固化的 `Build.status.baseBuildRef.name` 为直接基准，即同 Project + Arch 最近一次 `Success` 且 `stage=publish` 的 Build。**不查询最新 `Success/Failed` 非 single Build**；未成功发布的 Failed 轮次不作为比较基准。基准名为空时按无历史输入处理；非空时读取直接基准 Snapshot，以及下述基线链中的 Build/BuildInfo。历史记录缺失、BuildInfo 未 Completed、specified 的 baseBuildRef 未解析或基线链成环，均不得当作空基准静默跳过；读取失败沿用错误分类重试，缺失或协议异常报告永久错误，本轮不写种子、不创建 RpmRepo、不进入 Prepared。
 - 当前 Snapshot 为 Active 后读取其 `packageRepoStatuses`；与直接基准 Snapshot 按仓库名比较，当前新增或完整源码输入变化的仓库入种子。失败种子按下述基线链规则计算，两者合并后仅保留当前 Snapshot 中仍存在的仓库，去重并按名称字典序排序。完整源码比较规则见下节。
+- **源码变更按仓库，历史失败按 spec**：新增、源码变化或仍有 `仓库/` 级失败时只写仓库名。否则直接使用未解决的 `仓库/文件名.spec` 结果 key，不使用解析后的 RPM 名。例如 `kernel/haoc-kernel.spec` 和 `kernel/kernel-rt.spec` 可同时入选；若 kernel 源码变化，则仅写 `kernel`。
 - 失败继承从直接基准开始，由新到旧读取同名 BuildInfo 的 `status.specResults`；遇到 `specified` 继续沿该 Build 的 `status.baseBuildRef.name` 回查，包含首个 `full` 或 `incremental` 的结果后停止，或在已解析的空引用 `{}` 处停止。不读取更早 Snapshot，不改变过程仓基线。按 `仓库/spec 文件` key 保留最新终态结果：`Succeeded`、`InstallFailed` 和 `ArchUnsupported` 均覆盖同 key 的旧失败，不作为失败种子；仅 `PrepareFailed`、`BuildFailed` 和 `RpmDependsMissing` 作为失败种子；未参与较新构建的条目继续继承。同仓库其他 spec 的失败独立保留。较新轮次已有该仓库的终态结果时，取代旧的 `仓库/` 级发现失败；同一轮仍保留所有失败。
 - 源码变化独立触发增量构建，即使此前为 `ArchUnsupported`，也会重新判断架构支持情况。本规则只补齐失败继承，不将整个基线 Snapshot 视为逐包成功构建凭据：指定构建前已变更但未参与构建、又无失败记录的包，仍可能因与直接基准源码相同而不入种子。
 - 每次 Pending 调和均重新计算种子；若与当前 `spec.packages` 相同（包括空列表），无需写入。否则用主资源 `UpdateBuild` 仅写 `spec.packages`，成功后以返回的 Build 为准；Conflict 放弃本轮决策并重新 GET 计算，Unknown 先 GET 确认写入意图，不用新 resourceVersion 重放旧决定。只有本轮计算结果已确认持久化，才继续 ensure RpmRepo；重启后仍处于 Pending 时幂等重算，进入 Prepared 后不再查询历史或改写 packages。
-- 非 single 随后 ensure RpmRepo（按 B.3 固化基线），single 跳过。仅 incremental 的 BuildInfo 创建和进入 Prepared 以本轮种子确认持久化为门禁。`Build.spec.packages` 仅表示初始仓库种子；最终 spec 构建集及下游依赖扩散仍由 BuildInfo Controller 依据本轮完整 specDepends 计算。
+- 非 single 随后 ensure RpmRepo（按 B.3 固化基线），single 跳过。仅 incremental 的 BuildInfo 创建和进入 Prepared 以本轮种子确认持久化为门禁。`Build.spec.packages` 仅表示初始种子；最终 spec 构建集及下游依赖扩散仍由 BuildInfo Controller 依据本轮完整 specDepends 计算。
 - 满足后写 `Build.status.phase=Prepared`。
 
 #### 多源码增量种子
@@ -537,7 +538,7 @@ Unknown 后使用仍有效的 reconcile context GET 最新 Build，只执行一�
 
 ### 8.3 前置条件
 
-- Build 校验：apiserver 创建 `single` 或 `specified` Build 时，要求 `Build.spec.packages` 非空且每个包名均存在于所属 `Project.spec.packageRepos`，允许多个包；`full`、`incremental` 创建时清空 packages。增量 Build 的主资源 Update 仅在 Pending 时允许修改 `spec.packages`，其他 spec 字段保持不变；Build Controller 保证更新值来自本轮 Snapshot，允许空数组。普通用户不能修改该字段；Prepared 后不可再改。`single` 的仓库选择仍按 B.2 的去重名称集执行，`specified` 仍复制全部仓库。
+- Build 校验：apiserver 创建 `single` 或 `specified` Build 时，要求 `Build.spec.packages` 非空且每项（仓库名或 `仓库名/文件名.spec`）的仓库部分均存在于所属 `Project.spec.packageRepos`，允许多个包；`full`、`incremental` 创建时清空 packages。增量 Build 的主资源 Update 仅在 Pending 时允许修改 `spec.packages`，其他 spec 字段保持不变；Build Controller 保证更新值来自本轮 Snapshot，允许空数组。普通用户不能修改该字段；Prepared 后不可再改。`single` 的仓库选择仍按 B.2 的去重名称集执行，`specified` 仍复制全部仓库。
 - RpmRepo Controller：负责 repo 解析、发布与 `RpmRepo.status` 推进。Build 依赖其提供 `RpmRepo.status.release.phase` 与 `RpmRepo.status.release.contentURL`；`RpmRepoStatus` 的 `repository` / `release` / `conditions` 结构已在公共 API 落地（见 `api/ebs/v1/types.go` 与 `docs/zh/design/data-models.md`）。在该 Controller 就绪前 Build 会停在 `Processing/publish` 等待。
 
 - 配套消费契约：RpmRepo Controller 的轮询与发布候选过滤、入口终态判断排除 Skipped、Ready、Failed；single 不创建 RpmRepo，不生成新过程仓版本或执行正式发布。
@@ -705,7 +706,7 @@ type Client interface {
     // GetLastPublishedBuild 返回最后一个发布成功的 Build。
     // 项目作用域与过滤契约见 A.2。
     GetLastPublishedBuild(ctx context.Context, project, arch string) (*v1.Build, error)
-    // incremental 在 Snapshot Active 后读取 baseBuildRef 指向的子资源，计算种子仓库。
+    // incremental 在 Snapshot Active 后读取 baseBuildRef 指向的子资源，计算仓库和 spec 种子。
     UpdateBuild(ctx context.Context, obj *v1.Build) (*v1.Build, error)
     GetSnapshot(ctx context.Context, project, name string) (*v1.Snapshot, error)
     GetRpmRepo(ctx context.Context, project, name string) (*v1.RpmRepo, error)
@@ -784,7 +785,7 @@ Build 的 `spec.arch` 指定本次构建架构，发行版统一从所属 Projec
 | `Build.metadata.name` / `Build.metadata.namespace`                                                     | 用户提交 / API 路径    | uuid，不复用同名                                     |
 | `Build.metadata.labels`                                                                                | 用户或调用方           | 创建 Build 时写入                               |
 | `Build.spec.buildType`                                                                                 | 用户提交             | Controller 只读；允许值 `full` / `incremental` / `specified` / `single`，控制器只对 `single` 特判，其余取值（含未枚举值）一律按非 single 处理 |
-| `Build.spec.packages` | 用户提交（single/specified）或 Build Controller（incremental） | full 为空；incremental 创建时为空，当前 Snapshot Active 后由本控制器写入变更及上轮失败 spec 所属的包仓库名，作为 BuildInfo 依赖扩散的种子；不是最终构建集 |
+| `Build.spec.packages` | 用户提交（single/specified）或 Build Controller（incremental） | full 为空；incremental 创建时为空，当前 Snapshot Active 后由本控制器写入仓库名或 `仓库名/文件名.spec`，作为 BuildInfo 依赖扩散的种子；不是最终构建集 |
 | `Build.spec.arch` | 用户提交 | 创建后不可修改 |
 | `Build.spec.publish` | 用户提交，apiserver 默认填充 | 仅非 single，省略时默认 `true`，创建后不可修改；发布输入规则见数据模型 BuildSpec |
 | `Build.status.phase` / `Build.status.stage` | Build Controller | Pending → Prepared → Processing 由本控制器状态机推进；publish 终态由本控制器依据 `RpmRepo.status.release.phase` 判定，`stage` 由本控制器写 `publish` |
@@ -799,7 +800,7 @@ Build 的 `spec.arch` 指定本次构建架构，发行版统一从所属 Projec
 
 创建 Snapshot 时，对所选仓库中为空的 URL，使用同一次 Project GET 的 `spec.packageURLTemplate` 替换 `{name}`，包名按 URL 路径段编码；显式 URL 保持不变。Project 不回写展开结果，已有 Snapshot 不随模板更新。
 
-仓库选择规则：`Build.spec.buildType=single` 时，以 `Build.spec.packages` 的去重名称集匹配 `Project.spec.packageRepos[].name`，只复制匹配条目，保持 Project 列表中的相对顺序；不补入其他仓库，也不为未找到的名称伪造 PackageRepo。所选条目完整 DeepCopy，包括 name、URL、ref 和 commitID，再应用上述引用覆盖，不改变 Project。其他 buildType 复制完整仓库列表。Snapshot.spec.defaultRef 始终从同一次 Project GET 复制；未指定覆盖时，包 ref 为空仍保持为空。创建阶段使用上述选择规则；已存在对象不重新筛选或覆盖。
+仓库选择规则：`Build.spec.buildType=single` 时，以 `Build.spec.packages` 中提取并去重的仓库名匹配 `Project.spec.packageRepos[].name`，只复制匹配条目，保持 Project 列表中的相对顺序；不补入其他仓库，也不为未找到的名称伪造 PackageRepo。所选条目完整 DeepCopy，包括 name、URL、ref 和 commitID，再应用上述引用覆盖，不改变 Project。其他 buildType 复制完整仓库列表。Snapshot.spec.defaultRef 始终从同一次 Project GET 复制；未指定覆盖时，包 ref 为空仍保持为空。创建阶段使用上述选择规则；已存在对象不重新筛选或覆盖。
 
 正常 single 输入应满足第 8.3 节前置校验；若创建 Build 后 Project 变化导致目标缺失，只复制实际命中的条目，缺失目标沿用 Snapshot Controller 的整体 condition 处理规则，不替换成全量仓库。
 
@@ -894,7 +895,7 @@ single 不创建 RpmRepo，Build 等待 BuildInfo Completed 后按 5.4 汇总构
 
 Build Controller 创建 BuildInfo 时，按 5.3 解析并固化 `spec.image`，读取所属 Project 并深拷贝 `Project.spec.bootstrapRepos` 到 `BuildInfo.spec.bootstrapRepos`，同时复制 `Project.spec.buildPayload`；不写 `status.specResults`，由独立 BuildInfo Controller 填充并推进。仅在 Prepared 阶段 BuildInfo NotFound、即将创建时读取 Project，已有 BuildInfo 不重新读取 Project，也不覆盖这些输入（包括已有空值）；Project 后续变更不影响已创建 BuildInfo。Project 未配置 bootstrapRepos 或 buildPayload 时保留为空。Project NotFound 返回 PermanentError，其他读取错误按 5.6 分类，不发送创建请求或写 Build.status。
 
-single 的 BuildInfo 只包含目标仓库的解析结果和准备失败记录，不包含其他仓库或依赖仓库的 spec；`Build.spec.packages` 可以指定多个目标仓库，每个仓库也可以包含多个 spec，不能假设 specResults 只有一个条目。BuildInfo Controller 保证进入 Completed 时所有目标仓库的 spec 结果齐全，不得只记录已成功的部分 spec 就宣布完成。Build Controller 在 Completed 后按 5.4 的统一规则汇总结果。
+single 的 BuildInfo 只包含选中 spec 的解析结果和准备失败记录，不包含其他仓库或依赖仓库的 spec；`Build.spec.packages` 可以指定多个目标仓库，每个仓库也可以包含多个 spec，不能假设 specResults 只有一个条目。BuildInfo Controller 保证进入 Completed 时所有选中的 spec 结果齐全，不得只记录已成功的部分 spec 就宣布完成。Build Controller 在 Completed 后按 5.4 的统一规则汇总结果。
 
 **single 的执行契约**：Pending 按 B.2 完成源码准备并进入 Prepared，Prepared 创建 BuildInfo。BuildInfo 使用稳定 release 入口与已固化的 bootstrapRepos 下发 Job，尚未发布时只使用 bootstrapRepos；具体确认与错误处理见 [BuildInfo 单包构建](controller-manager~buildinfo-controller.md#723-单包构建single)。single 不查询当前或历史 RpmRepo，不依赖过程仓物化或正式发布完成；产物仍通过 Runner / Artifact Manager 上传与保存。
 

@@ -276,7 +276,7 @@ Build Controller 在 Pending 阶段创建 Snapshot
 4. 获取 PackageRepo 列表：从 `Snapshot.spec.packageRepos` 。
    - `Snapshot.spec.packageRepos` 为空 → 记 type=`InvalidPackageRepos`、reason=`NoPackageRepos` 的 condition，无包可解析 → 直接推进 Active。
 5. 确定目标包集合：
-   - 仅当 `Build.spec.buildType == "single"` 时，以 `Build.spec.packages` 中去重后的名称作为目标集合，并与 `Snapshot.spec.packageRepos[].name` 求交集。已找到目标进入待解析集合；未找到目标进入 missing set，在完成判定中按逻辑 Skipped 处理，但不得为其创建 `packageRepoStatuses` 条目。
+   - 仅当 `Build.spec.buildType == "single"` 时，以 `Build.spec.packages` 中提取并去重后的仓库名（忽略 `/文件名.spec`）作为目标集合，并与 `Snapshot.spec.packageRepos[].name` 求交集。已找到目标进入待解析集合；未找到目标进入 missing set，在完成判定中按逻辑 Skipped 处理，但不得为其创建 `packageRepoStatuses` 条目。
    - missing set 非空时写 type=`TargetPackagesNotFound`、reason=`TargetPackagesNotFound` 的整体 condition，message 使用排序后的缺失包名生成稳定且经过消毒的摘要；missing set 为空时删除已有的同 type condition。
    - `single` 的非目标 PackageRepo 不解析，也不参与完成判定。其他所有非空 buildType 均以全部 PackageRepo 为目标集合、忽略 `Build.spec.packages`，missing set 为空。
    - 若 `single` 的全部目标都缺失，则不启动 worker；写入 condition 后直接推进 Active。

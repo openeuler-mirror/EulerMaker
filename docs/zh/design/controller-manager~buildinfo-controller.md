@@ -215,7 +215,7 @@ E-31 不进入上述等待路径：前置校验失败后停止本轮新 Job 创�
 1. 触发时立即停止本轮所有新 Job 创建（含 bootstrap、重建），持久化对应 condition（ReleaseUnavailable / RpmRepoUnavailable / SnapshotUnavailable，status=True），保留原 phase。condition 是停止派发标记，保留首次触发 reason/message，不因依赖恢复而清除或恢复派发。写入按 8.2.2/8.2.3 分流，失败即结束本轮，禁止继续下发；确认写成功后才清除相关内存计数。E-31 的 condition message 也须经长度限制和清洗，不写入完整原始 payload。
 2. 入口先排除不存在、删除中及终态对象，再执行 parentAbortGuard。发现停止标记后直接进入本路径，不再读取 Snapshot/RpmRepo，不解析 spec、建图或补边；重启按持久化标记恢复，不重新计数。
 3. 按 ebs.io/build-name 完整分页 List 全部关联 Job，回填已有 spec 的最新 Job 状态。完成检查覆盖所有代际及构建集外的关联 Job，不只检查最新 Job；任一页失败不得使用部分结果或写 Completed，按 6.5 重试。
-4. 任一 Job 为 Pending/Running 或未知、空 phase 时继续等待。已创建 Job 全部终态后，将所有未完成条目置 `BuildFailed`，message 简述“dispatch stopped; see BuildInfo conditions”，具体停止原因仅保留在 BuildInfo Conditions 中；再写 Completed，已有终态及其诊断保留。尚在 Pending 或没有已解析条目时，为尚未记录的仓库补 `BuildFailed`（key=`仓库名/`、specName 为空、dispatchCount=0，使用相同的简短 message）：single/指定范围取 Build.spec.packages，其余读取 Snapshot 的 `metadata,spec.packageRepos.name`，不使用实时 Project；读取失败保留停止标记并重试。未决创建的迟到窗口见 5.5.1。
+4. 任一 Job 为 Pending/Running 或未知、空 phase 时继续等待。已创建 Job 全部终态后，将所有未完成条目置 `BuildFailed`，message 简述“dispatch stopped; see BuildInfo conditions”，具体停止原因仅保留在 BuildInfo Conditions 中；再写 Completed，已有终态及其诊断保留。尚在 Pending 或没有已解析条目时，按 `Build.spec.packages` 补齐未记录的 `BuildFailed`：文件种子保留完整 key，仓库种子仅在该仓库没有结果时写 `仓库名/`。非 single 且列表为空时从 Snapshot 的 `metadata,spec.packageRepos.name` 获取仓库范围；读取失败保留停止标记并重试。未决创建的迟到窗口见 5.5.1。
 5. 不中止或删除已有 Job，不等待物化/sourceJobNames，不要求环内重建次数；未派发 spec 写 BuildFailed 并记录停止原因，不伪造失败 Job。Completed 保留停止原因；父 Build 和 RpmRepo 按原契约处理。
 6. 等待期间仅有状态变化才 PUT，返回零值 + nil 等下一轮；不设等待超时，不将运行中的 Job 当作已完成。Completed 写入成功（含 Unknown 确认成功）后才清理缓存；写失败保留停止标记，下轮重新 List 判断。父 Build 中止或已物理删除、Project Terminating 仍按原规则写 Aborted；父 Build 删除中优先执行第 3 节删除协作。
 
@@ -347,7 +347,7 @@ specDepends 的组装与缓存见 B.11；构建集只在 Pending 阶段判定，
 
 **增量输入边界**：Build Controller 在 Snapshot Active 后，与 `Build.status.baseBuildRef` 指向的直接基准比较源码变化，并沿指定构建的基线链继承尚未解决的失败 spec；成功消除和回查边界见 [Build Pending](controller-manager~build-controller.md#52-pending)。去重结果固化到本轮 `Build.spec.packages`，进入 Prepared 后才创建 BuildInfo。BuildInfo Controller 不选择历史轮次、不比较历史 commit、不读取历史 BuildInfo。`incremental` 即使 `packages=[]` 也可表示合法的无种子结果；BuildInfo 只消费已进入 Prepared 的父 Build 输入。
 
-**失败仓库归属**：准备失败按真实来源 key 持久化。Build Controller 按[增量种子规则](controller-manager~build-controller.md)从结果 key 提取仓库名并去重排序，不从 condition message 或 Job label 反推。`InstallFailed` 和 `ArchUnsupported` 保留各自终态，不计入失败统计和历史失败包。
+**失败仓库归属**：准备失败按真实来源 key 持久化。Build Controller 按[增量种子规则](controller-manager~build-controller.md)从结果 key 确定仓库或具体 spec 种子，不从 condition message 或 Job label 反推。`InstallFailed` 和 `ArchUnsupported` 保留各自终态，不计入失败统计和历史失败包。
 
 **specDepends 全量组装（per-BuildInfo 缓存查找 + specFileCache/git-server 补源 + 写回）**：先以 `<namespace>/<buildinfo.name>` 查 per-BuildInfo 缓存（B.11）：命中且 phase=Processing → 直接复用全量视图（本轮不下载不解析）；Pending 重入 / miss（首次组装 / 进程重启后丢失）→ 遍历当前 Snapshot 的每个包仓库 R（以 `packageRepoStatuses` 键集合为枚举基准——构建门禁为 build 级判断、恒通过无 repo 级过滤，见下文）：
 
@@ -361,15 +361,15 @@ specDepends 的组装与缓存见 B.11；构建集只在 Pending 阶段判定，
 | buildType | 构建集种子 | 直接下游选择 | 构建集 |
 |-----------|-----------|----------|--------|
 | `full` | 全量 specDepends（全集） | 无（构建集即全集） | 全部 spec |
-| `incremental` | 父 Build 已固化的 `spec.packages` 所列仓库中的全部已解析 spec；变更仓库和上轮失败仓库由 Build Controller 计算，不在本控制器重算 | 仅查找种子的直接下游 | 种子 ∪ 直接依赖种子的 spec，不递归扩散 |
-| `specified` | `Build.spec.packages` 指定仓库中的全部已解析 spec | 仅查找种子的直接下游 | 与 `incremental` 使用同一筛选逻辑；空构建集正常完成 |
-| `single` | `Build.spec.packages` 所列**全部**包仓库的 `*.spec`（不走全量组装流程，specDepends 即构建集） | 无 | 只构建指定包，其他包不关注；无扩散、无下发顺序——init 一次性全量直发（直通路径：不建图、门禁全免，见 6.2.3） |
+| `incremental` | 按 `Build.spec.packages` 匹配仓库名或完整的 `仓库名/文件名.spec` | 仅查找种子的直接下游 | 种子 ∪ 直接依赖种子的 spec，不递归扩散 |
+| `specified` | 按用户指定的仓库名或 `仓库名/文件名.spec` 从全量解析结果中选种 | 仅查找种子的直接下游 | 与 `incremental` 使用同一扩散逻辑；空构建集正常完成 |
+| `single` | 仅解析 `Build.spec.packages` 选中的根目录 spec，解析结果即构建集 | 无 | 不建图、不做依赖排序，按批次直接派发（见 6.2.3） |
 
 （`single` 之外的类型：种子仓库在全量组装阶段处理；`incremental` 的种子仓库已由 Build Controller 固化。）
 
 `incremental` 与 `specified` 的构建集为空时，均直接写入 `Completed`；保留已有的包级降级条件和 PrepareFailed 条目。
 
-**增量诱因边界**：commit 变化、新增仓库和上轮失败 spec 所属仓库均由 Build Controller 合并为 `Build.spec.packages`；本控制器只把这些仓库在本轮组装出的 spec 作为种子。已删除仓库不进入本轮组装。安装期依赖变化仍由下文的 RpmRepo `requires` 反查扩散覆盖；不额外比较外部 bootstrapRepos。
+**增量与指定增量种子匹配**：枚举仓库时只取仓库名，完整解析后按仓库名或 `repoName/specFileName` 选种。未匹配的文件不回退到整仓，用户显式指定的文件不存在时按完整 key 记录 `PrepareFailed`；同仓库其他文件仍可因直接依赖入选。安装期依赖变化仍由下文的 RpmRepo `requires` 反查扩散覆盖；不额外比较外部 bootstrapRepos。
 
 **spec 下载解析**：以当前 Snapshot 的 `packageRepoStatuses` 定位仓库版本；条目未就绪或请求瞬态失败时保持 Pending。条目不可重试失败、git 内容缺失或 spec 解析失败时，`incremental` 与 `specified` 均按仓库/spec 降级，记录 PrepareFailed 条目；`single` 仍按 6.2.3 的空集规则收口。
 
@@ -387,7 +387,7 @@ specDepends 的组装与缓存见 B.11；构建集只在 Pending 阶段判定，
 - 本轮 RpmRepo：与 Build 同名（`RpmRepo.metadata.name = Build.metadata.name`，data-models.md 一对一约定），复用 6.1 前置守卫持有的本轮对象（守卫 404 → 本轮未持有，安装期反查数据源为空，E-16）；RpmMeta 消费经 **RpmMetaSources RpmRepo 层**（`status.repository.contentURL` 对应仓库 XML 的解析产物，B.10——增量轮 contentURL 创建即指向继承版本、随本轮物化批次版本提升更新）：rpm → provides / requires / specName（specName 由 XML `sourcerpm` 派生，B.10）；**specName ∈ 本轮全量 specDepends = 本工程产出包**——本工程/上游继承判定依据（bootstrap 层为外部上游包，不参与反查，B.10）
 
 ```text
-buildSet = 构建集种子（Build.spec.packages 所列仓库在本轮全量 specDepends 中对应的 spec）
+buildSet = 本轮全量 specDepends 中仓库名或仓库名/文件名命中 Build.spec.packages 的 spec
 P        = { 种子 spec 名、种子 spec.provides、RpmMetaSources RpmRepo 层中属于种子的 rpm.provides 键 }
 direct   = { spec : spec ∈ 本轮全量 specDepends（候选池）且 spec ∉ buildSet
                且 buildRequires(spec) 键集合 ∩ P ≠ ∅ }                     # 反向构建期依赖
@@ -411,11 +411,12 @@ buildSet = buildSet ∪ direct                                                # 
 
 #### 6.2.3 单包构建（single） <a id="723-单包构建single"></a>
 
-`single` 类型走**直通路径**：specDepends 仅组装 `Build.spec.packages` 所列**全部**指定包仓库的条目，跳过建图与全部下发门禁；先持久化构建集全部 `specResults` 条目，再按每轮最多 20 次 `CreateJob` 请求分轮直接下发。各 spec 之间无构建排序、无上下游等待。本节为 `single` 的语义总纲；其余章节通用流程对 `single` 的豁免均以本节为准。
+`single` 类型走**直通路径**：specDepends 仅组装 `Build.spec.packages` 指定的仓库或文件，跳过建图与全部下发门禁；先持久化构建集全部 `specResults` 条目，再按每轮最多 20 次 `CreateJob` 请求分轮直接下发。各 spec 之间无构建排序、无上下游等待。本节为 `single` 的语义总纲；其余章节通用流程对 `single` 的豁免均以本节为准。
 
 **1. specDepends 指定包仓库集直组装（步骤 0）**：
 
-- 仅定位 `Build.spec.packages` 各包（即包仓库名）对应的当前 Snapshot `packageRepoStatuses` 条目，以 `<namespace>/<buildinfo.name>` 查 per-BuildInfo specDepends 缓存：命中且 phase=Processing → 直接复用；Pending 重入 / miss 经 git-server 按各包在 `Snapshot.spec.packageRepos` 中的原始 `url` 和状态条目的 `commitID` 下载解析**全部指定包仓库**的 `*.spec`（spec 文件内容经全局 specFileCache 去重，下载完成后全量视图覆盖写回 per-BuildInfo 缓存，B.11；下载解析机制与条目就绪不变式同 6.2.2/E-23/E-24：任一条目不存在或仍解析中 → 条目就绪不变式下不出现（防御性观察到 → 视同瞬态失败：本轮跳过该仓库、保持 Pending 重试，6.2.2）；**指定包不在当前 Snapshot `spec.packageRepos`**（拼写错误/已删除，snapshot 层面确定性不存在——区别于在 packageRepos 但 statuses 无条目的瞬态等待）→ 按包**确定性**跳过该仓库（不进组装结果，记 condition `SpecCommitMissing`，message 注明"不在 packageRepos"）；**单个**包条目不可重试失败（E-24）→ 按包降级跳过该仓库（不进组装结果，记 condition `SpecCommitMissing`，语义同 `full`/`incremental` 降级分支）；**单个** spec 下载/解析确定性失败（E-23）→ 按 spec 粒度跳过（不影响同仓库其余 spec 与其他仓库，仅在对应 SpecResult 写诊断 message）；仓库就绪但无 `*.spec` → 记录 `repo/` 的 PrepareFailed 条目和条目内诊断；跳过后构建集为空 → init 确定性失败收口（见第 5 条））；
+- 从 `Build.spec.packages` 提取仓库名去重，按 Snapshot 的 URL 和固定 commit 枚举根目录。指定仓库名时解析全部根目录 `*.spec`；仅指定文件时只下载解析选中文件，保留完整根目录清单用于解析时读取辅助源码。同一文件只处理一次。指定文件不存在时按 `仓库名/文件名.spec` 记录 `PrepareFailed`，不构建其他未选文件。
+- Pending 重入或缓存未命中时按 6.2.2 重新组装；Processing 命中缓存直接复用。缺失仓库或不可重试的解析失败按 E-23/E-24 记录，其他可用目标继续；构建集为空时按第 5 条收口。
 - 不遍历其余仓库、构建门禁为 build 级判断且恒通过（6.2.2），无 repo 级门禁概念，`single` 与其余类型一致；
 - `packages` 为空 → init 确定性失败收口（写 condition `SpecDependsFillFailed`，reason=`SpecifiedBuildSetEmpty` + 直接置 `Completed` 终态，数据异常，specResults 保持空——父 Build 由 Build Controller 汇总规则收口 Failed）；
 - 组装结果即构建集（无扩散），BuildInfo 级内存视图不落库（无 PUT spec）；single 与非 single 均遵循 B.11 的输入、环境和缓存有效性边界，不能只凭 url+commit 假定任意宏展开结果不变。
@@ -547,7 +548,7 @@ buildSet = buildSet ∪ direct                                                # 
 
 #### 6.4.6 install 状态回填与运行期动态补边（Job status.result → SpecResult） <a id="747-install-状态回填与运行期动态补边job-statusresult--specresult"></a>
 
-> **前置消解与残余双层兜底**：spec 的安装期依赖参与建图（install 边，见 C.1），用于构建排序；运行期 install 失败后，先按本节规则动态补边。未修复的 InstallFailed 保留在 Completed 结果中，由下一轮 Build Controller 从 key 提取仓库纳入增量种子（见 build-controller 6.2）；本控制器不查询历史轮次。
+> **安装检查与增量重试**：安装期依赖参与建图和构建排序（见 C.1）。运行期安装失败可触发本轮补边；最终 `InstallFailed` 保留在 Completed 结果中，不作为下一轮失败种子。
 
 构建脚本将统一结果写入 `/workspace/job-result.json`，Runner 回写 `Job.status.result`。
 仅安装依赖检查失败填写 missingDeps，例如：
@@ -593,12 +594,12 @@ Controller 在 applyJobPhase 中回填最新一代 Job：
    - P ∈ 本轮待构建 spec；
    - P 的统一结果 **非终态**（所有终态均跳过——已终态不补边不重发，提供方产物凭据已定，交由依赖存在性裁决/第二层兜底表达）；
    - P ∉ S 的现有 `installInDep[S]`（真漏边；幂等判据——已补过的边自然跳过）。
-4. **补边计算（候选图，不动内存图）**：`installInDep[S][P] = versionRequests`、`outDep[P] += S`（**出度入度统一补入**，环内/环外 S 一视同仁）；**不写 condition、不提升有效 required**——补边仅修正图，重发与否由图语义决定（补边成环 → 环内节点 required=2 经重建重发，见第 5 条；不成环 → 环外不重发，第二层兜底，见第 7 条）。
+4. **补边计算（候选图，不动内存图）**：`installInDep[S][P] = versionRequests`、`outDep[P] += S`（**出度入度统一补入**，环内/环外 S 一视同仁）；**不写 condition、不提升有效 required**——补边仅修正图，重发与否由图语义决定（补边成环 → 环内节点 required=2 经重建重发，见第 5 条；不成环 → 环外不重发，见第 7 条）。
 5. **新环处理**：图变更后对 build/install 合并图**重跑 SCC**（`cycleNodes` 为边集确定性纯函数，重算即得初始环 ∪ 新环）；对**新出现**的环按 B.9 同一选点规则（环内 outDep 最大、并列字典序最大者）**追加破环点**，以 `BuildGraphNode.BootstrapBreak` 标记持久化；**初始已选破环点不重选**（G-09——重选会漂移已按 0→1 下发过的初始破环点）。新环内节点 `DispatchRequirements()` 自然返回 2；追加破环点的 bootstrap 下发适用 6.4.5 第 3 条豁免（破环点已下发过则 required 升 2 后经正常门禁再下发一次）。
 6. **落盘与推进顺序**：补边候选经 `ToState()` 写入 BuildGraph `/status`（无图变更不写）；按 B.9 确认成功后才更新内存 DcgDict 并进入步骤 4 下发。失败按图写入错误分类返回，不更新内存、不基于候选图下发；Conflict 后丢弃候选并基于最新图重算。
-7. **S 的重发（完全由图语义决定，无 install 专属重发路径）**：补边引入新环 → 环内节点（含 S 及新追加破环点）`DispatchRequirements()` 返回 2，`DispatchCount` 1 → 2 经步骤 4 正常门禁推进（上游全终态——新补 install 边上游 P 未终态则自然等待，语义正确：P 构建完成才重发 S；发布确认；依赖裁决），创建 Job 后 status 回 Running、jobName 覆盖（与 6.4.2 重建路径同机制）。补边不成环（环外 S）→ required 仍为 1、`DispatchCount` 已达，**不重发**；若 install 仍失败，由下一轮 Build Controller 纳入增量种子。
-8. **无边可补**（提供方不可寻/已终态/不在 specDepends）→ 不补边、不重发，维持第二层兜底（下轮 incremental 自愈）。
-9. **收敛保证**：补边成环的残余本轮收敛（重建基于新补上游产物）；不成环残余至多下轮 incremental 收敛（InstallFailed 并入种子）；初始建图仍冻结（不随 RpmRepo/prefer 变化重建），install 补边为唯一受控增量（G-02）。
+7. **S 的重发（完全由图语义决定，无 install 专属重发路径）**：补边引入新环 → 环内节点（含 S 及新追加破环点）`DispatchRequirements()` 返回 2，`DispatchCount` 1 → 2 经步骤 4 正常门禁推进（上游全终态——新补 install 边上游 P 未终态则自然等待，语义正确：P 构建完成才重发 S；发布确认；依赖裁决），创建 Job 后 status 回 Running、jobName 覆盖（与 6.4.2 重建路径同机制）。补边不成环（环外 S）→ required 仍为 1、`DispatchCount` 已达，**不重发**。
+8. **无边可补**（提供方不可寻/已终态/不在 specDepends）→ 不补边、不重发。
+9. **图变更边界**：初始建图仍冻结（不随 RpmRepo/prefer 变化重建），install 补边为唯一受控增量（G-02）。
 
 **安装检查语义**：统一结果与覆盖规则见 5.3（状态机章为唯一权威）。
 
@@ -1258,7 +1259,7 @@ BuildInfo 仅对 SourcesReady() 判定完整就绪的条目解析 spec、建立�
 | `metadata.name` | 与 BuildInfo 同名，经 `BuildInfo.metadata.name` 反查 |
 | `spec.buildType` | 步骤 0 构建类型分派（`full` / `incremental` / `specified` / `single`，见 6.2.2；`single` 分派至直通路径，见 6.2.3） |
 | `spec.arch` | 填充 `spec.nodeSelector["ebs.io/runner-arch"]`（见 B.3.1）；复用 exclusiveArch 校验/parentAbortGuard 的同一 Build 查询对象 |
-| `spec.packages` | `incremental` 的种子仓库名由 Build Controller 固化；`single`/`specified` 为用户指定仓库名。步骤 0 将对应仓库的已解析 spec 纳入构建集种子，`single` 不做扩散（6.2.2/6.2.3） |
+| `spec.packages` | `incremental` 使用已固化的仓库或文件种子；`single`/`specified` 使用用户指定的仓库或文件。`single` 不扩散（6.2.2/6.2.3） |
 | `status.phase` | parentAbortGuard 判定：`Aborted` → 置 BuildInfo 为 `Aborted` 终态 + 失效 dcg 缓存（G-06）；不存在（404）→ 视同中止（E-03）；查询失败 → 返回 error 退避重试 |
 | `status.stage` 及其余 status 字段 | 不消费（stage 由 Build Controller 推进，本 controller 不写 Build，G-01） |
 

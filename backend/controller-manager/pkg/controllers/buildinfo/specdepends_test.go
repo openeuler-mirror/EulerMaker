@@ -160,8 +160,12 @@ func TestFetchRepoSpecsParsesFilesSequentially(t *testing.T) {
 	c.services.(*fakeServices).git = git
 	done := make(chan bool, 1)
 	go func() {
-		_, ok := c.fetchRepoSpecs(context.Background(), git, &reconcileRound{}, "repo", "https://example.test/repo",
-			ebsv1.PackageRepoStatus{CommitID: "commit"}, "x86_64", nil, &specAssembly{})
+		input := repoParseInput{
+			name:      "repo",
+			originURL: "https://example.test/repo",
+			status:    ebsv1.PackageRepoStatus{CommitID: "commit"},
+		}
+		_, ok := c.fetchRepoSpecs(context.Background(), git, &reconcileRound{build: testBuildObj("full")}, input, "x86_64", nil, &specAssembly{})
 		done <- ok
 	}()
 	select {
