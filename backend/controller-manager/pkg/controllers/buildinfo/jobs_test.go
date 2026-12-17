@@ -374,6 +374,32 @@ func TestJobForSpecTimeout(t *testing.T) {
 	}
 }
 
+func TestJobForSpecBuildGitRef(t *testing.T) {
+	c, _, _, _ := newTestController(t)
+	build := testBuildObj("single", "repo1")
+	round := &reconcileRound{current: testBuildInfoObj(ebsv1.BuildInfoProcessing), build: build}
+	depend := dependEntry("a")
+	snapshot := readyJobSnapshot()
+	snapshot.Spec.DefaultRef = "refs/heads/main"
+	for _, ref := range []string{"", "refs/merge-requests/501/head", "refs/tags/v1"} {
+		build.Annotations = map[string]string{"example.com/other": "ignore", ebsv1.JobGitCommitAnnotation: "forged"}
+		if ref != "" {
+			build.Annotations[ebsv1.BuildGitRefAnnotation] = ref
+		}
+		job := c.jobForSpec(round, "a", &depend, snapshot, testImage, testRepoURL,
+			testBuildResourceContent(), testScriptRef(), "job-ref", 1, nil)
+		if got, ok := job.Annotations[ebsv1.BuildGitRefAnnotation]; got != ref || ok != (ref != "") {
+			t.Fatalf("build ref %q: got Job annotations %v", ref, job.Annotations)
+		}
+		if got := job.Annotations[ebsv1.JobGitCommitAnnotation]; got != payloadFields(t, job.Spec.Payload)["commit_id"] {
+			t.Fatalf("build ref %q: Job commit %q differs from the build payload", ref, got)
+		}
+		if _, ok := job.Annotations["example.com/other"]; ok {
+			t.Fatal("unrelated Build annotation copied to Job")
+		}
+	}
+}
+
 func TestJobForSpecGatingPlacement(t *testing.T) {
 	c, _, _, _ := newTestController(t)
 	for _, buildType := range ebsv1.BuildTypeValues() {
@@ -465,6 +491,7 @@ func TestJobForSpecConstruction(t *testing.T) {
 	wantAnnotations := map[string]string{
 		annDispatchGeneration:            "2",
 		ebsv1.ProjectArtifactsAnnotation: "art-01",
+		ebsv1.JobGitCommitAnnotation:     "1111111111111111111111111111111111111111",
 	}
 	if len(job.Annotations) != len(wantAnnotations) {
 		t.Fatalf("annotations = %v, want only %v", job.Annotations, wantAnnotations)

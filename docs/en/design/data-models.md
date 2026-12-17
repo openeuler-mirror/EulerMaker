@@ -709,6 +709,8 @@ BuildInfo-generated Jobs label Build, spec, and repository using ebs.io/build-na
 
 Job annotation ebs.io/artifacts freezes Project's selected Artifact Manager name, defaulting to default. Runner chooses upload/log endpoints from Gateway's instance list using that name. The annotation is immutable.
 
+When creating a Job, the BuildInfo Controller writes the full commit hash resolved by the Snapshot for the main package repository to `ebs.io/git-commit`. It also copies the parent Build’s `ebs.io/git-ref` annotation when present. Package build history reads both annotations. Existing Jobs remain unchanged.
+
 ### JobSpec
 
 ```go

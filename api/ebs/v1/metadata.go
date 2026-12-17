@@ -25,6 +25,8 @@ const (
 	ProjectArtifactsAnnotation = "ebs.io/artifacts"
 	// BuildGitRefAnnotation overrides the source ref for a single-package Build.
 	BuildGitRefAnnotation = "ebs.io/git-ref"
+	// JobGitCommitAnnotation records the resolved commit of the Job's main package repository.
+	JobGitCommitAnnotation = "ebs.io/git-commit"
 	// JobArchiveActionAnnotation is owned by the archive lifecycle API.
 	JobArchiveActionAnnotation = "ebs.io/job-archive-action"
 )

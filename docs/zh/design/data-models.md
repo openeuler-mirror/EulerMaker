@@ -776,6 +776,8 @@ BuildInfo Controller 创建的 Job 在 `metadata.labels` 中记录所属 Build�
 
 Job 的 `metadata.annotations["ebs.io/artifacts"]` 固化创建时 Project 的 Artifact Manager 实例名，未配置时为 `default`。Runner 用该值从 Gateway 获取的实例地址列表中选择日志和产物上传目标；创建后该 annotation 不可修改。
 
+创建 Job 时，BuildInfo Controller 将 Snapshot 解析出的软件包主仓库完整提交哈希写入 `ebs.io/git-commit` 注解。若父 Build 显式指定了 `ebs.io/git-ref`，还会原样复制该注解。软件包构建历史读取这两个注解，已有 Job 不回填。
+
 ### JobSpec
 
 ```go

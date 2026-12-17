@@ -463,6 +463,7 @@ func (c *Controller) jobForSpec(
 			Annotations: map[string]string{
 				annDispatchGeneration:            strconv.FormatInt(generation, 10),
 				ebsv1.ProjectArtifactsAnnotation: artifactInstance,
+				ebsv1.JobGitCommitAnnotation:     snapshot.Status.PackageRepoStatuses[depend.RepoName].CommitID,
 			},
 		},
 		Spec: ebsv1.JobSpec{
@@ -475,6 +476,9 @@ func (c *Controller) jobForSpec(
 			NodeSelector:   map[string]string{runnerArchSelector: arch},
 			Payload:        c.jobPayload(round, configured, specName, depend, snapshot, contentURL, sources),
 		},
+	}
+	if ref, ok := round.build.Annotations[ebsv1.BuildGitRefAnnotation]; ok {
+		job.Annotations[ebsv1.BuildGitRefAnnotation] = ref
 	}
 	if round.build.Labels[ebsv1.BuildPurposeLabel] == ebsv1.BuildPurposeGating {
 		job.Labels[ebsv1.BuildPurposeLabel] = ebsv1.BuildPurposeGating

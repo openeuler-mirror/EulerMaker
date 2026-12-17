@@ -303,7 +303,7 @@ body.modal-open { overflow: hidden; }
 .project-tabs + .list-toolbar { margin-top: 20px; }
 .project-tab-panel { margin-top: 20px; }
 .project-packages-layout { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: 20px; }
-.project-packages-layout.has-selection { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.project-packages-layout.has-selection { grid-template-columns: minmax(0, 9fr) minmax(0, 11fr); }
 .project-packages-panel, .package-detail-panel { min-width: 0; }
 .package-list-toolbar { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
 .package-list-toolbar .search-box { min-width: 0; margin-left: auto; }
@@ -321,13 +321,25 @@ body.modal-open { overflow: hidden; }
 .package-detail-section .section-heading { margin-bottom: 12px; }
 .package-detail-section .section-heading h3 { margin: 0; }
 .package-detail-placeholder { margin: 0; color: var(--muted); font-size: 13px; }
-.package-job-list { max-height: 540px; overflow-y: auto; }
-.package-job-item { padding: 13px 0; display: grid; gap: 6px; border-bottom: 1px solid #edf1f6; color: var(--muted); font-size: 12px; }
-.package-job-item:last-child { border-bottom: 0; }
-.package-job-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.package-job-heading strong { min-width: 0; color: var(--ink); font-size: 14px; overflow-wrap: anywhere; }
-.package-job-item time { color: #9aa4b3; }
-.package-job-details { display: grid; gap: 16px; margin-top: 8px; }
+.package-detail-section h3 small { margin-left: 10px; color: var(--muted); font-weight: 400; }
+.package-job-list { max-height: 540px; overflow: auto; container-type: inline-size; }
+.package-job-table { min-width: 600px; table-layout: fixed; font-size: 12px; }
+.package-job-table th, .package-job-table td { padding: 8px 6px; }
+.package-job-table th { position: sticky; top: 0; z-index: 1; }
+.package-job-table th:nth-child(3) { width: 104px; }
+.package-job-table th:nth-child(4) { width: 98px; }
+.package-job-table th:nth-child(5) { width: 110px; }
+.package-job-table th:last-child { width: 156px; }
+.package-job-table:lang(zh) { min-width: 536px; }
+.package-job-table:lang(zh) th:nth-child(4) { width: 64px; }
+.package-job-table:lang(zh) th:nth-child(5) { width: 82px; }
+@container (max-width: 740px) {
+  .package-job-table th:last-child { width: 90px; }
+}
+.package-job-table td:first-child { min-width: 0; }
+.package-job-table td { overflow-wrap: anywhere; }
+.package-job-table time { font-variant-numeric: tabular-nums; }
+.package-job-details { display: grid; gap: 16px; }
 .package-job-log-toggle { justify-self: start; padding: 0; }
 .package-job-artifacts { display: grid; gap: 10px; margin-top: 8px; padding: 12px; border-radius: 8px; background: #f3f7fc; }
 .package-job-artifacts-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; }

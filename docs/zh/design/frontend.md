@@ -180,9 +180,11 @@ ebs.io/member-user.<username>: "true"
 
 工程摘要及软件包列表的字段投影均包含 `spec.packageURLTemplate`。同一 resourceVersion 的分段响应合并时保留已读取的字段；版本不一致时重新读取完整 Project。删除软件包仅移除对应的 `packageRepos` 条目，提交时保留模板和 UID/resourceVersion，避免省略 URL 的其他软件包失去仓库地址来源。
 
-软件包列表及 URL 悬浮提示优先展示显式 `url`，省略时使用 `packageURLTemplate` 将 `{name}` 替换为路径段编码后的包名，两者都没有时显示“—”；搜索匹配补全后的地址。补全仅用于展示，编辑框和提交数据保留原始 URL，不把模板生成的地址回写 Project，也不应用于 Bootstrap 仓库。
+软件包仓库搜索仅按软件包名进行不区分大小写的子串匹配。搜索词会去除首尾空白，清空后显示全部软件包。
 
-软件包 Git ref 列及悬浮提示按 `commitID`、包级 `ref`、工程 `defaultRef` 的优先级展示原始完整值，不转换为 Branch/Tag 简写；全部缺失时显示“—”。搜索支持继承的默认引用，编辑和保存仍使用包级原始值，不回写继承的引用。
+软件包列表及 URL 悬浮提示优先展示显式 `url`，省略时使用 `packageURLTemplate` 将 `{name}` 替换为路径段编码后的包名，两者都没有时显示“—”。补全仅用于展示，编辑框和提交数据保留原始 URL，不把模板生成的地址回写 Project，也不应用于 Bootstrap 仓库。
+
+软件包 Git ref 列及悬浮提示按 `commitID`、包级 `ref`、工程 `defaultRef` 的优先级展示原始完整值，不转换为 Branch/Tag 简写；全部缺失时显示“—”。编辑和保存使用包级原始值，不回写继承的引用。
 
 软件包列表操作列提供“构建”按钮，沿用工程的构建权限，不要求工程编辑权限。点击后复用构建目标选择弹窗，固定 `buildType=single`、`packages=[当前仓库名]`，不提供其他软件包选择；每个选中的目标分别创建 Build，成功后切换到构建历史。顶部单包构建入口仍支持选择多个仓库。
 
@@ -198,7 +200,7 @@ ebs.io/member-user.<username>: "true"
 
 Spec 状态列表展示包的 Commit ID：从 `BuildInfo.status.specResults` 条目 key 的第一段提取仓库名，再从同工程、同构建名称的 `Snapshot.status.packageRepoStatuses[repoName].commitID` 读取。列表显示前 12 位，悬停显示完整值。Snapshot 与 BuildInfo 并行读取，使用 `includeFields=status.packageRepoStatuses` 避免获取 Snapshot spec；刷新按钮仅显示图标，并重新加载两者。Snapshot 读取失败时单独提示，构建状态仍正常显示；切换构建时清空旧数据并取消旧请求。
 
-软件包仓库列表中的名称可选中，选中后列表收窄到左侧，右侧显示 RPM 下载地址与对应 Job 历史。历史查询仅使用 `ebs.io/package-name` label selector：客户端使用[标签约定](labels.md#7-job-构建归属标签)中的规则从 `PackageRepo.name` 计算查询值，直接请求所属工程的 Job 列表并处理分页；界面显示 Project 中的完整名称，不显示截断或编码后的 label 值。没有该标签的存量 Job 不出现在包级历史中。
+软件包仓库列表中的名称可选中，选中后列表收窄到左侧，右侧表格按开始时间从新到旧展示任务名称、Git ref、Commit ID、架构、状态和开始时间，未开始的任务使用创建时间。Git ref 列展示 Job 的 `ebs.io/git-ref` 注解。Commit ID 列展示 Job 的 `ebs.io/git-commit` 注解前 12 位，悬停显示完整哈希。缺少对应注解时该列显示“—”。发行版在表格上方统一显示。点击任务名称可在该行下方查看 RPM 下载列表和展开日志。历史查询仅使用 `ebs.io/package-name` label selector：客户端使用[标签约定](labels.md#7-job-构建归属标签)中的规则从 `PackageRepo.name` 计算查询值，直接请求所属工程的 Job 列表并处理分页；界面显示 Project 中的完整名称，不显示截断或编码后的 label 值。没有该标签的存量 Job 不出现在包级历史中。
 
 一个 Project 对应一套发行版构建环境。工程创建时选择 `spec.distro`，创建后的工程配置仅以“发行版”只读展示，构建架构列表读写 `spec.buildArches` 字符串数组；架构选项取构建目标投影中该 distro 的 arches。仅工程 owner 可修改架构列表，至少保留一个非空且不重复的架构，并以包含当前 `resourceVersion` 的完整 Project 执行 PUT。发生 409 时保留弹窗内容并提示重新加载后处理冲突。
 
@@ -218,7 +220,7 @@ Bootstrap repositories 同样仅向工程 owner 提供列表编辑能力。每�
 
 详情页提供“导出 YAML”操作，读取完整 Project 后下载为 `<metadata.name>.yaml`。导出包含 metadata、spec 和 status；再次导入创建时移除 status 和服务端维护的 metadata 字段。
 
-Project 默认引用保留 Branch/Tag 类型选择及名称输入；软件包引用类型增加 Commit ID，共用同一输入框。选择 Branch/Tag 时补全为 `refs/heads/<name>` 或 `refs/tags/<name>` 并清空 commitID；选择 Commit ID 时要求完整 40 位小写 SHA，写入 commitID 并清空 ref。编辑时优先显示已有 commitID，否则从完整 ref 拆分类型与名称。已填写的完整 `refs/...` 原样提交，不重复添加前缀。Branch/Tag 输入留空时使用 Snapshot 中固化的 defaultRef。软件包列表维护 `spec.packageRepos` 的 name、URL、ref 和 commitID，引用列优先显示固定提交，搜索覆盖 commitID；包级历史按上述标签查询。
+Project 默认引用保留 Branch/Tag 类型选择及名称输入；软件包引用类型增加 Commit ID，共用同一输入框。选择 Branch/Tag 时补全为 `refs/heads/<name>` 或 `refs/tags/<name>` 并清空 commitID；选择 Commit ID 时要求完整 40 位小写 SHA，写入 commitID 并清空 ref。编辑时优先显示已有 commitID，否则从完整 ref 拆分类型与名称。已填写的完整 `refs/...` 原样提交，不重复添加前缀。Branch/Tag 输入留空时使用 Snapshot 中固化的 defaultRef。软件包列表维护 `spec.packageRepos` 的 name、URL、ref 和 commitID，引用列优先显示固定提交。包级历史按上述标签查询。
 
 构建详情读取 BuildInfo 的 `status.specResults`，Spec 状态列按准备和构建结果展示：`InstallFailed` 在前端归入
 `Succeeded`，计入成功数量并参与成功状态筛选，不单独提供安装失败筛选项，也不因此加入失败仓库列表。
@@ -232,7 +234,6 @@ Project 普通配置使用结构化表单。复杂且可能丢失未知字段的
 
 工程 Owner 可删除终态构建。列表按工程和架构独立查询最新已发布 Build（Success/publish，limit=1），
 查询不带历史页的 continue 或单包筛选条件。只有该结果对应的已发布构建显示删除入口；查询失败时禁用相关操作并提供重试。
-“最新已发布”标识描述构建历史记录，不代表删除过程中的 Artifact Manager current 实时状态。
 最终资格由 API Server 校验。
 
 删除确认框根据冻结的 baseBuildRef 显示具体回滚构建名；空引用明确提示撤销发布和仓库不可用，
