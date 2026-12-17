@@ -1122,11 +1122,12 @@ metadata:
   resourceVersion: "102457"                         # apiserver 写入
   generation: 1                                     # apiserver 写入
   creationTimestamp: "2026-09-01T08:30:15Z"         # apiserver 写入（多代 Job 排序主键，见 7.4.4）
-  labels:                                           # controller：G-08 五 label
+  labels:
     ebs.io/build-name: ${build.metadata.name}
     ebs.io/spec-name: ${EncodeSpecName(specName)}   # controller：可逆编码的 specName
     ebs.io/package-name: ${本轮组装的 specDepends[${specName}].repoName}   # controller：spec 所属包仓库名（= Snapshot.spec.packageRepos[].name；值按 labels.md 第 7 节编码后写入，非原样 repoName）
     ebs.io/target-arch: ${build.spec.arch} # controller：同 Build.spec.arch
+    ebs.io/job-retention-period: "30d"              # 仅 Project 配置同名注解时写入
   annotations:                                      # controller：创建身份
     ebs.io/dispatch-generation: "${dispatchGeneration}"
     ebs.io/artifacts: "${project.metadata.annotations['ebs.io/artifacts'] 或 default}"
@@ -1163,6 +1164,7 @@ status:                                             # 创建时恒 Pending/Pendi
 | `metadata.labels["ebs.io/spec-name"]` | `EncodeSpecName(specName)` | G-08 必写；回填时先解码，再按原始 specName 归组 |
 | `metadata.labels["ebs.io/package-name"]` | `specDepends[specName].repoName`（= `Snapshot.spec.packageRepos[].name`，spec 所属包仓库名）按 labels.md 第 7 节使用与 spec-name 相同的编码，超过 63 字符时截断并去掉末尾的 `-`/`_`/`.`；不写同名 annotation | G-08 必写；必填归属标签（新建 Job 缺失不可创建，值语法由 apiserver 校验，labels.md 第 7 节）；供工程详情按软件包查询 Job 构建历史（同一仓库多 spec 共享同值）；本控制器查询不消费（list 仅按 build-name/spec-name，7.2.1） |
 | `metadata.labels["ebs.io/target-arch"]` | `Build.spec.arch` | G-08 必写；RpmRepo 候选 Job 的目标架构校验字段，见 [RpmRepo Controller 设计](controller-manager~rpmrepo-controller.md) 第 5 节 |
+| `metadata.labels["ebs.io/job-retention-period"]` | [Project 同名注解](data-models.md#project-job-retention)的原值，未配置则省略 | 所有构建类型在新建 Job 时固化，包括新派发代次。仅写标签，不写同名注解或 payload；确认同名 Job 时不因 Project 后续变更而判为冲突或改写标签 |
 | `metadata.annotations["ebs.io/dispatch-generation"]` | 十进制派发代次 | 与基于 BuildInfo UID 计算的 Job 名共同核验创建身份；资源配置来源不写入 Job annotation，调度以 `spec.resources` 为准 |
 | `metadata.annotations["ebs.io/artifacts"]` | Project 选定的实例名；缺省为 `default` | 创建时固化，Runner 据此选择日志和产物上传地址，创建后不可修改 |
 | `metadata.annotations["ebs.io/git-ref"]` | 父 Build 的同名注解 | 仅在父 Build 显式指定时原样复制，供软件包构建历史展示 |
@@ -1272,6 +1274,7 @@ BuildInfo 仅对 SourcesReady() 判定完整就绪的条目解析 spec、建立�
 | 字段 | 消费点 |
 |------|--------|
 | `metadata.annotations["ebs.io/artifacts"]` | 选择新 Job 的产物上传实例；single 同时用该实例确认稳定发布入口，见 6.2.3 |
+| `metadata.annotations["ebs.io/job-retention-period"]` | 复用本轮 Project 元数据为新 Job 设置保留周期，不经 Build、Snapshot 或 BuildInfo 中转 |
 | `status.phase` | parentAbortGuard 判定（E-20/E-21）：`Terminating` → 置 `Aborted` 终态（Project 级联回收）；查询失败（5xx）→ 返回 error 退避重试；不存在（404）→ 返回 nil 下一轮重评估。Project 名 = `BuildInfo.metadata.namespace` |
 
 ### B.7 Snapshot（只读） <a id="157-snapshot只读"></a>

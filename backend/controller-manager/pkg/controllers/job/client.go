@@ -28,6 +28,11 @@ type Client interface {
 	DeleteOldJob(context.Context, *ebsv1.Job) error
 	DeleteJobData(context.Context, *ebsv1.Job) error
 	ListHistoryPage(context.Context, ebsv1.JobPhase, string, int64) (source.ListPage, error)
+	ListOldJobHistoryPage(context.Context, string, int64) (source.ListPage, error)
+	GetHistoryJob(context.Context, string, string, bool) (*ebsv1.Job, error)
+	GetHistoryBuild(context.Context, string, string) (*ebsv1.Build, error)
+	GetHistoryBuildInfo(context.Context, string, string) (*ebsv1.BuildInfo, error)
+	GetHistoryRpmRepo(context.Context, string, string) (*ebsv1.RpmRepo, error)
 	GetJob(context.Context, string, string) (*ebsv1.Job, error)
 	GetRunner(context.Context, string) (*ebsv1.Runner, error)
 	UpdateJobStatus(context.Context, *ebsv1.Job) (*ebsv1.Job, error)
@@ -147,16 +152,67 @@ func (c *apiClient) ListHistoryPage(ctx context.Context, phase ebsv1.JobPhase, t
 	})
 }
 
+func (c *apiClient) ListOldJobHistoryPage(ctx context.Context, token string, limit int64) (source.ListPage, error) {
+	return c.client.ListPage(ctx, ebsv1.SchemeGroupVersion.WithResource("oldjobs"), metav1.ListOptions{
+		LabelSelector: ebsv1.JobRetentionPeriodLabel, Continue: token, Limit: limit,
+	})
+}
+
+func (c *apiClient) GetHistoryBuild(ctx context.Context, project, name string) (*ebsv1.Build, error) {
+	obj, err := c.client.GetWithFields(ctx, source.BuildsGVR, project, name, "metadata,spec.buildType,status.phase")
+	if err != nil {
+		return nil, err
+	}
+	build, ok := obj.(*ebsv1.Build)
+	if !ok || build == nil || build.Namespace != project || build.Name != name {
+		return nil, fmt.Errorf("unexpected Build response for %s/%s: %T", project, name, obj)
+	}
+	return build, nil
+}
+
+func (c *apiClient) GetHistoryBuildInfo(ctx context.Context, project, name string) (*ebsv1.BuildInfo, error) {
+	obj, err := c.client.GetWithFields(ctx, source.BuildInfosGVR, project, name, "metadata,status.phase")
+	if err != nil {
+		return nil, err
+	}
+	info, ok := obj.(*ebsv1.BuildInfo)
+	if !ok || info == nil || info.Namespace != project || info.Name != name {
+		return nil, fmt.Errorf("unexpected BuildInfo response for %s/%s: %T", project, name, obj)
+	}
+	return info, nil
+}
+
+func (c *apiClient) GetHistoryRpmRepo(ctx context.Context, project, name string) (*ebsv1.RpmRepo, error) {
+	const fields = "metadata,status.repository.transition,status.release.phase,status.release.transition"
+	obj, err := c.client.GetWithFields(ctx, source.RpmReposGVR, project, name, fields)
+	if err != nil {
+		return nil, err
+	}
+	repo, ok := obj.(*ebsv1.RpmRepo)
+	if !ok || repo == nil || repo.Namespace != project || repo.Name != name {
+		return nil, fmt.Errorf("unexpected RpmRepo response for %s/%s: %T", project, name, obj)
+	}
+	return repo, nil
+}
+
+func (c *apiClient) GetHistoryJob(ctx context.Context, namespace, name string, oldJob bool) (*ebsv1.Job, error) {
+	gvr := source.JobsGVR
+	if oldJob {
+		gvr = ebsv1.SchemeGroupVersion.WithResource("oldjobs")
+	}
+	return c.getJob(ctx, gvr, namespace, name, "metadata,status.phase,status.endTime")
+}
+
 func (c *apiClient) GetJob(ctx context.Context, namespace, name string) (*ebsv1.Job, error) {
-	return c.getJob(ctx, source.JobsGVR, namespace, name)
+	return c.getJob(ctx, source.JobsGVR, namespace, name, "")
 }
 
 func (c *apiClient) GetOldJob(ctx context.Context, namespace, name string) (*ebsv1.Job, error) {
-	return c.getJob(ctx, ebsv1.SchemeGroupVersion.WithResource("oldjobs"), namespace, name)
+	return c.getJob(ctx, ebsv1.SchemeGroupVersion.WithResource("oldjobs"), namespace, name, "")
 }
 
-func (c *apiClient) getJob(ctx context.Context, resource schema.GroupVersionResource, namespace, name string) (*ebsv1.Job, error) {
-	obj, err := c.client.Get(ctx, resource, namespace, name)
+func (c *apiClient) getJob(ctx context.Context, resource schema.GroupVersionResource, namespace, name, fields string) (*ebsv1.Job, error) {
+	obj, err := c.client.GetWithFields(ctx, resource, namespace, name, fields)
 	if err != nil {
 		return nil, err
 	}

@@ -611,6 +611,14 @@ Internal project-scoped PUT jobs/{name}/finalizers and oldjobs/{name}/finalizers
 
 Gateway exposes neither endpoint. Component-level fine-grained authorization remains unfinished; mTLS identity alone does not imply these calls are already narrowly restricted.
 
+#### Project retention validation
+
+Validate [`ebs.io/job-retention-period`](data-models.md#project-job-retention) consistently. Values must match `^[1-9][0-9]*[hd]Validate [`ebs.io/job-retention-period`](data-models.md#project-job-retention) consistently. Values must match  and fit in a `time.Duration` (`1d` equals `24h`). Reject explicit empty values, `0d`, `-1d`, `1.5d`, `1d2h`, or overflow with `422 Invalid` identifying the metadata key. Do not default an absent key.
+
+- Apply existing Project write permissions. Validate the **annotation** on creation and ordinary updates, allow removal, and never read policy from a Project label.
+- Job creation accepts only the **label** for this key and rejects a matching annotation. Ordinary updates cannot add, remove, or change the label. Status updates preserve metadata. Do not reread Project during validation; its configuration may already have changed.
+- OldJob inherits the frozen label in its snapshot digest and existing ES label index. No new fields, mapping changes, or ES TTL. The [Job Controller](controller-manager~job-controller.md#job-retention) evaluates expiry; DELETE admission stays unchanged.
+
 #### Intent and frozen snapshots
 
 Archive requests accept only two required preconditions, not a caller-supplied Job body:
@@ -632,7 +640,7 @@ State lives in the existing source and archive, not a separate coordinator:
 
 | Action | Initial entry | OldJob outcome |
 | --- | --- | --- |
-| retain | Historical archive policy calls POST archive | Retain until explicitly deleted |
+| retain | Historical archive policy calls POST archive | Retain until OldJob DELETE, including Project expiry cleanup |
 | delete | Ordinary Job DELETE, historical delete, or Build deletion | Continue deleting OldJob after migration |
 
 First retain requires a terminal, non-deleting source with endTime and an existing, non-deleting parent identified by build-name. Existing delete intent does not require the parent to exist. Recovery of recorded intent is not blocked by parent deletion.

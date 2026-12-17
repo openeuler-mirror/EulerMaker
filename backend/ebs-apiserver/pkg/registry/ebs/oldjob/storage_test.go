@@ -199,6 +199,7 @@ func TestOldJobsArchiveLifecycle(t *testing.T) {
 	job := &ebsv1.Job{
 		ObjectMeta: metav1.ObjectMeta{Name: "job", Namespace: "project", UID: "uid", ResourceVersion: "10",
 			DeletionTimestamp: &now, Finalizers: []string{ebsv1.JobArchiveFinalizer, "example.test/other"},
+			Labels:      map[string]string{ebsv1.JobRetentionPeriodLabel: "30d"},
 			Annotations: map[string]string{ebsv1.JobArchiveActionAnnotation: "retain"}},
 		Status: ebsv1.JobStatus{Phase: ebsv1.JobSucceeded, EndTime: now},
 	}
@@ -208,6 +209,14 @@ func TestOldJobsArchiveLifecycle(t *testing.T) {
 	}
 	if old.ResourceVersion != "v1:1:1" || old.DeletionTimestamp != nil || !reflect.DeepEqual(old.Finalizers, []string{ebsv1.JobCleanupFinalizer}) {
 		t.Fatalf("independent lifecycle: %+v", old.ObjectMeta)
+	}
+	if old.Labels[ebsv1.JobRetentionPeriodLabel] != "30d" || !old.Status.EndTime.Equal(&job.Status.EndTime) {
+		t.Fatalf("archive lost retention metadata: %+v", old)
+	}
+	changedPeriod := job.DeepCopy()
+	changedPeriod.Labels[ebsv1.JobRetentionPeriodLabel] = "7d"
+	if _, err := store.Archive(ctx, changedPeriod); !apierrors.IsConflict(err) {
+		t.Fatalf("changed retention did not conflict: %v", err)
 	}
 	digest, err := SnapshotDigest(job)
 	if err != nil {

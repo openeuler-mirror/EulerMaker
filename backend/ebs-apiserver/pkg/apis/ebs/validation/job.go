@@ -17,6 +17,14 @@ import (
 func ValidateJob(obj *ebsv1.Job) field.ErrorList {
 	resources := field.NewPath("spec", "resources")
 	allErrs := validateResourceLevel(obj.Spec.Resources, resources)
+	if _, exists := obj.Annotations[ebsv1.JobRetentionPeriodLabel]; exists {
+		allErrs = append(allErrs, field.Forbidden(field.NewPath("metadata", "annotations").Key(ebsv1.JobRetentionPeriodLabel), "use the Job retention label"))
+	}
+	if value, exists := obj.Labels[ebsv1.JobRetentionPeriodLabel]; exists {
+		if _, err := ebsv1.ParseJobRetentionPeriod(value); err != nil {
+			allErrs = append(allErrs, field.Invalid(field.NewPath("metadata", "labels").Key(ebsv1.JobRetentionPeriodLabel), value, err.Error()))
+		}
+	}
 	allErrs = append(allErrs, validateEffectiveResourceLevels(resources, obj.Spec.Resources)...)
 	if _, err := jobSourcePlan(obj.Spec.Payload); err != nil {
 		allErrs = append(allErrs, field.Invalid(field.NewPath("spec", "payload", "source_plan"), nil, err.Error()))
@@ -86,6 +94,11 @@ func ValidateJob(obj *ebsv1.Job) field.ErrorList {
 
 func ValidateJobUpdate(newObj, oldObj *ebsv1.Job) field.ErrorList {
 	allErrs := ValidateJob(newObj)
+	period, present := newObj.Labels[ebsv1.JobRetentionPeriodLabel]
+	oldPeriod, wasPresent := oldObj.Labels[ebsv1.JobRetentionPeriodLabel]
+	if present != wasPresent || period != oldPeriod {
+		allErrs = append(allErrs, field.Forbidden(field.NewPath("metadata", "labels").Key(ebsv1.JobRetentionPeriodLabel), "Job retention is immutable"))
+	}
 	newPlan, newErr := jobSourcePlan(newObj.Spec.Payload)
 	oldPlan, oldErr := jobSourcePlan(oldObj.Spec.Payload)
 	if newErr == nil && oldErr == nil && !apiequality.Semantic.DeepEqual(newPlan, oldPlan) {

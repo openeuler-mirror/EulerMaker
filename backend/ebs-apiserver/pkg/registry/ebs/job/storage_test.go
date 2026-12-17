@@ -45,8 +45,11 @@ func TestJobStorageStrategies(t *testing.T) {
 		t.Fatalf("initial lifecycle=%+v", created.ObjectMeta)
 	}
 	old := &ebsv1.Job{
-		ObjectMeta: metav1.ObjectMeta{Name: "job-a", Namespace: "project-a", Labels: map[string]string{"owner": "build-a"}},
-		Status:     ebsv1.JobStatus{Phase: ebsv1.JobRunning, Runner: "runner-a"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "job-a", Namespace: "project-a",
+			Labels: map[string]string{"owner": "build-a", ebsv1.JobRetentionPeriodLabel: "12h"},
+		},
+		Status: ebsv1.JobStatus{Phase: ebsv1.JobRunning, Runner: "runner-a"},
 	}
 	old.Spec.Payload = "payload"
 	updated := old.DeepCopy()

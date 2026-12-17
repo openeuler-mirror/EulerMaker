@@ -4,9 +4,11 @@ Go Controller Manager 提供 Kubernetes 风格的 Controller 公共运行框架�
 
 当前只有 `Job` 和 `Runner` 使用 List/Watch；`Build`、`Snapshot`、`BuildInfo` 和 `RpmRepo` 使用 PollingSource，其中 `Build`、`Snapshot` 和 `RpmRepo` 的列表带状态过滤条件。入口已注册这六个 Controller。Snapshot Controller 固化代码仓库 commit，并通过 git-server 驱动仓库同步和 ref 解析。
 
-Job Watch 仅缓存非终态对象。历史 Job 清理在启动时执行一次，之后每轮结束等待 24 小时再分页扫描，每页 500 个摘要对象；默认清理结束超过 30 天的 Job，失败对象留待下一轮扫描。
+Job Watch 仅缓存非终态对象。历史 Job 清理在启动时执行一次，之后每轮结束等待 24 小时再分页扫描，每页 500 个摘要对象；默认处理自 `status.endTime` 起已满 7 天的 Job，失败对象留待下一轮扫描。
 
-`--job-history-action=delete` 为默认策略；设置为 `archive` 时，先通过 apiserver 将完整 Job 保存至 ES `ebs-oldjobs`，确认同一版本后才从 etcd 删除。归档失败保留源 Job，下次扫描重试。历史查询使用 `/apis/ebs/v1/projects/{project}/oldjobs`，不参与 Job Watch；归档不包含产物和日志文件，ES 历史暂不自动过期。
+两种策略均先归档至 ES `ebs-oldjobs` 再移除源 Job。默认 `--job-history-action=delete` 继续清理 OldJob、产物和日志；`archive` 保留归档和数据。历史查询使用 `/apis/ebs/v1/projects/{project}/oldjobs`，不参与 Job Watch。
+
+Project 可设置注解 `ebs.io/job-retention-period: "12h"` 或 `"30d"`，新 Job 与 OldJob 仅保留同名标签。工程期限从原始 `status.endTime` 起算，到期后在每日扫描中确认构建和仓库操作已结束，再发起删除。工程期限可缩短全局保留期，不能延长全局 `delete` 期限；无标签的 OldJob 不自动过期。
 
 ## 构建与测试
 
@@ -35,7 +37,7 @@ docker build -f backend/controller-manager/Dockerfile -t eulermaker/controller-m
   --runner-startup-grace-period=5m \
   --job-runner-lost-grace-period=5m \
   --job-history-gc-enabled=true \
-  --job-history-retention=720h
+  --job-history-retention=168h
 ```
 
 生产环境应通过 `--apiserver-ca` 校验 ebs-apiserver 服务端证书。启用 apiserver 内部证书认证时，还需设置 `--apiserver-client-cert` 和 `--apiserver-client-key`，证书的 URI SAN 为 `spiffe://eulermaker/internal/controller-manager`。进程默认在 `:8080` 提供 `/healthz`、`/readyz` 和 `/metrics`。

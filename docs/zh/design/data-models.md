@@ -122,6 +122,20 @@ type Project struct {
 
 `metadata.annotations["ebs.io/artifacts"]` 指定 Project 使用的 Artifact Manager 实例，值须是 `Config/services` 的 `artifactManagers` 中已有的键；未设置时按 `default` 解释。创建 Project 或修改该 annotation 时，apiserver 实时读取 Config 确认实例存在；其他 Project 更新不重新校验。`/status` 更新不修改该 annotation。RpmRepo Controller 按该字段选择物化与发布请求的实例。
 
+### Job 历史保留周期 <a id="project-job-retention"></a>
+
+在 Project 上用可选注解设置该工程新建 Job 的历史清理期限：
+
+```yaml
+metadata:
+  annotations:
+    ebs.io/job-retention-period: "30d"
+```
+
+值为正整数加小写 `h`（小时）或 `d`（天），如 `12h`、`30d`，`1d` 等于 `24h`。从各 Job 的 `status.endTime` 起算，归档不重新计时。该值不影响执行超时，也不保护数据免于显式删除。修改或移除注解只影响后续新建的 Job，不回填已有 Job 或 OldJob。
+
+未设置时沿用全局策略。全局 `archive` 模式下，未配置的 OldJob 不按时间自动清理；`delete` 模式下，工程配置不能延长全局删除期限。详见 [Job Controller 的到期判定](controller-manager~job-controller.md#job-retention)。
+
 ### ProjectSpec
 
 一个 Project 对应一套发行版构建环境。`distro` 保存发行版标识，不保存镜像地址；所有构建目标共享该值，每个目标只指定架构。镜像映射继续由 `Config/build-target` 管理。构建互斥、增量基准和仓库发布范围统一为 Project + Arch，不从镜像名称推导发行版身份。
@@ -777,6 +791,8 @@ BuildInfo Controller 创建的 Job 在 `metadata.labels` 中记录所属 Build�
 Job 的 `metadata.annotations["ebs.io/artifacts"]` 固化创建时 Project 的 Artifact Manager 实例名，未配置时为 `default`。Runner 用该值从 Gateway 获取的实例地址列表中选择日志和产物上传目标；创建后该 annotation 不可修改。
 
 创建 Job 时，BuildInfo Controller 将 Snapshot 解析出的软件包主仓库完整提交哈希写入 `ebs.io/git-commit` 注解。若父 Build 显式指定了 `ebs.io/git-ref`，还会原样复制该注解。软件包构建历史读取这两个注解，已有 Job 不回填。
+
+按[工程保留周期设计](#project-job-retention)，仅配置了该策略的新 Job 写入 `metadata.labels["ebs.io/job-retention-period"]`。OldJob 归档时保留原标签和 `status.endTime`，两者均不写同名注解。
 
 ### JobSpec
 

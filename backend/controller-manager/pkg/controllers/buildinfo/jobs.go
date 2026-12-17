@@ -477,6 +477,11 @@ func (c *Controller) jobForSpec(
 			Payload:        c.jobPayload(round, configured, specName, depend, snapshot, contentURL, sources),
 		},
 	}
+	if round.project != nil {
+		if value, ok := round.project.Annotations[ebsv1.ProjectJobRetentionPeriodAnnotation]; ok {
+			job.Labels[ebsv1.JobRetentionPeriodLabel] = value
+		}
+	}
 	if ref, ok := round.build.Annotations[ebsv1.BuildGitRefAnnotation]; ok {
 		job.Annotations[ebsv1.BuildGitRefAnnotation] = ref
 	}

@@ -374,6 +374,24 @@ func validProject() *ebsv1.Project {
 	}
 }
 
+func TestProjectJobRetentionPeriod(t *testing.T) {
+	project := validProject()
+	project.Annotations = map[string]string{ebsv1.ProjectJobRetentionPeriodAnnotation: "30d"}
+	assertErrorList(t, ValidateProject(project), 0, nil)
+	assertErrorList(t, ValidateProjectUpdate(project, validProject()), 0, nil)
+	assertErrorList(t, ValidateProjectUpdate(validProject(), project), 0, nil)
+	project.Annotations[ebsv1.ProjectJobRetentionPeriodAnnotation] = "12h"
+	assertErrorList(t, ValidateProjectUpdate(project, validProject()), 0, nil)
+	for _, value := range []string{"", "0d", "24m", "106752d"} {
+		project.Annotations[ebsv1.ProjectJobRetentionPeriodAnnotation] = value
+		for _, errs := range []field.ErrorList{ValidateProject(project), ValidateProjectUpdate(project, validProject())} {
+			assertErrorList(t, errs, 1, map[string]field.ErrorType{
+				"metadata.annotations[ebs.io/job-retention-period]": field.ErrorTypeInvalid,
+			})
+		}
+	}
+}
+
 func TestValidateProjectArtifactInstance(t *testing.T) {
 	content := &ebsv1.ServiceConfigContent{ArtifactManagers: map[string]ebsv1.ServiceEndpoints{
 		"default": {},

@@ -111,6 +111,20 @@ type Project struct {
 
 metadata.annotations["ebs.io/artifacts"] selects an existing artifactManagers key in Config/services; omission means default. API Server reads Config to validate existence on Project creation or annotation change, not unrelated updates. /status cannot change it. RpmRepo Controller uses it to select materialization/publication instances.
 
+### Job history retention <a id="project-job-retention"></a>
+
+Set this optional Project annotation to schedule cleanup of newly created Jobs:
+
+```yaml
+metadata:
+  annotations:
+    ebs.io/job-retention-period: "30d"
+```
+
+Use a positive integer followed by lowercase `h` (hours) or `d` (days), e.g. `12h` or `30d`. Each day is 24 hours. Retention starts at the Job's `status.endTime`. Archival does not restart the clock. This setting neither changes execution timeouts nor blocks explicit deletion. Changing or removing it affects only new Jobs; existing Jobs and OldJobs are not backfilled.
+
+Omission preserves the global policy. In `archive` mode, unlabeled OldJobs do not expire automatically. In `delete` mode, a Project cannot extend the global deletion deadline. See [Job Controller expiry rules](controller-manager~job-controller.md#job-retention).
+
 ### ProjectSpec
 
 One Project represents one distribution build environment. distro is a distribution identifier, not an image reference; all targets share it and specify architecture separately. Config/build-target maps images. Build exclusion, incremental baselines, and publication scope are Project + Arch, never inferred from image names.
@@ -710,6 +724,8 @@ BuildInfo-generated Jobs label Build, spec, and repository using ebs.io/build-na
 Job annotation ebs.io/artifacts freezes Project's selected Artifact Manager name, defaulting to default. Runner chooses upload/log endpoints from Gateway's instance list using that name. The annotation is immutable.
 
 When creating a Job, the BuildInfo Controller writes the full commit hash resolved by the Snapshot for the main package repository to `ebs.io/git-commit`. It also copies the parent Build’s `ebs.io/git-ref` annotation when present. Package build history reads both annotations. Existing Jobs remain unchanged.
+
+Under the [retention policy](#project-job-retention), only newly created Jobs with a configured policy receive `metadata.labels["ebs.io/job-retention-period"]`. OldJob inherits the label and original `status.endTime`. Neither object carries a matching annotation.
 
 ### JobSpec
 

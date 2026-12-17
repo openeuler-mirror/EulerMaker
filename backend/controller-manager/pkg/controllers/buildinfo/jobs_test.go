@@ -451,7 +451,8 @@ func TestJobForSpecConstruction(t *testing.T) {
 	seeded := client.SeedBuildInfo(bi)
 	round := &reconcileRound{key: key, current: seeded, build: testBuildObj("full"), failures: c.newRoundFailures(key)}
 	round.project = &ebsv1.Project{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
-		ebsv1.ProjectArtifactsAnnotation: "art-01",
+		ebsv1.ProjectArtifactsAnnotation:          "art-01",
+		ebsv1.ProjectJobRetentionPeriodAnnotation: "30d",
 	}}}
 	snapshot := testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true})
 	depend := dependEntry("a")
@@ -478,10 +479,11 @@ func TestJobForSpecConstruction(t *testing.T) {
 		t.Fatalf("job meta = %s/%s, want %s/job-x", job.Namespace, job.Name, testNS)
 	}
 	wantLabels := map[string]string{
-		ebsv1.JobBuildNameLabel:    testBuild,
-		ebsv1.JobSpecNameLabel:     labelcodec.Encode("a"),
-		ebsv1.JobPackageNameLabel:  packageNameLabelValue("repo1"),
-		ebsv1.BuildTargetArchLabel: testArch,
+		ebsv1.JobRetentionPeriodLabel: "30d",
+		ebsv1.JobBuildNameLabel:       testBuild,
+		ebsv1.JobSpecNameLabel:        labelcodec.Encode("a"),
+		ebsv1.JobPackageNameLabel:     packageNameLabelValue("repo1"),
+		ebsv1.BuildTargetArchLabel:    testArch,
 	}
 	for k, want := range wantLabels {
 		if job.Labels[k] != want {
@@ -543,6 +545,11 @@ func TestJobForSpecConstruction(t *testing.T) {
 	}
 	if len(payload) != 10 {
 		t.Errorf("payload = %v, want only the ten recognized fields", payload)
+	}
+	delete(round.project.Annotations, ebsv1.ProjectJobRetentionPeriodAnnotation)
+	next := c.jobForSpec(round, "a", &depend, snapshot, testImage, testRepoURL, resource, testScriptRef(), "job-y", 3, nil)
+	if _, present := next.Labels[ebsv1.JobRetentionPeriodLabel]; present || job.Labels[ebsv1.JobRetentionPeriodLabel] != "30d" {
+		t.Fatalf("retention after redispatch: original=%v next=%v", job.Labels, next.Labels)
 	}
 }
 
@@ -1470,6 +1477,9 @@ func TestDispatchSpecAlreadyExistsConfirms(t *testing.T) {
 	// A previous round's create already landed (the List missed it): the deterministic name collides, AlreadyExists
 	// triggers the identity verification confirms the existing Job without creating a duplicate.
 	existing := seedJobAt(client, seeded, "a", 1, ebsv1.JobRunning, testStart)
+	round.project = &ebsv1.Project{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+		ebsv1.ProjectJobRetentionPeriodAnnotation: "7d",
+	}}}
 	depend := dependEntry("a")
 	snapshot := testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true})
 
@@ -1479,6 +1489,9 @@ func TestDispatchSpecAlreadyExistsConfirms(t *testing.T) {
 	}
 	if got := len(listJobs(t, client)); got != 1 {
 		t.Fatalf("jobs = %d, want 1 (no duplicate)", got)
+	}
+	if _, present := listJobs(t, client)[0].Labels[ebsv1.JobRetentionPeriodLabel]; present {
+		t.Fatal("confirmation applied a later Project retention period to an existing Job")
 	}
 	if got := listJobs(t, client)[0].Name; got != existing.Name {
 		t.Fatalf("job name = %q, want existing job %q", got, existing.Name)

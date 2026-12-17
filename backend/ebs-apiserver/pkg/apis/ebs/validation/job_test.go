@@ -98,6 +98,27 @@ func TestJobSourcePlanImmutable(t *testing.T) {
 	}
 }
 
+func TestJobRetentionPeriod(t *testing.T) {
+	job := validJob()
+	job.Labels = map[string]string{ebsv1.JobRetentionPeriodLabel: "30d"}
+	assertErrorList(t, ValidateJob(job), 0, nil)
+	assertErrorList(t, ValidateJobUpdate(job.DeepCopy(), job), 0, nil)
+	changed := job.DeepCopy()
+	changed.Labels[ebsv1.JobRetentionPeriodLabel] = "12h"
+	assertErrorList(t, ValidateJob(changed), 0, nil)
+	for _, errs := range []field.ErrorList{ValidateJobUpdate(job, validJob()), ValidateJobUpdate(validJob(), job), ValidateJobUpdate(changed, job)} {
+		assertErrorList(t, errs, 1, map[string]field.ErrorType{"metadata.labels[ebs.io/job-retention-period]": field.ErrorTypeForbidden})
+	}
+	for _, value := range []string{"", "0d", "0h", "106752d"} {
+		changed.Labels[ebsv1.JobRetentionPeriodLabel] = value
+		assertErrorList(t, ValidateJob(changed), 1, map[string]field.ErrorType{"metadata.labels[ebs.io/job-retention-period]": field.ErrorTypeInvalid})
+	}
+	job.Annotations = map[string]string{ebsv1.JobRetentionPeriodLabel: "30d"}
+	for _, errs := range []field.ErrorList{ValidateJob(job), ValidateJobUpdate(job, job.DeepCopy())} {
+		assertErrorList(t, errs, 1, map[string]field.ErrorType{"metadata.annotations[ebs.io/job-retention-period]": field.ErrorTypeForbidden})
+	}
+}
+
 func TestValidateJob(t *testing.T) {
 	errs := ValidateJob(validJob())
 	assertErrorList(t, errs, 0, nil)

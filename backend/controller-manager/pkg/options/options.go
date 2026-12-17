@@ -102,7 +102,7 @@ func Parse(args []string) (Options, error) {
 		Manager:         ManagerOptions{Controllers: "*", Workers: 6, ControllerMaxRetries: 15, CacheSyncTimeout: 2 * time.Minute, ShutdownTimeout: 30 * time.Second, SlowRetryInitialDelay: 30 * time.Second, SlowRetryMaxDelay: 15 * time.Minute, SlowRetryJitter: 0.2},
 		Source:          SourceOptions{PollPeriod: 10 * time.Second, PollPageSize: 500, SourceStaleThreshold: 2 * time.Minute, ResyncPeriod: 10 * time.Minute},
 		Health:          HealthOptions{Address: ":8080"},
-		Job:             JobControllerOptions{RunnerLostGracePeriod: 5 * time.Minute, HistoryGCEnabled: true, HistoryRetention: 720 * time.Hour, HistoryAction: "delete"},
+		Job:             JobControllerOptions{RunnerLostGracePeriod: 5 * time.Minute, HistoryGCEnabled: true, HistoryRetention: 7 * 24 * time.Hour, HistoryAction: "delete"},
 		Runner:          RunnerControllerOptions{HeartbeatTimeout: 2 * time.Minute, StartupGracePeriod: 5 * time.Minute},
 		RpmRepo:         RpmRepoControllerOptions{MaxJobsPerBatch: 100, MaterializeRetryLimit: 3},
 		ArtifactManager: ArtifactManagerOptions{Timeout: 30 * time.Second},

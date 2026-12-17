@@ -704,6 +704,14 @@ oldjobs 复用 Job/JobList，不新增 Go 类型或 GVK。discovery 声明 get/l
 
 Gateway 不开放这些内部入口。组件细粒度授权仍待实现，当前 mTLS 身份识别不等于已经限制上述调用。
 
+#### 工程保留周期校验
+
+对 [`ebs.io/job-retention-period`](data-models.md#project-job-retention) 使用同一格式校验：值须匹配 `^[1-9][0-9]*[hd]对 [`ebs.io/job-retention-period`](data-models.md#project-job-retention) 使用同一格式校验：值须匹配 ，且能安全换算为 `time.Duration`（`1d` 等于 `24h`）。显式空值、`0d`、`-1d`、`1.5d`、`1d2h` 或溢出均返回 `422 Invalid`，指出对应的 metadata 键。缺省不填默认值。
+
+- Project 创建及普通更新按现有工程写权限校验 **annotation**，允许移除；不从同名 label 读取策略。
+- Job 创建只接受该键的 **label**，拒绝同名 annotation。创建后普通更新禁止增删或改变该标签，`/status` 保留原 metadata。校验不回读 Project，避免与新一轮配置竞争。
+- OldJob 从冻结快照继承标签，纳入摘要及现有 ES 标签索引；不新增字段、mapping 或 ES TTL。到期判定归 [Job Controller](controller-manager~job-controller.md#job-retention)，不改变 DELETE 的准入条件。
+
 #### 归档意图与快照
 
 归档请求只接受两个必填前置条件，不接收客户端 Job 正文：
@@ -725,7 +733,7 @@ Gateway 不开放这些内部入口。组件细粒度授权仍待实现，当前
 
 | action | 登记入口 | OldJob 处理 |
 | --- | --- | --- |
-| retain | 历史 archive 策略首次调用 POST archive | 迁移后保留，直到显式 DELETE OldJob |
+| retain | 历史 archive 策略首次调用 POST archive | 迁移后保留，直到收到 OldJob DELETE（含工程到期清理） |
 | delete | 普通 Job DELETE、历史 delete 或 Build 删除 | 迁移后继续删除 OldJob |
 
 首次 retain 要求源 Job 终态、endTime 非零、未删除，并检查 build-name 对应的父 Build 存在且未删除。已有 delete 意图的归档不检查父 Build 是否仍存在。已有意图恢复不受父对象删除阻断。

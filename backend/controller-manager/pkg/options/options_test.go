@@ -70,7 +70,7 @@ func TestParseDevelopmentOptions(t *testing.T) {
 	if o.Manager.SlowRetryInitialDelay != 30*time.Second || o.Manager.SlowRetryMaxDelay != 15*time.Minute || o.Manager.SlowRetryJitter != 0.2 {
 		t.Fatalf("unexpected slow retry defaults: %+v", o.Manager)
 	}
-	if o.Job.RunnerLostGracePeriod != 5*time.Minute || !o.Job.HistoryGCEnabled || o.Job.HistoryRetention != 720*time.Hour || o.Job.HistoryAction != "delete" {
+	if o.Job.RunnerLostGracePeriod != 5*time.Minute || !o.Job.HistoryGCEnabled || o.Job.HistoryRetention != 168*time.Hour || o.Job.HistoryAction != "delete" {
 		t.Fatalf("unexpected Job controller defaults: %+v", o)
 	}
 	if o.Runner.HeartbeatTimeout != 2*time.Minute || o.Runner.StartupGracePeriod != 5*time.Minute {
@@ -137,6 +137,7 @@ func TestParseFlatFlagsIntoNestedOptions(t *testing.T) {
 		"--poll-page-size=100",
 		"--job-runner-lost-grace-period=1m",
 		"--job-history-gc-enabled=false",
+		"--job-history-retention=72h",
 		"--runner-heartbeat-timeout=3m",
 		"--runner-startup-grace-period=6m",
 	})
@@ -146,7 +147,7 @@ func TestParseFlatFlagsIntoNestedOptions(t *testing.T) {
 	if o.Manager.Workers != 3 || o.Source.PollPageSize != 100 {
 		t.Fatalf("flat common flags were not stored in nested options: %+v", o)
 	}
-	if o.Job.RunnerLostGracePeriod != time.Minute || o.Job.HistoryGCEnabled {
+	if o.Job.RunnerLostGracePeriod != time.Minute || o.Job.HistoryGCEnabled || o.Job.HistoryRetention != 72*time.Hour {
 		t.Fatalf("flat Job flags were not stored in nested options: %+v", o.Job)
 	}
 	if o.Runner.HeartbeatTimeout != 3*time.Minute || o.Runner.StartupGracePeriod != 6*time.Minute {
