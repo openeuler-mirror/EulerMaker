@@ -31,7 +31,6 @@ test("build history shows a separate publication badge only for non-single build
       setup: () => ({
         build: { spec: { buildType } },
         pendingBuildDeletions: {},
-        isLatestPublishedBuild: () => false,
         buildDisplayStatus: () => "BuildCompleted",
         buildPublishStatus: () => "NotPublishing",
       }),

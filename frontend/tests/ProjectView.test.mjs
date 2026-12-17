@@ -74,6 +74,43 @@ function setup() {
   return { state, actions, current, calls, options, load };
 }
 
+test("package history lists each Job and expands artifacts and logs only under the selected row", async () => {
+  const table = descriptor.template.content.match(/<table class="project-table package-job-table"[\s\S]*?<\/table>/)[0];
+  const render = new Function("Vue", compile(table, { mode: "function", prefixIdentifiers: true }).code)(Vue);
+  const app = Vue.createSSRApp({
+    setup: () => ({
+      name: "demo", expandedPackageJobName: "built", showPackageJobLog: true,
+      packageHistoryJobs: [
+        { metadata: { name: "waiting", creationTimestamp: "created", labels: { "ebs.io/target-arch": "x86_64" } }, status: { phase: "Pending" } },
+        {
+          metadata: {
+            name: "built", labels: { "ebs.io/target-arch": "aarch64" },
+            annotations: {
+              "ebs.io/artifacts": "art-02", "ebs.io/git-ref": "refs/merge-requests/501/head",
+              "ebs.io/git-commit": "0123456789abcdef0123456789abcdef01234567",
+            },
+          },
+          status: { phase: "Succeeded", startTime: "started" },
+        },
+      ],
+      jobArtifactPath, formatDate: value => value, t: key => key === "common.emptyValue" ? "—" : key,
+    }),
+    render,
+  });
+  app.component("StatusBadge", ({ value }) => value);
+  app.component("PackageJobArtifacts", { props: ["jobPath"], render() { return "RPMs " + this.jobPath; } });
+  app.component("JobLogInline", { props: ["jobPath"], render() { return "Logs " + this.jobPath; } });
+  const html = await renderToString(app);
+  const rows = html.match(/<tr[^>]*>[\s\S]*?<\/tr>/g);
+  assert.equal(rows.length, 4);
+  assert.match(rows[0], /<th scope="col">Git ref<\/th>\s*<th scope="col">Commit ID<\/th>/);
+  assert.match(rows[1], /aria-expanded="false".*waiting.*<td>—<\/td>.*<span>—<\/span>.*x86_64.*Pending.*created/);
+  assert.match(rows[2], /aria-expanded="true".*built.*>refs\/merge-requests\/501\/head<.*>0123456789ab<.*aarch64.*Succeeded.*started/);
+  assert.ok(rows[2].includes('<code title="0123456789abcdef0123456789abcdef01234567">0123456789ab</code>'));
+  assert.ok(rows[3].includes('colspan="6"'));
+  for (const kind of ["RPMs", "Logs"]) assert.ok(rows[3].includes(kind + " /art-02/artifacts/v1/projects/demo/jobs/built"));
+});
+
 test("Repo download follows the current project instance independently of historical Jobs", async () => {
   const view = setup();
   const link = descriptor.template.content.match(/<a v-if="repoDownloadPath"[\s\S]*?<\/span>/)[0];
@@ -171,6 +208,25 @@ test("failed package loading blocks deletion; failed writes retain the template 
   assert.equal(view.state.deletingPackage.value, false);
 });
 
+test("package repository search matches only package names", async () => {
+  const view = setup();
+  view.current.spec.packageRepos = [
+    { name: "GCC-tools" },
+    { name: "rpm", url: "https://other.example/gcc.git", ref: "refs/heads/stable" },
+    { name: "bash", commitID: "a".repeat(40) },
+  ];
+  await view.load();
+  const search = query => {
+    view.state.packageSearch.value = query;
+    return view.actions.filteredPackageRepos.value.map(repo => repo.name);
+  };
+  assert.deepEqual(search("  gCc  "), ["GCC-tools"]);
+  for (const query of ["atomgit.com", "other.example", "stable", "master", "aaaaaaaa"]) {
+    assert.deepEqual(search(query), [], query);
+  }
+  assert.deepEqual(search("  "), ["GCC-tools", "rpm", "bash"]);
+});
+
 test("package URL display and tooltip resolve the template without changing stored values", async () => {
   const view = setup();
   await view.load();
@@ -186,8 +242,6 @@ test("package URL display and tooltip resolve the template without changing stor
   assert.deepEqual(clone(view.state.project.value), before);
   assert.equal(view.actions.packageDisplayURL({ name: "gcc", url: "https://other.example/gcc.git" }), "https://other.example/gcc.git");
   assert.equal(view.actions.packageDisplayURL({ name: "包 #?%" }), "https://atomgit.com/src-openeuler/%E5%8C%85%20%23%3F%25.git");
-  view.state.packageSearch.value = "atomgit.com/src-openeuler/gcc.git";
-  assert.deepEqual(view.actions.filteredPackageRepos.value.map(repo => repo.name), ["gcc"]);
   view.state.project.value.spec.packageURLTemplate = "https://new.example/{name}.git";
   assert.equal(view.actions.packageDisplayURL(repo), "https://new.example/gcc.git");
   delete view.state.project.value.spec.packageURLTemplate;
@@ -240,11 +294,8 @@ test("package Git ref shows raw values with commit, repository and project prece
     assert.equal(html, `<span class="package-git-ref" title="${expected}">${expected}</span>`);
   }
   assert.deepEqual(clone(view.state.project.value), before);
-  view.state.packageSearch.value = "refs/heads/master";
-  assert.equal(view.actions.filteredPackageRepos.value.length, 2);
   view.state.project.value.spec.defaultRef = "refs/tags/v2";
   assert.equal(view.actions.packageDisplayRef({ name: "gcc" }), "refs/tags/v2");
-  assert.equal(view.actions.filteredPackageRepos.value.length, 0);
   delete view.state.project.value.spec.defaultRef;
   assert.equal(view.actions.packageDisplayRef({ name: "gcc" }), "");
 });

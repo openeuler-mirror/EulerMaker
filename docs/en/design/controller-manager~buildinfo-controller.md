@@ -982,6 +982,8 @@ status:                                            # apiserver forces initial Pe
 | labels[ebs.io/target-arch] | Build.spec.arch, required for RpmRepo target checks |
 | annotations[ebs.io/dispatch-generation] | Decimal generation, verified with UID-based name; no resource-configuration provenance annotation |
 | annotations[ebs.io/artifacts] | Frozen selected Project instance or default; immutable after creation; Runner uses it for uploads |
+| annotations[ebs.io/git-ref] | Copy the parent Build annotation verbatim when present for display in package build history |
+| annotations[ebs.io/git-commit] | Full commit hash of the main package repository from `Snapshot.status.packageRepoStatuses[depend.RepoName].commitID`, matching `commit_id` in the Job payload |
 | spec.priority | Held parent Build priority, defaulted by apiserver to community 5/personal 0; same for all types/generations, not duplicated in BuildInfo |
 | spec.runtime | ct; matching server fallback |
 | spec.runtimeSpec | RawExtension with frozen image and networkMode=host; Runner configures Docker/containerd host networking ([Runner](runner.md)) |

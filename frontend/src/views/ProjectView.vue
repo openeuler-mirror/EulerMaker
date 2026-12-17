@@ -103,21 +103,59 @@
       <article v-if="selectedPackageName" class="content-panel package-detail-panel">
         <div class="section-heading"><div><h2>{{ selectedPackageName }}</h2></div><button class="package-detail-close" type="button" :aria-label="t('project.closePackageDetails')" @click="closePackageDetails"><Close /></button></div>
         <section class="package-detail-section">
-          <div class="section-heading"><div><h3>{{ t("project.packageJobHistory") }}</h3></div><span v-if="!packageHistoryLoading && !packageHistoryErrorKey">{{ t("common.count", { count: packageHistoryJobs.length }) }}</span></div>
+          <div class="section-heading">
+            <h3>{{ t("project.packageJobHistory") }}<small v-if="project.spec?.distro">{{ project.spec.distro }}</small></h3>
+            <span v-if="!packageHistoryLoading && !packageHistoryErrorKey">{{ t("common.count", { count: packageHistoryJobs.length }) }}</span>
+          </div>
           <div v-if="packageHistoryLoading" class="skeleton-list" :aria-label="t('project.loadingPackageJobs')"><span v-for="item in 3" :key="item"></span></div>
           <div v-else-if="packageHistoryErrorKey" class="inline-error compact-error" role="alert"><WarningFilled /><span>{{ t(packageHistoryErrorKey) }}</span><button type="button" @click="loadPackageHistory">{{ t("common.reload") }}</button></div>
           <p v-else-if="!packageHistoryJobs.length" class="config-empty">{{ t("project.noPackageJobs") }}</p>
-          <div v-else class="package-job-list">
-            <div v-for="job in packageHistoryJobs" :key="job.metadata?.name" class="package-job-item">
-              <div class="package-job-heading"><button v-if="job.metadata?.name" class="job-name-link job-name-button" type="button" :aria-expanded="expandedPackageJobName === job.metadata.name" @click="togglePackageJobDetails(job.metadata.name)">{{ job.metadata.name }}</button><StatusBadge :value="job.status?.phase" /></div>
-              <span>{{ project.spec?.distro || t("common.emptyValue") }} · {{ job.metadata?.labels?.["ebs.io/target-arch"] || t("common.emptyValue") }}</span>
-              <time>{{ formatDate(job.status?.startTime || job.metadata?.creationTimestamp) }}</time>
-              <div v-if="expandedPackageJobName === job.metadata?.name && job.metadata?.name" class="package-job-details">
-                <PackageJobArtifacts v-if="job.status?.phase === 'Succeeded' || job.status?.phase === 'Failed'" :job-path="jobArtifactPath(name, job)" :succeeded="job.status?.phase === 'Succeeded'" />
-                <button class="text-button package-job-log-toggle" type="button" :aria-expanded="showPackageJobLog" @click="showPackageJobLog = !showPackageJobLog">{{ t(showPackageJobLog ? 'jobLog.collapse' : 'jobLog.expand') }}</button>
-                <JobLogInline v-if="showPackageJobLog" :job-path="jobArtifactPath(name, job)" />
-              </div>
-            </div>
+          <div v-else class="project-table-wrap package-job-list">
+            <table class="project-table package-job-table" :aria-label="t('project.packageJobHistory')">
+              <thead>
+                <tr>
+                  <th scope="col">{{ t("jobControl.name") }}</th>
+                  <th scope="col">Git ref</th>
+                  <th scope="col">Commit ID</th>
+                  <th scope="col">{{ t("projects.targetArch") }}</th>
+                  <th scope="col">{{ t("jobControl.phase") }}</th>
+                  <th scope="col">{{ t("jobControl.startedAt") }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <template v-for="job in packageHistoryJobs" :key="job.metadata?.uid || job.metadata?.name">
+                  <tr>
+                    <td>
+                      <button v-if="job.metadata?.name" class="job-name-link job-name-button" type="button"
+                        :aria-expanded="expandedPackageJobName === job.metadata.name" @click="togglePackageJobDetails(job.metadata.name)">
+                        {{ job.metadata.name }}
+                      </button>
+                      <span v-else>{{ t("common.emptyValue") }}</span>
+                    </td>
+                    <td :title="job.metadata?.annotations?.['ebs.io/git-ref']">{{ job.metadata?.annotations?.["ebs.io/git-ref"] || t("common.emptyValue") }}</td>
+                    <td>
+                      <code v-if="job.metadata?.annotations?.['ebs.io/git-commit']" :title="job.metadata.annotations['ebs.io/git-commit']">{{ job.metadata.annotations["ebs.io/git-commit"].slice(0, 12) }}</code>
+                      <span v-else>{{ t("common.emptyValue") }}</span>
+                    </td>
+                    <td>{{ job.metadata?.labels?.["ebs.io/target-arch"] || t("common.emptyValue") }}</td>
+                    <td><StatusBadge :value="job.status?.phase" /></td>
+                    <td><time>{{ formatDate(job.status?.startTime || job.metadata?.creationTimestamp) }}</time></td>
+                  </tr>
+                  <tr v-if="job.metadata?.name && expandedPackageJobName === job.metadata.name" class="spec-jobs-row">
+                    <td colspan="6">
+                      <div class="package-job-details">
+                        <PackageJobArtifacts v-if="job.status?.phase === 'Succeeded' || job.status?.phase === 'Failed'"
+                          :job-path="jobArtifactPath(name, job)" :succeeded="job.status.phase === 'Succeeded'" />
+                        <button class="text-button package-job-log-toggle" type="button" :aria-expanded="showPackageJobLog" @click="showPackageJobLog = !showPackageJobLog">
+                          {{ t(showPackageJobLog ? 'jobLog.collapse' : 'jobLog.expand') }}
+                        </button>
+                        <JobLogInline v-if="showPackageJobLog" :job-path="jobArtifactPath(name, job)" />
+                      </div>
+                    </td>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
           </div>
         </section>
       </article>
@@ -176,7 +214,6 @@
                 <button class="build-history-copy" type="button" :disabled="!build.metadata?.name" :class="{ copied: copiedBuildName === build.metadata?.name }" :aria-label="copiedBuildName === build.metadata?.name ? t('project.copied') : t('project.copyBuildName')" :title="copiedBuildName === build.metadata?.name ? t('project.copied') : t('project.copyBuildName')" @click="copyBuildName(build.metadata?.name)"><Check v-if="copiedBuildName === build.metadata?.name" /><DocumentCopy v-else /></button>
                 <div class="build-history-statuses">
                   <StatusBadge :value="build.metadata?.uid && pendingBuildDeletions[build.metadata?.name || ''] === build.metadata.uid ? 'Deleting' : buildDisplayStatus(build)" />
-                  <small v-if="isLatestPublishedBuild(build) && !build.metadata?.deletionTimestamp">{{ t('project.latestPublishedBuild') }}</small>
                   <StatusBadge v-if="build.spec?.buildType !== 'single'" :value="buildPublishStatus(build)" />
                 </div>
               </div>
@@ -648,8 +685,7 @@ const packageDraft = ref<{ name: string; url: string; ref: PackageRefInput }>({ 
 const filteredPackageRepos = computed(() => {
   const repos = project.value?.spec?.packageRepos || [];
   const query = packageSearch.value.trim().toLowerCase();
-  return query ? repos.filter((repo) => [repo.name, packageDisplayURL(repo), packageDisplayRef(repo), repo.ref]
-    .some((value) => value?.toLowerCase().includes(query))) : repos;
+  return query ? repos.filter((repo) => repo.name?.toLowerCase().includes(query)) : repos;
 });
 const packageTotalPages = computed(() => Math.max(1, Math.ceil(filteredPackageRepos.value.length / packagePageSize.value)));
 const paginatedPackageRepos = computed(() => {
