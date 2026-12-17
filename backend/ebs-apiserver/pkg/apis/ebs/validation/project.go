@@ -11,7 +11,7 @@ import (
 )
 
 func ValidateProject(obj *ebsv1.Project) field.ErrorList {
-	allErrs := validateBuildPayloadSourcePlan(obj.Spec.BuildPayload)
+	allErrs := validateBuildPayload(obj.Spec.BuildPayload)
 	if value, exists := obj.Labels[ebsv1.BuildPurposeLabel]; exists && value != ebsv1.BuildPurposeGating {
 		allErrs = append(allErrs, field.NotSupported(field.NewPath("metadata", "labels").Key(ebsv1.BuildPurposeLabel), value, []string{ebsv1.BuildPurposeGating}))
 	}

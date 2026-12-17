@@ -956,7 +956,7 @@ spec:
   runtimeSpec:
     image: ${buildInfo.spec.image}                  # frozen at BuildInfo creation
     networkMode: host                              # host networking for the build container
-  timeoutSeconds: 10800                            # 3 hours; same apiserver fallback
+  timeoutSeconds: 7200                            # 2 hours when timeout_seconds is omitted
   resources:                                       # Config/build-resource rules
     requests:
       cpu: "8"
@@ -986,7 +986,7 @@ status:                                            # apiserver forces initial Pe
 | spec.runtime | ct; matching server fallback |
 | spec.runtimeSpec | RawExtension with frozen image and networkMode=host; Runner configures Docker/containerd host networking ([Runner](runner.md)) |
 | spec.scriptRefs | One observed Script name/UID/resourceVersion; default rpmbuild or selected script. Failed GET prevents creation; reference does not freeze execution-time body |
-| spec.timeoutSeconds | 10800 (3 hours), matching server default |
+| spec.timeoutSeconds | Execution seconds per Job, default 7200. All build types and retries use `buildPayload.timeout_seconds` frozen at BuildInfo creation. Later Project changes do not affect that BuildInfo. The key is not forwarded to the Job payload. |
 | spec.resources | Deep-copy CPU/memory requests/limits from Config/build-resource: default → packages[packageName].default → packages[packageName].arches[arch], fieldwise. Unavailable configuration pauses under E-27 ([matching rules](data-models~config.md#32-matching-and-validation)) |
 | spec.nodeSelector | ebs.io/runner-arch=Build.arch; gating adds ebs.io/pool=gating based on frozen Build ebs.io/build-purpose, never current Project labels |
 | spec.tolerations | Empty normally; gating adds key=ebs.io/dedicated,value=gating,operator=Equal,effect=NoSchedule and label ebs.io/build-purpose=gating ([labels](../../zh/design/labels.md#34-门禁构建用途)); same for redispatch |
@@ -1012,7 +1012,7 @@ status:                                            # apiserver forces initial Pe
 3. Serialize to Job.spec.payload JSON; Project/BuildInfo input remains YAML. Logical artifact references contain no management internal address. Runner resolves accessible endpoints and writes /workspace/payload.json for script JSON consumption.
 4. Reuse this round's BuildInfo, parent-guard Project/Build, and Snapshot (init step 0 or Processing step 2.2). Snapshot errors retry, including defensive 404; never silently skip source injection. Non-single repository/prefer reads use the same current contentURL and frozen bootstrap sources, refreshed before creation rather than stale initial-graph metadata. Unavailable XML prevents new Jobs; never forward global prefer directly. Single follows 6.2.3.
 
-**Server defaults/overrides:** SetDefaults_Job fills empty runtime with ct and zero timeout with 10800. PrepareForCreate replaces the entire status with Pending/Pending. Apiserver assigns UID/resourceVersion/generation/creationTimestamp; creationTimestamp supplies generation ordering.
+**Server defaults/overrides:** SetDefaults_Job fills empty runtime with ct and zero timeout with 7200. PrepareForCreate replaces the entire status with Pending/Pending. Apiserver assigns UID/resourceVersion/generation/creationTimestamp; creationTimestamp supplies generation ordering.
 
 **Execution-side writes (read-only here):** Runner writes runner/startTime/endTime/message (execution/upload errors), stage Pending → Running → PostRun, and terminal phase Succeeded/Failed/Aborted. PostRun is a stage, not a phase. Runner copies structured script result for 6.4.6 backfill.
 

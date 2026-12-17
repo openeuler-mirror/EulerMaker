@@ -1136,7 +1136,7 @@ spec:
   runtimeSpec:
     image: ${buildInfo.spec.image}                   # 复用创建 BuildInfo 时固化的镜像
     networkMode: host                                 # controller：构建容器使用宿主机网络
-  timeoutSeconds: 10800                             # controller 常量（3 小时）；apiserver 同值兜底
+  timeoutSeconds: 7200                             # 未配置 timeout_seconds 时默认 2 小时
   resources:                                        # controller：查集群级 Config/build-resource 解析（逐层覆盖见 15.3.1 契约表）
     requests:
       cpu: "8"
@@ -1169,7 +1169,7 @@ status:                                             # 创建时恒 Pending/Pendi
 | `spec.runtime` | `"ct"` | 常量；apiserver `SetDefaults_Job` 同值兜底（见下"apiserver 默认与覆写"）                                                                      |
 | `spec.runtimeSpec` | `{"image": BuildInfo.spec.image, "networkMode":"host"}` | RawExtension；镜像直接取自 BuildInfo.spec.image，同一 Build 的所有 Job 使用相同引用。Runner 按所选 Docker/containerd 后端配置宿主机网络，运行时契约见 [Runner 设计](runner.md) |
 | `spec.scriptRefs` | 创建时 Script 的 name、UID、resourceVersion，当前写入一个元素 | 从 `buildPayload.rpmbuild_script` 选名，未配置时使用 `rpmbuild`；GET Script 后写入观测值，不下发 `rpmbuild_script` 到 Job payload。读取失败不创建 Job；观测值不锁定 Runner 执行时的正文 |
-| `spec.timeoutSeconds` | `10800` | 常量（3 小时）；apiserver `SetDefaults_Job` 同值兜底                                                                                     |
+| `spec.timeoutSeconds` | 每个 Job 的执行秒数，默认 `7200` | 所有构建类型和重试均使用创建 BuildInfo 时固化的 `buildPayload.timeout_seconds`；该键不进入 Job payload。修改 Project 不影响已有 BuildInfo。 |
 | `spec.resources` | 按解析结果填写 `requests` 与 `limits` 的 `cpu`/`memory`（均深拷贝写入） | 创建 Job 时 GET `Config/build-resource` 并解析 `spec.content`；配置不可用时按 E-27 暂停本轮新 Job 派发，恢复后继续。内容按 `default` → `packages[packageName].default` → `packages[packageName].arches[arch]` 逐字段覆盖（[构建配置设计](data-models~config.md#32-匹配与校验)） |
 | `spec.nodeSelector` | `{"ebs.io/runner-arch": Build.spec.arch}`；门禁构建另加 `ebs.io/pool=gating` | 用途取父 Build 固化的 `ebs.io/build-purpose`，不读取 Project 当前标签；所有类型及重派发一致 |
 | `spec.tolerations` | 普通构建为空；门禁构建为 `key=ebs.io/dedicated,value=gating,operator=Equal,effect=NoSchedule` | 与资源池选择器共同作用；门禁 Job 同时携带 `ebs.io/build-purpose=gating` 标签，约定见 [标签文档](labels.md#34-门禁构建用途) |
@@ -1205,7 +1205,7 @@ status:                                             # 创建时恒 Pending/Pendi
 
 | 字段 | 行为 |
 |------|------|
-| `spec.runtime` / `spec.timeoutSeconds` | `PrepareForCreate` 经 `SetDefaults_Job` 兜底：空 → `"ct"`、`0` → `10800`（与 controller 显式填充同值） |
+| `spec.runtime` / `spec.timeoutSeconds` | `PrepareForCreate` 经 `SetDefaults_Job` 兜底：空 → `"ct"`、`0` → `7200`；保留已指定的非零超时 |
 | `status` | `PrepareForCreate` **整体强制覆写**为 `{phase: "Pending", stage: "Pending"}`——controller 写入的 status 不生效，以服务端为准 |
 | `metadata.uid` / `resourceVersion` / `generation` / `creationTimestamp` | apiserver 创建时写入；`creationTimestamp` 恒非空且单调，为多代 Job 排序主键（见 6.4.3） |
 

@@ -28,7 +28,6 @@ import (
 )
 
 const (
-	jobTimeoutSeconds  = 10800
 	runnerArchSelector = "ebs.io/runner-arch"
 
 	annDispatchGeneration = "ebs.io/dispatch-generation"
@@ -439,6 +438,12 @@ func (c *Controller) jobForSpec(
 ) *ebsv1.Job {
 	buildInfo := round.current
 	arch := round.build.Spec.Arch
+	configured := c.parseBuildPayload(round.key, buildInfo.Spec.BuildPayload)
+	timeout := ebsv1.DefaultJobTimeoutSeconds
+	// Older BuildInfos may contain unchecked values; never let them disable the Runner deadline.
+	if seconds, ok := configured["timeout_seconds"].(int); ok && seconds > 0 {
+		timeout = seconds
+	}
 	artifactInstance := "default"
 	if round.project != nil && round.project.Annotations[ebsv1.ProjectArtifactsAnnotation] != "" {
 		artifactInstance = round.project.Annotations[ebsv1.ProjectArtifactsAnnotation]
@@ -465,10 +470,10 @@ func (c *Controller) jobForSpec(
 			ScriptRefs:     []ebsv1.ScriptRef{scriptRef},
 			Runtime:        ebsv1.ExecutionTypeContainer,
 			RuntimeSpec:    runtime.RawExtension{Raw: runtimeSpec},
-			TimeoutSeconds: jobTimeoutSeconds,
+			TimeoutSeconds: int64(timeout),
 			Resources:      resolveResources(resource, depend.RepoName, arch),
 			NodeSelector:   map[string]string{runnerArchSelector: arch},
-			Payload:        c.jobPayload(round, specName, depend, snapshot, contentURL, sources),
+			Payload:        c.jobPayload(round, configured, specName, depend, snapshot, contentURL, sources),
 		},
 	}
 	if round.build.Labels[ebsv1.BuildPurposeLabel] == ebsv1.BuildPurposeGating {
@@ -486,13 +491,13 @@ func (c *Controller) jobForSpec(
 // inputs.
 func (c *Controller) jobPayload(
 	round *reconcileRound,
+	configured map[string]any,
 	specName string,
 	depend *specparse.SpecDepend,
 	snapshot *ebsv1.Snapshot,
 	contentURL string,
 	sources *rpmver.RpmMetaSources,
 ) string {
-	configured := c.parseBuildPayload(round.key, round.current.Spec.BuildPayload)
 	payload := map[string]any{
 		"spec_name":      specName,
 		"spec_file_name": depend.SpecFileName,

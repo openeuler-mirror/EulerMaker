@@ -8,20 +8,30 @@ import (
 	ebsv1 "ebs-api/ebs/v1"
 )
 
-func TestBuildPayloadReservesSourcePlan(t *testing.T) {
+func TestBuildPayloadValidation(t *testing.T) {
 	for _, tc := range []struct {
-		payload   string
-		forbidden bool
+		payload      string
+		invalidField string
 	}{
-		{"", false},
-		{"macros: ['%debug_package %{nil}']", false},
-		{"custom: {source_plan: value}", false},
-		{"not: [valid", false},
-		{"source_plan: {}", true},
-		{"source_plan: null", true},
-		{`{"source_plan": {"version": 1}}`, true},
-		{"Source_Plan: {}", true},
-		{"defaults: &defaults {source_plan: {}}\n<<: *defaults", true},
+		{"", ""},
+		{"macros: ['%debug_package %{nil}']", ""},
+		{"custom: {source_plan: value, timeout_seconds: 0}", ""},
+		{"not: [valid", ""},
+		{"source_plan: {}", "source_plan"},
+		{"source_plan: null", "source_plan"},
+		{`{"source_plan": {"version": 1}}`, "source_plan"},
+		{"Source_Plan: {}", "source_plan"},
+		{"defaults: &defaults {source_plan: {}}\n<<: *defaults", "source_plan"},
+		{"timeout_seconds: 1", ""},
+		{"timeout_seconds: 172800", ""},
+		{"timeout_seconds: 0", "timeout_seconds"},
+		{"timeout_seconds: -1", "timeout_seconds"},
+		{"timeout_seconds: 1.5", "timeout_seconds"},
+		{"timeout_seconds: 30.0", "timeout_seconds"},
+		{"timeout_seconds: '120'", "timeout_seconds"},
+		{"timeout_seconds: null", "timeout_seconds"},
+		{"timeout_seconds: true", "timeout_seconds"},
+		{"timeout_seconds: {kernel: 600}", "timeout_seconds"},
 	} {
 		t.Run(tc.payload, func(t *testing.T) {
 			project := validProject()
@@ -31,9 +41,15 @@ func TestBuildPayloadReservesSourcePlan(t *testing.T) {
 				ValidateProject(project), ValidateProjectUpdate(project, validProject()),
 				ValidateBuildInfo(info), ValidateBuildInfoUpdate(info, info.DeepCopy()),
 			} {
-				if (len(errs) != 0) != tc.forbidden || len(errs) > 0 && errs[0].Field != "spec.buildPayload.source_plan" {
-					t.Fatalf("errors = %v, want forbidden=%t", errs, tc.forbidden)
+				if tc.invalidField == "" {
+					assertErrorList(t, errs, 0, nil)
+					continue
 				}
+				want := field.ErrorTypeInvalid
+				if tc.invalidField == "source_plan" {
+					want = field.ErrorTypeForbidden
+				}
+				assertErrorList(t, errs, 1, map[string]field.ErrorType{"spec.buildPayload." + tc.invalidField: want})
 			}
 		})
 	}

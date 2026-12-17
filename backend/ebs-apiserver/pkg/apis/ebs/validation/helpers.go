@@ -4,8 +4,8 @@ import (
 	"regexp"
 	"strings"
 
+	"gopkg.in/yaml.v2"
 	"k8s.io/apimachinery/pkg/util/validation/field"
-	"sigs.k8s.io/yaml"
 
 	ebsv1 "ebs-api/ebs/v1"
 )
@@ -13,19 +13,28 @@ import (
 var uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 var commitIDPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
-func validateBuildPayloadSourcePlan(raw string) field.ErrorList {
-	var payload map[string]interface{}
+func validateBuildPayload(raw string) field.ErrorList {
+	// Use the same YAML decoder as BuildInfo so integers remain distinct from strings and floats.
+	var payload map[string]any
 	// Preserve the existing Controller error handling for malformed or non-map build payloads.
 	if err := yaml.Unmarshal([]byte(raw), &payload); err != nil {
 		return nil
 	}
+	var errs field.ErrorList
+	path := field.NewPath("spec", "buildPayload")
 	for key := range payload {
 		if strings.EqualFold(key, "source_plan") {
-			return field.ErrorList{field.Forbidden(field.NewPath("spec", "buildPayload", "source_plan"),
-				"source_plan is generated from Snapshot and cannot be configured in buildPayload")}
+			errs = append(errs, field.Forbidden(path.Child("source_plan"),
+				"source_plan is generated from Snapshot and cannot be configured in buildPayload"))
+			break
 		}
 	}
-	return nil
+	if value, exists := payload["timeout_seconds"]; exists {
+		if seconds, ok := value.(int); !ok || seconds < 1 {
+			errs = append(errs, field.Invalid(path.Child("timeout_seconds"), field.OmitValueType{}, "must be a positive integer"))
+		}
+	}
+	return errs
 }
 
 func validateDefaultRef(ref string, refPath *field.Path) field.ErrorList {

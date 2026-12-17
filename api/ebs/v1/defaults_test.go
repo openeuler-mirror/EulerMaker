@@ -93,9 +93,9 @@ func TestJobDefaults(t *testing.T) {
 		runtime ExecutionType
 		timeout int64
 	}{
-		{"omitted", JobSpec{}, ExecutionTypeContainer, 10800},
+		{"omitted", JobSpec{}, ExecutionTypeContainer, 7200},
 		{"explicit", JobSpec{Runtime: ExecutionTypeVM, TimeoutSeconds: 600}, ExecutionTypeVM, 600},
-		{"runtime only", JobSpec{Runtime: ExecutionTypeHardware}, ExecutionTypeHardware, 10800},
+		{"runtime only", JobSpec{Runtime: ExecutionTypeHardware}, ExecutionTypeHardware, 7200},
 		{"timeout only", JobSpec{TimeoutSeconds: 120}, ExecutionTypeContainer, 120},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
