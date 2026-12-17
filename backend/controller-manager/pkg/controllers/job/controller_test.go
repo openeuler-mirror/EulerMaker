@@ -61,22 +61,26 @@ func (s *fakeCachedSource) set(key string, obj runtime.Object) {
 }
 
 type fakeClient struct {
-	listDeletingFn  func(context.Context, bool, string, int64) (source.ListPage, error)
-	archiveStateFn  func(context.Context, string, string) (*ebsv1.JobArchiveState, error)
-	finalizeFn      func(context.Context, *ebsv1.Job, bool) error
-	deleteOldFn     func(context.Context, *ebsv1.Job) error
-	deleteJobDataFn func(context.Context, *ebsv1.Job) error
-	archiveFn       func(context.Context, string, string, clientpkg.DeletePreconditions) (*ebsv1.Job, error)
-	getOldJobFn     func(context.Context, string, string) (*ebsv1.Job, error)
-	listHistoryFn   func(context.Context, ebsv1.JobPhase, string, int64) (source.ListPage, error)
-	getJobFn        func(context.Context, string, string) (*ebsv1.Job, error)
-	getRunnerFn     func(context.Context, string) (*ebsv1.Runner, error)
-	updateFn        func(context.Context, *ebsv1.Job) (*ebsv1.Job, error)
-	deleteFn        func(context.Context, string, string, clientpkg.DeletePreconditions) error
-	getJobCalls     int
-	getRunnerCalls  int
-	updateCalls     int
-	deleteCalls     int
+	listDeletingFn   func(context.Context, bool, string, int64) (source.ListPage, error)
+	archiveStateFn   func(context.Context, string, string) (*ebsv1.JobArchiveState, error)
+	finalizeFn       func(context.Context, *ebsv1.Job, bool) error
+	deleteOldFn      func(context.Context, *ebsv1.Job) error
+	deleteJobDataFn  func(context.Context, *ebsv1.Job) error
+	archiveFn        func(context.Context, string, string, clientpkg.DeletePreconditions) (*ebsv1.Job, error)
+	getOldJobFn      func(context.Context, string, string) (*ebsv1.Job, error)
+	listHistoryFn    func(context.Context, ebsv1.JobPhase, string, int64) (source.ListPage, error)
+	listOldHistoryFn func(context.Context, string, int64) (source.ListPage, error)
+	historyBuild     *ebsv1.Build
+	historyInfo      *ebsv1.BuildInfo
+	historyRepo      *ebsv1.RpmRepo
+	getJobFn         func(context.Context, string, string) (*ebsv1.Job, error)
+	getRunnerFn      func(context.Context, string) (*ebsv1.Runner, error)
+	updateFn         func(context.Context, *ebsv1.Job) (*ebsv1.Job, error)
+	deleteFn         func(context.Context, string, string, clientpkg.DeletePreconditions) error
+	getJobCalls      int
+	getRunnerCalls   int
+	updateCalls      int
+	deleteCalls      int
 }
 
 type cleanupServices struct{ content *ebsv1.ServiceConfigContent }
@@ -175,7 +179,7 @@ func TestHistoryRecordsLifecycleIntent(t *testing.T) {
 			}
 			c, _, _, _ := newTestController(t, now, job, nil, client, true)
 			c.config.HistoryAction = tc.action
-			if err := c.reconcileHistory(context.Background(), "project/job", job, now); err != nil {
+			if err := c.reconcileHistory(context.Background(), job, now, false); err != nil {
 				t.Fatal(err)
 			}
 			if !reflect.DeepEqual(actions, tc.want) {
@@ -194,6 +198,41 @@ func (c *fakeClient) GetOldJob(ctx context.Context, namespace, name string) (*eb
 
 func (c *fakeClient) ListHistoryPage(ctx context.Context, phase ebsv1.JobPhase, token string, limit int64) (source.ListPage, error) {
 	return c.listHistoryFn(ctx, phase, token, limit)
+}
+
+func (c *fakeClient) ListOldJobHistoryPage(ctx context.Context, token string, limit int64) (source.ListPage, error) {
+	if c.listOldHistoryFn == nil {
+		return source.ListPage{}, nil
+	}
+	return c.listOldHistoryFn(ctx, token, limit)
+}
+
+func (c *fakeClient) GetHistoryJob(ctx context.Context, namespace, name string, oldJob bool) (*ebsv1.Job, error) {
+	if oldJob {
+		return c.GetOldJob(ctx, namespace, name)
+	}
+	return c.GetJob(ctx, namespace, name)
+}
+
+func (c *fakeClient) GetHistoryBuild(context.Context, string, string) (*ebsv1.Build, error) {
+	if c.historyBuild == nil {
+		return &ebsv1.Build{Spec: ebsv1.BuildSpec{BuildType: ebsv1.BuildTypeSingle}, Status: ebsv1.BuildStatus{Phase: ebsv1.BuildSuccess}}, nil
+	}
+	return c.historyBuild, nil
+}
+
+func (c *fakeClient) GetHistoryBuildInfo(context.Context, string, string) (*ebsv1.BuildInfo, error) {
+	if c.historyInfo == nil {
+		return &ebsv1.BuildInfo{Status: ebsv1.BuildInfoStatus{Phase: ebsv1.BuildInfoCompleted}}, nil
+	}
+	return c.historyInfo, nil
+}
+
+func (c *fakeClient) GetHistoryRpmRepo(context.Context, string, string) (*ebsv1.RpmRepo, error) {
+	if c.historyRepo == nil {
+		return nil, apierrors.NewNotFound(ebsv1.Resource("rpmrepos"), "build")
+	}
+	return c.historyRepo, nil
 }
 
 func (c *fakeClient) GetJob(ctx context.Context, namespace, name string) (*ebsv1.Job, error) {
@@ -215,8 +254,9 @@ func (c *fakeClient) DeleteJob(ctx context.Context, namespace, name string, prec
 
 func runningJob() *ebsv1.Job {
 	return &ebsv1.Job{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "project", Name: "job", UID: "job-uid", ResourceVersion: "10"},
-		Status:     ebsv1.JobStatus{Phase: ebsv1.JobRunning, Stage: ebsv1.JobStagePostRun, Runner: "runner", StartTime: metav1.NewTime(time.Unix(100, 0)), Message: "old"},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "project", Name: "job", UID: "job-uid", ResourceVersion: "10",
+			Labels: map[string]string{ebsv1.JobBuildNameLabel: "build"}},
+		Status: ebsv1.JobStatus{Phase: ebsv1.JobRunning, Stage: ebsv1.JobStagePostRun, Runner: "runner", StartTime: metav1.NewTime(time.Unix(100, 0)), Message: "old"},
 	}
 }
 
@@ -237,7 +277,7 @@ func newTestController(t *testing.T, now time.Time, job *ebsv1.Job, cachedRunner
 		RunnerStartupGracePeriod: 5 * time.Minute,
 		RunnerLostGracePeriod:    5 * time.Minute,
 		HistoryGCEnabled:         gc,
-		HistoryRetention:         30 * 24 * time.Hour,
+		HistoryRetention:         7 * 24 * time.Hour,
 		MaxRetries:               3,
 	})
 	if err != nil {
@@ -469,7 +509,7 @@ func TestHistoryArchiveDefersFinalizationToLifecycle(t *testing.T) {
 			}
 			c, _, _, _ := newTestController(t, now, job, nil, client, true)
 			c.config.HistoryAction = "archive"
-			err := c.reconcileHistory(context.Background(), "project/job", job, now)
+			err := c.reconcileHistory(context.Background(), job, now, false)
 			if calls != 1 || client.deleteCalls != 0 || (err != nil) != (outcome != "") {
 				t.Fatalf("calls=%d delete=%d err=%v", calls, client.deleteCalls, err)
 			}
@@ -727,7 +767,7 @@ func TestHistoryDeleteUnknownLeavesRecoveryToLifecycle(t *testing.T) {
 	}
 	c, _, _, _ := newTestController(t, now, job, nil, client, true)
 	defer c.Queue().ShutDown()
-	if err := c.reconcileHistory(context.Background(), "project/job", job, now); !errors.Is(err, unknown) {
+	if err := c.reconcileHistory(context.Background(), job, now, false); !errors.Is(err, unknown) {
 		t.Fatalf("history error=%v", err)
 	}
 	if client.getJobCalls != 1 || client.deleteCalls != 1 || c.Queue().Len() != 0 {
@@ -1082,7 +1122,7 @@ func TestHistoryLoopScansAtStartupAndDaily(t *testing.T) {
 
 func TestHistoryGCRetentionAndEnablement(t *testing.T) {
 	now := time.Unix(10_000_000, 0)
-	retention := 30 * 24 * time.Hour
+	retention := 7 * 24 * time.Hour
 	for _, tc := range []struct {
 		name string
 		age  time.Duration
@@ -1104,7 +1144,7 @@ func TestHistoryGCRetentionAndEnablement(t *testing.T) {
 			}
 			c, _, _, _ := newTestController(t, now, job, nil, client, tc.gc)
 			defer c.Queue().ShutDown()
-			if err := c.reconcileHistory(context.Background(), "project/job", job, now); err != nil {
+			if err := c.reconcileHistory(context.Background(), job, now, false); err != nil {
 				t.Fatal(err)
 			}
 			if client.getJobCalls != tc.want || client.deleteCalls != tc.want {

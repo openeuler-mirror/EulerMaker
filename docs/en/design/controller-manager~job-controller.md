@@ -11,7 +11,7 @@ Responsibilities:
 - Watch Job and Runner changes.
 - Identify nonterminal Jobs bound to deleted or explicitly Offline Runners.
 - After an offline grace period and renewed confirmation, mark stranded Jobs Failed.
-- Handle Succeeded, Failed, and Aborted Jobs older than the default 30-day retention period: archive then delete by default, or optionally archive and retain OldJob.
+- Process Succeeded, Failed, and Aborted Jobs once their retention period expires (7 days by default). Archive then delete by default, or optionally archive and retain OldJob. A [Project retention period](#job-retention) can set a cleanup deadline.
 - Make updates idempotent and defer to the latest apiserver object during concurrent updates.
 - Expose structured logs and metrics.
 
@@ -212,7 +212,7 @@ Call clock.Now() once at the start of Sync and reuse now for all comparisons and
 
 ```text
 lostDeadline = firstSeen + gracePeriod
-deleteAfter  = endTime + historyRetention
+globalDue    = endTime + historyRetention
 remaining    = deadline - now
 ```
 
@@ -225,7 +225,7 @@ Three entry points have distinct responsibilities. Do not turn the daily scan in
 | Entry | Decision | Follow-up |
 | --- | --- | --- |
 | Job/Runner Watch | Has a nonterminal Job lost its Runner? | Authoritatively confirm after grace, then write Failed |
-| Startup/daily history scan | Has terminal-job retention expired? | Register deletion/archive intent; no direct data cleanup |
+| Startup/daily history scan | Check terminal Jobs and labeled OldJobs for expiry | Register deletion/archive intent; no direct data cleanup |
 | Lifecycle polling | Is registered deletion/archival incomplete? | Archive handoff, OldJob data cleanup, finalizer convergence |
 
 ### 5.1 Runner-loss convergence
@@ -260,7 +260,7 @@ message is a stable user-facing summary. Do not append low-level HTTP errors or 
 
 Use a separate serial loop: scan once at startup, then wait 24 hours after each round. Do not use the nonterminal Watch cache. Page through Succeeded, Failed, and Aborted in order, 500 objects per page, projecting only metadata/status.phase/status.endTime. Pass continue unchanged and release each page. List failure ends the round; individual candidate failures do not block others.
 
-1. Process only terminal Jobs with nonzero endTime whose endTime + historyRetention has elapsed (default 720h). Log missing endTime; never substitute creation time.
+1. Select expired objects using [Project and global retention rules](#job-retention). Log missing endTime; never substitute creation time.
 2. Deleting objects belong to lifecycle reconciliation. Do not register new intent. Every Job has an archive finalizer by default; its presence does not mean archival has started.
 3. GET and recheck namespace/name/UID, terminal phase, endTime, deletion state, and deadline.
 4. In delete mode, DELETE Job with latest UID/resourceVersion to register action=delete. Archival precedes OldJob data cleanup. The scan never removes files directly.
@@ -268,6 +268,28 @@ Use a separate serial loop: scan once at startup, then wait 24 hours after each 
 6. Definite 404 ends the old candidate. Log other errors and continue. Unknown retains diagnostics/metrics without an extra confirming GET or replay that round. Lifecycle polling recovers registered intent from fresh state. Unregistered candidates wait for the next daily scan, which GETs and revalidates before building a new request. The scan returns errors, not queue retry results.
 
 `--job-history-gc-enabled=false` stops only daily expiry selection, not Runner-loss handling or accepted deletion/archival. Changing history-action affects new candidates, not registered action. A later explicit DELETE may upgrade retain to delete under apiserver's contract. Use Manager context and wait for the local loop on shutdown; cancellation does not prove remote non-execution.
+
+#### Project retention and global policy <a id="job-retention"></a>
+
+Use the **label** `ebs.io/job-retention-period` frozen from the [Project annotation](data-models.md#project-job-retention) without rereading Project. Capture `now` once per scan. Compute `projectDue = status.endTime + label duration (h or d)`. Archival preserves this deadline. An object becomes eligible at `now >= deadline`; processing waits for a scan and the safety checks below.
+
+Use the first matching row. Hourly periods use the same daily scan without additional timers.
+
+| Object | Condition | Action |
+| --- | --- | --- |
+| Job | `projectDue` reached, including a tie with the global deadline | Conditional Job DELETE registers `delete`; archive before cleanup |
+| Job | `globalDue` reached, Project deadline absent or still in the future | Follow `--job-history-action`: `archive` migrates and retains; `delete` continues through deletion |
+| OldJob | `projectDue` reached and migration for the same UID is `Transferred` | Conditional OldJob DELETE without rearchiving |
+| Other | No match | Retain; unlabeled OldJobs never expire automatically |
+
+With `168h + archive`, `30d` means archive after 7 days and clean up 30 days after the original end time. With `3d`, start deletion after 3 days. In global `delete` mode, the earlier deadline wins. Explicit and cascading Build deletion do not wait for retention.
+
+**Selection and safeguards:**
+
+1. Continue paging through all terminal Jobs to include unlabeled global candidates. Separately page through `GET /apis/ebs/v1/oldjobs?labelSelector=ebs.io/job-retention-period` with the same pagination and failure rules. Request only `metadata,status.phase,status.endTime`. The selector tests existence; the controller compares deadlines. Disabling history GC stops both expiry scans.
+2. Skip deleting objects, nonterminal phases, and missing or invalid endTime. Warn and retain on malformed labels. Before writing, GET and recheck identity, label, and deadline. Use the target's latest UID/resourceVersion. Do not delete an OldJob while migration is incomplete.
+3. Before automatic archival or deletion, use `ebs.io/build-name` to verify that both Build and BuildInfo are terminal so status backfill no longer needs the source Job. For non-single builds, also require RpmRepo `release.phase` Ready, Failed, or Skipped and no `repository.transition` or `release.transition`. Read only required fields. Defer to cascading cleanup for deleting parents. Retain and log missing state, read errors, or unconfirmed drain. Terminal state does not replace the stopped-writer prerequisite in 5.4.
+4. Reuse intent recovery and finalizers in 5.3 and 5.4. The scan never deletes ES documents, artifacts, or logs directly and never deletes Builds, process repositories, or releases.
 
 ### 5.3 Archival reconciliation and recovery
 
@@ -439,11 +461,11 @@ Validate static addresses, TLS, and authentication during initialization. Invali
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | --job-runner-lost-grace-period | 5m | Grace before failing Jobs when the Runner is absent, Offline, or Evicted with an expired heartbeat |
-| --job-history-gc-enabled | true | Select expired terminal Jobs for cleanup |
-| --job-history-retention | 720h | Retention from terminal Job endTime; must be positive |
+| --job-history-gc-enabled | true | Scan terminal Jobs and labeled OldJobs for expiry |
+| --job-history-retention | 168h | Retention from terminal Job endTime; must be positive |
 | --job-history-action | delete | Both modes archive and remove the source. delete also deletes OldJob/data; archive retains them. Other values fail startup |
 
-JobControllerOptions.HistoryAction passes into Job Controller Config.HistoryAction. Validate action even when GC is disabled, although it is not executed then. Retention controls time in etcd, not an ES archival TTL.
+Validate options even when GC is disabled. Global retention controls the source Job's time in etcd, not an ES archival TTL.
 
 Minimum permissions:
 
@@ -454,7 +476,9 @@ jobs/archive: get, create  # Migration confirmation and intent recovery
 oldjobs:     get, list, delete # Archive confirmation and deletion-intent handoff
 jobs/finalizers: update
 oldjobs/finalizers: update
-builds:      get           # Check parent Build deletion before archival
+builds:      get           # Check completion and deletion before historical cleanup
+buildinfos:  get           # Verify completion before historical cleanup
+rpmrepos:    get           # Verify drained operations for non-single builds
 runners:     get, list, watch
 ```
 
@@ -500,6 +524,8 @@ Rate-limit or aggregate repeated reasons to avoid storms during Runner outages. 
 
 ## 9. Operational boundaries, upgrades, and rollback
 
+Before rolling out Project retention, check existing Project annotations and Job/OldJob labels for key collisions so custom values do not trigger deletion. Deploy API Server validation before enabling label propagation and expiry scans. Removing the Project annotation cannot revoke frozen deadlines. Disable history GC to pause new selections; registered intents still complete.
+
 [API Server](../../zh/design/ebs-apiserver.md#job-删除与归档-finalizer) defines migration storage atomicity, identity, and Search visibility. This controller rereads persisted intent and advances it, never directly accesses ES, and never equates source absence with completed data cleanup.
 
 Terminal Job state does not prove uploads stopped. Upper layers must stop writers and process-repository consumers. No new execution-stop acknowledgment is added. Permission failures, Artifact Manager outages, or unknown deletion results preserve recovery entry points; never forcibly release finalizers.
@@ -541,7 +567,9 @@ After restart, initial List restores nonterminal Job/Runner views; paginated sca
 - Job/Runner Watch reconnects, 410 relists, and resyncs do not overwrite status repeatedly.
 - With Scheduler, Runner, and Controller respecting terminal-state protection, concurrent completion/failure remains terminal.
 - Watch caches only nonterminal Jobs; history selection is daily, while independent lifecycle polling discovers deletion/registered archival and stores candidate keys only.
-- Terminal Jobs older than 30 days are deleted; unexpired/missing-endTime objects remain.
+- At or after the retention deadline, terminal Jobs follow the configured history action. Unexpired Jobs and those without endTime remain.
+- Project retention: cover annotation changes/removal, redispatch, same-name confirmation, immutable labels, and archive inheritance. Use FakeClock for both actions with shorter, equal, and longer periods; archival must not reset the clock.
+- Cover paginated OldJob selection, absent and malformed labels, incomplete migration, active builds, outstanding repository operations, concurrent deletion, and recovery with GC disabled.
 - Same-name Job replacement or state changes before deletion are protected by deletion preconditions.
 - Unknown historical deletion recovers through subsequent scans/polling, without same-scan confirmation or repeated DELETE.
 - Restart rebuilds indexes and safely restarts grace from initial List.

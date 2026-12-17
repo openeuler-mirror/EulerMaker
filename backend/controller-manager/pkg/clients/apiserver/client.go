@@ -153,10 +153,10 @@ func New(config *rest.Config, timeout time.Duration) (*Client, error) {
 
 // ListPage reads one cluster-wide page with resource-specific polling or history-cleanup field projections.
 func (c *Client) ListPage(ctx context.Context, gvr schema.GroupVersionResource, opts metav1.ListOptions) (source.ListPage, error) {
-	if (gvr == source.JobsGVR || gvr.Resource == "oldjobs") && opts.FieldSelector == "metadata.deletionTimestamp!=null" {
-		return c.listPage(ctx, gvr, "", opts, "metadata")
-	}
-	if gvr == source.JobsGVR {
+	if gvr == source.JobsGVR || gvr.Resource == "oldjobs" {
+		if opts.FieldSelector == "metadata.deletionTimestamp!=null" {
+			return c.listPage(ctx, gvr, "", opts, "metadata")
+		}
 		return c.listPage(ctx, gvr, "", opts, "metadata,status.phase,status.endTime")
 	}
 	// Polling sources only need the fields used to enqueue resource keys.

@@ -947,6 +947,7 @@ metadata:
     ebs.io/spec-name: ${EncodeSpecName(specName)}    # reversible specName
     ebs.io/package-name: ${specDepends[specName].repoName} # encoded under labels.md, not raw repoName
     ebs.io/target-arch: ${build.spec.arch}
+    ebs.io/job-retention-period: "30d"              # Only when the Project annotation is set
   annotations:
     ebs.io/dispatch-generation: "${dispatchGeneration}"
     ebs.io/artifacts: "${project.metadata.annotations['ebs.io/artifacts'] or default}"
@@ -980,6 +981,7 @@ status:                                            # apiserver forces initial Pe
 | labels[ebs.io/spec-name] | Reversible EncodeSpecName; decode before grouping |
 | labels[ebs.io/package-name] | Encode repoName like spec-name; truncate beyond 63 characters and trim final -/underscore/dot. No same-name annotation. Required ownership label; apiserver validates syntax. Supports package-history queries, but this Controller lists by build/spec, not this truncated value |
 | labels[ebs.io/target-arch] | Build.spec.arch, required for RpmRepo target checks |
+| labels[ebs.io/job-retention-period] | Copy the [Project annotation](data-models.md#project-job-retention) verbatim if present for every new Job, including new dispatch generations across all build types. Do not add a matching annotation or payload field. Confirming an existing Job never rewrites this label or treats a later Project change as a conflict. |
 | annotations[ebs.io/dispatch-generation] | Decimal generation, verified with UID-based name; no resource-configuration provenance annotation |
 | annotations[ebs.io/artifacts] | Frozen selected Project instance or default; immutable after creation; Runner uses it for uploads |
 | annotations[ebs.io/git-ref] | Copy the parent Build annotation verbatim when present for display in package build history |
@@ -1075,6 +1077,7 @@ Read `includeFields=metadata,status.phase` once and reuse. Sources come from Sna
 | Field | Use |
 | --- | --- |
 | annotation ebs.io/artifacts | New Job upload instance and single stable-entry confirmation |
+| annotation ebs.io/job-retention-period | Use this round's Project metadata for new Jobs without copying the setting into Build, Snapshot, or BuildInfo. |
 | status.phase | Terminating → Aborted (E-20); 5xx retries; 404 logs/waits without terminal state (E-21). Project name comes solely from BuildInfo.namespace |
 
 ### B.7 Snapshot (read-only)

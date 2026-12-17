@@ -11,7 +11,7 @@ Job Controller 是 `controller-manager` 中负责 Job 控制面收敛和历史�
 - 监听 Job 和 Runner 变化；
 - 识别绑定到已删除或明确 `Offline` Runner 的非终态 Job；
 - 经过离线宽限期并再次确认后，将悬挂 Job 标记为 `Failed`；
-- 处理 `Succeeded`、`Failed`、`Aborted` 状态下超过 30 天保留期的历史 Job，默认归档后删除，可选仅归档保留 OldJob；
+- 处理保留期已满的 `Succeeded`、`Failed`、`Aborted` Job，默认保留 7 天后归档并删除，可选仅归档保留 OldJob，也可通过[工程保留周期](#job-retention)指定清理期限；
 - 保证状态更新幂等，并在并发更新时以 apiserver 中的最新对象为准；
 - 暴露必要的结构化日志和指标。
 
@@ -216,7 +216,7 @@ Job Controller 的所有主动时间判断都来自构造时注入的 `clock.Clo
 
 ```text
 lostDeadline = firstSeen + gracePeriod
-deleteAfter  = endTime + historyRetention
+globalDue    = endTime + historyRetention
 remaining    = deadline - now
 ```
 
@@ -229,7 +229,7 @@ remaining    = deadline - now
 | 入口 | 决策 | 后续处理 |
 | --- | --- | --- |
 | Job/Runner Watch | 非终态 Job 是否失去 Runner | 宽限期后权威确认，再写 Failed |
-| 启动及每日历史扫描 | 终态 Job 是否超过保留期 | 登记删除或归档意图，不直接清理数据 |
+| 启动及每日历史扫描 | 终态 Job 和带保留标签的 OldJob 是否到期 | 登记删除或归档意图，不直接清理数据 |
 | 生命周期轮询 | 删除或归档意图是否未完成 | 归档移交、OldJob 数据删除及 finalizer 收敛 |
 
 ### 5.1 Runner 丢失收敛 <a id="61-runner-丢失收敛"></a>
@@ -269,7 +269,7 @@ status:
 
 历史到期筛选使用独立串行循环：启动时扫描一次，每轮结束后等待 24 小时；不使用非终态 Watch 缓存。依次分页 List Succeeded、Failed、Aborted，每页 500 个，仅取 metadata/status.phase/status.endTime，完整透传 continue，逐页释放。List 失败结束本轮，单个候选失败不阻塞其它候选。
 
-1. 只处理非零 endTime 且已达到 `endTime + historyRetention` 的终态 Job；默认 720h。缺少 endTime 记录异常，不以创建时间代替。
+1. 按[工程与全局策略](#job-retention)筛选到期对象。缺少 endTime 记录异常，不以创建时间代替。
 2. 已删除中的对象交给生命周期调谐，不重复发起新意图。所有 Job 默认带 archive finalizer，不能用它是否存在判断已开始归档。
 3. GET 最新对象，重新核对 namespace/name/UID、终态、endTime、删除状态和截止时间。
 4. delete 模式携带最新 UID/resourceVersion 发起 Job DELETE，登记 action=delete；后续先归档，再由 OldJob 清理数据。扫描循环不直接清理文件。
@@ -277,6 +277,28 @@ status:
 6. 明确 404 结束旧候选；其它错误记录后继续下一候选。Unknown 保留日志和指标，本轮不额外 GET 确认、不重放旧请求。已登记意图由生命周期轮询读取最新状态恢复；未登记成功的候选等待下次每日扫描，重新 GET 核验后再构造请求。历史扫描仅返回 error，不生成队列重试结果。
 
 `--job-history-gc-enabled=false` 只停止每日到期筛选，不停止 Runner 丢失处理、已受理删除或归档。修改 history-action 只影响新候选，不改变已登记 action；后续显式 DELETE 可以按 apiserver 契约将 retain 升级为 delete。扫描使用 Manager context，退出时等待本地循环结束，不把取消请求等同于服务端未执行。
+
+#### 工程保留周期与全局策略 <a id="job-retention"></a>
+
+只读取 Job 或 OldJob 上由 [Project 注解](data-models.md#project-job-retention)固化的标签 `ebs.io/job-retention-period`，不回查 Project。每轮取一次 `now`，工程截止时间为 `projectDue = status.endTime + 标签时长（h 或 d）`。归档继承原截止时间。到期指 `now >= 截止时间`，实际操作等待下一次扫描和安全条件满足。
+
+按下表从上到下选择第一个命中的动作。小时级保留期也复用每日扫描，不额外设置定时器。
+
+| 对象 | 条件 | 动作 |
+| --- | --- | --- |
+| Job | 已到 `projectDue`，包括两个截止时间同时到达 | 条件 DELETE Job，登记 `delete`，仍先归档再清理 |
+| Job | 已到 `globalDue`，未设工程期限或尚未到期 | 继续按 `--job-history-action` 执行；`archive` 迁移并保留，`delete` 继续删除 |
+| OldJob | 已到 `projectDue` 且同 UID 迁移已 `Transferred` | 条件 DELETE OldJob，不重复归档 |
+| 其他 | 未命中上述条件 | 保留；无标签 OldJob 不按时间清理 |
+
+例如全局 `168h + archive` 时，`30d` 表示满 7 天归档、从原结束时间起满 30 天清理；`3d` 表示满 3 天走删除流程。全局 `delete` 时更早的截止时间生效。显式删除及 Build 级联删除不等待保留期。
+
+**筛选与安全条件：**
+
+1. 保留全量终态 Job 分页扫描，避免漏掉没有标签的全局候选。另分页查询 `GET /apis/ebs/v1/oldjobs?labelSelector=ebs.io/job-retention-period`，仅投影 `metadata,status.phase,status.endTime`，复用分页及失败处理规则。选择器只筛选标签是否存在，时间在 Controller 比较。关闭历史 GC 同时停止两类到期扫描。
+2. 跳过删除中、非终态或缺少有效 endTime 的对象。非法标签记录告警并保留，不视为立即到期。写前 GET 重验对象身份、标签和截止时间，使用对应对象最新 UID/resourceVersion；迁移未完成时不抢先删除 OldJob。
+3. 归档或自动删除前，按 `ebs.io/build-name` 确认父 Build 和 BuildInfo 均已终态，避免移走仍用于回填的 Job。非 single 还需确认 RpmRepo 的 `release.phase` 为 Ready、Failed 或 Skipped，且 `repository.transition` 与 `release.transition` 均为空。只读所需字段；父资源删除中交给级联流程，缺失、读取失败或无法确认排空时保留并记录原因。终态不替代 5.4 的停止写入前提。
+4. 复用 5.3、5.4 的意图恢复和 finalizer 链路。扫描不直接删除 ES 文档、产物或日志，不删除 Build、过程仓或发布仓。
 
 ### 5.3 归档调谐与恢复 <a id="63-归档调谐与恢复"></a>
 
@@ -454,11 +476,11 @@ apiserver 写方法应返回可由 `errors.As` 取得的 `*apiserver.WriteError`
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
 | `--job-runner-lost-grace-period` | `5m` | Runner 不存在、处于 Offline 或被驱逐后心跳超时时，判定 Job 失败前的宽限期 |
-| `--job-history-gc-enabled` | `true` | 是否清理超过保留期的终态 Job |
-| `--job-history-retention` | `720h` | 从终态 Job 的 `status.endTime` 起计算的历史保留时长，必须大于 0 |
+| `--job-history-gc-enabled` | `true` | 是否扫描到期的终态 Job 和带保留标签的 OldJob |
+| `--job-history-retention` | `168h` | 从终态 Job 的 `status.endTime` 起计算的历史保留时长，必须大于 0 |
 | `--job-history-action` | `delete` | 两者都先归档并移除源 Job；delete 继续删除 OldJob 和数据，archive 保留；其他值启动时报错 |
 
-Go 配置增加 `JobControllerOptions.HistoryAction` 并传入 Job Controller `Config.HistoryAction`；GC 关闭时 action 不执行，但参数仍校验合法。保留期控制在 etcd 中的停留时长，不是 ES 归档的 TTL。
+GC 关闭时仍校验参数。全局保留期控制源 Job 在 etcd 中的停留时长，不是 ES 归档的 TTL。
 
 Job Controller 所需最小权限：
 
@@ -469,7 +491,9 @@ jobs/archive: get, create  # 迁移确认和意图恢复
 oldjobs:     get, list, delete # 归档确认及删除意图接力
 jobs/finalizers: update
 oldjobs/finalizers: update
-builds:      get           # 归档前检查父 Build 删除标记
+builds:      get           # 历史扫描确认父 Build 已终态且未删除中
+buildinfos:  get           # 历史扫描确认构建收敛
+rpmrepos:    get           # 非 single 确认仓库操作已排空
 runners:     get, list, watch
 ```
 
@@ -514,6 +538,8 @@ job_controller_history_archive_error_total
 相同 reason 的日志必须限速或聚合，避免 Runner 离线时产生日志风暴。Event 作为后续独立能力设计；未来增加时需要同时定义 Recorder 接口、事件存储、RBAC、聚合策略和写入失败语义，不能改变当前调谐结果。
 
 ## 9. 运行边界、升级与回滚
+
+工程保留周期上线前，先核查存量 Project 注解、Job 和 OldJob 标签是否已占用同名键，避免将旧自定义值误作删除策略。先部署 API Server 校验，再启用标签写入和到期扫描。移除 Project 注解不能撤销已固化的期限；需要暂停新清理时关闭历史 GC，已登记的意图仍会完成。
 
 归档迁移的存储原子性、身份和 Search 可见性保证由 [API Server](ebs-apiserver.md#job-删除与归档-finalizer) 定义；本 Controller 负责重读持久化意图并推进，不直连 ES，也不以源 Job 消失推断数据已经清理。
 
@@ -564,7 +590,9 @@ Job API 终态不能证明 Runner 已停止上传。停止写入、停止使用�
 - Runner 与 Job watch 重连、410 relist、resync 不会重复覆盖状态；
 - 在 Scheduler、Runner 和 Controller 均遵守终态不回退约定时，Runner 完成 Job 与 Controller 标记失败的并发更新最终保持终态；
 - Watch 仅缓存非终态 Job；历史到期筛选每天扫描，删除/已登记归档由独立轮询发现，只缓存候选键；
-- 超过 30 天的终态 Job 被删除，未到期或缺少 `endTime` 的对象被保留；
+- 终态 Job 在保留期届满时及之后按配置的策略处理，未到期或缺少 `endTime` 的对象被保留；
+- 工程保留周期：覆盖注解增删、重派发与同名确认、标签不可变及归档继承；用 FakeClock 验证短于、等于、长于全局周期和两种 action，归档不重置时间；
+- 验证 OldJob 多页筛选、无标签及异常标签、未完成迁移、构建未结束或仓库检查点未排空、并发删除及关闭 GC 时的恢复边界；
 - Job 同名删除重建以及删除前发生状态变化时，删除前置条件可以防止误删；
 - 历史删除结果未知时由后续轮询/扫描重读恢复，不在当前扫描追加确认或重复删除；
 - controller-manager 重启后能够从初始 List 重建索引并重新开始安全宽限期；

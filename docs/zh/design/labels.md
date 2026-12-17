@@ -21,6 +21,7 @@
 | Job | `ebs.io/spec-name` | Job 构建的 SPEC 名的可逆编码 | BuildInfo Controller | BuildInfo 回填与 RpmRepo 批次按解码后的 SPEC 名分组 |
 | Job | `ebs.io/package-name` | 所属 `PackageRepo.name` 的可查询 label 值，编码规则见第 7 节 | BuildInfo Controller | 按软件包仓库筛选 Job 构建历史 |
 | Job | `ebs.io/target-arch` | 所属 Build 的目标架构 | BuildInfo Controller | 仓库元数据与 Job/Build 一致性校验 |
+| Job、OldJob | `ebs.io/job-retention-period` | 可选，正整数小时或天数，如 `12h`、`30d` | BuildInfo Controller 从 Project 同名注解写入，OldJob 继承 | 创建后不可增删或修改；按标签筛选[历史清理候选](controller-manager~job-controller.md#job-retention) |
 | Runner | `ebs.io/runner-type` | 与 `spec.type` 相同 | Runner | 表达 Runner 类型 |
 | Runner | `ebs.io/runner-arch` | 与 `spec.arch` 相同 | Runner | 表达 Runner 架构，供 `nodeSelector` 精确匹配 |
 | Runner | `ebs.io/runner-capability.<name>` | 由具体能力定义 | Runner | 表达 Runner 自声明能力，供 `nodeSelector` 精确匹配 |

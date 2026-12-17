@@ -194,7 +194,7 @@ func (p fieldProjection) sourceFilter() (es.SourceFilter, bool) {
 					return es.SourceFilter{}, false
 				}
 				for child, nested := range node.children {
-					if nested.terminal && (child == "phase" || child == "stage" || child == "specResults" || child == "conditions") {
+					if nested.terminal && (child == "phase" || child == "stage" || child == "endTime" || child == "specResults" || child == "conditions") {
 						filter.Includes = append(filter.Includes, "data.status."+child)
 						continue
 					}

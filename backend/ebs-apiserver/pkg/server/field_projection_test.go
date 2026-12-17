@@ -141,6 +141,7 @@ func TestFieldProjectionSourceFilter(t *testing.T) {
 		{path: "/apis/ebs/v1/projects/demo/buildinfos/build-a?excludeFields=status.specResults", want: es.SourceFilter{Excludes: []string{"data.status.specResults"}}, push: true},
 		{path: "/apis/ebs/v1/builds?includeFields=metadata.name,status.phase,status.stage", want: es.SourceFilter{Includes: []string{"data.apiVersion", "data.kind", "data.metadata", "data.status.phase", "data.status.stage"}}, push: true},
 		{path: "/apis/ebs/v1/projects/demo/buildinfos/build-a?includeFields=status.phase,status.conditions,status.specResults", want: es.SourceFilter{Includes: []string{"data.apiVersion", "data.kind", "data.metadata", "data.status.conditions", "data.status.phase", "data.status.specResults"}}, push: true},
+		{path: "/apis/ebs/v1/oldjobs?includeFields=metadata,status.phase,status.endTime", want: es.SourceFilter{Includes: []string{"data.apiVersion", "data.kind", "data.metadata", "data.status.endTime", "data.status.phase"}}, push: true},
 		{path: "/apis/ebs/v1/projects?includeFields=spec.packageRepos.name", push: false},
 		{path: "/apis/ebs/v1/projects?excludeFields=spec.packageRepos.name", push: false},
 	}

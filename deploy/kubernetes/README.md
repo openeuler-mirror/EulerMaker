@@ -428,7 +428,9 @@ RPM 签名仍默认关闭。两种签名共用 `--signatrust-config`，原 `--rp
 
 客户端证书的 URI SAN 须对应 Controller Manager 身份，不能复用 Gateway 证书。确认 Git Server 和 Artifact Manager 的 Service 已创建，且 Controller Manager Pod 可访问它们。
 
-Kubernetes 模板设置 `--job-history-action=archive`：终态 Job 默认保留 30 天，到期后先通过 apiserver 归档到 ES `ebs-oldjobs`，确认成功后再从 etcd 删除；归档失败则保留源 Job。归档仅包含 Job 对象，不包含日志和产物文件。
+Kubernetes 模板设置 `--job-history-action=archive`：终态 Job 默认保留 7 天（`--job-history-retention=168h`），到期后的首次历史扫描通过 apiserver 将 Job 归档到 ES `ebs-oldjobs`，确认成功后再从 etcd 删除；归档失败则保留源 Job。归档仅包含 Job 对象，不包含日志和产物文件。
+
+如需自动清理归档、日志和产物，可在 Project 上设置 `ebs.io/job-retention-period: "30d"` 注解（也支持 `"12h"`）。只影响新建 Job。期限从原 Job 结束时起算，归档不重置，按每日扫描处理。若工程期限先到，则直接进入先归档再删除的流程。升级前检查存量对象有无同名自定义键，先部署 API Server 校验，再升级 Controller Manager。
 
 ```sh
 kubectl -n ebs create secret generic controller-manager-apiserver-tls \
