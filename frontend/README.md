@@ -13,7 +13,7 @@ npm install
 npm run dev
 ```
 
-开发服务器默认将 `/apis` 和 `/auth` 转发到 `http://localhost:8080`，将 Job 日志使用的 `/artifacts` 转发到 `http://localhost:8081`。这两个地址都从运行 Vite 的机器访问；访问不到 8081 时，日志请求会在 Vite 代理层失败。使用其他后端地址时：
+开发服务器默认将 `/apis` 和 `/auth` 转发到 `http://localhost:8080`，将 `/artifacts/` 和 `/repositories/` 转发到 `http://localhost:8081`。Vite 会保留 `/art-02/artifacts/`、`/art-02/repositories/` 等路径中的实例前缀。多实例联调时，将 `VITE_EULERMAKER_ARTIFACT_MANAGER` 设为能按前缀路由的前端入口地址，例如 `https://eulermaker-beta.openeuler.openatom.cn`，地址末尾无需添加实例名。两个代理目标都需要运行 Vite 的机器能够访问。
 
 ```bash
 VITE_EULERMAKER_GATEWAY=http://gateway.example:8080 \
@@ -41,6 +41,8 @@ EULERMAKER_FRONTEND_PORT=8088 docker compose -f hacks/docker-compose.yml up -d -
 ```
 
 前端容器通过同源路径代理 `/auth`、`/apis`、`/artifacts` 和 `/repositories`，浏览器不需要感知 Compose 内部服务地址。
+
+工程页的“前往下载 Repo 源”使用 Project 的 `ebs.io/artifacts` 注解，日志和 RPM 使用 Job 自身的同名注解。注解为空或 `default` 时使用默认入口。
 
 Artifact 和仓库访问还支持 `/art-01/artifacts/...`、`/art-01/repositories/...` 形式：前端 Nginx 去掉实例前缀后转发到对应 Namespace 的 `artifact-manager` Service。未带实例前缀的 `/artifacts/...`、`/repositories/...` 保持转发到 `DEFAULT_ARTIFACT_MANAGER`，Docker Compose 默认是 `artifact-manager:8081`。动态路由的 DNS Resolver 默认读取容器 `/etc/resolv.conf`，也可通过 `NGINX_DNS_RESOLVER` 显式指定；实例命名匹配 `art-` 加数字编号。
 

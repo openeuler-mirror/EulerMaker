@@ -376,6 +376,7 @@ export default {
     jobRPMs: "RPM 下载列表",
     loadingJobRPMs: "正在加载 RPM…",
     noJobRPMs: "该 Job 暂无可下载的 RPM",
+    unsupportedArtifactInstance: "当前入口不支持此制品实例。",
     loadJobRPMsFailed: "RPM 列表加载失败",
     packageJobHistory: "构建历史",
     loadingPackageJobs: "正在加载构建历史",

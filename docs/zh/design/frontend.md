@@ -206,6 +206,8 @@ Spec 状态列表展示包的 Commit ID：从 `BuildInfo.status.specResults` 条
 
 Bootstrap repositories 同样仅向工程 owner 提供列表编辑能力。每项包含名称与仓库地址，允许新增、删除、修改或保存空列表以清除配置，并复用 Project PUT、`resourceVersion` 和冲突处理流程。
 
+工程页顶部的“前往下载 Repo 源”根据当前 Project 的 `metadata.annotations["ebs.io/artifacts"]` 选择发布仓。默认实例使用 `/repositories/{project}/`，编号实例使用带前缀的路径，例如 `/art-02/repositories/{project}/`。工程注解保存后链接随之更新，历史 Job 的日志和产物仍按各自的注解访问。实例名不受支持时显示提示并隐藏下载链接。
+
 工程配置采用左右分区：左侧依次展示基础配置、构建架构、Bootstrap repositories、用户管理、工程注解和工程标签，右侧使用等高独立面板完整展示 `buildPayload`；Package repositories 位于工程详情 Tab。窄屏设备按左侧面板、Build payload 的顺序折叠为单列。
 
 工程配置编辑对 User、Ops 和 Admin 均要求当前用户是 owner，不授予跨工程编辑权限。工程标签支持 owner 新增、修改和删除，owner 标签始终只读；普通用户不能修改已有工程类型及构建用途，Ops/Admin owner 均可修改工程类型和用途。标签键值与重复键在前端预检，最终权限由 Gateway 校验。保存前读取最新 Project 并核对 UID，仅对变更的标签发送携带 UID/resourceVersion 的 Merge Patch，删除使用 null；保留无关标签的并发修改，同一键冲突时保留草稿并提示。保存成功后使用返回的 Project 更新页面。
@@ -493,10 +495,12 @@ Pinia 只保存：
 | `/apis/ebs/v1/*` | ebs-gateway | EBS 资源 |
 | `/apis/iam.ebs/v1/*` | ebs-gateway | IAM 资源 |
 | `/openapi.json`（精确匹配） | ebs-gateway | 匿名获取对外接口文档，不进入 SPA fallback |
-| `/artifacts/v1/*` | artifact-manager | 产物、Manifest 和日志读取 |
+| `/artifacts/v1/*` | 默认 Artifact Manager | 产物、Manifest 和日志读取 |
+| `/art-<数字>/artifacts/v1/*` | 对应实例的 Artifact Manager | 指定实例的产物、Manifest 和日志读取 |
+| `/repositories/*`、`/art-<数字>/repositories/*` | 默认或指定实例的 Artifact Manager | 发布仓浏览和下载 |
 | 其他路径 | frontend | 静态资源和 SPA history fallback |
 
-生产入口通过 Ingress 或反向代理按路径转发。Docker Compose 环境由前端 Nginx 容器提供等价的同源反向代理；它只转发请求，不实现业务 API，也不连接 apiserver。开发环境由 Vite 使用相同规则代理到本地 Gateway 和 Artifact Manager。
+生产入口通过 Ingress 或反向代理按路径转发。Docker Compose 环境由前端 Nginx 容器提供等价的同源反向代理；它只转发请求，不实现业务 API，也不连接 apiserver。开发环境由 Vite 代理到 Gateway 和制品服务入口。Vite 转发 `/artifacts/` 和 `/repositories/` 请求时保留实例前缀，多实例环境需将 `VITE_EULERMAKER_ARTIFACT_MANAGER` 指向支持该路由的入口。
 
 ### 7.2 认证会话
 
@@ -576,6 +580,8 @@ ES-backed 资源使用 `metadata.continue`，不使用页码换算 offset。分�
 ---
 
 ## 八、实时日志与产物
+
+软件包历史、构建详情及运行中任务均使用 Job 自身的 `metadata.annotations["ebs.io/artifacts"]` 选择实例。工程切换实例后，历史 Job 仍从原实例读取。下文路径以默认实例为例，注解缺失、为空或为 `default` 时直接使用这些路径。值为 `art-` 加数字时，日志预览、完整日志下载、RPM 列表及下载统一添加实例前缀，例如 `/art-02/artifacts/v1/projects/{project}/jobs/{job}/logs/content`。其他实例名显示不支持的提示，不向默认实例发送请求。
 
 ### 8.1 日志读取
 

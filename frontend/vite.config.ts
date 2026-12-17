@@ -35,8 +35,7 @@ export default defineConfig(({ mode }) => {
             if (["GET", "HEAD"].includes(req.method || "") && ["/auth/callback", "/auth/register"].includes(path)) return "/index.html";
           },
         },
-        "/artifacts": { target: artifactManager, changeOrigin: true },
-        "/repositories": { target: artifactManager, changeOrigin: true },
+        "^/(?:art-[0-9]+/)?(?:artifacts|repositories)(?:/|\\?|$)": { target: artifactManager, changeOrigin: true },
       },
     },
   };

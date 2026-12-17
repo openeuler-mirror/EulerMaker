@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import http from "node:http";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { createServer } from "vite";
 
 const configPath = fileURLToPath(new URL("../deploy/nginx.conf", import.meta.url));
 const config = readFileSync(configPath, "utf8");
@@ -23,6 +24,40 @@ test("both artifact proxy routes configure bounded streaming uploads and timeout
   }
   for (const [, route, body] of locations.filter(([, route]) => ["/auth/", "/apis/"].includes(route))) {
     assert.ok(!body.includes("client_max_body_size 2g"), `${route} keeps its existing size limit`);
+  }
+});
+
+test("Vite forwards default and instance-prefixed artifact and repository paths intact", { timeout: 30000 }, async () => {
+  const upstream = http.createServer((req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ path: req.url, range: req.headers.range }));
+  });
+  await new Promise(resolve => upstream.listen(0, "127.0.0.1", resolve));
+  const previous = process.env.VITE_EULERMAKER_ARTIFACT_MANAGER;
+  let vite;
+  try {
+    process.env.VITE_EULERMAKER_ARTIFACT_MANAGER = `http://127.0.0.1:${upstream.address().port}`;
+    vite = await createServer({
+      root: fileURLToPath(new URL("../", import.meta.url)),
+      logLevel: "silent",
+      server: { host: "127.0.0.1", port: 0 },
+    });
+    await vite.listen();
+    const base = `http://127.0.0.1:${vite.httpServer.address().port}`;
+    for (const prefix of ["", "/art-01", "/art-02"]) {
+      for (const suffix of ["/artifacts/v1/projects/a/jobs/b/logs/content?stream=combined",
+        "/artifacts/v1/projects/a/jobs/b/artifacts?category=artifact", "/repositories/a/repodata/repomd.xml"]) {
+        const path = prefix + suffix;
+        const response = await fetch(base + path, { headers: { Range: "bytes=-1048576" } });
+        assert.deepEqual(await response.json(), { path, range: "bytes=-1048576" });
+      }
+    }
+  } finally {
+    if (previous === undefined) delete process.env.VITE_EULERMAKER_ARTIFACT_MANAGER;
+    else process.env.VITE_EULERMAKER_ARTIFACT_MANAGER = previous;
+    await vite?.close();
+    upstream.closeAllConnections();
+    await new Promise(resolve => upstream.close(resolve));
   }
 });
 

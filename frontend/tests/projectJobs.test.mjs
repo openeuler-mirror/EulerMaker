@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import ts from 'typescript';
 import { compile } from '@vue/compiler-dom';
 import * as Vue from 'vue';
 import { renderToString } from '@vue/server-renderer';
+
+const paths = readFileSync(new URL('../src/components/artifactPaths.ts', import.meta.url), 'utf8');
+const { outputText } = ts.transpileModule(paths, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } });
+const { jobArtifactPath } = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'));
 
 const source = readFileSync(new URL('../src/components/ProjectJobs.vue', import.meta.url), 'utf8');
 const template = source.match(/<a\s[^>]*:download=[^>]*>[\s\S]*?<\/a>/)?.[0];
@@ -20,7 +25,7 @@ test('job actions offer a full log download in both languages for running and fi
     for (const phase of ['Pending', 'Running', 'Succeeded', 'Failed', 'Aborted']) {
       const html = await renderToString(Vue.createSSRApp({
         setup: () => ({
-          project: 'project #1', job: { metadata: { name: 'job+1' }, status: { phase } },
+          jobArtifactPath, project: 'project #1', job: { metadata: { name: 'job+1' }, status: { phase } },
           canAbort: false,
           t: key => key.split('.').reduce((value, part) => value[part], messages[locale]),
         }),
@@ -34,9 +39,15 @@ test('job actions offer a full log download in both languages for running and fi
   }
 });
 
-test('a job without a name has no log download link', async () => {
-  const html = await renderToString(Vue.createSSRApp({
-    setup: () => ({ project: 'project', job: {}, t: key => key }), render,
-  }));
-  assert.equal(html.includes('<a '), false);
+test('log downloads use the recorded instance and reject unsupported paths', async () => {
+  for (const [instance, prefix] of [['default', ''], ['', ''], ['art-01', '/art-01'], [' art-02 ', '/art-02'],
+    ['art-02/../art-01', null], ['//other.example', null], ['art-02?x', null]]) {
+    const job = { metadata: { name: 'task', annotations: { 'ebs.io/artifacts': instance } } };
+    const html = await renderToString(Vue.createSSRApp({
+      setup: () => ({ jobArtifactPath, project: 'demo', job, t: key => key }), render,
+    }));
+    if (prefix === null) assert.equal(html.includes('<a '), false, instance);
+    else assert.ok(html.includes(`href="${prefix}/artifacts/v1/projects/demo/jobs/task/logs/content"`), instance);
+  }
+  assert.equal(jobArtifactPath('demo', {}), '');
 });
