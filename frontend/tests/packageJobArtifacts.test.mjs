@@ -15,7 +15,7 @@ const artifact = id => ({ id, fileName: `${id}.rpm`, category: 'artifact', state
 const settle = async () => { await Promise.resolve(); await nextTick(); };
 
 function setup(t, initial = {}) {
-  const props = reactive({ project: 'project-a', jobName: 'job-a', succeeded: false, ...initial });
+  const props = reactive({ jobPath: '/artifacts/v1/projects/project-a/jobs/job-a', succeeded: false, ...initial });
   const requests = [], mounted = [], unmounted = [];
   const scope = effectScope();
   const dependencies = {
@@ -54,18 +54,17 @@ test('initially successful jobs keep filtering and sorting completed RPMs', asyn
   assert.deepEqual(state.rpms.value.map(item => item.id), ['a', 'z']);
 });
 
-test('changing job identity clears RPMs and ignores an older response', async t => {
+test('changing the instance clears RPMs and ignores an older response', async t => {
   const { props, requests, state } = setup(t, { succeeded: true });
   requests[0].resolve({ items: [artifact('old')] });
   await settle();
   const retry = state.load();
-  props.project = 'project-b';
-  props.jobName = 'job-b';
+  props.jobPath = '/art-02/artifacts/v1/projects/project-a/jobs/job-a';
   await nextTick();
   assert.equal(requests.length, 3);
   assert.equal(requests[1].options.signal.aborted, true);
   assert.deepEqual(state.rpms.value, []);
-  assert.equal(requests[2].path, '/artifacts/v1/projects/project-b/jobs/job-b/artifacts?category=artifact');
+  assert.equal(requests[2].path, '/art-02/artifacts/v1/projects/project-a/jobs/job-a/artifacts?category=artifact');
   requests[1].resolve({ items: [artifact('stale')] });
   await retry;
   assert.deepEqual(state.rpms.value, []);
@@ -78,7 +77,7 @@ test('changing job identity clears RPMs and ignores an older response', async t 
 test('a non-successful replacement cancels the request without loading artifacts', async t => {
   const { props, requests, state } = setup(t, { succeeded: true });
   props.succeeded = false;
-  props.jobName = 'running-job';
+  props.jobPath = '/art-01/artifacts/v1/projects/project-a/jobs/running-job';
   await nextTick();
   assert.equal(requests.length, 1);
   assert.equal(requests[0].options.signal.aborted, true);
@@ -96,4 +95,9 @@ test('a response arriving after unmount cannot populate the artifact list', asyn
   await settle();
   assert.equal(requests[0].options.signal.aborted, true);
   assert.deepEqual(state.rpms.value, []);
+});
+
+test('an unsupported instance does not request RPMs from the default instance', t => {
+  const { requests } = setup(t, { succeeded: true, jobPath: '' });
+  assert.equal(requests.length, 0);
 });

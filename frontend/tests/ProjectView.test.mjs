@@ -12,7 +12,7 @@ const component = readFileSync(new URL("../src/views/ProjectView.vue", import.me
 const { descriptor } = parse(component);
 const source = ts.createSourceFile("ProjectView.ts", descriptor.scriptSetup.content, ts.ScriptTarget.Latest, true);
 const functions = ["loadProject", "loadPackageRepos", "confirmDeletePackage", "packageDisplayURL", "packageDisplayRef", "openPackageEdit", "savePackage"];
-const variables = ["projectSummaryFields", "projectLoadSequence", "packageLoadPromise", "packageLoadSequence", "filteredPackageRepos"];
+const variables = ["repoDownloadPath", "projectSummaryFields", "projectLoadSequence", "packageLoadPromise", "packageLoadSequence", "filteredPackageRepos"];
 const statements = source.statements.filter(statement =>
   ts.isFunctionDeclaration(statement) && functions.includes(statement.name?.text)
   || ts.isVariableStatement(statement) && statement.declarationList.declarations.some(item => variables.includes(item.name.getText(source))));
@@ -26,6 +26,10 @@ const gitRefSource = readFileSync(new URL("../src/utils/gitRef.ts", import.meta.
 const gitRefJS = ts.transpileModule(gitRefSource, { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText;
 const gitRef = await import("data:text/javascript;base64," + Buffer.from(gitRefJS).toString("base64"));
 
+const artifactSource = readFileSync(new URL("../src/components/artifactPaths.ts", import.meta.url), "utf8");
+const artifactJS = ts.transpileModule(artifactSource, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
+const { projectRepoPath, jobArtifactPath } = await import("data:text/javascript;base64," + Buffer.from(artifactJS).toString("base64"));
+
 function setup() {
   const current = {
     metadata: { name: "demo", uid: "project-uid", resourceVersion: "1" },
@@ -37,7 +41,7 @@ function setup() {
   const calls = [];
   const options = { omitPackageTemplate: false, summaryVersion: "1", failRead: false, failWrite: false };
   const state = {
-    computed, ...gitRef,
+    computed, projectRepoPath, ...gitRef,
     project: ref(null), projectIsFull: ref(false), name: ref("demo"), activeTab: ref("history"),
     packageEditorProject: ref(null), editingPackageName: ref(""), packageDraft: ref({}),
     savingPackage: ref(false), packageErrorKey: ref(""), packageSaveSuccess: ref(false),
@@ -65,10 +69,32 @@ function setup() {
     },
   };
   state.canEditProject = computed(() => state.projectIsFull.value);
-  const actions = new Function(...Object.keys(state), outputText + `\nreturn { ${functions.join(", ")}, filteredPackageRepos };`)(...Object.values(state));
+  const actions = new Function(...Object.keys(state), outputText + `\nreturn { ${functions.join(", ")}, filteredPackageRepos, repoDownloadPath };`)(...Object.values(state));
   const load = async () => { assert.equal(await actions.loadProject(true), true); };
   return { state, actions, current, calls, options, load };
 }
+
+test("Repo download follows the current project instance independently of historical Jobs", async () => {
+  const view = setup();
+  const link = descriptor.template.content.match(/<a v-if="repoDownloadPath"[\s\S]*?<\/span>/)[0];
+  const render = new Function("Vue", compile(link, { mode: "function", prefixIdentifiers: true }).code)(Vue);
+  const renderLink = () => renderToString(Vue.createSSRApp({
+    render, setup: () => ({ repoDownloadPath: view.actions.repoDownloadPath, t: key => key }),
+  }));
+
+  await view.actions.loadProject();
+  assert.match(await renderLink(), /href="\/repositories\/demo\/"/);
+  const job = { metadata: { name: "previous", annotations: { "ebs.io/artifacts": "art-01" } } };
+  for (const [instance, prefix] of [["art-02", "/art-02"], ["default", ""], ["", ""]]) {
+    view.state.project.value = { metadata: { name: "demo #1", annotations: { "ebs.io/artifacts": instance } } };
+    assert.ok((await renderLink()).includes(`href="${prefix}/repositories/demo%20%231/"`));
+    assert.equal(jobArtifactPath("demo #1", job), "/art-01/artifacts/v1/projects/demo%20%231/jobs/previous");
+  }
+  view.state.project.value.metadata.annotations["ebs.io/artifacts"] = "art-02/../other";
+  const invalid = await renderLink();
+  assert.doesNotMatch(invalid, /href=/);
+  assert.match(invalid, /project.unsupportedArtifactInstance/);
+});
 
 test("Project detail reads the URL template in both projections and preserves it on package deletion", async () => {
   const view = setup();

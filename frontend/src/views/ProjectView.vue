@@ -34,7 +34,8 @@
       </div>
       <div class="project-hero-actions">
         <button class="secondary-button" type="button" @click="exportYaml"><Download />{{ t("project.exportYaml") }}</button>
-        <a class="project-repo-download-link" :href="`/repositories/${encodeURIComponent(name)}/`">{{ t("project.repoDownloadLink") }}</a>
+        <a v-if="repoDownloadPath" class="project-repo-download-link" :href="repoDownloadPath">{{ t("project.repoDownloadLink") }}</a>
+        <span v-else class="inline-error" role="alert">{{ t("project.unsupportedArtifactInstance") }}</span>
       </div>
     </section>
 
@@ -112,9 +113,9 @@
               <span>{{ project.spec?.distro || t("common.emptyValue") }} · {{ job.metadata?.labels?.["ebs.io/target-arch"] || t("common.emptyValue") }}</span>
               <time>{{ formatDate(job.status?.startTime || job.metadata?.creationTimestamp) }}</time>
               <div v-if="expandedPackageJobName === job.metadata?.name && job.metadata?.name" class="package-job-details">
-                <PackageJobArtifacts v-if="job.status?.phase === 'Succeeded' || job.status?.phase === 'Failed'" :project="name" :job-name="job.metadata.name" :succeeded="job.status?.phase === 'Succeeded'" />
+                <PackageJobArtifacts v-if="job.status?.phase === 'Succeeded' || job.status?.phase === 'Failed'" :job-path="jobArtifactPath(name, job)" :succeeded="job.status?.phase === 'Succeeded'" />
                 <button class="text-button package-job-log-toggle" type="button" :aria-expanded="showPackageJobLog" @click="showPackageJobLog = !showPackageJobLog">{{ t(showPackageJobLog ? 'jobLog.collapse' : 'jobLog.expand') }}</button>
-                <JobLogInline v-if="showPackageJobLog" :project="name" :job-name="job.metadata.name" />
+                <JobLogInline v-if="showPackageJobLog" :job-path="jobArtifactPath(name, job)" />
               </div>
             </div>
           </div>
@@ -148,7 +149,7 @@
             <th v-if="canAbortJobs">{{ t('admin.actions') }}</th></tr></thead><tbody>
             <template v-for="job in visibleRunningJobs" :key="job.metadata?.uid || job.metadata?.name">
               <tr><td><button v-if="job.metadata?.name" class="job-name-link job-name-button" type="button" :aria-expanded="expandedRunningJobName === job.metadata.name" :aria-label="t('jobLog.open', { name: job.metadata.name })" @click="toggleRunningJobLog(job.metadata.name)">{{ job.metadata.name }}</button><span v-else>{{ t("common.emptyValue") }}</span></td><td>{{ runningBuildLabel(job) || t("common.emptyValue") }}</td><td>{{ displayEncodedName(job.metadata?.labels?.["ebs.io/spec-name"]) || t("common.emptyValue") }}</td><td>{{ displayEncodedName(job.metadata?.labels?.[PACKAGE_NAME_LABEL]) || t('common.emptyValue') }}</td><td><StatusBadge :value="job.status?.phase" /></td><td>{{ job.status?.runner || t("common.emptyValue") }}</td><td>{{ formatDate(job.status?.startTime || job.metadata?.creationTimestamp) }}</td><td v-if="canAbortJobs"><button v-if="job.metadata?.uid && abortableJob(job)" class="text-button danger-link" type="button" :disabled="abortingJob" @click="openJobAbortDialog(job)">{{ t('jobControl.abort') }}</button></td></tr>
-              <tr v-if="expandedRunningJobName === job.metadata?.name && job.metadata?.name" class="spec-jobs-row"><td :colspan="canAbortJobs ? 8 : 7"><JobLogInline :project="name" :job-name="job.metadata.name" /></td></tr>
+              <tr v-if="expandedRunningJobName === job.metadata?.name && job.metadata?.name" class="spec-jobs-row"><td :colspan="canAbortJobs ? 8 : 7"><JobLogInline :job-path="jobArtifactPath(name, job)" /></td></tr>
             </template>
           </tbody></table></div>
           <p v-if="!filteredRunningJobs.length" class="config-empty">{{ t("project.noMatchingRunningJobs") }}</p>
@@ -461,6 +462,7 @@ import StatusBadge from "@/components/StatusBadge.vue";
 import { useSessionStore } from "@/stores/session";
 import BuildInfoPanel from "@/components/BuildInfoPanel.vue";
 import BuildGraphPanel from "@/components/BuildGraphPanel.vue";
+import { jobArtifactPath, projectRepoPath } from "@/components/artifactPaths";
 import JobLogInline from "@/components/JobLogInline.vue";
 import PackageJobArtifacts from "@/components/PackageJobArtifacts.vue";
 import { PACKAGE_NAME_LABEL, packageNameLabelValue } from "@/utils/packageLabel";
@@ -480,6 +482,7 @@ const session = useSessionStore();
 const { t, te } = useI18n();
 const name = computed(() => String(route.params.name || ""));
 const project = ref<Project | null>(null);
+const repoDownloadPath = computed(() => project.value ? projectRepoPath(project.value) : "");
 const projectIsFull = ref(false);
 const projectSummaryFields = "metadata,spec.displayName,spec.description,spec.defaultRef,spec.packageURLTemplate,spec.distro,spec.buildArches,spec.bootstrapRepos,spec.buildPayload";
 let projectLoadSequence = 0;

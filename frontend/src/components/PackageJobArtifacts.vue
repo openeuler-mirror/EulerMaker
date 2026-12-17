@@ -4,6 +4,7 @@
       <strong>{{ t('project.jobRPMs') }}</strong>
     </div>
     <p v-if="!succeeded" class="config-empty">{{ t('project.noJobRPMs') }}</p>
+    <p v-else-if="!jobPath" class="inline-error" role="alert">{{ t('project.unsupportedArtifactInstance') }}</p>
     <p v-else-if="loading" class="config-empty">{{ t('project.loadingJobRPMs') }}</p>
     <div v-else-if="errorKey" class="inline-error compact-error" role="alert"><span>{{ t(errorKey) }}</span><button type="button" @click="load">{{ t('common.reload') }}</button></div>
     <p v-else-if="!rpms.length" class="config-empty">{{ t('project.noJobRPMs') }}</p>
@@ -21,10 +22,8 @@ import { errorTranslationKey, request } from '@/api';
 
 type Artifact = { id: string; fileName: string; category: string; state: string };
 
-const props = defineProps<{ project: string; jobName: string; succeeded: boolean }>();
-const artifactsPath = computed(() =>
-  `/artifacts/v1/projects/${encodeURIComponent(props.project)}/jobs/${encodeURIComponent(props.jobName)}/artifacts`,
-);
+const props = defineProps<{ jobPath: string; succeeded: boolean }>();
+const artifactsPath = computed(() => `${props.jobPath}/artifacts`);
 const { t } = useI18n();
 const rpms = ref<Artifact[]>([]);
 const loading = ref(false);
@@ -36,12 +35,12 @@ function cancelRequest(): void {
   controller = null;
 }
 
-watch(() => [props.project, props.jobName, props.succeeded], () => {
+watch(() => [props.jobPath, props.succeeded], () => {
   cancelRequest();
   rpms.value = [];
   loading.value = false;
   errorKey.value = '';
-  if (props.succeeded) void load();
+  if (props.succeeded && props.jobPath) void load();
 }, { immediate: true });
 onBeforeUnmount(cancelRequest);
 

@@ -379,6 +379,7 @@ export default {
     jobRPMs: "RPM downloads",
     loadingJobRPMs: "Loading RPMs…",
     noJobRPMs: "No downloadable RPMs for this job",
+    unsupportedArtifactInstance: "This endpoint does not support the selected artifact instance.",
     loadJobRPMsFailed: "Could not load RPMs",
     packageJobHistory: "Build history",
     loadingPackageJobs: "Loading build history",

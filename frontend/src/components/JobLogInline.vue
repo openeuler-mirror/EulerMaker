@@ -12,7 +12,8 @@
         <button class="job-log-control-button" type="button" :aria-label="t('jobLog.refresh')" :title="t('jobLog.refresh')" :disabled="loading" @click="load()"><Refresh /></button>
         <button class="job-log-control-button" type="button" :aria-label="t(isFullscreen ? 'jobLog.exitFullscreen' : 'jobLog.fullscreen')" :title="t(isFullscreen ? 'jobLog.exitFullscreen' : 'jobLog.fullscreen')" @click="toggleFullscreen"><ScaleToOriginal v-if="isFullscreen" /><FullScreen v-else /></button>
       </div>
-      <p v-if="error" class="inline-error" role="alert">{{ t('jobLog.loadFailed') }}</p>
+      <p v-if="!jobPath" class="inline-error" role="alert">{{ t('project.unsupportedArtifactInstance') }}</p>
+      <p v-else-if="error" class="inline-error" role="alert">{{ t('jobLog.loadFailed') }}</p>
       <p v-else-if="loading && !logText" class="config-empty">{{ t('jobLog.loading') }}</p>
       <p v-else-if="!logText" class="config-empty">{{ t('jobLog.empty') }}</p>
       <pre v-else class="job-log-output">{{ logText }}</pre>
@@ -27,7 +28,7 @@ import { FullScreen, Refresh, ScaleToOriginal } from '@element-plus/icons-vue';
 import { useElementFullscreen } from '@/composables/useElementFullscreen';
 import { LOG_TAIL_BYTES } from '@/utils/logPreview';
 
-const props = defineProps<{ project: string; jobName: string }>();
+const props = defineProps<{ jobPath: string }>();
 const { t } = useI18n();
 const { element: fullscreenElement, isFullscreen, toggleFullscreen } = useElementFullscreen();
 const logText = ref('');
@@ -40,7 +41,7 @@ let controller: AbortController | null = null;
 let generation = 0;
 let refreshTimer: ReturnType<typeof setInterval> | undefined;
 
-watch(() => [props.project, props.jobName], () => {
+watch(() => props.jobPath, () => {
   controller?.abort();
   generation += 1;
   loading.value = false;
@@ -64,15 +65,14 @@ onBeforeUnmount(() => {
 });
 
 async function load(full = showAll.value): Promise<void> {
-  if (loading.value || !props.project || !props.jobName) return;
+  if (loading.value || !props.jobPath) return;
   const current = ++generation;
   const active = new AbortController();
   controller = active;
   loading.value = true;
   error.value = false;
-  const path = `/artifacts/v1/projects/${encodeURIComponent(props.project)}/jobs/${encodeURIComponent(props.jobName)}`;
   try {
-    const response = await fetch(`${path}/logs/content?stream=combined`, {
+    const response = await fetch(`${props.jobPath}/logs/content?stream=combined`, {
       headers: full ? {} : { Range: `bytes=-${LOG_TAIL_BYTES}` }, cache: 'no-store', signal: active.signal,
     });
     if (response.status === 404 || response.status === 416) {
