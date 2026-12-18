@@ -30,7 +30,7 @@ import { computed, onBeforeUnmount, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { request, errorTranslationKey } from "@/api";
 import { useSessionStore } from "@/stores/session";
-import { PROJECT_OWNER_LABEL, projectLabelReadOnly, projectLabelPatch, type ProjectLabelRow } from "@/utils/projectLabels";
+import { PROJECT_MEMBER_PREFIX, projectLabelReadOnly, projectLabelPatch, type ProjectLabelRow } from "@/utils/projectLabels";
 import type { Project } from "@/types";
 
 const props = defineProps<{ project: Project }>();
@@ -41,11 +41,11 @@ const canEdit = computed(() => {
   const metadata = props.project.metadata;
   const name = session.session?.identity?.name;
   return ["user", "ops", "admin"].includes(session.role) && !!name &&
-    metadata?.labels?.[PROJECT_OWNER_LABEL] === name && !!metadata.uid && !!metadata.resourceVersion && !metadata.deletionTimestamp;
+    metadata?.labels?.[PROJECT_MEMBER_PREFIX + name] === "owner" && !!metadata.uid && !!metadata.resourceVersion && !metadata.deletionTimestamp;
 });
 const entries = computed(() => Object.entries(props.project.metadata?.labels || {}).sort(([a], [b]) => a.localeCompare(b)));
 const visibleEntries = computed(() => entries.value.filter(([key]) =>
-  key !== PROJECT_OWNER_LABEL && !key.startsWith("ebs.io/member-user.")));
+  !key.startsWith(PROJECT_MEMBER_PREFIX)));
 const editing = ref(false);
 const saving = ref(false);
 const errorKey = ref("");
@@ -79,7 +79,7 @@ async function save(): Promise<void> {
     const current = await request<Project>(path, { signal: controller.signal });
     if (controller.signal.aborted) return;
     if (current.metadata?.uid !== selected.uid || !current.metadata.resourceVersion || current.metadata.deletionTimestamp ||
-      current.metadata.labels?.[PROJECT_OWNER_LABEL] !== session.session?.identity?.name) {
+      current.metadata.labels?.[PROJECT_MEMBER_PREFIX + session.session?.identity?.name] !== "owner") {
       errorKey.value = "errors.conflict";
       return;
     }

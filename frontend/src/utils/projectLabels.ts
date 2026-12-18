@@ -1,11 +1,17 @@
 import { PROJECT_TYPE_LABEL } from "./projectType";
 
-export const PROJECT_OWNER_LABEL = "ebs.io/owner-user";
+export const PROJECT_MEMBER_PREFIX = "ebs.io/member-user.";
 export const PROJECT_PURPOSE_LABEL = "ebs.io/build-purpose";
 export type ProjectLabelRow = { key: string; value: string };
 
+export type ProjectMemberRole = "builder" | "owner";
+
+export function isProjectMemberRole(value: unknown): value is ProjectMemberRole {
+  return value === "builder" || value === "owner";
+}
+
 export function projectLabelReadOnly(key: string, role: string, original: Record<string, string>): boolean {
-  if (key === PROJECT_OWNER_LABEL) return true;
+  if (key.startsWith(PROJECT_MEMBER_PREFIX)) return true;
   if (role === "ops" || role === "admin") return false;
   if (role !== "user") return true;
   return key === PROJECT_PURPOSE_LABEL || (key === PROJECT_TYPE_LABEL && Object.hasOwn(original, key));
@@ -41,8 +47,7 @@ export function projectLabelPatch(original: Record<string, string>, rows: Projec
       return { labels: {}, error: "project.labelsReadOnly" };
     }
     if ((key === PROJECT_TYPE_LABEL && value !== undefined && !["personal", "community"].includes(value)) ||
-      (key === PROJECT_PURPOSE_LABEL && value !== undefined && value !== "gating") ||
-      (key.startsWith("ebs.io/member-user.") && value !== undefined && value !== "true")) {
+      (key === PROJECT_PURPOSE_LABEL && value !== undefined && value !== "gating")) {
       return { labels: {}, error: "project.invalidLabelValue" };
     }
     const currentValue = Object.hasOwn(current, key) ? current[key] : undefined;

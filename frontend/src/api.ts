@@ -35,13 +35,17 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
   if (!response.ok) {
     const body: unknown = await response.json().catch(() => null);
     const reason = body && typeof body === "object" && "reason" in body ? body.reason : undefined;
-    const key = reason === "FullBuildRequired" ? "project.fullBuildRequired" : errorKeyForStatus(response.status);
+    let key = reason === "FullBuildRequired" ? "project.fullBuildRequired" : errorKeyForStatus(response.status);
     const code = body && typeof body === "object" && "code" in body && typeof body.code === "string" ? body.code : undefined;
     const serverMessage = body && typeof body === "object" && "message" in body && typeof body.message === "string" ? body.message : undefined;
     const details = body && typeof body === "object" && "details" in body ? body.details : undefined;
     const rawCauses = details && typeof details === "object" && "causes" in details ? details.causes : undefined;
     const causes = Array.isArray(rawCauses) ? rawCauses.flatMap(cause =>
       cause && typeof cause === "object" && typeof cause.reason === "string" ? [cause.reason] : []) : [];
+    if (response.status === 403) {
+      if (causes.includes("LastProjectOwner")) key = "errors.lastProjectOwner";
+      if (causes.includes("ProjectQuotaExceeded")) key = "errors.projectQuotaExceeded";
+    }
     throw new ApiError(response.status, key, code, serverMessage, causes);
   }
   if (response.status === 204) return undefined as T;

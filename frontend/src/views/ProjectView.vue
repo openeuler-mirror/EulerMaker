@@ -283,13 +283,12 @@
           </article>
 
           <article class="content-panel">
-            <div class="section-heading"><div><h2>{{ t("project.userManagement") }}</h2></div><div class="section-actions"><button v-if="canEditProject" class="secondary-button compact-button" type="button" @click="openMemberEditor"><Edit />{{ t("common.edit") }}</button></div></div>
+            <div class="section-heading"><div><h2>{{ t("project.userManagement") }}</h2></div><div class="section-actions"><button v-if="canManageMembers" class="secondary-button compact-button" type="button" @click="openMemberEditor"><Edit />{{ t("common.edit") }}</button></div></div>
             <div v-if="memberSaveSuccess" class="success-banner compact-banner" role="status"><CircleCheckFilled />{{ t("project.membersSaved") }}</div>
             <div class="project-user-list">
-              <div class="project-user-row"><strong>{{ ownerUsername || t("common.emptyValue") }}</strong><span class="user-role owner-role">{{ t("project.ownerRole") }}</span></div>
-              <div v-for="member in memberUsernames" :key="member" class="project-user-row"><strong>{{ member }}</strong><span class="user-role">{{ t("project.memberRole") }}</span></div>
+              <div v-for="member in projectMembers" :key="member.username" class="project-user-row"><strong>{{ member.username }}</strong><span class="user-role" :class="{ 'owner-role': member.role === 'owner' }">{{ t(`project.memberRoles.${member.role}`) }}</span></div>
             </div>
-            <p v-if="!memberUsernames.length" class="config-empty user-empty">{{ t("project.noMembers") }}</p>
+            <p v-if="!projectMembers.length" class="config-empty user-empty">{{ t("project.noMembers") }}</p>
           </article>
           <ProjectAnnotations v-if="projectIsFull" :key="project.metadata?.uid || name" :project="project" @saved="project = $event" />
           <ProjectLabels v-if="projectIsFull" :key="project.metadata?.uid || name" :project="project" @saved="project = $event" />
@@ -458,16 +457,36 @@
     <ModalDialog v-if="memberEditorOpen" title-id="edit-members-title" :title="t('project.editMembers')" :close-label="t('common.close')" @close="closeMemberEditor">
       <form class="project-form" @submit.prevent="saveMembers">
         <p class="form-hint">{{ t("project.editMembersHint") }}</p>
-        <div class="member-owner-row"><span>{{ t("project.ownerRole") }}</span><strong>{{ ownerUsername }}</strong></div>
         <div v-if="editingMembers.length" class="editable-member-list">
-          <div v-for="(member, index) in editingMembers" :key="member" class="editable-member-row">
-            <strong>{{ member }}</strong>
-            <button class="remove-member-button" type="button" :disabled="savingMembers" :aria-label="t('project.removeMember', { username: member })" @click="removeMember(index)"><Delete />{{ t("common.remove") }}</button>
+          <div v-for="(member, index) in editingMembers" :key="member.username" class="editable-member-row">
+            <strong>{{ member.username }}</strong>
+            <select v-model="member.role" :disabled="savingMembers || isLastOwner(member)" :aria-label="t('project.memberRole', { username: member.username })">
+              <option v-for="role in memberRoles" :key="role" :value="role">{{ t(`project.memberRoles.${role}`) }}</option>
+            </select>
+            <button
+              class="remove-member-button"
+              type="button"
+              :disabled="savingMembers || isLastOwner(member)"
+              :aria-label="t('project.removeMember', { username: member.username })"
+              :title="t('project.removeMember', { username: member.username })"
+              @click="removeMember(index)"
+            >
+              <Delete aria-hidden="true" />
+            </button>
           </div>
         </div>
         <p v-else class="config-empty editor-empty">{{ t("project.noMembers") }}</p>
         <div class="member-add-row">
-          <label class="field"><span>{{ t("project.memberUsername") }}</span><input v-model.trim="memberDraft" autocomplete="off" :placeholder="t('project.memberUsernamePlaceholder')" @keydown.enter.prevent="addMember" /></label>
+          <label class="field">
+            <span>{{ t("project.memberUsername") }}</span>
+            <input v-model.trim="memberDraft.username" :disabled="savingMembers" autocomplete="off" :placeholder="t('project.memberUsernamePlaceholder')" @keydown.enter.prevent="addMember" />
+          </label>
+          <label class="field">
+            <span>{{ t("project.newMemberRole") }}</span>
+            <select v-model="memberDraft.role" :disabled="savingMembers">
+              <option v-for="role in memberRoles" :key="role" :value="role">{{ t(`project.memberRoles.${role}`) }}</option>
+            </select>
+          </label>
           <button class="secondary-button" type="button" :disabled="savingMembers" @click="addMember"><Plus />{{ t("project.addMember") }}</button>
         </div>
         <div v-if="memberErrorKey" class="form-error" role="alert"><WarningFilled />{{ t(memberErrorKey) }}</div>
@@ -492,6 +511,7 @@ import ModalDialog from "@/components/ModalDialog.vue";
 import PackageReposYamlEditor from "@/components/PackageReposYamlEditor.vue";
 import ProjectReleaseRepoPicker from "@/components/ProjectReleaseRepoPicker.vue";
 import ProjectLabels from "@/components/ProjectLabels.vue";
+import { PROJECT_MEMBER_PREFIX, isProjectMemberRole, type ProjectMemberRole } from "@/utils/projectLabels";
 import ProjectAnnotations from "@/components/ProjectAnnotations.vue";
 import BuildTargetFields from "@/components/BuildTargetFields.vue";
 import { useBuildTargetConfig } from "@/composables/useBuildTargetConfig";
@@ -654,8 +674,10 @@ const basicErrorKey = ref("");
 const basicSaveSuccess = ref(false);
 const basicDraft = ref({ displayName: "", description: "", packageURLTemplate: "", defaultRef: { type: "Branch" as "Branch" | "Tag", value: "" } });
 const memberEditorOpen = ref(false);
-const editingMembers = ref<string[]>([]);
-const memberDraft = ref("");
+type ProjectMember = { username: string; role: ProjectMemberRole };
+const memberRoles: ProjectMemberRole[] = ["builder", "owner"];
+const editingMembers = ref<ProjectMember[]>([]);
+const memberDraft = ref<ProjectMember>({ username: "", role: "builder" });
 const savingMembers = ref(false);
 const memberErrorKey = ref("");
 const memberSaveSuccess = ref(false);
@@ -704,29 +726,18 @@ const tabs = computed<Array<{ id: ProjectTab; label: string }>>(() => [
   { id: "graph", label: t("project.graphTab") },
   { id: "config", label: t("project.configTab") },
 ]);
-const canEditProject = computed(() => {
-  if (!projectIsFull.value) return false;
+const projectRole = computed(() => {
   const identity = session.session?.identity;
-  if (!identity || !identity.scopes.some(scope => ["ebs:user", "ebs:ops", "ebs:admin"].includes(scope))) return false;
-  return project.value?.metadata?.labels?.["ebs.io/owner-user"] === identity.name;
-});
-const isProjectOwner = computed(() => {
-  const identity = session.session?.identity;
-  return Boolean(identity?.name && project.value?.metadata?.labels?.['ebs.io/owner-user'] === identity.name);
-});
-const canStartBuild = computed(() => {
-  const identity = session.session?.identity;
-  if (!identity) return false;
-	if (identity.scopes.includes("ebs:admin")) return true;
+  if (!identity?.name || !identity.scopes.some(scope => ["ebs:user", "ebs:ops", "ebs:admin"].includes(scope))) return;
   const labels = project.value?.metadata?.labels || {};
-  return labels["ebs.io/owner-user"] === identity.name || labels[`ebs.io/member-user.${identity.name}`] === "true";
+  const role = labels[PROJECT_MEMBER_PREFIX + identity.name];
+  return isProjectMemberRole(role) ? role : undefined;
 });
-const canAbortJobs = computed(() => {
-  const identity = session.session?.identity;
-  if (!identity || !identity.scopes.some((scope) => scope === 'ebs:user' || scope === 'ebs:ops' || scope === 'ebs:admin')) return false;
-  const labels = project.value?.metadata?.labels || {};
-  return labels['ebs.io/owner-user'] === identity.name || labels[`ebs.io/member-user.${identity.name}`] === 'true';
-});
+const isProjectOwner = computed(() => projectRole.value === "owner");
+const canManageMembers = computed(() => projectIsFull.value && isProjectOwner.value);
+const canEditProject = canManageMembers;
+const canStartBuild = computed(() => Boolean(projectRole.value));
+const canAbortJobs = canStartBuild;
 const abortableJob = (job: Job) => job.status?.phase === "Pending" || job.status?.phase === "Running";
 function openJobAbortDialog(job: Job): void {
   if (!canAbortJobs.value || !job.metadata?.uid || !abortableJob(job)) return;
@@ -773,14 +784,15 @@ async function confirmJobAbort(): Promise<void> {
 const buildConfigurationMissing = computed(() =>
   !project.value?.spec?.buildArches?.length || (projectIsFull.value && !project.value?.spec?.packageRepos?.some((repo) => repo.name)),
 );
-const ownerUsername = computed(() => project.value?.metadata?.labels?.["ebs.io/owner-user"] || "");
-const memberUsernames = computed(() =>
-  Object.entries(project.value?.metadata?.labels || {})
-    .filter(([key, value]) => key.startsWith("ebs.io/member-user.") && value === "true")
-    .map(([key]) => key.slice("ebs.io/member-user.".length))
-    .filter(Boolean)
-    .sort((left, right) => left.localeCompare(right)),
-);
+const projectMembers = computed(() => {
+  const members: ProjectMember[] = [];
+  for (const [key, role] of Object.entries(project.value?.metadata?.labels || {})) {
+    if (!key.startsWith(PROJECT_MEMBER_PREFIX) || !isProjectMemberRole(role)) continue;
+    const username = key.slice(PROJECT_MEMBER_PREFIX.length);
+    if (username) members.push({ username, role });
+  }
+  return members.sort((a, b) => a.role === b.role ? a.username.localeCompare(b.username) : a.role === "owner" ? -1 : 1);
+});
 const selectedBuild = computed(() => builds.value.find((build) => build.metadata?.name === selectedBuildName.value) || null);
 
 function buildTypeLabel(type?: string): string {
@@ -1750,9 +1762,9 @@ async function saveBasicConfig(): Promise<void> {
 }
 
 function openMemberEditor(): void {
-  if (!project.value || !canEditProject.value) return;
-  editingMembers.value = [...memberUsernames.value];
-  memberDraft.value = "";
+  if (!canManageMembers.value) return;
+  editingMembers.value = projectMembers.value.map(member => ({ ...member }));
+  memberDraft.value = { username: "", role: "builder" };
   memberErrorKey.value = "";
   memberSaveSuccess.value = false;
   memberEditorOpen.value = true;
@@ -1765,45 +1777,49 @@ function closeMemberEditor(): void {
 }
 
 function addMember(): void {
-  const username = memberDraft.value.trim();
+  const username = memberDraft.value.username.trim();
   memberErrorKey.value = "";
   if (!/^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$/.test(username)) {
     memberErrorKey.value = "project.invalidMemberUsername";
     return;
   }
-  if (username === ownerUsername.value) {
-    memberErrorKey.value = "project.ownerCannotBeMember";
-    return;
-  }
-  if (editingMembers.value.includes(username)) {
+  if (editingMembers.value.some(member => member.username === username)) {
     memberErrorKey.value = "project.memberAlreadyAdded";
     return;
   }
-  editingMembers.value.push(username);
-  editingMembers.value.sort((left, right) => left.localeCompare(right));
-  memberDraft.value = "";
+  editingMembers.value.push({ username, role: memberDraft.value.role });
+  memberDraft.value = { username: "", role: "builder" };
+}
+
+const ownerCount = computed(() => editingMembers.value.filter(member => member.role === "owner").length);
+
+function isLastOwner(member: ProjectMember): boolean {
+  return member.role === "owner" && ownerCount.value === 1;
 }
 
 function removeMember(index: number): void {
+  if (isLastOwner(editingMembers.value[index])) return;
   editingMembers.value.splice(index, 1);
   memberErrorKey.value = "";
 }
 
 async function saveMembers(): Promise<void> {
-  if (!project.value) return;
-  if (memberDraft.value.trim()) {
+  if (!project.value || !canManageMembers.value || savingMembers.value) return;
+  if (memberDraft.value.username.trim()) {
     addMember();
     if (memberErrorKey.value) return;
+  }
+  if (!ownerCount.value) {
+    memberErrorKey.value = "project.ownerRequired";
+    return;
   }
   savingMembers.value = true;
   memberErrorKey.value = "";
   try {
     const updated = JSON.parse(JSON.stringify(project.value)) as Project;
     const labels = { ...(updated.metadata?.labels || {}) };
-    for (const key of Object.keys(labels)) {
-      if (key.startsWith("ebs.io/member-user.")) delete labels[key];
-    }
-    for (const username of editingMembers.value) labels[`ebs.io/member-user.${username}`] = "true";
+    for (const { username } of projectMembers.value) delete labels[PROJECT_MEMBER_PREFIX + username];
+    for (const { username, role } of editingMembers.value) labels[PROJECT_MEMBER_PREFIX + username] = role;
     updated.metadata = { ...updated.metadata, labels };
     project.value = await request<Project>(`/apis/ebs/v1/projects/${encodeURIComponent(name.value)}`, {
       method: "PUT",

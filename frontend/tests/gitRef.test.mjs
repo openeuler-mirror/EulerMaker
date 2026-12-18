@@ -86,7 +86,7 @@ test("full refs enforce Git ref-name syntax", () => {
 test("Project form stores the default ref as a complete string", () => {
   const project = projectFromForm({
     name: "demo", displayName: "Demo", description: "", defaultRef: { type: "Tag", value: "v1" },
-    distro: "openEuler", buildArches: ["aarch64", "x86_64"], ownerUser: "user",
+    distro: "openEuler", buildArches: ["aarch64", "x86_64"],
   });
   assert.equal(project.spec.defaultRef, "refs/tags/v1");
   assert.equal(project.spec.distro, "openEuler");
@@ -123,7 +123,7 @@ function projectCreationActions(form, targets) {
 test("project creation retains supported architecture selections when changing distribution", async () => {
   const form = {
     name: "demo", displayName: "", description: "", defaultRef: { type: "Branch", value: "main" },
-    distro: "old", buildArches: ["aarch64", "x86_64"], ownerUser: "",
+    distro: "old", buildArches: ["aarch64", "x86_64"],
   };
   const { actions, submitted } = projectCreationActions(form, {
     old: ["aarch64", "x86_64"], next: ["aarch64", "riscv64"], other: ["ppc64le"],
@@ -141,7 +141,7 @@ test("project creation retains supported architecture selections when changing d
 test("project creation requires at least one configured architecture", async () => {
   const form = {
     name: "demo", displayName: "", description: "", defaultRef: { type: "Branch", value: "main" },
-    distro: "openEuler", buildArches: [], ownerUser: "",
+    distro: "openEuler", buildArches: [],
   };
   const { actions, state, submitted } = projectCreationActions(form, { openEuler: ["aarch64"] });
   await actions.submitForm();

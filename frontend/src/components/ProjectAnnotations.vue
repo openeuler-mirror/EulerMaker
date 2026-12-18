@@ -31,7 +31,7 @@ import { computed, onBeforeUnmount, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { request, errorTranslationKey } from "@/api";
 import { useSessionStore } from "@/stores/session";
-import { PROJECT_OWNER_LABEL } from "@/utils/projectLabels";
+import { PROJECT_MEMBER_PREFIX } from "@/utils/projectLabels";
 import { projectAnnotationPatch, type ProjectAnnotationRow } from "@/utils/projectAnnotations";
 import type { Project } from "@/types";
 
@@ -43,7 +43,7 @@ const canEdit = computed(() => {
   const metadata = props.project.metadata;
   const name = session.session?.identity?.name;
   return ["user", "ops", "admin"].includes(session.role) && !!name &&
-    metadata?.labels?.[PROJECT_OWNER_LABEL] === name && !!metadata.uid && !!metadata.resourceVersion && !metadata.deletionTimestamp;
+    metadata?.labels?.[PROJECT_MEMBER_PREFIX + name] === "owner" && !!metadata.uid && !!metadata.resourceVersion && !metadata.deletionTimestamp;
 });
 const entries = computed(() => Object.entries(props.project.metadata?.annotations || {}).sort(([a], [b]) => a.localeCompare(b)));
 const editing = ref(false);
@@ -82,7 +82,7 @@ async function save(): Promise<void> {
     const current = await request<Project>(path, { signal: controller.signal });
     if (controller.signal.aborted) return;
     if (current.metadata?.uid !== selected.uid || !current.metadata.resourceVersion || current.metadata.deletionTimestamp ||
-      current.metadata.labels?.[PROJECT_OWNER_LABEL] !== session.session?.identity?.name) {
+      current.metadata.labels?.[PROJECT_MEMBER_PREFIX + session.session?.identity?.name] !== "owner") {
       errorKey.value = "errors.conflict";
       return;
     }
