@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sync"
 
 	"github.com/spf13/pflag"
 	"k8s.io/apimachinery/pkg/apis/meta/internalversion"
@@ -315,6 +316,8 @@ func CreateServerChain(config *genericapiserver.RecommendedConfig, esClient *es.
 		}
 		credentials := credential.NewStore(esClient)
 		iamGroupInfo, users, machines := CreateIAMAPIGroupInfo(esClient)
+		projects := apiGroupInfo.VersionedResourcesStorageMap["v1"]["projects"].(*esstore.Store)
+		protectProjectOwners(esClient, projects, users)
 		if err := srv.InstallAPIGroup(iamGroupInfo); err != nil {
 			return nil, err
 		}
@@ -324,6 +327,29 @@ func CreateServerChain(config *genericapiserver.RecommendedConfig, esClient *es.
 	installRunnerJobAliasRoutes(srv)
 
 	return srv, nil
+}
+
+func protectProjectOwners(client *es.Client, projects, users *esstore.Store) {
+	// Project writes may run concurrently, but must not race a user being disabled or deleted.
+	var ownership sync.RWMutex
+	projects.SetWriteLock(ownership.RLocker())
+	users.SetWriteLock(&ownership)
+	check := func(ctx context.Context, obj runtime.Object) error {
+		ctx = esstore.WithSourceFilter(ctx, es.SourceFilter{Includes: []string{"data.metadata.name", "data.metadata.labels"}})
+		return projectstore.ValidateUserRemoval(ctx, client, projects, obj.(*iamv1.User))
+	}
+	users.SetUpdateHook(func(ctx context.Context, obj, old runtime.Object) error {
+		if enabled := obj.(*iamv1.User).Spec.Enabled; enabled != nil && *enabled {
+			return nil
+		}
+		return check(ctx, old)
+	})
+	users.SetDeleteTransaction(func(ctx context.Context, obj runtime.Object, _ bool, persist func() (runtime.Object, bool, error)) (runtime.Object, bool, error) {
+		if err := check(ctx, obj); err != nil {
+			return nil, false, err
+		}
+		return persist()
+	})
 }
 
 func CreateIAMAPIGroupInfo(esClient *es.Client) (*genericapiserver.APIGroupInfo, *esstore.Store, *esstore.Store) {
@@ -353,13 +379,19 @@ func CreateAPIGroupInfo(restOptionsGetter generic.RESTOptionsGetter, esClient *e
 
 	projectStorage := projectstore.NewStorage()
 	projectES := esstore.New(esClient, "project", "Project", projectStorage.Resource.(*genericregistry.Store))
+	validateProjectQuota := projectstore.ValidateQuota(esClient, projectES.Count)
 	projectES.SetCreateHook(func(ctx context.Context, obj runtime.Object) error {
 		if err := projectstore.ValidateConfig(configES)(ctx, obj); err != nil {
 			return err
 		}
-		return projectstore.ValidateQuota(esClient, projectES.Count)(ctx, obj)
+		return validateProjectQuota(ctx, obj, nil)
 	})
-	projectES.SetUpdateHook(projectstore.ValidateConfigUpdate(configES))
+	projectES.SetUpdateHook(func(ctx context.Context, obj, old runtime.Object) error {
+		if err := projectstore.ValidateConfigUpdate(configES)(ctx, obj, old); err != nil {
+			return err
+		}
+		return validateProjectQuota(ctx, obj, old)
+	})
 	v1Storage["projects"] = projectES
 	v1Storage["projects/status"] = esstore.NewStatus(projectES, projectStorage.Status.(*genericregistry.Store))
 

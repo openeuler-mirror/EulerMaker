@@ -493,6 +493,7 @@ YAML 解析失败或顶层不是 map 时，仍由 BuildInfo Controller 处理。
 
 #### 门禁用途准入
 
+- Project 创建、普通更新时，`ebs.io/member-user.<username>` 的用户名须符合 DNS1123 label，值仅允许 `owner` 或 `builder`，且至少保留一名 owner，否则返回 422。有效性校验见[用户工程数量配额](#user-project-quota)。
 - Project 创建、更新时校验 `metadata.labels["ebs.io/build-purpose"]`：可缺省，存在时只能为 `gating`。身份权限由 Gateway 校验。
 - Build 创建（含 dry-run）复用目标及包范围校验中的 Project 查询，将 Project 用途写入 Build 标签；普通工程移除调用方提供的用途标签，不增加额外查询。
 - Build 普通更新禁止增删或修改用途标签；`/status` 保留旧 metadata。Project 后续调整仅影响新 Build，所有构建类型执行同一规则。
@@ -872,26 +873,20 @@ spec:
   补齐缺失配额；`quota` 或 `projects` 缺失即不限制，不为存量数据提供默认值或自动迁移。
 - User PUT/PATCH 可更新配额：删除配置解除限制，恢复 20 须显式写入，未涉及字段保持不变。
   Gateway 仅允许 Admin 登录 JWT 管理配额；apiserver 负责数值和版本校验。认证、改密、凭证管理及普通资料更新不得意外重置配额。
-- 下调至当前拥有量以下可以成功，不删除已有工程；在数量降至新上限以下之前，拒绝新建工程。
+- 下调至当前拥有量以下可以成功，不删除已有工程；在数量降至新上限以下之前，拒绝新建工程或成为其他工程的 owner。
   已有工程的更新、构建和删除不受数量超限影响。Admin、Ops 和普通 User 使用相同计数规则，Admin 身份不隐含无限配额。
 
 **计数与归属**
 
-- 以 Project 的 `metadata.labels["ebs.io/owner-user"]` 归属 User，跨全部工程累计；personal、community、
-  gating 工程均计入，member 关系不计入成员额度。统计的是当前拥有量，而非累计创建次数。
-- 创建 Project 必须指定已存在的 owner；Gateway 仍将 owner 设置为当前用户。apiserver 校验 owner 存在，
-  并在更新时禁止改变、删除或清空 owner，防止绕过计数。它不据此执行用户访问授权，也不引入用户身份头。
-- 删除中的 Project 仍计入，直到实际删除且 ES 查询可见。更新、修改显示名称或成员不新增工程数量；
-  同名创建由现有 create-only 写入保证唯一性。用户账号重建后，同一 owner 名称的已有工程仍参与统计。
+- 以 `ebs.io/member-user.<username>=owner` 跨所有工程类型计数。共同所有者各占一个名额，builder 不计入。Gateway 自动将创建者设为 owner，apiserver 不承担调用方授权。
+- 降级或移除 owner 后，ES 查询可见时释放其名额；删除中的工程仍计入，直到实际删除。同名重建用户会继承仍保留的成员标签，账号回收前应先清理成员关系。
 
-**创建校验**
+**创建与成员变更校验**
 
-1. 完成 Project 输入和配置校验后，按 owner 读取 User，仅投影名称、UID、删除标记和配额。
-   owner 不存在或 User 正在删除时拒绝创建；配额未设置时跳过数量查询。
-2. 配额存在时使用 ES `_count`，以同一 nested label 的 owner key/value 过滤，不加载工程正文、
-   软件包列表或分页列表。已有数量大于或等于上限则拒绝，否则走原有 Project 创建流程。
-3. 该检查不预留名额，不写入 User，也不保存用量缓存；dry-run 执行同样校验但不创建工程。
-   User 读取失败、计数查询失败或返回不完整结果时拒绝创建，不按无限制放行。
+1. 创建、添加 owner 或将 builder 提升为 owner 时，逐一读取新增所有者的名称、UID、启用状态、删除标记和配额。不存在、已停用或正在删除时返回 422。已有 owner 不重复检查配额。
+2. 对有配额的新增 owner，使用 ES `_count` 匹配同一个 nested label 的键和值，不加载工程正文。任一用户已达上限则拒绝整个请求。dry-run 执行同样校验，不预留名额。
+3. 移除或降级 owner 时须保留至少一名有效 owner。停用或删除有效 User 时，按该用户的 owner 标签查询全部所属工程，只投影名称和标签；逐个确认还有其他已启用、未进入删除流程的 owner。任一工程不满足时返回 403（`LastProjectOwner`），查询异常或结果不完整时拒绝写入。
+4. 同一 apiserver 进程通过读写锁协调工程与用户写入，覆盖校验至持久化。不同副本之间没有跨文档事务，运维应避免经多个副本并发移除、停用或删除同一工程的所有者。
 
 这是软配额：接受多副本并发创建、ES 查询可见性延迟及配额并发调整导致的超额。
 例如两个请求同时查到已有 19 个工程、上限为 20 时，两个请求都可能成功，最终达到 21 个。
@@ -905,13 +900,13 @@ User 配额和缺失 owner 由运维刷新；已有工程自然参与计数，�
 **接口与错误**
 
 不新增配额管理接口；复用 `PUT/PATCH /apis/iam.ebs/v1/users/{name}`，保留 resourceVersion 冲突检查。
-Project POST 达到上限返回 Kubernetes Status：HTTP `403 Forbidden`、reason=`Forbidden`，
-message 使用稳定前缀 `ProjectQuotaExceeded`，包含 owner、limit 和 used。
+创建工程或新增 owner 达到上限返回 Kubernetes Status：HTTP `403 Forbidden`、reason=`Forbidden`，
+message 使用稳定前缀 `ProjectQuotaExceeded`，包含 owner、limit 和 used。配额超限和最后所有者保护分别通过 `details.causes[].reason` 返回 `ProjectQuotaExceeded` 和 `LastProjectOwner`。
 这属于资源额度拒绝，不使用请求限流的 `429`。非法配额数值返回 `422 Invalid`，
 JSON 类型或解码错误返回 400，版本冲突返回 `409 Conflict`；
-User 或计数查询暂不可用返回 `503 ServiceUnavailable`，不提交新工程。
+User 或计数查询暂不可用返回 `503 ServiceUnavailable`，不提交变更。
 
-**关键验证**：覆盖 owner/member 计数差异、删除中工程计入、同名用户重建、并发创建允许超额，以及 User/计数查询失败时拒绝创建；确认查询只取必要字段且不写入 User。通用输入、默认值、版本和 dry-run 检查见 [统一验证要求](#统一验证要求)。
+**关键验证**：覆盖 owner/builder 计数差异、删除中工程计入、同名用户重建、并发创建允许超额，以及 User/计数查询失败时拒绝创建；确认查询只取必要字段且不写入 User。通用输入、默认值、版本和 dry-run 检查见 [统一验证要求](#统一验证要求)。
 
 #### 机器账号
 
@@ -1648,7 +1643,7 @@ curl -k -X POST https://localhost:8443/apis/ebs/v1/projects \
     "kind": "Project",
     "metadata": {
       "name": "openeuler-22-03-lts",
-      "labels": {"ebs.io/owner-user": "alice"}
+      "labels": {"ebs.io/member-user.alice": "owner"}
     },
     "spec": {
       "displayName": "openEuler 22.03 LTS",

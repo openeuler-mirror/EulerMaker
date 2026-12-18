@@ -215,7 +215,7 @@ func TestPersonalCredentialWatchRevocation(t *testing.T) {
 				body = string(data)
 			}
 		case "/apis/ebs/v1/projects/demo":
-			body = `{"metadata":{"name":"demo","labels":{"ebs.io/owner-user":"alice"}}}`
+			body = `{"metadata":{"name":"demo","labels":{"ebs.io/member-user.alice":"owner"}}}`
 		case "/apis/ebs/v1/projects/demo/jobs":
 			if r.URL.Query().Get("watch") != "true" || r.Header.Get("Authorization") != "" {
 				t.Error("invalid forwarded Watch")
@@ -711,7 +711,7 @@ func TestServiceTokenRejectsOperationsOutsideAllowlist(t *testing.T) {
 }
 
 func TestServiceTokenAllowedWrites(t *testing.T) {
-	const project = `{"apiVersion":"ebs/v1","kind":"Project","metadata":{"name":"team","uid":"project-uid","resourceVersion":"v1:1:1","labels":{"ebs.io/owner-user":"owner"}},"spec":{"description":"old"}}`
+	const project = `{"apiVersion":"ebs/v1","kind":"Project","metadata":{"name":"team","uid":"project-uid","resourceVersion":"v1:1:1","labels":{"ebs.io/member-user.owner":"owner","ebs.io/member-user.bob":"builder"}},"spec":{"description":"old"}}`
 	for _, test := range []struct {
 		name, method, path, media, body string
 		status                          int
@@ -720,7 +720,8 @@ func TestServiceTokenAllowedWrites(t *testing.T) {
 		{"project put", "PUT", "/apis/ebs/v1/projects/team", "application/json", strings.Replace(project, "old", "new", 1), 200, true},
 		{"project merge patch", "PATCH", "/apis/ebs/v1/projects/team", "application/merge-patch+json", `{"spec":{"description":"new"}}`, 200, true},
 		{"project json patch", "PATCH", "/apis/ebs/v1/projects/team", "application/json-patch+json", `[{"op":"replace","path":"/spec/description","value":"new"}]`, 200, true},
-		{"owner immutable", "PATCH", "/apis/ebs/v1/projects/team", "application/merge-patch+json", `{"metadata":{"labels":{"ebs.io/owner-user":"service"}}}`, 403, false},
+		{"remove member", "PATCH", "/apis/ebs/v1/projects/team", "application/merge-patch+json", `{"metadata":{"labels":{"ebs.io/member-user.bob":null}}}`, 403, false},
+		{"add owner", "PATCH", "/apis/ebs/v1/projects/team", "application/merge-patch+json", `{"metadata":{"labels":{"ebs.io/member-user.service":"owner"}}}`, 403, false},
 		{"purpose protected", "PATCH", "/apis/ebs/v1/projects/team", "application/merge-patch+json", `{"metadata":{"labels":{"ebs.io/build-purpose":"gating"}}}`, 403, false},
 		{"uid protected", "PATCH", "/apis/ebs/v1/projects/team", "application/merge-patch+json", `{"metadata":{"uid":"another"}}`, 403, false},
 		{"stale version", "PATCH", "/apis/ebs/v1/projects/team", "application/json-patch+json", `[{"op":"test","path":"/metadata/resourceVersion","value":"v1:0:1"}]`, 409, false},
@@ -751,7 +752,7 @@ func TestServiceTokenAllowedWrites(t *testing.T) {
 						t.Fatal(err)
 					}
 					if obj.Spec.Description != "new" || obj.Metadata.UID != "project-uid" ||
-						obj.Metadata.ResourceVersion != "v1:1:1" || obj.Metadata.Labels[ebsv1.ProjectOwnerUserLabel] != "owner" {
+						obj.Metadata.ResourceVersion != "v1:1:1" || obj.Metadata.Labels[ebsv1.ProjectMemberUserLabelPrefix+"owner"] != ebsv1.ProjectMemberOwner {
 						t.Fatalf("forwarded project = %+v", obj)
 					}
 				case r.Method == http.MethodPost && r.URL.Path == "/apis/ebs/v1/projects/team/builds":
@@ -1093,7 +1094,7 @@ func TestWatchRouteAllowlist(t *testing.T) {
 		if r.URL.Path == "/apis/iam.ebs/v1/users/admin" {
 			body = `{"metadata":{"name":"admin"},"spec":{"enabled":true,"scopes":["ebs:admin"]}}`
 		} else if r.URL.Path == "/apis/ebs/v1/projects/team" {
-			body = `{"metadata":{"name":"team","labels":{"ebs.io/owner-user":"admin"}}}`
+			body = `{"metadata":{"name":"team","labels":{"ebs.io/member-user.admin":"owner"}}}`
 		} else {
 			forwarded++
 		}
@@ -1924,7 +1925,7 @@ func TestResourceAuthorizationBoundaries(t *testing.T) {
 		case "/apis/iam.ebs/v1/users/alice":
 			body = `{"metadata":{"name":"alice"},"spec":{"enabled":true,"scopes":["ebs:user"]}}`
 		case "/apis/ebs/v1/projects/team":
-			body = `{"metadata":{"name":"team","labels":{"ebs.io/owner-user":"alice"}}}`
+			body = `{"metadata":{"name":"team","labels":{"ebs.io/member-user.alice":"owner"}}}`
 		case "/apis/ebs/v1/projects/team/rpmrepos/repo",
 			"/apis/ebs/v1/projects/team/builds/item",
 			"/apis/ebs/v1/projects/team/builds/item/status",
@@ -2097,7 +2098,7 @@ func TestResourceAuthorizationBoundaries(t *testing.T) {
 func TestAdminCannotModifyAnotherOwnersProject(t *testing.T) {
 	api := newTestAPI(t, roundTripFunc(func(request *http.Request) (*http.Response, error) {
 		if request.Method == http.MethodGet && request.URL.Path == "/apis/ebs/v1/projects/team" {
-			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"metadata":{"name":"team","labels":{"ebs.io/owner-user":"alice"}}}`))}, nil
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"metadata":{"name":"team","labels":{"ebs.io/member-user.alice":"owner"}}}`))}, nil
 		}
 		if request.Method != http.MethodGet || request.URL.Path != "/apis/iam.ebs/v1/users/admin" {
 			t.Fatalf("unexpected Project write or lookup: %s %s", request.Method, request.URL.Path)
@@ -2129,6 +2130,60 @@ func TestAdminCannotModifyAnotherOwnersProject(t *testing.T) {
 	}
 }
 
+func TestProjectMemberUpdate(t *testing.T) {
+	const path = "/apis/ebs/v1/projects/team"
+	const current = `{"metadata":{"name":"team","resourceVersion":"1","labels":{"ebs.io/member-user.alice":"owner","ebs.io/member-user.bob":"owner","ebs.io/member-user.carol":"builder","ebs.io/member-user.legacy":"true"}},"spec":{"description":"old"}}`
+	const change = `{"spec":{"description":"new"}}`
+	for _, tc := range []struct {
+		name, user, method, media, body string
+		want                            int
+	}{
+		{"replace spec", "bob", "PUT", "application/json", strings.Replace(current, "old", "new", 1), 200},
+		{"patch spec", "bob", "PATCH", "application/merge-patch+json", change, 200},
+		{"co-owner steps down", "bob", "PATCH", "application/merge-patch+json", `{"spec":{"description":"new"},"metadata":{"labels":{"ebs.io/member-user.bob":"builder"}}}`, 200},
+		{"co-owner leaves", "bob", "PATCH", "application/merge-patch+json", `{"spec":{"description":"new"},"metadata":{"labels":{"ebs.io/member-user.bob":null}}}`, 200},
+		{"builder", "carol", "PATCH", "application/merge-patch+json", change, 403},
+		{"legacy", "legacy", "PATCH", "application/merge-patch+json", change, 403},
+		{"self promotion", "carol", "PATCH", "application/merge-patch+json", `{"metadata":{"labels":{"ebs.io/member-user.carol":"owner"}}}`, 403},
+		{"role", "bob", "PUT", "application/json", strings.Replace(current, "builder", "editor", 1), 403},
+		{"annotation", "bob", "PATCH", "application/merge-patch+json", `{"spec":{"description":"new"},"metadata":{"annotations":{"key":"val"}}}`, 200},
+		{"label", "carol", "PATCH", "application/json-patch+json", `[{"op":"add","path":"/metadata/labels/custom","value":"val"}]`, 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writes := 0
+			api := newTestAPI(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				body := current
+				switch {
+				case r.Method == "GET" && r.URL.Path == "/apis/iam.ebs/v1/users/"+tc.user:
+					body = `{"metadata":{"name":"` + tc.user + `"},"spec":{"enabled":true,"scopes":["ebs:ops"]}}`
+				case r.Method == "GET" && r.URL.Path == path:
+				case r.Method == "PUT" && r.URL.Path == path:
+					writes++
+					data, err := io.ReadAll(r.Body)
+					if err != nil || !strings.Contains(string(data), `"description":"new"`) || !strings.Contains(string(data), `"resourceVersion":"1"`) {
+						t.Fatalf("forwarded body=%s error=%v", data, err)
+					}
+				default:
+					t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+				}
+				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+			}))
+			token, err := api.tokens.Issue(tc.user, identity.UserType, identity.OpsScope, time.Hour, api.now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(tc.method, path, strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set("Content-Type", tc.media)
+			resp := httptest.NewRecorder()
+			api.Router().ServeHTTP(resp, req)
+			if resp.Code != tc.want || (writes == 1) != (tc.want == 200) {
+				t.Fatalf("status=%d writes=%d body=%s", resp.Code, writes, resp.Body.String())
+			}
+		})
+	}
+}
+
 func TestAdminOwnerProjectPatch(t *testing.T) {
 	for _, test := range []struct {
 		name, body, expected string
@@ -2137,17 +2192,18 @@ func TestAdminOwnerProjectPatch(t *testing.T) {
 		{"purpose", `{"metadata":{"labels":{"ebs.io/build-purpose":"gating"}}}`, `"ebs.io/build-purpose":"gating"`, http.StatusOK},
 		{"spec", `{"spec":{"description":"changed"}}`, `"description":"changed"`, http.StatusOK},
 		{"annotations", `{"metadata":{"annotations":{"note":"changed"}}}`, `"annotations":{"note":"changed"}`, http.StatusOK},
-		{"owner", `{"metadata":{"labels":{"ebs.io/owner-user":"alice"}}}`, "", http.StatusForbidden},
-		{"remove owner", `{"metadata":{"labels":{"ebs.io/owner-user":null}}}`, "", http.StatusForbidden},
+		{"removed role", `{"metadata":{"labels":{"ebs.io/member-user.alice":"editor"}}}`, "", http.StatusForbidden},
+		{"remove owner", `{"metadata":{"labels":{"ebs.io/member-user.admin":null}}}`, "", http.StatusForbidden},
 		{"other label", `{"metadata":{"labels":{"note":"changed"}}}`, `"note":"changed"`, http.StatusOK},
 		{"project type", `{"metadata":{"labels":{"ebs.io/project-type":"community"}}}`, `"ebs.io/project-type":"community"`, http.StatusOK},
-		{"member", `{"metadata":{"labels":{"ebs.io/member-user.alice":"true"}}}`, `"ebs.io/member-user.alice":"true"`, http.StatusOK},
-		{"invalid member", `{"metadata":{"labels":{"ebs.io/member-user.alice":"false"}}}`, "", http.StatusForbidden},
+		{"member", `{"metadata":{"labels":{"ebs.io/member-user.alice":"builder"}}}`, `"ebs.io/member-user.alice":"builder"`, http.StatusOK},
+		{"owner member label", `{"metadata":{"labels":{"ebs.io/member-user.alice":"owner"}}}`, `"ebs.io/member-user.alice":"owner"`, http.StatusOK},
+		{"invalid member", `{"metadata":{"labels":{"ebs.io/member-user.alice":"true"}}}`, "", http.StatusForbidden},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			writes := 0
 			api := newTestAPI(t, roundTripFunc(func(request *http.Request) (*http.Response, error) {
-				body := `{"apiVersion":"ebs/v1","kind":"Project","metadata":{"name":"team","resourceVersion":"1","labels":{"ebs.io/owner-user":"admin"}},"spec":{"description":"original"}}`
+				body := `{"apiVersion":"ebs/v1","kind":"Project","metadata":{"name":"team","resourceVersion":"1","labels":{"ebs.io/member-user.admin":"owner"}},"spec":{"description":"original"}}`
 				switch {
 				case request.Method == http.MethodGet && request.URL.Path == "/apis/iam.ebs/v1/users/admin":
 					body = `{"metadata":{"name":"admin"},"spec":{"enabled":true,"scopes":["ebs:admin"]}}`
@@ -2157,7 +2213,7 @@ func TestAdminOwnerProjectPatch(t *testing.T) {
 				case request.Method == http.MethodPut && request.URL.Path == "/apis/ebs/v1/projects/team":
 					writes++
 					data, err := io.ReadAll(request.Body)
-					if err != nil || !strings.Contains(string(data), test.expected) || !strings.Contains(string(data), `"ebs.io/owner-user":"admin"`) {
+					if err != nil || !strings.Contains(string(data), test.expected) || !strings.Contains(string(data), `"ebs.io/member-user.admin":"owner"`) {
 						t.Fatalf("forwarded body=%s error=%v", data, err)
 					}
 					body = string(data)
@@ -2209,7 +2265,7 @@ func TestBuildCreateChain(t *testing.T) {
 				case "/apis/iam.ebs/v1/users/" + tc.subject:
 					response = `{"metadata":{"name":"` + tc.subject + `"},"spec":{"enabled":true,"scopes":["` + string(tc.scope) + `"]}}`
 				case "/apis/ebs/v1/projects/team":
-					response = `{"metadata":{"name":"team","labels":{"ebs.io/owner-user":"alice","ebs.io/member-user.bob":"true"}}}`
+					response = `{"metadata":{"name":"team","labels":{"ebs.io/member-user.alice":"owner","ebs.io/member-user.bob":"builder"}}}`
 				case path:
 					forwarded = true
 					raw, err := io.ReadAll(r.Body)
@@ -2267,7 +2323,7 @@ func TestJobListRoute(t *testing.T) {
 					if tc.query == "" || !strings.Contains(tc.query, "watch=true") {
 						t.Fatal("unexpected Project authorization lookup")
 					}
-					body = `{"metadata":{"name":"team","labels":{"ebs.io/owner-user":"alice","ebs.io/member-user.bob":"true","ebs.io/member-user.admin-member":"true"}}}`
+					body = `{"metadata":{"name":"team","labels":{"ebs.io/member-user.alice":"owner","ebs.io/member-user.bob":"builder","ebs.io/member-user.admin-member":"builder"}}}`
 				case "/apis/ebs/v1/projects/team/jobs":
 					forwarded = true
 					if r.URL.Query().Get("limit") != tc.limit {
@@ -2332,7 +2388,7 @@ func TestBuildActionChains(t *testing.T) {
 				case "/apis/iam.ebs/v1/users/" + tc.subject:
 					response = `{"metadata":{"name":"` + tc.subject + `"},"spec":{"enabled":true,"scopes":["` + string(tc.scope) + `"]}}`
 				case "/apis/ebs/v1/projects/team":
-					response = `{"metadata":{"name":"team","labels":{"ebs.io/owner-user":"alice","ebs.io/member-user.bob":"true"}}}`
+					response = `{"metadata":{"name":"team","labels":{"ebs.io/member-user.alice":"owner","ebs.io/member-user.bob":"builder"}}}`
 				case path:
 					forwarded = true
 					raw, err := io.ReadAll(r.Body)
@@ -2519,7 +2575,7 @@ func TestAuthenticationFailureDoesNotConsumeIdentityQuota(t *testing.T) {
 }
 
 func TestProjectWriteChain(t *testing.T) {
-	const old = `{"metadata":{"name":"team","resourceVersion":"1","labels":{"ebs.io/owner-user":"alice"}},"spec":{},"status":{}}`
+	const old = `{"metadata":{"name":"team","resourceVersion":"1","labels":{"ebs.io/member-user.alice":"owner"}},"spec":{},"status":{}}`
 	for _, tc := range []struct {
 		name, method, suffix, body string
 		want                       int
@@ -2543,7 +2599,7 @@ func TestProjectWriteChain(t *testing.T) {
 						wantMethod = http.MethodPost
 					}
 					data, err := io.ReadAll(request.Body)
-					if err != nil || request.Method != wantMethod || !strings.Contains(string(data), `"ebs.io/owner-user":"alice"`) {
+					if err != nil || request.Method != wantMethod || !strings.Contains(string(data), `"ebs.io/member-user.alice":"owner"`) {
 						t.Fatalf("unexpected forwarded request: %s body=%s err=%v", request.Method, data, err)
 					}
 				}

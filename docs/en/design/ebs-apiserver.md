@@ -413,6 +413,7 @@ Return Invalid/Forbidden field errors without payloads, URLs, or credentials. Ad
 
 #### Gating-purpose admission
 
+- Project creates and ordinary updates require DNS1123 usernames in `ebs.io/member-user.<username>`, roles of `owner` or `builder`, and at least one owner (422 otherwise). See [project quotas](#user-project-count-quota).
 - Optional Project label `ebs.io/build-purpose` may only equal `gating`. Gateway checks caller permissions.
 - Build creation, including dry-run, reuses its Project lookup to persist purpose. For ordinary projects, remove caller-supplied purpose rather than trusting it.
 - Main Build updates cannot add/remove/change purpose; status retains metadata. Project changes affect only future Builds, for every build type.
@@ -766,24 +767,24 @@ Only owned Project count is limited through `User.spec.quota`; no public quota r
 
 - Password/OAuth registration explicitly writes 20 and does not accept caller-selected quota. Ordinary User create/read/update does not backfill missing quota. Missing quota/projects means unlimited without historical migration.
 - User PUT/PATCH manages quota; removing it lifts the limit, restoring 20 requires an explicit value, and unrelated updates retain it. Gateway permits only Admin login JWTs to manage quota; apiserver validates values/versions. Authentication, password/credential changes, and profile updates must not reset quota.
-- Lowering below current use succeeds without deleting projects. Further creation is blocked until use falls below the limit. Existing project updates/builds/deletion continue. Admin, Ops, and ordinary users use the same counting rules; Admin is not implicitly unlimited.
-- Ownership is `metadata.labels["ebs.io/owner-user"]`, counted across all personal/community/gating projects. Membership does not consume a member's quota. Count current ownership, not lifetime creations.
-- Creation requires an existing owner; Gateway still sets it to the caller. Apiserver checks existence and makes the owner label immutable, nonempty, and undeletable. This is quota integrity, not end-user authorization or trusted identity headers.
-- Deleting projects still count until physically deleted and visible to ES queries. Renames of displayName/membership updates add no count. Create-only protects duplicate names. Recreating a username counts existing projects with that same owner name.
+- Lowering below current use succeeds without deleting projects. Taking ownership of additional projects is blocked until use falls below the limit. Existing project updates/builds/deletion continue. Admin, Ops, and ordinary users use the same counting rules; Admin is not implicitly unlimited.
+- Count all project types by `ebs.io/member-user.<username>=owner`. Each owner uses one slot; builders use none. Gateway assigns the creator as an owner. API Server does not authorize end users.
+- Removing or demoting an owner frees their slot once visible to ES. Deleting projects count until physically removed. Clean up memberships before reusing a username, since the new account inherits any remaining labels.
 
-Creation checks run after input/config validation:
+Creation and membership changes:
 
-1. Read the owner User with only name, UID, deletion marker, and quota. Reject absent/deleting owners; skip counting if quota is absent.
-2. Use ES `_count` with the owner key/value in the same nested label; do not fetch project contents/package lists/pages. Reject use >= limit, otherwise follow normal creation.
-3. Do not reserve slots, write User, or cache usage. Dry-run validates without creating. User/count failures or incomplete results fail closed.
+1. On creation, addition or promotion, fetch only the new owners' names, UIDs, enabled states, deletion markers and quotas. Missing, disabled or deleting owners cause 422. Do not recheck existing owners' quotas.
+2. For each new owner with a quota, use ES `_count` with key/value on the same nested label. Reject the entire write if any owner is at capacity. Dry-run validates without reserving slots.
+3. Removing or demoting an owner must leave an active owner. Before disabling or deleting an active User, list all their owned projects by label, projecting only names and labels. Each must have another enabled, non-deleting owner, otherwise return 403 (`LastProjectOwner`). Fail closed on unavailable or incomplete queries.
+4. An in-process read/write lock coordinates Project and User writes from validation through persistence. There is no cross-document transaction across replicas. Avoid concurrent removal, disablement or deletion of co-owners through different replicas.
 
 This is a soft quota: concurrent requests, search-visibility lag, or concurrent quota changes may exceed it. Two requests observing 19/20 may both succeed, leaving 21 projects. No automatic deletion follows; subsequent checks block creation until use falls or the limit rises. Deletion needs no slot-release or recovery protocol.
 
 Initial User mapping defines data.spec.quota.projects as an integer. Operators update deployed mappings, quotas, and missing owner labels; no usage claims need initialization. Direct ES editing is not a supported routine management path.
 
-Reuse User PUT/PATCH with version conflicts; there is no new quota endpoint. Project over-quota errors are Kubernetes Status, HTTP 403 Forbidden/reason Forbidden, with stable `ProjectQuotaExceeded` message prefix and owner/limit/used, not HTTP 429. Invalid values return 422, JSON/type errors 400, version conflicts 409, and unavailable User/count queries 503 without creating a project.
+Reuse User PUT/PATCH with version conflicts; there is no new quota endpoint. Project over-quota errors are Kubernetes Status, HTTP 403 Forbidden/reason Forbidden, with stable `ProjectQuotaExceeded` message prefix and owner/limit/used, not HTTP 429. The structured `details.causes[].reason` distinguishes `ProjectQuotaExceeded` from `LastProjectOwner`. Invalid values return 422, JSON/type errors 400, version conflicts 409, and unavailable User/count queries 503 without committing changes.
 
-Verify owner/member differences, deleting projects, same-name users, accepted concurrent overage, fail-closed reads/counts, minimal projections, and no User writes, alongside the [common checks](#10-testing-and-acceptance).
+Verify owner/builder differences, deleting projects, same-name users, accepted concurrent overage, fail-closed reads/counts, minimal projections, and no User writes, alongside the [common checks](#10-testing-and-acceptance).
 
 #### Machine accounts
 
@@ -1414,7 +1415,7 @@ curl -k -X POST https://localhost:8443/apis/ebs/v1/projects \
     "kind": "Project",
     "metadata": {
       "name": "openeuler-22-03-lts",
-      "labels": {"ebs.io/owner-user": "alice"}
+      "labels": {"ebs.io/member-user.alice": "owner"}
     },
     "spec": {
       "displayName": "openEuler 22.03 LTS",

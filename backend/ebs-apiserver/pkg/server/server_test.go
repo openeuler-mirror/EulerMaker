@@ -3,13 +3,18 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/spf13/pflag"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
@@ -313,6 +318,74 @@ func TestInternalClientCARequired(t *testing.T) {
 	opts.InsecureAllowUnauthenticatedClients = true
 	if err := opts.validateInternalClientAuthentication(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestProtectProjectOwners(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		role    string
+		enabled bool
+		timeout bool
+		code    int32
+	}{
+		{"another active owner", "owner", true, false, 0},
+		{"builder is not an owner", "builder", true, false, 403},
+		{"disabled owner", "owner", false, false, 403},
+		{"partial search", "owner", true, true, 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/ebs-users/_doc/alice":
+					if r.Method != http.MethodGet {
+						t.Errorf("unexpected user write: %s", r.Method)
+					}
+					fmt.Fprint(w, `{"_seq_no":1,"_primary_term":1,"_source":{"data":{"metadata":{"name":"alice","uid":"a"},"spec":{"enabled":true,"scopes":["ebs:user"]}}}}`)
+				case "/ebs-users/_doc/bob":
+					fmt.Fprintf(w, `{"_source":{"data":{"metadata":{"name":"bob","uid":"b"},"spec":{"enabled":%t}}}}`, tc.enabled)
+				case "/ebs-projects/_pit":
+					fmt.Fprint(w, `{"id":"pit"}`)
+				case "/_search":
+					body, _ := io.ReadAll(r.Body)
+					if !strings.Contains(string(body), "ebs.io/member-user.alice") || !strings.Contains(string(body), "data.metadata.labels") {
+						t.Errorf("unexpected project query: %s", body)
+					}
+					fmt.Fprintf(w, `{"timed_out":%t,"hits":{"total":{"value":2},"hits":[
+						{"_source":{"data":{"metadata":{"name":"first","labels":{"ebs.io/member-user.alice":"owner","ebs.io/member-user.bob":"owner"}}}}},
+						{"_source":{"data":{"metadata":{"name":"second","labels":{"ebs.io/member-user.alice":"owner","ebs.io/member-user.bob":"%s"}}}}}
+					]}}`, tc.timeout, tc.role)
+				case "/_pit":
+					fmt.Fprint(w, `{"succeeded":true}`)
+				default:
+					t.Errorf("unexpected request: %s", r.URL)
+				}
+			}))
+			defer server.Close()
+			client := esclient.NewClientForTesting(server.URL, server.Client())
+			projects := esstore.New(client, "project", "Project", projectstore.NewStorage().Resource.(*genericregistry.Store))
+			_, users, _ := CreateIAMAPIGroupInfo(client)
+			protectProjectOwners(client, projects, users)
+			ctx := genericapirequest.WithNamespace(context.Background(), "")
+			dryRun := []string{metav1.DryRunAll}
+			obj, err := users.Get(ctx, "alice", &metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			*obj.(*iamv1.User).Spec.Enabled = false
+			_, _, updateErr := users.Update(ctx, "alice", rest.DefaultUpdatedObjectInfo(obj), nil, nil, false, &metav1.UpdateOptions{DryRun: dryRun})
+			_, _, deleteErr := users.Delete(ctx, "alice", nil, &metav1.DeleteOptions{DryRun: dryRun})
+			for action, err := range map[string]error{"disable": updateErr, "delete": deleteErr} {
+				if tc.code == 0 && err == nil {
+					continue
+				}
+				if status, ok := err.(apierrors.APIStatus); !ok || status.Status().Code != tc.code {
+					t.Errorf("%s: got %v, want code %d", action, err, tc.code)
+				} else if tc.code == 403 && !apierrors.HasStatusCause(err, "LastProjectOwner") {
+					t.Errorf("%s: missing LastProjectOwner cause: %v", action, err)
+				}
+			}
+		})
 	}
 }
 

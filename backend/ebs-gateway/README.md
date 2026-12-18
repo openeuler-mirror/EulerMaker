@@ -107,6 +107,7 @@ Gateway 端已提供 `/auth/providers` 和 `/auth/oauth/*`，前端已接入回�
 - Service Token 每次请求读取机器账号的 `spec.projects` 和 `spec.permissions`，支持 `projects:update`、`builds:create`、`builds:abort` 三项独立权限；任一列表为空时拒绝资源操作。工程范围支持精确名称或 `*`（所有现有及未来工程），`*` 必须单独使用，不支持部分匹配，仍须具备对应操作权限。Admin 通过 `/auth/machineaccounts` 注册时传入授权字段；前端支持创建和编辑 service 账号的工程范围及权限。公开读取使用匿名请求，不携带 Service Token。
 - Snapshot、BuildInfo、RpmRepo 的集合、对象及对象 `/status` 仅注册 GET。
 - Gateway 不向上游注入用户或 Runner 身份头；转发时仍移除外部 Bearer Token。Config、Script 和 MachineAccount 的 PUT/PATCH 保留原始方法和正文，由 apiserver 校验；Runner `/status` 同样原样转发，apiserver 保留旧 spec 和受保护 metadata；其他更新先读取服务端对象、生成完整候选对象并校验受保护字段，然后以 PUT 转发。
+- `ebs.io/member-user.<username>` 定义工程角色。创建者自动成为 `owner`；多个 `owner` 均可管理工程和成员，各占一个工程配额。`builder` 仅有构建权限。必须保留至少一名有效所有者，Service Token 不能管理成员。
 - Build 创建、中止及工程 Job Watch 要求用户是工程 owner/member，Ops/Admin 不享有跨工程特权；普通公开读取不校验成员关系。Service Token 的 Build 创建和中止仍分别校验工程范围及 `builds:create`、`builds:abort` 权限。
 - Build 创建、中止、删除、Job 中止和 Runner 删除通过授权后直接代理，不预读或重写正文；输入与状态校验由 apiserver 负责。Project 创建/更新及 Job 状态更新在路由中显式挂载正文处理，保留身份和字段保护。
 - Build 的 PUT/PATCH 不开放；Job `/abort` 仅 Project owner/member 用户可调用；Runner 只可管理自身对象和已分配 Job。

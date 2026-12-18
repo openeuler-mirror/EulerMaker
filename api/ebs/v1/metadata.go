@@ -9,7 +9,6 @@ import (
 )
 
 const (
-	ProjectOwnerUserLabel        = "ebs.io/owner-user"
 	ProjectMemberUserLabelPrefix = "ebs.io/member-user."
 	ProjectTypeLabel             = "ebs.io/project-type"
 	BuildPurposeLabel            = "ebs.io/build-purpose"
@@ -26,6 +25,8 @@ const (
 const (
 	ProjectTypeCommunity = "community"
 	ProjectTypePersonal  = "personal"
+	ProjectMemberOwner   = "owner"
+	ProjectMemberBuilder = "builder"
 	BuildPurposeGating   = "gating"
 )
 
@@ -49,6 +50,10 @@ const (
 	JobArchiveFinalizer       = "ebs.io/job-archive"
 	JobCleanupFinalizer       = "ebs.io/job-cleanup"
 )
+
+func IsProjectMemberRole(role string) bool {
+	return role == ProjectMemberBuilder || role == ProjectMemberOwner
+}
 
 // ParseJobRetentionPeriod accepts whole hours or 24-hour days, with no sign or leading zeros.
 func ParseJobRetentionPeriod(value string) (time.Duration, error) {

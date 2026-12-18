@@ -196,7 +196,7 @@ User 由 `ebs-apiserver` 的 IAM 模块提供，使用独立 API group，与构�
 /apis/iam.ebs/v1/users/{name}
 ```
 
-`ebs-apiserver` 不解释 owner/member 的用户授权语义，也不执行 Project 用户访问权限校验。权限 label 的注入和访问控制由 Gateway 完成；工程配额由 apiserver 按 owner 执行，并校验 owner 存在及不可变，见[用户工程数量配额](ebs-apiserver.md#user-project-quota)。
+`ebs-apiserver` 不解释 owner/member 的用户授权语义，也不执行 Project 用户访问权限校验。权限 label 的注入和访问控制由 Gateway 完成；工程配额由 apiserver 按 owner 执行，并保证至少保留一个有效 owner，见[用户工程数量配额](ebs-apiserver.md#user-project-quota)。
 
 最小 User 模型：
 
@@ -273,25 +273,20 @@ Project 创建和更新时，gateway 使用 labels 表达 Project 的 owner user
 ```yaml
 metadata:
   labels:
-    ebs.io/owner-user: alice
-    ebs.io/member-user.bob: "true"
-    ebs.io/member-user.carol: "true"
+    ebs.io/member-user.alice: owner
+    ebs.io/member-user.bob: builder
+    ebs.io/member-user.carol: owner
 ```
 
 label 语义：
 
 | Label | 说明 |
 |------|------|
-| `ebs.io/owner-user` | Project 所有者用户名，单值 |
-| `ebs.io/member-user.<username>` | 允许操作该 Project 的成员用户名，值固定为 `"true"` |
+| `ebs.io/member-user.<username>` | 工程角色：`owner` 或 `builder`，见[成员标签及迁移要求](labels.md#32-成员) |
 
-`<username>` 必须是已存在的 User `metadata.name`。User 名称满足 DNS1123 label 约束，因此可以同时用作 `owner-user` 的 label value 和 `member-user.<username>` 的 label key name 片段。
+Gateway 创建工程时写入当前用户的 owner 角色。所有 owner 都可编辑工程和管理成员，builder 仅有构建操作权限。Service 按 4.3.1 更新授权范围内的工程配置，不能修改成员。Gateway 不开放 Project 删除路由，工程删除由内部运维通过 apiserver 执行。
 
-普通用户、Ops 和 Admin 创建 Project 时，gateway 统一写入或覆盖 `ebs.io/owner-user=<jwt.sub>`，不采用客户端指定的 owner，也不额外查询 owner User。
-
-Gateway 不开放 Project 删除路由，工程删除由内部运维通过 apiserver 执行。用户身份仅 Project owner 可更新已有 Project；service 可按 4.3.1 更新授权范围内的已有工程主资源；更新时 `ebs.io/owner-user` 必须保持不变。成员用户 label 用于表达共享权限，owner 可增删；新增的 member user 必须对应已存在且启用、scope 为 `ebs:user` 或 `ebs:ops` 的 User。
-
-`ebs.io/build-purpose` 的创建需要 Ops/Admin，更新需要同时具备 owner 和 Ops/Admin 身份。普通 owner 只能保留原值；替换整个 labels 或通过 PATCH 删除同样受校验。Ops/Admin owner 均可修改工程配置、注解、标签和成员，owner 标签仍不可变；非 owner 的 Ops/Admin 仍被拒绝。用途固化及调度约定见 [标签约定 3.4](labels.md#34-门禁构建用途)。
+`ebs.io/build-purpose` 的创建需要 Ops/Admin，更新需要同时具备 owner 和 Ops/Admin 身份。普通 owner 只能保留原值；替换整个 labels 或通过 PATCH 删除同样受校验。Ops/Admin owner 均可修改工程配置、注解、标签和成员；非 owner 的 Ops/Admin 不得修改用途标签。用途固化及调度约定见 [标签约定 3.4](labels.md#34-门禁构建用途)。
 
 匿名调用方可以读取第 4.1 节定义的公开资源，认证用户通过 Project API 访问 Project 级资源。Runner 使用独立的 runner token。普通用户 token 只有在对应 User 存在且已启用时才有效；gateway 直接使用 JWT `sub` 作为用户身份，并限制用户只能写入自己拥有或被授权为 member 的 Project 和 Project 子资源。
 
@@ -518,7 +513,7 @@ MachineAccount.spec 增加 `projects` 和 `permissions`，注册和持久化约�
 
 三个权限相互独立：创建 Build 不自动获得中止权限，中止权限不要求具有创建权限。未配置构建类型、发布或优先级专属限制，`builds:create` 可以提交 apiserver 允许的构建输入，仍受现有默认值和业务校验约束。`builds:abort` 可作用于授权工程中的任意 Build，不要求由该账号创建；需要更小权限范围时使用独立工程和账号。
 
-Service 不映射到同名 User，不要求成为工程 owner/member，也不继承用户、Runner 或匿名读取权限。Project 更新沿用完整对象更新及 Merge Patch / JSON Patch 处理；owner、UID、resourceVersion 等受保护字段仍遵守现有校验，service 不能修改门禁用途标签。成员标签变更仍核验对应用户，apiserver 继续执行对象完整校验。Build 创建在授权后原样代理，由 apiserver 校验路径与 namespace 一致性、构建输入，处理默认值和并发构建限制。Gateway 不预读或重写 Build 创建正文，保留限流和上游错误透传。
+Service 不映射到同名 User，不要求成为工程 owner/member，也不继承用户、Runner 或匿名读取权限。Project 更新沿用完整对象更新及 Merge Patch / JSON Patch 处理；成员角色、UID、resourceVersion 等受保护字段仍遵守现有校验，service 不能修改门禁用途标签。成员标签变更仍核验对应用户，apiserver 继续执行对象完整校验。Build 创建在授权后原样代理，由 apiserver 校验路径与 namespace 一致性、构建输入，处理默认值和并发构建限制。Gateway 不预读或重写 Build 创建正文，保留限流和上游错误透传。
 
 Build 中止复用既有 `/abort` 路由及请求/响应契约，不通过主资源或 `/status` PUT/PATCH 中止，不直接调用 Job `/abort`。Gateway 在转发前执行 service 授权；apiserver 继续处理对象不存在、并发和终态等业务情况。接口返回仅表示服务端已处理中止请求，不代表所有派生 Job 已停止执行或完成清理。
 
@@ -1090,7 +1085,7 @@ apiserver 不限制 `arch` 的枚举值。对象已存在由 apiserver 返回 40
 
 | 资源范围 | Owner 用户 | Member 用户 | Ops | Runner | Admin |
 |----------|------------|-------------|-----|--------|-------|
-| Project | `get/list/create/update/patch`，用途标签另需 Ops/Admin；禁止删除 | `get/list`，禁止所有写操作 | 按 owner/member 关系同普通用户；owner 可管理类型和用途标签 | 禁止 | `get/list/create`；仅 owner 可 PUT/PATCH 工程配置、标签和成员，禁止删除 |
+| Project | `get/list/create/update/patch`，用途标签另需 Ops/Admin；禁止删除 | `get/list` | 按 owner/member 关系同普通用户；owner 可管理类型和用途标签 | 禁止 | `get/list/create`；按相同角色规则更新，管理成员和元数据仍需 owner，禁止删除 |
 | Project 子资源：Snapshot、BuildInfo、BuildGraph、RpmRepo | 仅 GET | 仅 GET | 仅 GET | 禁止 | 仅 GET |
 | Project 子资源：历史 Job（oldjobs） | 仅 GET | 仅 GET | 仅 GET | 禁止 | 仅 GET |
 | Project 子资源：Build | 可读取、创建、删除和中止；禁止 PUT/PATCH | 可读取、创建和中止；禁止删除、PUT/PATCH | 按 owner/member 关系同普通用户 | 禁止 | 可读取；仅 owner/member 可创建和中止，仅 owner 可删除；禁止 PUT/PATCH |
@@ -1106,7 +1101,7 @@ Ops token 仍只携带 `ebs:ops`，不与 `ebs:user` 组合；Gateway 在授权�
 
 Gateway 对所有身份拒绝删除内置 `Config/build-target`、`Config/build-resource`、`Config/services`；其他 Config 按上表授权。
 
-Build DELETE 仅允许所属 Project 的 owner 调用，按 Token subject 与 Project 的 `ebs.io/owner-user` label 比较，Ops/Admin 同样按 owner 关系判断，并转发删除前置条件。存在 `ebs.io/build-cleanup` finalizer 时，成功响应仅表示删除已受理，客户端可通过 GET 的 deletionTimestamp/finalizers 观察进度，404 表示 Build 已不存在；不把受理描述为清理完成。Gateway 不自行枚举删除派生资源，不开放 Build PUT/PATCH 或 OldJob DELETE；内部 Build Controller 的清理协议见 [Build 删除设计](controller-manager~build-controller.md#77-build-删除与派生-api-资源清理)。目标清理范围包含 Job/OldJob 的日志、产物及上传元数据，以及本 Build 的过程仓和发布仓；文件清理由各子资源 Controller 的 finalizer 流程完成。
+Build DELETE 仅允许所属 Project 的 owner 调用，按 Token subject 查询成员标签并要求值为 `owner`，Ops/Admin 同样按 owner 关系判断，并转发删除前置条件。存在 `ebs.io/build-cleanup` finalizer 时，成功响应仅表示删除已受理，客户端可通过 GET 的 deletionTimestamp/finalizers 观察进度，404 表示 Build 已不存在；不把受理描述为清理完成。Gateway 不自行枚举删除派生资源，不开放 Build PUT/PATCH 或 OldJob DELETE；内部 Build Controller 的清理协议见 [Build 删除设计](controller-manager~build-controller.md#77-build-删除与派生-api-资源清理)。目标清理范围包含 Job/OldJob 的日志、产物及上传元数据，以及本 Build 的过程仓和发布仓；文件清理由各子资源 Controller 的 finalizer 流程完成。
 
 Build 删除的状态资格统一由 [apiserver 删除入口](ebs-apiserver.md#build-删除-finalizer) 校验，Gateway 原样转发 `409 Conflict`；具备删除权限不代表当前状态允许删除。
 
@@ -1226,8 +1221,7 @@ metadata.ownerReferences
 
 | 调用方和路径 | 允许发生变化的字段 | 额外约束 |
 |--------------|--------------------|----------|
-| Owner 更新 Project | `metadata.labels`、`metadata.annotations`、`spec` | `ebs.io/owner-user` 必须保持不变；member labels 按本节后续规则校验 |
-| Member 更新 Project | 无 | 4.8 节禁止 member 修改 Project，请求返回 403 |
+| Owner 更新 Project | `metadata.labels`、`metadata.annotations`、`spec` | 根据更新前的角色授权；成员变更见 4.9.2 |
 | Runner 更新自身普通对象 | `metadata.labels["ebs.io/runner-type"]`、`metadata.labels["ebs.io/runner-arch"]`、`metadata.labels["ebs.io/runner-capability.*"]`、`spec.type`、`spec.arch` | 路径名称必须等于 token 的 `sub`；`spec.unschedulable`、`spec.taints`、其他 labels、annotations、status 和服务端 metadata 保持不变 |
 | Runner 更新自身 `/status` | Gateway 原样转发 PUT/PATCH，由 apiserver 校验 Runner 状态 | 路径名称必须等于 token 的 `sub`；apiserver 保留旧 spec 和受保护 metadata，保留请求的 resourceVersion 用于版本冲突校验 |
 | Runner 更新已分配 Job `/status` | `status.phase`、`status.stage`、`status.result`、`status.startTime`、`status.endTime`、`status.message` | 旧对象和候选对象的 `status.runner` 均必须等于 token 的 `sub`；Runner 不得修改 `status.runner`；脚本结果及 missingDeps 的使用范围由 apiserver 校验 |
@@ -1238,27 +1232,10 @@ metadata.ownerReferences
 
 #### 4.9.2 Project access labels
 
-普通用户、Ops 和 Admin 创建 Project 时，gateway 对 `POST` JSON 请求注入或覆盖：
-
-```text
-metadata.labels["ebs.io/owner-user"] = jwt.sub
-```
-
-gateway 对 Project 的 `PUT`、`PATCH` 请求需要保护以下 labels：
-
-```text
-metadata.labels["ebs.io/owner-user"]
-metadata.labels["ebs.io/member-user.<username>"]
-```
-
-访问规则：
-
-- 普通 member user 不能修改 Project access labels。
-- owner user 可以增删 `ebs.io/member-user.<username>` labels；新增成员前必须确认对应 User 存在且已启用。
-- owner user 不能把 `ebs.io/owner-user` 改成其他用户。
-- Admin 与 Ops 同样必须是 Project owner 才能修改工程及成员 labels，不享有跨工程特权；owner label 始终不可变。
-
-Project access labels 的保护逻辑只应用于 Project 对象。Snapshot、Build、BuildInfo、BuildGraph、RpmRepo、Job 通过所属 Project 继承权限。
+- 创建时写入 `metadata.labels["ebs.io/member-user." + jwt.sub] = "owner"`，覆盖调用者为自己指定的角色。其他成员按新增规则校验。
+- 更新时按服务端原对象授权，校验 PUT 或 PATCH 合并后的完整标签。仅 owner 可增删成员或修改角色，包括退出或降级自身；Ops/Admin 无跨工程特权。新增或改派的目标用户须已启用、未进入删除流程且 scope 为 `ebs:user` 或 `ebs:ops`；调用者本人降级无需额外查询。
+- Gateway 拒绝移除最后一个 owner 标签。apiserver 校验有效 owner、每个新增 owner 的配额，并阻止停用或删除任一工程最后一名有效 owner。
+- Project 子资源通过所属 Project 继承权限。
 
 ### 4.10 ReverseProxy
 
@@ -1357,7 +1334,7 @@ Service Token 的资源权限仅按 4.3.1，不继承下表中的公开读取或
 | `/auth/register`、`/auth/login` | 无 | 匿名注册普通用户、密码登录 |
 | `/auth/machine-token`、`/auth/check` | 无 | 前者凭 MachineAccount Basic 凭据换取 Runner/Service Token；后者凭 Bearer Token 校验身份 |
 | `/auth/users/{name}/password`、`/auth/machineaccounts` | 无 | 登录用户仅修改本人密码；仅 Admin 可创建 MachineAccount |
-| `/apis/ebs/v1/projects[/{name}]` | 匿名及已认证用户可读取 | 登录用户可创建；仅 owner 用户可修改，Service 按工程范围及 `projects:update` 权限更新；不开放 Project 删除和 `/status`；member 不可写 Project |
+| `/apis/ebs/v1/projects[/{name}]` | 匿名及已认证用户可读取 | 登录用户可创建；owner 可修改，Service 按工程范围及 `projects:update` 权限更新；不开放 Project 删除和 `/status`；`builder` 不可写 Project |
 | `/apis/ebs/v1/projects/{project}/{资源}[/{name}][/status]`；资源为 `snapshots`、`buildinfos`、`buildgraphs`、`rpmrepos` | 匿名及已认证用户仅可 GET | 无；只注册 GET |
 | `/apis/ebs/v1/projects/{project}/builds[/{name}][/status]`、`/apis/ebs/v1/projects/{project}/builds/{name}/abort` | 匿名及已认证用户可读取；watch 不开放 | 按上表权限创建或中止；仅 Project owner 可删除；Gateway 不允许任何身份 PUT/PATCH Build 及其 `/status` |
 | `/apis/ebs/v1/projects/{project}/jobs[/{name}][/status]` | 匿名及已认证用户可读取；Runner 仅可读取已分配的具名 Job；watch 需认证并授权 | 不开放 Job 创建、删除和本体更新；Runner 仅可 PATCH 已分配 Job 的 `/status` |
@@ -1571,7 +1548,7 @@ curl -N 'http://localhost:8080/apis/ebs/v1/runners/runner-001/jobs?watch=true&al
 | 已删除或禁用的用户访问 | UserResolve 返回 403，不进入业务鉴权 |
 | User API 不可用 | 返回 503，不默认放行 |
 | Admin 越权修改/删除管理员 User | User GET/list 允许读取管理员；DELETE 保护管理员；PUT/PATCH 比较完整候选对象，管理员 User 仅允许修改 `spec.quota`，混合修改仍拒绝 |
-| 客户端伪造 Project owner | 普通用户、Ops 和 Admin 创建 Project 时统一将 `metadata.labels["ebs.io/owner-user"]` 设置为 JWT `sub` |
+| 客户端伪造 Project owner | 普通用户、Ops 和 Admin 创建 Project 时统一将当前用户的成员角色设为 `owner` |
 | 客户端越权修改 Project members | 仅 owner user 可以修改 member user labels，新增成员必须是已启用 User |
 | 用户写入未授权 Project | gateway 查询 Project owner/member labels，不匹配则返回 403；公开 `GET` 不受该写权限限制 |
 | Runner 范围 Job 过滤被绕过 | gateway绑定路径身份，apiserver按 `status.runner` 强制过滤，并拒绝客户端提供 `fieldSelector` |
@@ -1605,7 +1582,7 @@ curl -N 'http://localhost:8080/apis/ebs/v1/runners/runner-001/jobs?watch=true&al
 | AdminUser | Admin 可 get/list 所有 User，update/patch/delete 非管理员 User；管理员 User 仅允许修改 `spec.quota`；禁止 create、提升管理员、修改管理员其他字段、删除管理员和重置他人密码 |
 | Ops | 按 owner/member 关系执行普通用户的 Project 与子资源操作；额外允许集群级 Config 写操作及 Runner 管理（不含创建和 Runner 范围 Job list/watch，包含普通对象更新、`/status`，不开放 Runner 对象 Watch） |
 | ObjectCompare | Merge Patch 和 JSON Patch 构造完整候选对象；拒绝不支持的 patch 类型、非法 JSON Pointer、重复 key、超大对象和跨 subresource 修改；Runner 的 `resourceVersion` 由 apiserver 校验，冲突返回 409且 gateway 不自动重放 |
-| AccessLabels | 普通用户、Ops 和 Admin 创建 Project 时统一写入当前 Token 的 owner user label；PUT/PATCH 不能通过 `null`、删除父 map、`move` 或 `copy` 绕过 owner/member user label 保护 |
+| AccessLabels | 普通用户、Ops 和 Admin 创建 Project 时统一写入当前用户的 owner 成员标签；PUT/PATCH 不能通过 `null`、删除父 map、`move` 或 `copy` 绕过 owner/member user label 保护 |
 | RunnerObject | 仅 Runner Token 可创建；普通用户、Ops/Admin、Service 拒绝且不得转发；创建时身份三元组一致、拒绝 status 和非白名单字段；PUT/PATCH 只允许修改自身声明字段，保护由运维管理的 unschedulable、taints、labels 和服务端 metadata；禁止 list/watch/delete 和其他 Runner |
 | RunnerStatus | Runner 仅可更新自身 Runner `/status`，Gateway 原样转发 PUT/PATCH，apiserver 保留 spec 和受保护 metadata；已分配 Job 的 status 仍按 Gateway 白名单校验，不能修改 Job runner、spec 或 metadata |
 | RateLimit | 认证失败不扣减通用额度、认证后身份与匿名额度隔离、公开读取不重复扣减、429 和 Retry-After，以及登录/OAuth/Watch 专用限制 |

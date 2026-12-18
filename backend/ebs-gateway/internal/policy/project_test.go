@@ -16,7 +16,7 @@ import (
 )
 
 func TestProjectAccessProjectionAndErrors(t *testing.T) {
-	const metadata = `{"metadata":{"name":"team","labels":{"ebs.io/owner-user":"alice"}}}`
+	const metadata = `{"metadata":{"name":"team","labels":{"ebs.io/member-user.alice":"owner"}}}`
 	for _, tc := range []struct {
 		name           string
 		status         int
@@ -38,7 +38,7 @@ func TestProjectAccessProjectionAndErrors(t *testing.T) {
 				if r.URL.Query().Get("includeFields") != "metadata.name,metadata.labels" {
 					t.Error("Project lookup must request metadata only")
 					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(
-						`{"metadata":{"name":"team","labels":{"ebs.io/owner-user":"alice"}},"spec":{"large":"` + strings.Repeat("x", 2<<20) + `"}}`))}, nil
+						`{"metadata":{"name":"team","labels":{"ebs.io/member-user.alice":"owner"}},"spec":{"large":"` + strings.Repeat("x", 2<<20) + `"}}`))}, nil
 				}
 				if tc.transportError {
 					return nil, errors.New("private connection error")
@@ -76,7 +76,11 @@ func projectAuthorizer(t *testing.T) *Authorizer {
 		if request.URL.Path != "/apis/ebs/v1/projects/team" {
 			t.Fatalf("unexpected Project lookup: %s", request.URL.Path)
 		}
-		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"metadata":{"name":"team","labels":{"ebs.io/owner-user":"alice","ebs.io/member-user.bob":"true"}}}`))}, nil
+		const body = `{"metadata":{"name":"team","labels":{
+			"ebs.io/member-user.alice":"owner","ebs.io/member-user.bob":"builder",
+			"ebs.io/member-user.carol":"editor","ebs.io/member-user.legacy":"true","ebs.io/member-user.dave":"owner"
+		}}}`
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -87,15 +91,15 @@ func projectAuthorizer(t *testing.T) *Authorizer {
 func TestProjectOwnership(t *testing.T) {
 	a := projectAuthorizer(t)
 	for _, scope := range []identity.Scope{identity.UserScope, identity.OpsScope, identity.AdminScope} {
-		for _, subject := range []string{"alice", "bob", "outsider"} {
+		for _, subject := range []string{"alice", "bob", "carol", "dave", "legacy", "outsider"} {
 			who := identity.Principal{Type: identity.UserType, Subject: subject, Scope: scope}
 			for _, tc := range []struct {
 				name    string
 				check   func(context.Context, identity.Principal, string) error
 				allowed bool
 			}{
-				{"owner", a.AuthorizeProjectOwner, subject == "alice"},
-				{"member", a.AuthorizeProjectMember, subject == "alice" || subject == "bob"},
+				{"owner", a.AuthorizeProjectOwner, subject == "alice" || subject == "dave"},
+				{"member", a.AuthorizeProjectMember, subject == "alice" || subject == "bob" || subject == "dave"},
 			} {
 				t.Run(string(scope)+"/"+subject+"/"+tc.name, func(t *testing.T) {
 					err := tc.check(context.Background(), who, "team")
@@ -141,7 +145,7 @@ func TestProjectCreateValidatesAndPreservesMembers(t *testing.T) {
 			t.Fatal(err)
 		}
 		who := identity.Principal{Type: identity.UserType, Subject: "alice", Scope: identity.UserScope}
-		body := []byte(`{"metadata":{"name":"team","labels":{"ebs.io/member-user.bob":"true","custom":"keep"}},"spec":{"distro":"openEuler"}}`)
+		body := []byte(`{"metadata":{"name":"team","labels":{"ebs.io/member-user.bob":"builder","custom":"keep"}},"spec":{"distro":"openEuler"}}`)
 		encoded, err := New(client, 1<<20).PrepareCreate(context.Background(), who, Route{Resource: "projects", Method: http.MethodPost}, body)
 		if !enabled {
 			if rejected, ok := err.(*Error); !ok || rejected.Status != http.StatusForbidden {
@@ -157,7 +161,7 @@ func TestProjectCreateValidatesAndPreservesMembers(t *testing.T) {
 			t.Fatal(err)
 		}
 		labels := objectMap(objectMap(object["metadata"])["labels"])
-		if labels[ebsv1.ProjectOwnerUserLabel] != "alice" || labels[ebsv1.ProjectMemberUserLabelPrefix+"bob"] != "true" || labels["custom"] != "keep" || objectMap(object["spec"])["distro"] != "openEuler" {
+		if labels[ebsv1.ProjectMemberUserLabelPrefix+"alice"] != ebsv1.ProjectMemberOwner || labels[ebsv1.ProjectMemberUserLabelPrefix+"bob"] != ebsv1.ProjectMemberBuilder || labels["custom"] != "keep" || objectMap(object["spec"])["distro"] != "openEuler" {
 			t.Fatalf("unexpected Project: %s", encoded)
 		}
 	}
@@ -172,7 +176,7 @@ func TestProjectCreateUsesTokenOwner(t *testing.T) {
 			}{
 				{"missing labels", `{"metadata":{"name":"team"}}`},
 				{"missing owner", `{"metadata":{"name":"team","labels":{"ebs.io/project-type":"personal"}}}`},
-				{"different owner", `{"metadata":{"name":"team","labels":{"ebs.io/project-type":"personal","ebs.io/owner-user":"bob"}}}`},
+				{"creator as builder", `{"metadata":{"name":"team","labels":{"ebs.io/project-type":"personal","ebs.io/member-user.alice":"builder"}}}`},
 			} {
 				t.Run(input.name, func(t *testing.T) {
 					who := identity.Principal{Type: identity.UserType, Subject: "alice", Scope: scope}
@@ -189,8 +193,8 @@ func TestProjectCreateUsesTokenOwner(t *testing.T) {
 					if err := json.Unmarshal(encoded, &object); err != nil {
 						t.Fatal(err)
 					}
-					if got := object.Metadata.Labels[ebsv1.ProjectOwnerUserLabel]; got != who.Subject {
-						t.Fatalf("owner = %q, want %q", got, who.Subject)
+					if got := object.Metadata.Labels[ebsv1.ProjectMemberUserLabelPrefix+who.Subject]; got != ebsv1.ProjectMemberOwner {
+						t.Fatalf("owner = %q, want %q", got, ebsv1.ProjectMemberOwner)
 					}
 					if input.name != "missing labels" && object.Metadata.Labels[ebsv1.ProjectTypeLabel] != "personal" {
 						t.Fatal("Project type label was not preserved")
@@ -215,8 +219,8 @@ func TestProjectPurposeRequiresPrivilegedWriter(t *testing.T) {
 	for _, scope := range []identity.Scope{identity.UserScope, identity.OpsScope, identity.AdminScope} {
 		for _, before := range []string{"", "gating"} {
 			for _, after := range []string{"", "gating", "other"} {
-				oldLabels := map[string]any{ebsv1.ProjectOwnerUserLabel: "alice"}
-				newLabels := map[string]any{ebsv1.ProjectOwnerUserLabel: "alice"}
+				oldLabels := map[string]any{ebsv1.ProjectMemberUserLabelPrefix + "alice": ebsv1.ProjectMemberOwner}
+				newLabels := map[string]any{ebsv1.ProjectMemberUserLabelPrefix + "alice": ebsv1.ProjectMemberOwner}
 				if before != "" {
 					oldLabels[ebsv1.BuildPurposeLabel] = before
 				}
@@ -242,7 +246,7 @@ func TestProjectPurposeOwnerPermissions(t *testing.T) {
 			for _, method := range []string{http.MethodPut, http.MethodPatch} {
 				for _, extra := range []string{"", "spec", "annotations", "labels"} {
 					var old, next mutation.Object
-					body := []byte(`{"metadata":{"name":"team","labels":{"ebs.io/owner-user":"alice"}},"spec":{"description":"original"}}`)
+					body := []byte(`{"metadata":{"name":"team","labels":{"ebs.io/member-user.alice":"owner"}},"spec":{"description":"original"}}`)
 					if err := json.Unmarshal(body, &old); err != nil {
 						t.Fatal(err)
 					}
@@ -279,17 +283,17 @@ func TestOrdinaryUserMayOnlyBackfillPersonalProjectType(t *testing.T) {
 	authorizer := &Authorizer{}
 	old := mutation.Object{
 		"apiVersion": "ebs/v1", "kind": "Project",
-		"metadata": map[string]any{"name": "team", "resourceVersion": "1", "labels": map[string]any{ebsv1.ProjectOwnerUserLabel: "alice"}},
+		"metadata": map[string]any{"name": "team", "resourceVersion": "1", "labels": map[string]any{ebsv1.ProjectMemberUserLabelPrefix + "alice": ebsv1.ProjectMemberOwner}},
 		"spec":     map[string]any{}, "status": map[string]any{},
 	}
 	personal := mutation.Object{
 		"apiVersion": "ebs/v1", "kind": "Project",
-		"metadata": map[string]any{"name": "team", "resourceVersion": "1", "labels": map[string]any{ebsv1.ProjectOwnerUserLabel: "alice", ebsv1.ProjectTypeLabel: "personal"}},
+		"metadata": map[string]any{"name": "team", "resourceVersion": "1", "labels": map[string]any{ebsv1.ProjectMemberUserLabelPrefix + "alice": ebsv1.ProjectMemberOwner, ebsv1.ProjectTypeLabel: "personal"}},
 		"spec":     map[string]any{}, "status": map[string]any{},
 	}
 	community := mutation.Object{
 		"apiVersion": "ebs/v1", "kind": "Project",
-		"metadata": map[string]any{"name": "team", "resourceVersion": "1", "labels": map[string]any{ebsv1.ProjectOwnerUserLabel: "alice", ebsv1.ProjectTypeLabel: "community"}},
+		"metadata": map[string]any{"name": "team", "resourceVersion": "1", "labels": map[string]any{ebsv1.ProjectMemberUserLabelPrefix + "alice": ebsv1.ProjectMemberOwner, ebsv1.ProjectTypeLabel: "community"}},
 		"spec":     map[string]any{}, "status": map[string]any{},
 	}
 	who := identity.Principal{Type: identity.UserType, Subject: "alice", Scope: identity.UserScope}
@@ -302,28 +306,28 @@ func TestOrdinaryUserMayOnlyBackfillPersonalProjectType(t *testing.T) {
 	}
 }
 
-func TestProjectOwnerIsImmutable(t *testing.T) {
+func TestProjectLastOwnerCannotStepDown(t *testing.T) {
 	old := mutation.Object{
 		"apiVersion": "ebs/v1", "kind": "Project",
-		"metadata": map[string]any{"name": "team", "resourceVersion": "1", "labels": map[string]any{ebsv1.ProjectOwnerUserLabel: "alice"}},
+		"metadata": map[string]any{"name": "team", "resourceVersion": "1", "labels": map[string]any{ebsv1.ProjectMemberUserLabelPrefix + "alice": ebsv1.ProjectMemberOwner}},
 		"spec":     map[string]any{}, "status": map[string]any{},
 	}
 	candidate := mutation.Object{
 		"apiVersion": "ebs/v1", "kind": "Project",
-		"metadata": map[string]any{"name": "team", "resourceVersion": "1", "labels": map[string]any{ebsv1.ProjectOwnerUserLabel: "bob"}},
+		"metadata": map[string]any{"name": "team", "resourceVersion": "1", "labels": map[string]any{ebsv1.ProjectMemberUserLabelPrefix + "alice": ebsv1.ProjectMemberBuilder}},
 		"spec":     map[string]any{}, "status": map[string]any{},
 	}
 	who := identity.Principal{Type: identity.UserType, Subject: "alice", Scope: identity.UserScope}
 	if err := (&Authorizer{}).ValidateUpdate(context.Background(), who,
 		Route{Resource: "projects", Name: "team", Method: http.MethodPut}, old, candidate); err == nil {
-		t.Error("Project owner was allowed to transfer ownership")
+		t.Error("last Project owner was allowed to step down")
 	}
 }
 
 func TestProjectOrdinaryUpdateDelegatesStatusToAPIServer(t *testing.T) {
 	old := mutation.Object{
 		"apiVersion": "ebs/v1", "kind": "Project",
-		"metadata": map[string]any{"name": "team", "resourceVersion": "1", "labels": map[string]any{ebsv1.ProjectOwnerUserLabel: "alice"}},
+		"metadata": map[string]any{"name": "team", "resourceVersion": "1", "labels": map[string]any{ebsv1.ProjectMemberUserLabelPrefix + "alice": ebsv1.ProjectMemberOwner}},
 		"spec":     map[string]any{}, "status": map[string]any{"phase": "Active"},
 	}
 	who := identity.Principal{Type: identity.UserType, Subject: "alice", Scope: identity.UserScope}
@@ -343,7 +347,7 @@ func TestProjectOrdinaryUpdateDelegatesStatusToAPIServer(t *testing.T) {
 }
 
 func TestProjectArtifactInstanceRequiresPrivilegedOwner(t *testing.T) {
-	const raw = `{"metadata":{"name":"team","resourceVersion":"1","labels":{"ebs.io/owner-user":"alice"},"annotations":{"ebs.io/artifacts":"art-01","note":"keep"}}}`
+	const raw = `{"metadata":{"name":"team","resourceVersion":"1","labels":{"ebs.io/member-user.alice":"owner"},"annotations":{"ebs.io/artifacts":"art-01","note":"keep"}}}`
 	for _, tc := range []struct {
 		name, method, contentType, body string
 		changed                         bool
@@ -367,7 +371,7 @@ func TestProjectArtifactInstanceRequiresPrivilegedOwner(t *testing.T) {
 				for _, subject := range []string{"alice", "other"} {
 					who := identity.Principal{Type: identity.UserType, Subject: subject, Scope: scope}
 					err := (&Authorizer{}).ValidateUpdate(context.Background(), who, Route{Resource: "projects", Name: "team", Method: tc.method}, old, next)
-					allowed := !tc.changed || (who.IsPrivileged() && subject == "alice")
+					allowed := subject == "alice" && (!tc.changed || who.IsPrivileged())
 					if (err == nil) != allowed {
 						t.Fatalf("scope=%s subject=%s error=%v allowed=%v", scope, subject, err, allowed)
 					}

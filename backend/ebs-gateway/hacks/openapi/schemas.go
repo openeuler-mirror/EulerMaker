@@ -59,7 +59,7 @@ func schemas() object {
 	userQuota := result[schemaName("ebs-api/iam/v1.UserQuota")].(map[string]any)["properties"].(map[string]any)
 	projectQuota := userQuota["projects"].(map[string]any)
 	projectQuota["minimum"] = 0
-	projectQuota["description"] = "Optional project count limit by owner. Missing quota or projects means unlimited; zero prevents new projects. Password and OAuth registration explicitly set 20. Admin login JWT required to edit. This is a soft quota; concurrent creates may exceed the limit."
+	projectQuota["description"] = "Each project counts once for every owner, not for builders. Missing quota or projects means unlimited; zero prevents creating projects or becoming an additional owner. Password and OAuth registration explicitly set 20. Admin login JWT required to edit. This is a soft quota; concurrent ownership changes may exceed the limit."
 	requestSchemas(result)
 	result[schemaName("k8s.io/apimachinery/pkg/apis/meta/v1.Time")] = object{"type": "string", "format": "date-time"}
 	result[schemaName("k8s.io/apimachinery/pkg/runtime.RawExtension")] = object{"type": "object", "additionalProperties": true}

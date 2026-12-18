@@ -96,7 +96,7 @@ Supporting structures: ProjectSpec ProjectStatus SnapshotSpec SnapshotStatus
 **API:** `/apis/ebs/v1/projects`
 **Elasticsearch:** `ebs-projects`, document ID `{name}`
 
-Project quota counts by ebs.io/owner-user and is defined by iam.ebs/v1 User.spec.quota.projects. New users explicitly receive 20; omission means unlimited. Membership does not consume quota; all Project types use the same count. A Project stops counting after physical deletion becomes visible to ES queries. Project does not duplicate quota. This query-based soft quota allows concurrent excess; see [user Project quota](ebs-apiserver.md#user-project-count-quota). Admin can adjust it in frontend user management.
+Project quota counts by `ebs.io/member-user.<username>=owner` and is defined by iam.ebs/v1 User.spec.quota.projects. New users explicitly receive 20; omission means unlimited. Each owner uses one slot; builders use none; all Project types use the same count. A Project stops counting after physical deletion becomes visible to ES queries. Project does not duplicate quota. This query-based soft quota allows concurrent excess; see [user Project quota](ebs-apiserver.md#user-project-count-quota). Admin can adjust it in frontend user management.
 
 ### Project
 

@@ -296,7 +296,7 @@ func TestCreateHookBeforePersistence(t *testing.T) {
 			if dryRun {
 				opts.DryRun = []string{metav1.DryRunAll}
 			}
-			obj := &ebsv1.Project{ObjectMeta: metav1.ObjectMeta{Name: "project-a"}, Spec: ebsv1.ProjectSpec{Distro: "openEuler", BuildArches: []string{"x86_64"}}}
+			obj := &ebsv1.Project{ObjectMeta: metav1.ObjectMeta{Name: "project-a", Labels: map[string]string{"ebs.io/member-user.alice": "owner"}}, Spec: ebsv1.ProjectSpec{Distro: "openEuler", BuildArches: []string{"x86_64"}}}
 			_, err := store.Create(genericapirequest.WithNamespace(context.Background(), ""), obj, nil, opts)
 			if err != wantErr || calls != 1 {
 				t.Fatalf("error=%v calls=%d", err, calls)
@@ -430,7 +430,7 @@ func TestCreateUpdateAndStatusPreserveKubernetesSemantics(t *testing.T) {
 	ctx := genericapirequest.WithNamespace(context.Background(), "")
 
 	createdObj, err := store.Create(ctx, &ebsv1.Project{
-		ObjectMeta: metav1.ObjectMeta{Name: "project-a"},
+		ObjectMeta: metav1.ObjectMeta{Name: "project-a", Labels: map[string]string{"ebs.io/member-user.alice": "owner"}},
 		Spec: ebsv1.ProjectSpec{
 			Distro: "openEuler", BuildArches: []string{"x86_64"},
 		},
@@ -718,7 +718,7 @@ func hookStore() (*Store, *StatusStore, *int) {
 }
 
 func hookProject() *ebsv1.Project {
-	return &ebsv1.Project{ObjectMeta: metav1.ObjectMeta{Name: "project-a"}, Spec: ebsv1.ProjectSpec{Distro: "os", BuildArches: []string{"arch"}}}
+	return &ebsv1.Project{ObjectMeta: metav1.ObjectMeta{Name: "project-a", Labels: map[string]string{"ebs.io/member-user.alice": "owner"}}, Spec: ebsv1.ProjectSpec{Distro: "os", BuildArches: []string{"arch"}}}
 }
 
 func TestUpdateHookOnlyRunsForOrdinaryUpdates(t *testing.T) {

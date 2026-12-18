@@ -206,9 +206,11 @@ func TestGetProjectsMineFiltersTrustedUserProjects(t *testing.T) {
 			_, _ = io.WriteString(w, `{"authenticated":true,"identity":{"type":"user","name":"alice","scopes":["ebs:user"]},"expiresAt":"2099-01-01T00:00:00Z"}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/apis/ebs/v1/projects":
 			_, _ = io.WriteString(w, `{"kind":"ProjectList","metadata":{"resourceVersion":"9"},"items":[`+
-				`{"metadata":{"name":"owned","labels":{"ebs.io/owner-user":"alice"}}},`+
-				`{"metadata":{"name":"member","labels":{"ebs.io/owner-user":"bob","ebs.io/member-user.alice":"true"}}},`+
-				`{"metadata":{"name":"other","labels":{"ebs.io/owner-user":"carol"}}}]}`)
+				`{"metadata":{"name":"owned","labels":{"ebs.io/member-user.alice":"owner"}}},`+
+				`{"metadata":{"name":"build","labels":{"ebs.io/member-user.alice":"builder"}}},`+
+				`{"metadata":{"name":"edit","labels":{"ebs.io/member-user.alice":"editor"}}},`+
+				`{"metadata":{"name":"legacy","labels":{"ebs.io/member-user.alice":"true"}}},`+
+				`{"metadata":{"name":"other","labels":{"ebs.io/member-user.carol":"owner"}}}]}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -223,7 +225,7 @@ func TestGetProjectsMineFiltersTrustedUserProjects(t *testing.T) {
 		"--config", filepath.Join(directory, "missing.yaml"), "--gateway", server.URL,
 		"get", "projects", "--mine", "-o", "name",
 	})
-	if code != 0 || out.String() != "project/owned\nproject/member\n" {
+	if code != 0 || out.String() != "project/owned\nproject/build\n" {
 		t.Fatalf("code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
 	}
 }

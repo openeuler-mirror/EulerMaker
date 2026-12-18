@@ -15,20 +15,15 @@ import (
 	"ebs-gateway/internal/mutation"
 )
 
-type access struct {
-	owner  bool
-	member bool
-}
-
 func (a *Authorizer) AuthorizeProjectOwner(ctx context.Context, who identity.Principal, project string) error {
 	if !who.IsUser() || who.Subject == "" || project == "" {
 		return deny("only the Project owner can perform this operation")
 	}
-	access, _, err := a.projectAccess(ctx, project, who.Subject, false)
+	role, _, err := a.projectAccess(ctx, project, who.Subject, false)
 	if err != nil {
 		return err
 	}
-	if !access.owner {
+	if role != ebsv1.ProjectMemberOwner {
 		return deny("only the Project owner can perform this operation")
 	}
 	return nil
@@ -39,17 +34,17 @@ func (a *Authorizer) AuthorizeProjectMember(ctx context.Context, who identity.Pr
 	if who.Type == identity.RunnerType {
 		return deny("Runner project access denied")
 	}
-	if !who.IsUser() {
+	if !who.IsUser() || who.Subject == "" {
 		return deny("project access denied")
 	}
 	if project == "" {
 		return deny("project name required")
 	}
-	membership, _, err := a.projectAccess(ctx, project, who.Subject, false)
+	role, _, err := a.projectAccess(ctx, project, who.Subject, false)
 	if err != nil {
 		return err
 	}
-	if !membership.owner && !membership.member {
+	if !ebsv1.IsProjectMemberRole(role) {
 		return deny("project access denied")
 	}
 	return nil
@@ -57,19 +52,19 @@ func (a *Authorizer) AuthorizeProjectMember(ctx context.Context, who identity.Pr
 
 func (a *Authorizer) authorizeProjectUpdate(ctx context.Context, who identity.Principal, project string) ([]byte, error) {
 	if !who.IsUser() || who.Subject == "" || project == "" {
-		return nil, deny("only the Project owner can perform this operation")
+		return nil, deny("Project update denied")
 	}
-	access, raw, err := a.projectAccess(ctx, project, who.Subject, true)
+	role, raw, err := a.projectAccess(ctx, project, who.Subject, true)
 	if err != nil {
 		return nil, err
 	}
-	if !access.owner {
-		return nil, deny("only the Project owner can perform this operation")
+	if role != ebsv1.ProjectMemberOwner {
+		return nil, deny("only a Project owner can update the Project")
 	}
 	return raw, nil
 }
 
-func (a *Authorizer) projectAccess(ctx context.Context, project, subject string, forUpdate bool) (access, []byte, error) {
+func (a *Authorizer) projectAccess(ctx context.Context, project, subject string, forUpdate bool) (string, []byte, error) {
 	path := "/apis/ebs/v1/projects/" + url.PathEscape(project)
 	limit := int64(1 << 20)
 	if forUpdate {
@@ -79,14 +74,14 @@ func (a *Authorizer) projectAccess(ctx context.Context, project, subject string,
 	}
 	response, err := a.upstream.Do(ctx, http.MethodGet, path, nil, nil)
 	if err != nil {
-		return access{}, nil, &Error{Status: http.StatusServiceUnavailable, Message: "Project lookup unavailable"}
+		return "", nil, &Error{Status: http.StatusServiceUnavailable, Message: "Project lookup unavailable"}
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		if response.StatusCode == http.StatusNotFound {
-			return access{}, nil, &Error{Status: http.StatusNotFound, Message: "Project not found"}
+			return "", nil, &Error{Status: http.StatusNotFound, Message: "Project not found"}
 		}
-		return access{}, nil, &Error{Status: http.StatusServiceUnavailable, Message: "Project lookup unavailable"}
+		return "", nil, &Error{Status: http.StatusServiceUnavailable, Message: "Project lookup unavailable"}
 	}
 	var object struct {
 		Metadata struct {
@@ -96,15 +91,12 @@ func (a *Authorizer) projectAccess(ctx context.Context, project, subject string,
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
 	if err != nil || int64(len(raw)) > limit || json.Unmarshal(raw, &object) != nil {
-		return access{}, nil, &Error{Status: http.StatusBadGateway, Message: "invalid Project response"}
+		return "", nil, &Error{Status: http.StatusBadGateway, Message: "invalid Project response"}
 	}
 	if object.Metadata.Name != project {
-		return access{}, nil, &Error{Status: http.StatusBadGateway, Message: "Project identity mismatch"}
+		return "", nil, &Error{Status: http.StatusBadGateway, Message: "Project identity mismatch"}
 	}
-	return access{
-		owner:  object.Metadata.Labels[ebsv1.ProjectOwnerUserLabel] == subject,
-		member: object.Metadata.Labels[ebsv1.ProjectMemberUserLabelPrefix+subject] == "true",
-	}, raw, nil
+	return object.Metadata.Labels[ebsv1.ProjectMemberUserLabelPrefix+subject], raw, nil
 }
 
 func (a *Authorizer) prepareProjectCreate(ctx context.Context, who identity.Principal, object mutation.Object) error {
@@ -125,18 +117,19 @@ func (a *Authorizer) prepareProjectCreate(ctx context.Context, who identity.Prin
 	if _, exists := labels[ebsv1.BuildPurposeLabel]; exists && !who.IsPrivileged() {
 		return deny("Project build purpose requires Ops or Admin")
 	}
-	labels[ebsv1.ProjectOwnerUserLabel] = who.Subject
+	creator := ebsv1.ProjectMemberUserLabelPrefix + who.Subject
+	labels[creator] = ebsv1.ProjectMemberOwner
 	if who.Scope == identity.UserScope {
 		if value, exists := labels[ebsv1.ProjectTypeLabel]; exists && value != "personal" {
 			return deny("ordinary users can only create personal Projects")
 		}
 	}
 	for key, value := range labels {
-		if !strings.HasPrefix(key, ebsv1.ProjectMemberUserLabelPrefix) {
+		if key == creator || !strings.HasPrefix(key, ebsv1.ProjectMemberUserLabelPrefix) {
 			continue
 		}
-		if value != "true" || a.validateMember(ctx, strings.TrimPrefix(key, ebsv1.ProjectMemberUserLabelPrefix)) != nil {
-			return deny("invalid Project member")
+		if err := a.validateMember(ctx, strings.TrimPrefix(key, ebsv1.ProjectMemberUserLabelPrefix), value); err != nil {
+			return err
 		}
 	}
 	meta["labels"] = labels
@@ -146,10 +139,14 @@ func (a *Authorizer) prepareProjectCreate(ctx context.Context, who identity.Prin
 func (a *Authorizer) validateProjectUpdate(ctx context.Context, who identity.Principal, old, candidate mutation.Object) error {
 	oldMeta := objectMap(old["metadata"])
 	newMeta := objectMap(candidate["metadata"])
+	oldLabels := objectMap(oldMeta["labels"])
+	if who.IsUser() && oldLabels[ebsv1.ProjectMemberUserLabelPrefix+who.Subject] != ebsv1.ProjectMemberOwner {
+		return deny("only a Project owner can update the Project")
+	}
 	oldValue, oldSet := objectMap(oldMeta["annotations"])[ebsv1.ProjectArtifactsAnnotation]
 	newValue, newSet := objectMap(newMeta["annotations"])[ebsv1.ProjectArtifactsAnnotation]
 	if (oldSet != newSet || !reflect.DeepEqual(oldValue, newValue)) &&
-		(!who.IsPrivileged() || objectMap(oldMeta["labels"])[ebsv1.ProjectOwnerUserLabel] != who.Subject) {
+		!who.IsPrivileged() {
 		return deny("Project artifact instance requires an Ops or Admin owner")
 	}
 	return a.validateProjectLabels(ctx, who, oldMeta, newMeta)
@@ -161,7 +158,7 @@ func (a *Authorizer) validateProjectLabels(ctx context.Context, who identity.Pri
 	oldPurpose, oldSet := oldLabels[ebsv1.BuildPurposeLabel]
 	newPurpose, newSet := newLabels[ebsv1.BuildPurposeLabel]
 	if (oldSet != newSet || !reflect.DeepEqual(oldPurpose, newPurpose)) &&
-		(!who.IsPrivileged() || oldLabels[ebsv1.ProjectOwnerUserLabel] != who.Subject) {
+		!who.IsPrivileged() {
 		return deny("Project build purpose requires an Ops or Admin owner")
 	}
 	if who.Scope == identity.UserScope && !reflect.DeepEqual(oldLabels[ebsv1.ProjectTypeLabel], newLabels[ebsv1.ProjectTypeLabel]) {
@@ -169,29 +166,47 @@ func (a *Authorizer) validateProjectLabels(ctx context.Context, who identity.Pri
 			return deny("ordinary users cannot change Project type")
 		}
 	}
-	oldOwner := oldLabels[ebsv1.ProjectOwnerUserLabel]
-	newOwner := newLabels[ebsv1.ProjectOwnerUserLabel]
-	if !reflect.DeepEqual(oldOwner, newOwner) {
-		return deny("Project owner cannot be changed")
+	if !who.IsUser() {
+		for key, role := range oldLabels {
+			if strings.HasPrefix(key, ebsv1.ProjectMemberUserLabelPrefix) && !reflect.DeepEqual(newLabels[key], role) {
+				return deny("only Project owners can manage members")
+			}
+		}
 	}
-	for name, value := range newLabels {
-		if !strings.HasPrefix(name, ebsv1.ProjectMemberUserLabelPrefix) || reflect.DeepEqual(oldLabels[name], value) {
+	hasOwner := false
+	for key, value := range newLabels {
+		name, member := strings.CutPrefix(key, ebsv1.ProjectMemberUserLabelPrefix)
+		if !member {
 			continue
 		}
-		if value != "true" {
-			return deny("invalid Project member label")
+		hasOwner = hasOwner || value == ebsv1.ProjectMemberOwner
+		if oldRole, exists := oldLabels[key]; exists && reflect.DeepEqual(oldRole, value) {
+			continue
 		}
-		if err := a.validateMember(ctx, strings.TrimPrefix(name, ebsv1.ProjectMemberUserLabelPrefix)); err != nil {
+		if !who.IsUser() {
+			return deny("only Project owners can manage members")
+		}
+		if name == who.Subject && value == ebsv1.ProjectMemberBuilder {
+			continue
+		}
+		if err := a.validateMember(ctx, name, value); err != nil {
 			return err
 		}
+	}
+	if !hasOwner {
+		return deny("Project requires at least one owner")
 	}
 	return nil
 }
 
-func (a *Authorizer) validateMember(ctx context.Context, name string) error {
+func (a *Authorizer) validateMember(ctx context.Context, name string, value any) error {
+	role, _ := value.(string)
+	if name == "" || !ebsv1.IsProjectMemberRole(role) {
+		return deny("Project member requires a username and a builder or owner role")
+	}
 	client := iamclient.New(a.upstream)
 	user, status, err := client.GetUser(ctx, name)
-	if err != nil || status != http.StatusOK || user.Name != name || user.Spec.Enabled == nil || !*user.Spec.Enabled || len(user.Spec.Scopes) != 1 ||
+	if err != nil || status != http.StatusOK || user.Name != name || user.DeletionTimestamp != nil || user.Spec.Enabled == nil || !*user.Spec.Enabled || len(user.Spec.Scopes) != 1 ||
 		(identity.Scope(user.Spec.Scopes[0]) != identity.UserScope && identity.Scope(user.Spec.Scopes[0]) != identity.OpsScope) {
 		return deny("Project user must exist, be enabled and have User or Ops scope")
 	}

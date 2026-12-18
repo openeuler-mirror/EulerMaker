@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	ebsv1 "ebs-api/ebs/v1"
 	"ebsctl/pkg/client"
 	"ebsctl/pkg/printer"
 	"ebsctl/pkg/resource"
@@ -151,7 +152,8 @@ func filterProjectsForUser(data []byte, username string) ([]byte, error) {
 		}
 		metadata, _ := project["metadata"].(map[string]any)
 		labels, _ := metadata["labels"].(map[string]any)
-		if fmt.Sprint(labels["ebs.io/owner-user"]) == username || fmt.Sprint(labels["ebs.io/member-user."+username]) == "true" {
+		role, _ := labels[ebsv1.ProjectMemberUserLabelPrefix+username].(string)
+		if ebsv1.IsProjectMemberRole(role) {
 			filtered = append(filtered, project)
 		}
 	}
