@@ -56,7 +56,7 @@
               <th>{{ t("operations.agentVersion") }}</th><th>{{ t("operations.schedulable") }}</th><th>{{ t("operations.activeJobs") }}</th><th>{{ t("operations.heartbeat") }}</th>
               <th v-if="canManageRunners">{{ t("admin.actions") }}</th>
             </tr></thead>
-            <tbody><tr v-for="runner in filteredRunners" :key="runner.metadata?.name">
+            <tbody><tr v-for="runner in paginatedRunners" :key="runner.metadata?.name">
               <td><RouterLink v-if="runner.metadata?.name" class="project-name-link" :to="{ name: 'runner', params: { name: runner.metadata.name } }"><strong>{{ runner.metadata.name }}</strong></RouterLink><small class="admin-cell-subtitle">{{ runner.spec?.instanceID }}</small></td>
               <td><StatusBadge :value="runner.status?.phase" /></td>
               <td class="runner-type-arch">{{ runner.spec?.type || t("common.emptyValue") }} / {{ runner.spec?.arch || t("common.emptyValue") }}</td>
@@ -74,6 +74,17 @@
               </td>
             </tr></tbody>
           </table>
+        </div>
+        <div v-if="!runnersLoading && !runnersError && filteredRunners.length" class="table-footer">
+          <div class="page-summary">
+            <span>{{ t("common.count", { count: filteredRunners.length }) }}</span>
+            <AppSelect :model-value="String(runnerPageSize)" :options="runnerPageSizes.map(size => ({ value: String(size), label: t('common.itemsPerPage', { count: size }) }))" :label="t('common.perPage')" compact @change="changeRunnerPageSize" />
+            <nav class="pagination-row" :aria-label="t('common.pagination')">
+              <button class="page-button arrow-button" type="button" :aria-label="t('common.previous')" :disabled="runnerPage === 1" @click="runnerPage -= 1"><ArrowLeft /></button>
+              <span class="page-button active" aria-current="page">{{ runnerPage }} / {{ runnerTotalPages }}</span>
+              <button class="page-button arrow-button" type="button" :aria-label="t('common.next')" :disabled="runnerPage === runnerTotalPages" @click="runnerPage += 1"><ArrowRight /></button>
+            </nav>
+          </div>
         </div>
       </section>
     </main>
@@ -118,13 +129,14 @@
 </template>
 
 <script setup lang="ts">
-import { CircleCheckFilled, Refresh, Search, WarningFilled } from "@element-plus/icons-vue";
+import { ArrowLeft, ArrowRight, CircleCheckFilled, Refresh, Search, WarningFilled } from "@element-plus/icons-vue";
 import { computed, nextTick, ref, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import { parse, stringify } from "yaml";
 import { useI18n } from "vue-i18n";
 import { errorTranslationKey, list, request } from "@/api";
 import { useSessionStore } from "@/stores/session";
+import AppSelect from "@/components/AppSelect.vue";
 import StatusBadge from "@/components/StatusBadge.vue";
 import EmptyState from "@/components/EmptyState.vue";
 import ModalDialog from "@/components/ModalDialog.vue";
@@ -184,6 +196,17 @@ const filteredRunners = computed(() => {
   return runners.value.filter(runner => (runner.metadata?.name || "").toLowerCase().includes(query)
     && runnerLabelMatcher.value(runner.metadata?.labels || {}));
 });
+const runnerPageSizes = [20, 50, 100] as const;
+const runnerPageSize = ref(20);
+const runnerPage = ref(1);
+const runnerTotalPages = computed(() => Math.max(1, Math.ceil(filteredRunners.value.length / runnerPageSize.value)));
+const paginatedRunners = computed(() => {
+  const start = (runnerPage.value - 1) * runnerPageSize.value;
+  return filteredRunners.value.slice(start, start + runnerPageSize.value);
+});
+watch(runnerTotalPages, total => {
+  if (runnerPage.value > total) runnerPage.value = total;
+});
 const runnersLoading = ref(false);
 const runnersError = ref("");
 const resourcesLoading = ref(false);
@@ -225,8 +248,14 @@ function searchRunners(): void {
     runnerSearchError.value = "";
     runnerQuery.value = names.join(" ");
     runnerLabelQuery.value = selector;
+    runnerPage.value = 1;
   } catch { runnerSearchError.value = "operations.invalidRunnerSearch"; }
 }
+function changeRunnerPageSize(value: string): void {
+  runnerPageSize.value = Number(value);
+  runnerPage.value = 1;
+}
+
 function showSuggestions(): void {
   suggestionsOpen.value = true;
   activeSuggestion.value = -1;

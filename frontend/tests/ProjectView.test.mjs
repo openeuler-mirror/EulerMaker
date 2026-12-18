@@ -358,7 +358,92 @@ test("published deletion uses independent latest releases even on older pages", 
 const apiJS = ts.transpileModule(readFileSync(new URL("../src/api.ts", import.meta.url), "utf8"), {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
 }).outputText;
-const { ApiError } = await import("data:text/javascript;base64," + Buffer.from(apiJS).toString("base64"));
+const { ApiError, JOB_LIST_INCLUDE_FIELDS } = await import("data:text/javascript;base64," + Buffer.from(apiJS).toString("base64"));
+
+function packageHistorySetup(list) {
+  const names = ["loadPackageHistory", "changePackageHistoryPageSize", "selectPackage", "closePackageDetails"];
+  const fields = ["selectedPackageName", "expandedPackageJobName", "showPackageJobLog"];
+  const selected = source.statements.filter(node =>
+    ts.isFunctionDeclaration(node) && names.includes(node.name?.text)
+    || ts.isVariableStatement(node) && node.declarationList.declarations.some(item => {
+      const name = item.name.getText(source);
+      return name.startsWith("packageHistory") || fields.includes(name);
+    }));
+  const js = ts.transpileModule(selected.map(node => node.getText(source)).join("\n"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const state = {
+    computed, ref, ApiError, JOB_LIST_INCLUDE_FIELDS, name: ref("demo"), list,
+    PACKAGE_NAME_LABEL: "ebs.io/package-name", packageNameLabelValue: value => value.replace("_", "_5F"),
+    errorTranslationKey: (_error, fallback) => fallback,
+  };
+  return new Function(...Object.keys(state), js + `
+    return { ${names.join(",")}, ${fields.join(",")}, packageHistoryPage, packageHistoryJobs,
+      packageHistoryTotal, packageHistoryTotalPages, packageHistoryLoading, packageHistoryErrorKey };
+  `)(...Object.values(state));
+}
+
+test("package history requests one sorted page and resets the cursor when the size or package changes", async () => {
+  const calls = [];
+  const view = packageHistorySetup(async path => {
+    const { pathname, searchParams } = new URL(path, "https://example.com");
+    assert.equal(pathname, "/apis/ebs/v1/projects/demo/jobs");
+    calls.push(Object.fromEntries(searchParams));
+    return searchParams.has("continue")
+      ? { items: [{ metadata: { name: "last" } }], next: "", remaining: 0 }
+      : { items: Array(20).fill({}), next: "next+/=", remaining: 1 };
+  });
+  view.selectedPackageName.value = "RPM_core";
+  await view.loadPackageHistory(1);
+  assert.deepEqual(calls, [{
+    limit: "20", sortBy: "-status.startTime", labelSelector: "ebs.io/package-name=RPM_5Fcore", includeFields: JOB_LIST_INCLUDE_FIELDS,
+  }]);
+  assert.equal(view.packageHistoryTotal.value, 21);
+  assert.equal(view.packageHistoryTotalPages.value, 2);
+  view.expandedPackageJobName.value = "open";
+  view.showPackageJobLog.value = true;
+  await view.loadPackageHistory(2);
+  assert.equal(calls[1].continue, "next+/=");
+  assert.equal(view.packageHistoryJobs.value[0].metadata.name, "last");
+  assert.equal(view.packageHistoryTotal.value, 21);
+  assert.equal(view.expandedPackageJobName.value, "");
+  assert.equal(view.showPackageJobLog.value, false);
+  await view.loadPackageHistory(3);
+  assert.equal(calls.length, 2);
+  await view.loadPackageHistory(1);
+  assert.deepEqual(calls[2], calls[0]);
+  for (const size of ["50", "100"]) {
+    view.changePackageHistoryPageSize(size);
+    assert.deepEqual(calls.at(-1), { ...calls[0], limit: size });
+  }
+  view.selectPackage("GCC");
+  assert.deepEqual(calls.at(-1), { ...calls[0], limit: "100", labelSelector: "ebs.io/package-name=GCC" });
+});
+
+test("expired package history restarts at page one and stale responses cannot replace a new selection", async () => {
+  const calls = [];
+  let resolveStale;
+  const stale = new Promise(resolve => { resolveStale = resolve; });
+  const view = packageHistorySetup(async path => {
+    calls.push(path);
+    if (calls.length === 2) throw new ApiError(410, "expired");
+    if (calls.length === 4) return stale;
+    return { items: [{ metadata: { name: "current" } }], next: "cursor", remaining: 1 };
+  });
+  view.selectedPackageName.value = "rpm";
+  await view.loadPackageHistory(1);
+  await view.loadPackageHistory(2);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0], calls[2]);
+  assert.equal(view.packageHistoryPage.value, 1);
+  assert.equal(view.packageHistoryErrorKey.value, "");
+  const pending = view.loadPackageHistory(2);
+  view.selectPackage("gcc");
+  resolveStale({ items: [], next: "" });
+  await pending;
+  assert.equal(view.packageHistoryJobs.value[0].metadata.name, "current");
+  assert.equal(view.packageHistoryLoading.value, false);
+});
 
 function buildHistorySetup() {
   const names = ["loadBuildPage", "resetBuildPagination", "isLatestPublishedBuild", "canDeleteBuild",

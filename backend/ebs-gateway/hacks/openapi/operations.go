@@ -140,10 +140,16 @@ func operations() object {
 				op := operation(method+strings.Title(r.name)+strings.Title(part), r.kind, method+" "+r.name+" "+part,
 					description, security, resourceRef(responseKind), code)
 				if method == "get" {
-					op["parameters"] = queryParameters(part == "list", r.name == "jobs" && part == "list", true)
+					params := queryParameters(part == "list", r.name == "jobs" && part == "list", true)
 					if r.name == "jobs" && part == "list" {
+						params = append(params, object{
+							"name": "sortBy", "in": "query",
+							"schema":      object{"type": "string", "enum": []string{"-status.startTime"}},
+							"description": "Newest start time first, using creation time for unstarted Jobs and name ascending for ties. Use limit and continue without watch or resourceVersion. Restart pagination after HTTP 410.",
+						})
 						watchResponse(op)
 					}
+					op["parameters"] = params
 				}
 				setResourceRequest(op, method, resourceRef(r.kind), part == "abort")
 				describeFieldSelector(op, r.kind)

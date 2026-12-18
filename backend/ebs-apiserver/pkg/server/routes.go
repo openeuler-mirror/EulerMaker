@@ -15,6 +15,7 @@ import (
 	genericapiserver "k8s.io/apiserver/pkg/server"
 
 	ebsv1 "ebs-api/ebs/v1"
+	jobstore "ebs-apiserver/pkg/registry/ebs/job"
 )
 
 var projectScopedResources = map[string]struct{}{
@@ -73,6 +74,18 @@ func installProjectAliasRoutes(srv *genericapiserver.GenericAPIServer) {
 		}
 
 		ctx := genericapirequest.WithNamespace(req.Request.Context(), project)
+		if remainder == "jobs" && req.Request.Method == http.MethodGet {
+			query := req.Request.URL.Query()
+			if order, ok := query["sortBy"]; ok {
+				watch := query.Get("watch")
+				if len(order) != 1 || order[0] != "-status.startTime" || (watch != "" && watch != "0" && !strings.EqualFold(watch, "false")) {
+					responsewriters.ErrorNegotiated(apierrors.NewBadRequest("sortBy only supports -status.startTime on non-watch Job lists"), Codecs, ebsv1.SchemeGroupVersion, resp.ResponseWriter, req.Request)
+					return
+				}
+				query.Del("continue")
+				ctx = jobstore.WithStartTimeOrder(ctx, project, query.Encode())
+			}
+		}
 		rewritten := req.Request.Clone(ctx)
 		rewritten.URL = cloneURL(req.Request.URL)
 		rewritten.URL.Path = "/apis/ebs/v1/namespaces/" + url.PathEscape(project) + "/" + remainder

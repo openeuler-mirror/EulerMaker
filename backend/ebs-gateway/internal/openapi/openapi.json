@@ -6355,6 +6355,17 @@
             }
           },
           {
+            "description": "Newest start time first, using creation time for unstarted Jobs and name ascending for ties. Use limit and continue without watch or resourceVersion. Restart pagination after HTTP 410.",
+            "in": "query",
+            "name": "sortBy",
+            "schema": {
+              "enum": [
+                "-status.startTime"
+              ],
+              "type": "string"
+            }
+          },
+          {
             "in": "path",
             "name": "project",
             "required": true,

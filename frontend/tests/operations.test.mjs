@@ -225,9 +225,11 @@ function runnerFilterView(list) {
   const code = ts.transpileModule(declarations + actions + pagination, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
   }).outputText;
-  return new Function("ref", "computed", "list", "errorTranslationKey", "runnerSearchOptions", "runnerSearchSuggestions", "nextTick", "compileRunnerLabelSelector", code +
-    "\nreturn { runners, runnerSearch, runnerQuery, runnerLabelQuery, runnerSearchError, runnerSuggestions, filteredRunners, runnersError, runnersLoading, searchRunners, loadRunners, suggestionsOpen, activeSuggestion, showSuggestions, chooseSuggestion, onSearchKeydown };")(
-    Vue.ref, Vue.computed, list, () => "operations.loadRunnersFailed", searchHelpers.runnerSearchOptions, searchHelpers.runnerSearchSuggestions, Vue.nextTick, searchHelpers.compileRunnerLabelSelector,
+  return new Function("ref", "computed", "watch", "list", "errorTranslationKey", "runnerSearchOptions", "runnerSearchSuggestions", "nextTick", "compileRunnerLabelSelector", code +
+    `\nreturn { runners, runnerSearch, runnerQuery, runnerLabelQuery, runnerSearchError, runnerSuggestions, filteredRunners,
+      runnerPage, runnerPageSize, runnerTotalPages, paginatedRunners, changeRunnerPageSize, runnersError, runnersLoading,
+      searchRunners, loadRunners, suggestionsOpen, activeSuggestion, showSuggestions, chooseSuggestion, onSearchKeydown };`)(
+    Vue.ref, Vue.computed, Vue.watch, list, () => "operations.loadRunnersFailed", searchHelpers.runnerSearchOptions, searchHelpers.runnerSearchSuggestions, Vue.nextTick, searchHelpers.compileRunnerLabelSelector,
   );
 }
 
@@ -437,6 +439,59 @@ test("Runner search filters all loaded pages locally and retains conditions duri
   assert.ok(urls.slice(-2).every(url => !url.searchParams.has("labelSelector")));
   assert.equal(view.filteredRunners.value.length, 2);
   assert.equal(urls.length, 4);
+});
+
+test("Runner pagination applies to all search matches without fetching again", async () => {
+  const runners = Array.from({ length: 121 }, (_, i) => ({
+    metadata: { name: `runner-${i}`, labels: { pool: i < 80 ? "ci" : "gating" } },
+  }));
+  let requests = 0;
+  const view = runnerFilterView(async path => {
+    requests++;
+    return path.includes("continue=")
+      ? { items: runners.slice(100), next: "" }
+      : { items: runners.slice(0, 100), next: "more" };
+  });
+  await view.loadRunners();
+  assert.equal(view.paginatedRunners.value.length, 20);
+  assert.equal(view.runnerTotalPages.value, 7);
+  view.runnerPage.value = 7;
+  assert.deepEqual(view.paginatedRunners.value.map(r => r.metadata.name), ["runner-120"]);
+  view.runnerSearch.value = "name:RUNNER labels:pool=gating";
+  view.searchRunners();
+  assert.equal(view.runnerPage.value, 1);
+  assert.equal(view.filteredRunners.value.length, 41);
+  assert.equal(view.runnerTotalPages.value, 3);
+  assert.equal(view.paginatedRunners.value[0].metadata.name, "runner-80");
+  view.runnerPage.value = 3;
+  view.runnerSearch.value = "labels:bad/key/name";
+  view.searchRunners();
+  assert.equal(view.runnerSearchError.value, "operations.invalidRunnerSearch");
+  assert.equal(view.runnerPage.value, 3);
+  assert.equal(view.paginatedRunners.value[0].metadata.name, "runner-120");
+  view.runnerSearch.value = "";
+  view.searchRunners();
+  for (const size of [50, 100, 20]) {
+    view.runnerPage.value = 2;
+    view.changeRunnerPageSize(String(size));
+    assert.equal(view.runnerPage.value, 1);
+    assert.equal(view.paginatedRunners.value.length, size);
+  }
+  assert.equal(requests, 2);
+});
+
+test("Runner refresh keeps the current page until the result count shrinks past it", async () => {
+  const runners = Array.from({ length: 41 }, (_, i) => ({ metadata: { name: `runner-${i}` } }));
+  const view = runnerFilterView(async () => ({ items: runners.slice(), next: "" }));
+  await view.loadRunners();
+  view.runnerPage.value = 3;
+  await view.loadRunners();
+  assert.equal(view.runnerPage.value, 3);
+  runners.pop();
+  await view.loadRunners();
+  await Vue.nextTick();
+  assert.equal(view.runnerPage.value, 2);
+  assert.equal(view.paginatedRunners.value.length, 20);
 });
 
 test("Runner refresh ignores stale responses and reports loading failures", async () => {

@@ -53,6 +53,10 @@ Gateway, Scheduler, and Controller Manager connect over controlled internal conn
 
 GET/List validates scope and query parameters, reads the owning store, applies selectors, pagination, and projections, and returns public API objects rather than private ES documents. Watch is available only for Job/Runner. Runner-scoped Job queries enforce assignment filtering on the server, not in the client.
 
+The project Job list at `GET /apis/ebs/v1/projects/{project}/jobs` accepts `sortBy=-status.startTime` for descending start time. Unstarted Jobs use their creation time. Job names break ties in ascending order. This mode uses `limit` (1 to 100) and `continue` and excludes Watch, explicit `resourceVersion` and `resourceVersionMatch`. Omitting the sort parameter preserves native list behavior.
+
+Each request scans matching Jobs in etcd key order in batches at a single revision, retains the best candidates for one page and counts the remaining matches before field projection. The `metadata.continue` token records the revision and last sort position and is checked against the project and remaining query parameters. Restart at page one after an invalid token (400) or a compacted revision (410). The response includes `metadata.remainingItemCount`.
+
 ### Normal creation and updates
 
 1. Decode the request and resolve its resource and project scope. Resource strategies prepare defaults, system fields, and writable fields.

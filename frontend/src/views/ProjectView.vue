@@ -105,10 +105,10 @@
         <section class="package-detail-section">
           <div class="section-heading">
             <h3>{{ t("project.packageJobHistory") }}<small v-if="project.spec?.distro">{{ project.spec.distro }}</small></h3>
-            <span v-if="!packageHistoryLoading && !packageHistoryErrorKey">{{ t("common.count", { count: packageHistoryJobs.length }) }}</span>
+            <span v-if="!packageHistoryLoading && !packageHistoryErrorKey">{{ t("common.count", { count: packageHistoryTotal }) }}</span>
           </div>
           <div v-if="packageHistoryLoading" class="skeleton-list" :aria-label="t('project.loadingPackageJobs')"><span v-for="item in 3" :key="item"></span></div>
-          <div v-else-if="packageHistoryErrorKey" class="inline-error compact-error" role="alert"><WarningFilled /><span>{{ t(packageHistoryErrorKey) }}</span><button type="button" @click="loadPackageHistory">{{ t("common.reload") }}</button></div>
+          <div v-else-if="packageHistoryErrorKey" class="inline-error compact-error" role="alert"><WarningFilled /><span>{{ t(packageHistoryErrorKey) }}</span><button type="button" @click="loadPackageHistory(packageHistoryPage)">{{ t("common.reload") }}</button></div>
           <p v-else-if="!packageHistoryJobs.length" class="config-empty">{{ t("project.noPackageJobs") }}</p>
           <div v-else class="project-table-wrap package-job-list">
             <table class="project-table package-job-table" :aria-label="t('project.packageJobHistory')">
@@ -157,6 +157,16 @@
               </tbody>
             </table>
           </div>
+          <div v-if="packageHistoryJobs.length" class="table-footer">
+            <div class="page-summary">
+              <AppSelect :model-value="String(packageHistoryPageSize)" :options="packagePageSizes.map(size => ({ value: String(size), label: t('common.itemsPerPage', { count: size }) }))" :label="t('common.perPage')" compact @change="changePackageHistoryPageSize" />
+              <nav class="pagination-row" :aria-label="t('project.packageJobHistory')">
+                <button class="page-button arrow-button" type="button" :aria-label="t('common.previous')" :disabled="packageHistoryPage === 1" @click="loadPackageHistory(packageHistoryPage - 1)"><ArrowLeft /></button>
+                <span class="page-button active" aria-current="page">{{ packageHistoryPage }} / {{ packageHistoryTotalPages }}</span>
+                <button class="page-button arrow-button" type="button" :aria-label="t('common.next')" :disabled="!packageHistoryTokens[packageHistoryPage]" @click="loadPackageHistory(packageHistoryPage + 1)"><ArrowRight /></button>
+              </nav>
+            </div>
+          </div>
         </section>
       </article>
       </div>
@@ -204,7 +214,7 @@
           <div v-if="latestPublishedError" class="inline-error compact-error" role="alert"><WarningFilled /><span>{{ t('project.latestPublishedLoadFailed') }}</span><button type="button" :disabled="buildPageLoading" @click="loadBuildPage(buildPageTokens[buildCurrentPage - 1] || '', buildCurrentPage)">{{ t('common.reload') }}</button></div>
           <p v-if="!builds.length" class="config-empty">{{ t("project.noMatchingBuilds") }}</p>
           <div v-else class="build-history-list">
-            <div v-for="build in builds" :key="build.metadata?.name" :class="['build-history-item', { active: selectedBuildName === build.metadata?.name, 'has-actions': canAbortBuild(build) || canDeleteBuild(build) }]">
+            <div v-for="build in builds" :key="build.metadata?.name" class="build-history-item" :class="{ active: selectedBuildName === build.metadata?.name }">
               <div class="build-history-item-heading">
                 <button class="build-history-select" type="button" :aria-pressed="selectedBuildName === build.metadata?.name" @click="selectedBuildName = build.metadata?.name || ''">
                   <span class="build-history-item-title"><strong class="build-history-item-type">{{ buildTypeLabel(build.spec?.buildType) }}</strong><strong class="build-history-arch">{{ build.spec?.arch || t("common.emptyValue") }}</strong><span class="build-history-item-name">{{ build.metadata?.name }}</span></span>
@@ -217,11 +227,11 @@
                   <StatusBadge v-if="build.spec?.buildType !== 'single'" :value="buildPublishStatus(build)" />
                 </div>
               </div>
-              <div class="build-history-times">
-                <time :datetime="build.status?.startTime">{{ t('project.startedAt') }}: {{ formatDate(build.status?.startTime) }}</time>
-                <time :datetime="build.status?.endTime">{{ t('project.finishedAt') }}: {{ formatDate(build.status?.endTime) }}</time>
-              </div>
-              <div v-if="canAbortBuild(build) || canDeleteBuild(build)" class="build-history-actions">
+              <div class="build-history-footer">
+                <div class="build-history-times">
+                  <time :datetime="build.status?.startTime">{{ t('project.startedAt') }}: {{ formatDate(build.status?.startTime) }}</time>
+                  <time :datetime="build.status?.endTime">{{ t('project.finishedAt') }}: {{ formatDate(build.status?.endTime) }}</time>
+                </div>
                 <button v-if="canAbortBuild(build)" class="build-history-action" type="button" :disabled="abortingBuild" @click="openAbortDialog(build)">{{ t("project.abortBuild") }}</button>
                 <button v-if="canDeleteBuild(build)" class="build-history-action" type="button" :disabled="deletingBuild" @click="openBuildDelete(build)">{{ t('project.deleteBuild') }}</button>
               </div>
@@ -684,6 +694,11 @@ const memberSaveSuccess = ref(false);
 const packageSearch = ref("");
 const selectedPackageName = ref("");
 const packageHistoryJobs = ref<Job[]>([]);
+const packageHistoryPageSize = ref(20);
+const packageHistoryPage = ref(1);
+const packageHistoryTokens = ref([""]);
+const packageHistoryTotal = ref(0);
+const packageHistoryTotalPages = computed(() => Math.max(1, Math.ceil(packageHistoryTotal.value / packageHistoryPageSize.value)));
 const expandedPackageJobName = ref("");
 const showPackageJobLog = ref(false);
 const packageHistoryLoading = ref(false);
@@ -977,6 +992,7 @@ onBeforeUnmount(() => {
 
 watch(name, async () => {
   window.clearTimeout(buildDeletionTimer);
+  closePackageDetails();
   resetBuildPagination();
   latestPublishedBuilds.value = {};
   latestPublishedError.value = false;
@@ -1472,10 +1488,8 @@ function openPackageDelete(packageName: string): void {
 
 function selectPackage(packageName: string): void {
   if (!packageName) return;
-  expandedPackageJobName.value = "";
-  showPackageJobLog.value = false;
   selectedPackageName.value = packageName;
-  void loadPackageHistory();
+  void loadPackageHistory(1);
 }
 
 function togglePackageJobDetails(jobName: string): void {
@@ -1489,37 +1503,49 @@ function closePackageDetails(): void {
   showPackageJobLog.value = false;
   selectedPackageName.value = "";
   packageHistoryJobs.value = [];
+  packageHistoryTokens.value = [""];
+  packageHistoryPage.value = 1;
+  packageHistoryTotal.value = 0;
   packageHistoryErrorKey.value = "";
   packageHistoryLoading.value = false;
 }
 
-async function listPackageJobs(packageLabelValue: string): Promise<Job[]> {
-  const items: Job[] = [];
-  let next = "";
-  do {
-    const query = new URLSearchParams({ limit: "100", labelSelector: `${PACKAGE_NAME_LABEL}=${packageLabelValue}`, includeFields: JOB_LIST_INCLUDE_FIELDS });
-    if (next) query.set("continue", next);
-    const page = await list<Job>(`/apis/ebs/v1/projects/${encodeURIComponent(name.value)}/jobs?${query}`);
-    items.push(...page.items);
-    next = page.next;
-  } while (next);
-  return items;
+function changePackageHistoryPageSize(value: string): void {
+  packageHistoryPageSize.value = Number(value);
+  void loadPackageHistory(1);
 }
 
-async function loadPackageHistory(): Promise<void> {
+async function loadPackageHistory(page: number): Promise<void> {
   const packageName = selectedPackageName.value;
-  if (!packageName) return;
+  const token = packageHistoryTokens.value[page - 1];
+  if (!packageName || token === undefined) return;
   const requestId = ++packageHistoryRequestId;
+  packageHistoryPage.value = page;
+  packageHistoryTokens.value = packageHistoryTokens.value.slice(0, page);
+  expandedPackageJobName.value = "";
+  showPackageJobLog.value = false;
   packageHistoryLoading.value = true;
   packageHistoryErrorKey.value = "";
   packageHistoryJobs.value = [];
   try {
-    const labelValue = packageNameLabelValue(packageName);
-    const jobs = await listPackageJobs(labelValue);
+    const query = new URLSearchParams({
+      limit: String(packageHistoryPageSize.value),
+      sortBy: "-status.startTime",
+      labelSelector: `${PACKAGE_NAME_LABEL}=${packageNameLabelValue(packageName)}`,
+      includeFields: JOB_LIST_INCLUDE_FIELDS,
+    });
+    if (token) query.set("continue", token);
+    const result = await list<Job>(`/apis/ebs/v1/projects/${encodeURIComponent(name.value)}/jobs?${query}`);
     if (requestId !== packageHistoryRequestId) return;
-    packageHistoryJobs.value = jobs.sort((left, right) => (Date.parse(right.status?.startTime || right.metadata?.creationTimestamp || "") || 0) - (Date.parse(left.status?.startTime || left.metadata?.creationTimestamp || "") || 0));
+    packageHistoryJobs.value = result.items;
+    if (result.next) packageHistoryTokens.value.push(result.next);
+    packageHistoryTotal.value = (page - 1) * packageHistoryPageSize.value + result.items.length + (result.remaining ?? 0);
   } catch (reason) {
-    if (requestId === packageHistoryRequestId) packageHistoryErrorKey.value = errorTranslationKey(reason, "project.loadPackageJobsFailed");
+    if (requestId !== packageHistoryRequestId) return;
+    if (token && reason instanceof ApiError && (reason.status === 400 || reason.status === 410)) {
+      return loadPackageHistory(1);
+    }
+    packageHistoryErrorKey.value = errorTranslationKey(reason, "project.loadPackageJobsFailed");
   } finally {
     if (requestId === packageHistoryRequestId) packageHistoryLoading.value = false;
   }

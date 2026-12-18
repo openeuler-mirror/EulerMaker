@@ -60,6 +60,10 @@ Gateway、Scheduler、Controller Manager 通过受控内部连接调用 apiserve
 
 普通 GET/List 在校验作用域与查询参数后读取所属存储，按请求处理 selector、分页及字段投影，返回公开 API 对象而不是 ES 私有文档。Watch 仅对 Job/Runner 开放；Runner 范围的 Job 查询由服务端固定添加分配条件，不能交给客户端自行过滤。
 
+工程 Job 列表 `GET /apis/ebs/v1/projects/{project}/jobs` 可选 `sortBy=-status.startTime`，按开始时间倒序，缺少开始时间时使用创建时间，同一时间按 Job 名称升序。该模式使用 `limit`（1 至 100）和 `continue`，不能与 Watch 或显式指定的 `resourceVersion`、`resourceVersionMatch` 一起使用。省略排序参数时沿用原生列表行为。
+
+etcd 按键读取。每次请求在同一版本下分批扫描符合 selector 的 Job，保留当前页候选并统计剩余数，分页后再做字段投影。响应中的 `metadata.continue` 记录版本和最后一项的排序位置，校验时绑定工程与其余查询参数。令牌无效返回 400，版本已压缩返回 410，客户端应从第一页重新读取。响应通过 `metadata.remainingItemCount` 返回剩余条数。
+
 ### 正常创建与更新
 
 1. 按路由解码请求，确定资源类型和 Project 作用域；使用资源策略准备默认值、系统字段及允许修改的字段。

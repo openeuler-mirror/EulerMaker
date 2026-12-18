@@ -1099,6 +1099,8 @@ Service resource permissions follow only 4.3.1, never public/user permissions in
 
 Unlisted resources/subresources, /api/* aliases, and native global paths for Project resources are not public. Anonymous cannot Watch/write. Role, Runner-field, and Job-abort distinctions remain defined by 4.8.
 
+Project Job lists forward `sortBy=-status.startTime` and `continue` to the API Server for descending start-time order before pagination. The 100-item page limit still applies. Watch does not support sorting.
+
 [oldjobs](ebs-apiserver.md#job-archival-and-deletion-ebs-oldjobs) joins the public-read allowlist with ordinary Job Token validation, limiting, pagination, and field-selection forwarding. No /status, Watch, or writes. Global oldjobs and Job /archive are internal-only. Existing jobs routes do not fall back to archived data.
 
 <a id="additional-operational-reference"></a>

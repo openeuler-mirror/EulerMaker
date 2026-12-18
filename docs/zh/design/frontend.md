@@ -203,7 +203,9 @@ ebs.io/member-user.carol: owner
 
 Spec 状态列表展示包的 Commit ID：从 `BuildInfo.status.specResults` 条目 key 的第一段提取仓库名，再从同工程、同构建名称的 `Snapshot.status.packageRepoStatuses[repoName].commitID` 读取。列表显示前 12 位，悬停显示完整值。Snapshot 与 BuildInfo 并行读取，使用 `includeFields=status.packageRepoStatuses` 避免获取 Snapshot spec；刷新按钮仅显示图标，并重新加载两者。Snapshot 读取失败时单独提示，构建状态仍正常显示；切换构建时清空旧数据并取消旧请求。
 
-软件包仓库列表中的名称可选中，选中后列表收窄到左侧，右侧表格按开始时间从新到旧展示任务名称、Git ref、Commit ID、架构、状态和开始时间，未开始的任务使用创建时间。Git ref 列展示 Job 的 `ebs.io/git-ref` 注解。Commit ID 列展示 Job 的 `ebs.io/git-commit` 注解前 12 位，悬停显示完整哈希。缺少对应注解时该列显示“—”。发行版在表格上方统一显示。点击任务名称可在该行下方查看 RPM 下载列表和展开日志。历史查询仅使用 `ebs.io/package-name` label selector：客户端使用[标签约定](labels.md#7-job-构建归属标签)中的规则从 `PackageRepo.name` 计算查询值，直接请求所属工程的 Job 列表并处理分页；界面显示 Project 中的完整名称，不显示截断或编码后的 label 值。没有该标签的存量 Job 不出现在包级历史中。
+软件包仓库列表中的名称可选中，选中后列表收窄到左侧，右侧表格按开始时间从新到旧展示任务名称、Git ref、Commit ID、架构、状态和开始时间，未开始的任务使用创建时间。Git ref 列展示 Job 的 `ebs.io/git-ref` 注解。Commit ID 列展示 Job 的 `ebs.io/git-commit` 注解前 12 位，悬停显示完整哈希。缺少对应注解时该列显示“—”。发行版在表格上方统一显示。点击任务名称可在该行下方查看 RPM 下载列表和展开日志。历史查询仅使用 `ebs.io/package-name` label selector：客户端使用[标签约定](labels.md#7-job-构建归属标签)中的规则从 `PackageRepo.name` 计算查询值，请求所属工程的 Job 列表；界面显示 Project 中的完整名称，不显示截断或编码后的 label 值。没有该标签的存量 Job 不出现在包级历史中。
+
+软件包构建历史使用服务端分页，每次请求一页，传入 `sortBy=-status.startTime` 和 `limit`，默认每页 20 条，可切换为 50 或 100 条。前端保留已访问页的 `continue`，通过 `metadata.remainingItemCount` 计算总数和总页数。翻页时收起已展开的任务和日志，切换软件包或每页条数时从第一页重新查询。分页令牌无效或过期时重新加载第一页。部署时先更新 API Server，再更新前端。
 
 一个 Project 对应一套发行版构建环境。工程创建时选择 `spec.distro`，创建后的工程配置仅以“发行版”只读展示，构建架构列表读写 `spec.buildArches` 字符串数组；架构选项取构建目标投影中该 distro 的 arches。工程 owner 可修改架构列表，至少保留一个非空且不重复的架构，并以包含当前 `resourceVersion` 的完整 Project 执行 PUT。发生 409 时保留弹窗内容并提示重新加载后处理冲突。
 
@@ -275,7 +277,8 @@ Build 创建请求提交 `arch`，不包含发行版字段；构建历史与详�
 ### 5.7 Runner 页面
 
 Runner 列表使用单个搜索框，支持 `name:runner-01 labels:ebs.io/pool=gating` 组合查询，不带前缀时按名称搜索。
-首次分页加载完整 Runner 列表，名称、标签筛选和补全均在本地执行，输入与搜索不触发 API 请求。
+首次分批加载完整 Runner 列表，名称和标签筛选后在前端分页，默认每页 20 条，可切换为 50 或 100 条。输入、搜索和翻页均不触发 API 请求。
+成功提交搜索或切换每页条数时回到第一页。刷新或移除机器后保留当前页，若页码超出范围则回到最后一页。
 标签支持 `key`、`!key`、`=`、`==`、`!=`、`in`、`notin`，多条件以逗号分隔；格式错误时提示并保留上次筛选。
 筛选不缩小补全范围，清空搜索框并搜索恢复全部范围。刷新或修改 Runner 后重新加载完整列表，保留已应用的筛选并更新补全候选。
 
