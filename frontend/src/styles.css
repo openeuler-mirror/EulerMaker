@@ -485,17 +485,26 @@ body.modal-open { overflow: hidden; }
 .user-role { flex: none; padding: 2px 8px; color: #475569; background: #e8edf3; border-radius: 10px; font-size: 12px; }
 .owner-role { color: #1668dc; background: #e8f3ff; }
 .user-empty { margin-top: 10px; }
-.member-owner-row { margin-bottom: 14px; padding: 10px 12px; display: flex; align-items: center; justify-content: space-between; gap: 16px; background: #f7f8fa; border-radius: 6px; }
-.member-owner-row span { color: #667085; font-size: 13px; }
 .editable-member-list { display: grid; gap: 8px; }
 .editable-member-row { min-height: 42px; padding: 7px 8px 7px 12px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border: 1px solid #e5e7eb; border-radius: 6px; }
-.editable-member-row strong { min-width: 0; overflow-wrap: anywhere; }
-.remove-member-button { padding: 6px 8px; display: inline-flex; align-items: center; gap: 5px; color: #c4320a; background: transparent; border: 0; border-radius: 4px; cursor: pointer; }
-.remove-member-button:hover { background: #fff1ed; }
+.editable-member-row strong { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.editable-member-row select { padding: 5px 8px; border: 1px solid #d7deea; border-radius: 6px; background: white; color: inherit; }
+.remove-member-button { padding: 8px; display: inline-flex; color: #c4320a; background: transparent; border: 0; border-radius: 4px; cursor: pointer; }
+.remove-member-button:hover:not(:disabled) { background: #fff1ed; }
 .remove-member-button:disabled { opacity: .55; cursor: not-allowed; }
-.remove-member-button svg { width: 14px; height: 14px; }
-.member-add-row { margin-top: 14px; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 10px; }
-.member-add-row .secondary-button { height: 38px; }
+.remove-member-button svg { width: 16px; height: 16px; }
+.member-add-row { display: grid; grid-template-columns: minmax(0, 1fr) 120px auto; align-items: end; gap: 12px; }
+.member-add-row select { width: 100%; height: 42px; padding: 0 10px; border: 1px solid #d8e0eb; border-radius: 7px; color: var(--ink); background: #fbfcfe; font-size: 14px; }
+@media (forced-colors: none) {
+  .editable-member-row select, .member-add-row select {
+    appearance: none;
+    padding-right: 32px;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5 6 6.5 11 1.5' fill='none' stroke='%23475569' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 12px center;
+  }
+}
+.member-add-row .secondary-button { height: 42px; }
 .add-target-button { width: fit-content; }
 .config-empty { margin: 0; padding: 24px 0; color: var(--muted); text-align: center; font-size: 14px; }
 .editor-empty { padding: 16px; background: #f8fafc; border: 1px dashed #d8e0eb; border-radius: 7px; }
@@ -631,7 +640,8 @@ body.modal-open { overflow: hidden; }
   .editable-target .form-grid, .editable-target .architecture-fields { padding-right: 0; }
   .editable-target { padding-top: 46px; }
   .build-target-option { align-items: flex-start; flex-direction: column; }
-  .member-add-row { grid-template-columns: 1fr; }
+  .member-add-row { grid-template-columns: minmax(0, 1fr) 100px; }
+  .member-add-row .secondary-button { grid-column: 1 / -1; }
   .auth-layout { padding: 16px 0 28px; }
   .auth-intro { display: none; }
   .auth-card { padding: 26px 21px; }

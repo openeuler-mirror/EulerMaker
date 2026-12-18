@@ -90,23 +90,26 @@ Project、资源名称、页签、搜索条件、筛选条件和当前页应进�
 前端从 Project labels 解释普通用户与 Project 的关系：
 
 ```text
-ebs.io/owner-user: <username>
-ebs.io/member-user.<username>: "true"
+ebs.io/member-user.alice: owner
+ebs.io/member-user.bob: builder
+ebs.io/member-user.carol: owner
 ```
 
-页面可计算 `owner`、`member` 和 `none` 三种关系。普通用户、Ops 和 Admin 创建 Project 时均由 Gateway 使用 JWT `sub` 写入 `ebs.io/owner-user`。这些 labels 管理写权限，不表示 Project 的读取可见性；Gateway 白名单内的 Project 及其业务资源均允许匿名读取。
+工程成员按 `owner`、`builder` 顺序展示，组内按用户名排序。仅 `owner` 可管理成员。添加时可在用户名旁直接选择角色，点击添加、按回车或直接保存均使用所选角色。每次添加后默认恢复为 `builder`。最后一名 `owner` 的角色选择和移除操作禁用。保存时由 apiserver 复核有效 owner 和新增 owner 的配额。
+
+普通用户、Ops 和 Admin 创建 Project 时均由 Gateway 将当前用户的成员角色设为 `owner`。这些 labels 管理写权限，不表示 Project 的读取可见性；Gateway 白名单内的 Project 及其业务资源均允许匿名读取。
 
 ### 4.3 页面能力矩阵
 
-| 能力 | 匿名 | User Owner | User Member | Ops | Admin |
+| 能力 | 匿名 | User Owner | User Builder | Ops | Admin |
 |------|------|------------|-------------|-----|-------|
 | 浏览公开业务资源 | 是 | 是 | 是 | 是 | 是 |
 | 查看 API 文档 | 是 | 是 | 是 | 是 | 是 |
 | 创建 Project | 否 | 是 | 是 | 是 | 是 |
-| 修改 Project | 否 | 是 | 否 | 仅自己拥有的 Project | 仅自己拥有的 Project |
+| 修改 Project spec | 否 | 是 | 否 | 仅 owner | 仅 owner |
 | 管理 Project 成员 | 否 | 是 | 否 | 仅自己拥有的 Project | 仅自己拥有的 Project |
-| 创建/修改 Project 子资源 | 否 | 是 | 是 | 按 owner/member 关系同普通用户 | 是 |
-| 删除 Project 子资源 | 否 | 是 | 否 | 仅自己拥有的 Project | 是 |
+| 创建或中止 Build、中止 Job | 否 | 是 | 是 | 同普通用户 | 同普通用户 |
+| 删除 Build | 否 | 是 | 否 | 仅 owner | 仅 owner |
 | 读取 Config | 不允许 | 不允许 | 不允许 | 全部（含 list） | 全部（含 list） |
 | 修改 Config | 否 | 否 | 否 | 是 | 是 |
 | 查看 Runner | 否 | 否 | 否 | 是 | 是 |
@@ -165,7 +168,7 @@ ebs.io/member-user.<username>: "true"
 - Build target 摘要
 - `metadata.creationTimestamp`
 
-工程列表按类型分页加载全部工程后，在前端进行文本搜索、发行版筛选、排序和分页；关系筛选继续通过 owner/member 标签查询合并。发行版筛选位于发行版表头，选项来自工程的 `spec.distro`；工程名表头使用上下箭头，点击后按工程名（`metadata.name`）在升序、降序间切换，初始仍按创建时间倒序。发行版表头使用下拉箭头展开筛选菜单。筛选、排序或每页数量变化时回到第一页。
+工程列表按类型分页加载全部工程后，在前端进行文本搜索、发行版筛选、排序和分页；关系筛选按当前用户成员标签存在性查询，仅保留角色为 `owner` 或 `builder` 的工程。发行版筛选位于发行版表头，选项来自工程的 `spec.distro`；工程名表头使用上下箭头，点击后按工程名（`metadata.name`）在升序、降序间切换，初始仍按创建时间倒序。发行版表头使用下拉箭头展开筛选菜单。筛选、排序或每页数量变化时回到第一页。
 
 工程列表提供两种创建入口：
 
@@ -202,17 +205,17 @@ Spec 状态列表展示包的 Commit ID：从 `BuildInfo.status.specResults` 条
 
 软件包仓库列表中的名称可选中，选中后列表收窄到左侧，右侧表格按开始时间从新到旧展示任务名称、Git ref、Commit ID、架构、状态和开始时间，未开始的任务使用创建时间。Git ref 列展示 Job 的 `ebs.io/git-ref` 注解。Commit ID 列展示 Job 的 `ebs.io/git-commit` 注解前 12 位，悬停显示完整哈希。缺少对应注解时该列显示“—”。发行版在表格上方统一显示。点击任务名称可在该行下方查看 RPM 下载列表和展开日志。历史查询仅使用 `ebs.io/package-name` label selector：客户端使用[标签约定](labels.md#7-job-构建归属标签)中的规则从 `PackageRepo.name` 计算查询值，直接请求所属工程的 Job 列表并处理分页；界面显示 Project 中的完整名称，不显示截断或编码后的 label 值。没有该标签的存量 Job 不出现在包级历史中。
 
-一个 Project 对应一套发行版构建环境。工程创建时选择 `spec.distro`，创建后的工程配置仅以“发行版”只读展示，构建架构列表读写 `spec.buildArches` 字符串数组；架构选项取构建目标投影中该 distro 的 arches。仅工程 owner 可修改架构列表，至少保留一个非空且不重复的架构，并以包含当前 `resourceVersion` 的完整 Project 执行 PUT。发生 409 时保留弹窗内容并提示重新加载后处理冲突。
+一个 Project 对应一套发行版构建环境。工程创建时选择 `spec.distro`，创建后的工程配置仅以“发行版”只读展示，构建架构列表读写 `spec.buildArches` 字符串数组；架构选项取构建目标投影中该 distro 的 arches。工程 owner 可修改架构列表，至少保留一个非空且不重复的架构，并以包含当前 `resourceVersion` 的完整 Project 执行 PUT。发生 409 时保留弹窗内容并提示重新加载后处理冲突。
 
 非 single 构建弹窗在每个架构目标旁显示“发布”及勾选框，每次打开默认勾选；所选目标各自创建 Build，独立的发布选项写入对应 `Build.spec.publish`，不写入 Project。single 弹窗不显示该选项，请求不携带 `publish`。
 
-Bootstrap repositories 同样仅向工程 owner 提供列表编辑能力。每项包含名称与仓库地址，允许新增、删除、修改或保存空列表以清除配置，并复用 Project PUT、`resourceVersion` 和冲突处理流程。
+Bootstrap repositories 同样向工程 owner 提供列表编辑能力。每项包含名称与仓库地址，允许新增、删除、修改或保存空列表以清除配置，并复用 Project PUT、`resourceVersion` 和冲突处理流程。
 
 工程页顶部的“前往下载 Repo 源”根据当前 Project 的 `metadata.annotations["ebs.io/artifacts"]` 选择发布仓。默认实例使用 `/repositories/{project}/`，编号实例使用带前缀的路径，例如 `/art-02/repositories/{project}/`。工程注解保存后链接随之更新，历史 Job 的日志和产物仍按各自的注解访问。实例名不受支持时显示提示并隐藏下载链接。
 
 工程配置采用左右分区：左侧依次展示基础配置、构建架构、Bootstrap repositories、用户管理、工程注解和工程标签，右侧使用等高独立面板完整展示 `buildPayload`；Package repositories 位于工程详情 Tab。窄屏设备按左侧面板、Build payload 的顺序折叠为单列。
 
-工程配置编辑对 User、Ops 和 Admin 均要求当前用户是 owner，不授予跨工程编辑权限。工程标签支持 owner 新增、修改和删除，owner 标签始终只读；普通用户不能修改已有工程类型及构建用途，Ops/Admin owner 均可修改工程类型和用途。标签键值与重复键在前端预检，最终权限由 Gateway 校验。保存前读取最新 Project 并核对 UID，仅对变更的标签发送携带 UID/resourceVersion 的 Merge Patch，删除使用 null；保留无关标签的并发修改，同一键冲突时保留草稿并提示。保存成功后使用返回的 Project 更新页面。
+工程配置与软件包列表编辑要求当前用户为 owner，Ops/Admin 无跨工程特权。工程标签支持 owner 新增、修改和删除，成员标签由成员管理面板维护，在标签编辑器中只读；普通用户不能修改已有工程类型及构建用途，Ops/Admin owner 均可修改工程类型和用途。标签键值与重复键在前端预检，最终权限由 Gateway 校验。保存前读取最新 Project 并核对 UID，仅对变更的标签发送携带 UID/resourceVersion 的 Merge Patch，删除使用 null；保留无关标签的并发修改，同一键冲突时保留草稿并提示。保存成功后使用返回的 Project 更新页面。
 
 工程注解支持 owner 以键值形式新增、修改和删除 `metadata.annotations`，值支持多行文本和空字符串。注解区位于用户管理下方、工程标签上方；`ebs.io/artifacts` 仅 Ops/Admin 且为工程 owner 可新增、修改或删除，普通 owner 对该项只读但仍可编辑其他注解。该项用于选择 Artifact Manager 实例，未设置时使用 default，已有 Job 保持原实例。保存前校验键格式与重复键，并读取最新 Project 核对 UID 和 owner；仅对改动键发送携带最新 UID/resourceVersion 的 Merge Patch，删除使用 null。无关并发修改保留，同一键冲突或请求失败时保留草稿，不自动重试；实例有效性由服务端校验。
 
@@ -320,9 +323,8 @@ Admin 用户管理页支持：
   删除操作仍禁用。Ops 和普通用户不展示配额管理能力，后端授权不依赖按钮显隐。
 - 打开编辑弹窗和保存前分别读取 User，使用 UID/resourceVersion 确认对象并提交；版本变化或 404/409 时
   保留输入，提示刷新，不自动覆盖。管理员账号只提交配额及 UID/resourceVersion，不携带其他资料字段。
-  提示下调不会删除已有工程，仅限制后续创建。
-- 工程创建错误提示待补齐：表单和 YAML 导入统一显示 apiserver 返回的 `ProjectQuotaExceeded` 提示，说明达到 owner 的
-  工程数量上限，可删除不再需要的工程或联系 Admin 调整额度；不自动重试，不依赖前端列表数量判断是否超额。
+  提示下调不会删除已有工程，仅限制后续新增归属。
+- 根据 403 的 `details.causes[].reason` 显示原因：`ProjectQuotaExceeded` 提示新增所有者配额不足；`LastProjectOwner` 提示先指定其他有效所有者。权限不足仍显示通用提示。
 - 首版展示配置上限，不新增实时用量 API，也不把分页工程列表的条数当成准确用量。字段和计数契约见
   [用户工程数量配额](ebs-apiserver.md#user-project-quota)。配额管理测试覆盖未配置、20、0、非法值、管理员窄例外及冲突。
 
@@ -785,7 +787,7 @@ GET /readyz
 
 - 所有浏览器资源请求符合 Gateway 和 Artifact Manager 的公开契约。
 - 浏览器和前端容器均无法直连 apiserver。
-- 匿名、User Owner、User Member、Ops 和 Admin 五类访问场景的页面和操作与权限矩阵一致。
+- 匿名、User Owner、User Builder、Ops 和 Admin 五类访问场景的页面和操作与权限矩阵一致。
 - 所有列表支持空、加载、错误、分页和刷新状态。
 - 写操作处理 401、403、409、429 和请求结果未知场景。
 - Job 内联日志按第八章加载和刷新，截断、请求失败与空日志均有明确提示。

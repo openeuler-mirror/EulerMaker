@@ -85,7 +85,6 @@
         <div class="field"><span>{{ t("project.refType") }}</span><AppSelect :model-value="form.defaultRef.type" :options="[{ value: 'Branch', label: t('project.refBranch') }, { value: 'Tag', label: t('project.refTag') }]" :label="t('project.refType')" @update:model-value="form.defaultRef.type = $event as 'Branch' | 'Tag'" /></div>
         <label class="field"><span>{{ t("projects.defaultRef") }}</span><input v-model.trim="form.defaultRef.value" required autocomplete="off" /></label>
       </div>
-      <label v-if="requiresOwner" class="field required-field"><span>{{ t("projects.ownerUser") }}</span><input v-model.trim="form.ownerUser" required autocomplete="off" :placeholder="t('projects.ownerUserPlaceholder')" /></label>
       <div class="field required-field">
         <span>{{ t("projects.targetOS") }}</span>
         <AppSelect :model-value="form.distro" :options="operatingSystems.map(value => ({ value, label: value }))"
@@ -178,7 +177,6 @@ const form = reactive({
   defaultRef: { type: "Branch" as "Branch" | "Tag", value: "master" },
   distro: "",
   buildArches: [] as string[],
-  ownerUser: "",
   projectType: "personal" as ProjectType,
 });
 const availableArches = computed(() => arches(form.distro));
@@ -188,7 +186,6 @@ const canCreate = computed(() => {
 });
 const createForbidden = computed(() => session.authenticated && !canCreate.value);
 const canManageType = computed(() => session.role === "ops" || session.role === "admin");
-const requiresOwner = computed(() => session.role === "admin");
 const totalPages = computed(() => Math.max(1, Math.ceil(matchedProjects.value.length / pageSize.value)));
 const paginationItems = computed(() => buildPaginationItems(totalPages.value, currentPage.value));
 const visibleProjects = computed(() => relatedOnly.value ? relatedProjects.value || [] : projects.value);

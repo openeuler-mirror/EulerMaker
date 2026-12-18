@@ -22,7 +22,6 @@ export interface BasicProjectForm {
   defaultRef: GitRefInput;
   distro: string;
   buildArches: string[];
-  ownerUser: string;
 }
 
 export class ProjectManifestError extends Error {
@@ -45,7 +44,6 @@ export function projectFromForm(form: BasicProjectForm): Project {
     kind: "Project",
     metadata: {
       name,
-      ...(form.ownerUser.trim() ? { labels: { "ebs.io/owner-user": form.ownerUser.trim() } } : {}),
     },
     spec: {
       displayName: form.displayName.trim() || name,

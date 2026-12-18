@@ -10,14 +10,14 @@ const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
 const transpile = code => ts.transpileModule(code, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText;
 const moduleURL = code => "data:text/javascript;base64," + Buffer.from(transpile(code)).toString("base64");
 const helpers = await import(moduleURL(read("../src/utils/projectAnnotations.ts")));
-const PROJECT_OWNER_LABEL = "ebs.io/owner-user";
+const PROJECT_MEMBER_PREFIX = "ebs.io/member-user.";
 const source = read("../src/components/ProjectAnnotations.vue");
 const script = source.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1].replace(/^import .*;\n/gm, "");
 const render = new Function("Vue", compile(source.slice(10, source.indexOf("\n</template>")), { mode: "function", prefixIdentifiers: true }).code)(Vue);
 
 function setup(role = "ops", username = "owner") {
   const project = Vue.reactive({ metadata: { name: "demo", uid: "uid-a", resourceVersion: "1", labels: {
-    [PROJECT_OWNER_LABEL]: "owner",
+    [PROJECT_MEMBER_PREFIX + "owner"]: "owner",
   }, annotations: { "ebs.io/artifacts": "default", pool: "old", remove: "me",
   } } });
   const current = JSON.parse(JSON.stringify(project));
@@ -29,7 +29,7 @@ function setup(role = "ops", username = "owner") {
     computed: Vue.computed, ref: Vue.ref, defineProps: () => ({ project }), defineEmits: () => (...event) => events.push(event),
     onBeforeUnmount: callback => { dispose = callback; }, useI18n: () => ({ t: key => key }),
     useSessionStore: () => ({ role, session: { identity: { name: username } } }),
-    ...helpers, PROJECT_OWNER_LABEL, errorTranslationKey: error => error.key || "project.annotationsFailed",
+    ...helpers, PROJECT_MEMBER_PREFIX, errorTranslationKey: error => error.key || "project.annotationsFailed",
     request: async (path, options) => {
       calls.push({ path, options });
       if (dependencies.failure && options?.method === "PATCH") throw dependencies.failure;
@@ -67,7 +67,7 @@ test("save changes only annotations with preconditions, preserving unrelated cha
   assert.equal(view.events[0][0], "saved");
 });
 test("conflicts, replacement and ownership changes preserve the draft without patching", async () => {
-  for (const mutate of [v => { v.current.metadata.annotations.pool = "changed"; }, v => { v.current.metadata.uid = "new"; }, v => { v.current.metadata.labels[PROJECT_OWNER_LABEL] = "other"; }]) {
+  for (const mutate of [v => { v.current.metadata.annotations.pool = "changed"; }, v => { v.current.metadata.uid = "new"; }, v => { v.current.metadata.labels[PROJECT_MEMBER_PREFIX + "owner"] = "builder"; }]) {
     const view = setup(); view.edit(); mutate(view); await view.state.save();
     assert.equal(view.calls.length, 1);
     assert.equal(view.state.errorKey.value, "errors.conflict");
