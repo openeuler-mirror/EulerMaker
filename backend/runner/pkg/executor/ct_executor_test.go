@@ -124,7 +124,7 @@ func TestCTExecutorWritesResolvedServiceURLs(t *testing.T) {
 			}, GitServer: gateway.ServiceEndpoint{RunnerInternalURL: "http://git-server:8080/proxy"}}); err != nil {
 				t.Fatal(err)
 			}
-			job := gateway.JobResource{Metadata: gateway.ObjectMeta{Name: "job", Namespace: "project"}, Spec: gateway.JobSpec{
+			job := gateway.JobResource{Metadata: gateway.ObjectMeta{Name: "job", Namespace: "project", UID: "uid-a"}, Spec: gateway.JobSpec{
 				RuntimeSpec: mustJSON(t, ContainerRuntimeSpec{Image: "openeuler:22.03"}),
 				Payload:     `{"origin_url":"https://atomgit.com/src-openeuler/example.git","clone_url":"git-server:///git/atomgit.com/src-openeuler/example.git","commit_id":"abc","repo":[{"url":"artifact:///repositories/project/builds/build/repo/","priority":10}]}`,
 			}}
@@ -207,6 +207,44 @@ func TestCTExecutorReservesBuildUIDBeforeWorkspaceSetup(t *testing.T) {
 	}
 }
 
+func TestCTExecutorNamesContainerByJobUID(t *testing.T) {
+	runtime := &fakeContainerRuntime{}
+	e := &CTExecutor{WorkDir: t.TempDir(), ResultRoot: t.TempDir(), Runtime: runtime}
+	job := gateway.JobResource{
+		Metadata: gateway.ObjectMeta{
+			Namespace: "gate-openeuler-24-03-lts-sp4-everything-kernel-64k",
+			Name:      "kernel-64k",
+			UID:       "278c7f37-48f8-419b-b48e-312fa0871b19",
+		},
+		Spec: gateway.JobSpec{RuntimeSpec: mustJSON(t, ContainerRuntimeSpec{Image: "test"})},
+	}
+	if _, err := e.Execute(t.Context(), job); err != nil {
+		t.Fatal(err)
+	}
+	if got := runtime.created.Name; got != "ebs-"+job.Metadata.UID {
+		t.Fatalf("unexpected container name %q", got)
+	}
+	labels := runtime.created.Labels
+	if labels["ebs.io/project"] != job.Metadata.Namespace || labels["ebs.io/job"] != job.Metadata.Name || labels["ebs.io/job-uid"] != job.Metadata.UID {
+		t.Fatalf("unexpected container identity labels: %v", labels)
+	}
+}
+
+func TestCTExecutorRejectsMissingJobUID(t *testing.T) {
+	runtime := &fakeContainerRuntime{}
+	e := &CTExecutor{WorkDir: t.TempDir(), ResultRoot: t.TempDir(), Runtime: runtime}
+	job := gateway.JobResource{
+		Metadata: gateway.ObjectMeta{Namespace: "project", Name: "job"},
+		Spec:     gateway.JobSpec{RuntimeSpec: mustJSON(t, ContainerRuntimeSpec{Image: "test"})},
+	}
+	if _, err := e.Execute(t.Context(), job); err == nil || !strings.Contains(err.Error(), "job UID") {
+		t.Fatalf("expected missing job UID error, got %v", err)
+	}
+	if runtime.created.Image != "" {
+		t.Fatal("created a container without a job UID")
+	}
+}
+
 func TestCTExecutorCreatesContainerWithPayloadFile(t *testing.T) {
 	dir := t.TempDir()
 	container := &fakeContainerRuntime{exitCode: 0}
@@ -229,7 +267,7 @@ func TestCTExecutorCreatesContainerWithPayloadFile(t *testing.T) {
 		Runtime:    container,
 	}
 	job := gateway.JobResource{
-		Metadata: gateway.ObjectMeta{Name: "job-a", Namespace: "project-a"},
+		Metadata: gateway.ObjectMeta{Name: "job-a", Namespace: "project-a", UID: "uid-a"},
 		Spec: gateway.JobSpec{
 			Resources:   gateway.ResourceRequirements{Limits: map[string]string{"cpu": "2500m", "memory": "8Gi"}},
 			RuntimeSpec: runtimeSpec,
@@ -287,7 +325,7 @@ func TestCTExecutorRequestsWithoutLimits(t *testing.T) {
 	runtime := &fakeContainerRuntime{}
 	executor := &CTExecutor{WorkDir: filepath.Join(dir, "work"), ResultRoot: filepath.Join(dir, "results"), Runtime: runtime}
 	job := gateway.JobResource{
-		Metadata: gateway.ObjectMeta{Name: "job-a", Namespace: "project-a"},
+		Metadata: gateway.ObjectMeta{Name: "job-a", Namespace: "project-a", UID: "uid-a"},
 		Spec: gateway.JobSpec{
 			Resources:   gateway.ResourceRequirements{Requests: map[string]string{"cpu": "4", "memory": "8Gi"}},
 			RuntimeSpec: mustJSON(t, ContainerRuntimeSpec{Image: "image", Env: map[string]string{"EBS_CPU_QUOTA_US": "123"}}),
@@ -314,7 +352,7 @@ func TestCTExecutorUsesJobScript(t *testing.T) {
 		Runtime: container, Scripts: NewScriptCache(source),
 	}
 	job := gateway.JobResource{
-		Metadata: gateway.ObjectMeta{Name: "job-a", Namespace: "project-a"},
+		Metadata: gateway.ObjectMeta{Name: "job-a", Namespace: "project-a", UID: "uid-a"},
 		Spec: gateway.JobSpec{
 			RuntimeSpec: mustJSON(t, ContainerRuntimeSpec{Image: "openeuler:22.03"}),
 			ScriptRefs:  []gateway.ScriptRef{{Name: "rpmbuild", UID: "uid-1", ResourceVersion: "rv-1"}},
@@ -342,7 +380,7 @@ func TestCTExecutorUsesJobScript(t *testing.T) {
 
 func TestCTExecutorRejectsScriptAndRuntimeCommand(t *testing.T) {
 	executor := &CTExecutor{WorkDir: t.TempDir(), ResultRoot: t.TempDir()}
-	job := gateway.JobResource{Metadata: gateway.ObjectMeta{Name: "job-a", Namespace: "project-a"}, Spec: gateway.JobSpec{
+	job := gateway.JobResource{Metadata: gateway.ObjectMeta{Name: "job-a", Namespace: "project-a", UID: "uid-a"}, Spec: gateway.JobSpec{
 		RuntimeSpec: mustJSON(t, ContainerRuntimeSpec{Image: "openeuler:22.03", Command: []string{"echo"}}),
 		ScriptRefs:  []gateway.ScriptRef{{Name: "rpmbuild", UID: "uid-1", ResourceVersion: "rv-1"}},
 	}}
@@ -359,7 +397,7 @@ func TestCTExecutorUsesFirstScriptAsEntrypoint(t *testing.T) {
 	}}
 	container := &fakeContainerRuntime{exitCode: 0}
 	executor := &CTExecutor{WorkDir: filepath.Join(dir, "work"), ResultRoot: filepath.Join(dir, "results"), Runtime: container, Scripts: NewScriptCache(source)}
-	job := gateway.JobResource{Metadata: gateway.ObjectMeta{Name: "job-a", Namespace: "project-a"}, Spec: gateway.JobSpec{
+	job := gateway.JobResource{Metadata: gateway.ObjectMeta{Name: "job-a", Namespace: "project-a", UID: "uid-a"}, Spec: gateway.JobSpec{
 		RuntimeSpec: mustJSON(t, ContainerRuntimeSpec{Image: "openeuler:22.03"}),
 		ScriptRefs: []gateway.ScriptRef{
 			{Name: "first", UID: "uid-1", ResourceVersion: "rv-1"},
@@ -390,7 +428,7 @@ func TestCTExecutorRejectsDuplicateOrUnsafeScriptNames(t *testing.T) {
 		for _, name := range names {
 			refs = append(refs, gateway.ScriptRef{Name: name, UID: "uid-1", ResourceVersion: "rv-1"})
 		}
-		job := gateway.JobResource{Metadata: gateway.ObjectMeta{Name: "job-a", Namespace: "project-a"}, Spec: gateway.JobSpec{
+		job := gateway.JobResource{Metadata: gateway.ObjectMeta{Name: "job-a", Namespace: "project-a", UID: "uid-a"}, Spec: gateway.JobSpec{
 			RuntimeSpec: mustJSON(t, ContainerRuntimeSpec{Image: "openeuler:22.03"}),
 			ScriptRefs:  refs,
 		}}
@@ -423,7 +461,7 @@ func TestCTExecutorReturnsContainerExitCode(t *testing.T) {
 		Runtime:    container,
 	}
 	job := gateway.JobResource{
-		Metadata: gateway.ObjectMeta{Name: "job-a", Namespace: "project-a"},
+		Metadata: gateway.ObjectMeta{Name: "job-a", Namespace: "project-a", UID: "uid-a"},
 		Spec:     gateway.JobSpec{RuntimeSpec: mustJSON(t, ContainerRuntimeSpec{Image: "openeuler:22.03"})},
 	}
 
@@ -471,7 +509,7 @@ func TestCTExecutorStopsLogUploadOnStartFailure(t *testing.T) {
 		Runtime: &failedStartRuntime{}, LogFactory: staticLogFactory{sink: sink},
 	}
 	job := gateway.JobResource{
-		Metadata: gateway.ObjectMeta{Namespace: "project", Name: "job"},
+		Metadata: gateway.ObjectMeta{Namespace: "project", Name: "job", UID: "uid-a"},
 		Spec:     gateway.JobSpec{RuntimeSpec: mustJSON(t, ContainerRuntimeSpec{Image: "image"})},
 	}
 	if _, err := e.Execute(context.Background(), job); err == nil || !sink.aborted {
@@ -506,7 +544,7 @@ func TestCTExecutorWaitsForLogWorkers(t *testing.T) {
 		Runtime: runtime, LogFactory: staticLogFactory{sink: sink}, LogDrainTimeout: time.Millisecond,
 	}
 	job := gateway.JobResource{
-		Metadata: gateway.ObjectMeta{Namespace: "project", Name: "job"},
+		Metadata: gateway.ObjectMeta{Namespace: "project", Name: "job", UID: "uid-a"},
 		Spec:     gateway.JobSpec{RuntimeSpec: mustJSON(t, ContainerRuntimeSpec{Image: "image"})},
 	}
 	done := make(chan error, 1)
@@ -553,7 +591,7 @@ func TestCTExecutorDoesNotCreateContainerAfterContextCancel(t *testing.T) {
 		StopGracePeriod: time.Millisecond,
 	}
 	job := gateway.JobResource{
-		Metadata: gateway.ObjectMeta{Name: "job-a", Namespace: "project-a"},
+		Metadata: gateway.ObjectMeta{Name: "job-a", Namespace: "project-a", UID: "uid-a"},
 		Spec:     gateway.JobSpec{RuntimeSpec: mustJSON(t, ContainerRuntimeSpec{Image: "openeuler:22.03"})},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
