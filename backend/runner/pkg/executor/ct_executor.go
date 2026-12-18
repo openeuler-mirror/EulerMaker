@@ -10,7 +10,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -61,6 +60,9 @@ type ContainerMount struct {
 }
 
 func (e *CTExecutor) Execute(ctx context.Context, job gateway.JobResource) (string, error) {
+	if job.Metadata.UID == "" {
+		return "", fmt.Errorf("job UID is required for container execution")
+	}
 	if e.LogFactory != nil && (job.Metadata.Namespace == "" || job.Metadata.Name == "") {
 		return "", fmt.Errorf("job namespace and name are required for log upload")
 	}
@@ -180,11 +182,6 @@ func (e *CTExecutor) Execute(ctx context.Context, job gateway.JobResource) (stri
 		return resultRoot, err
 	}
 
-	containerID := job.Metadata.UID
-	if containerID == "" {
-		containerID = jobName
-	}
-	containerName := containerName(project, containerID)
 	if err := ctx.Err(); err != nil {
 		return resultRoot, err
 	}
@@ -193,7 +190,7 @@ func (e *CTExecutor) Execute(ctx context.Context, job gateway.JobResource) (stri
 		CPUShares:   shares,
 		CPUQuota:    cpuQuota,
 		MemoryLimit: memoryLimit,
-		Name:        containerName,
+		Name:        "ebs-" + job.Metadata.UID,
 		Image:       spec.Image,
 		Privileged:  spec.Privileged,
 		NetworkMode: spec.NetworkMode,
@@ -479,25 +476,6 @@ func stopContainer(runtime containerruntime.Runtime, id string, gracePeriod time
 		log.Printf("Job container %s stop not confirmed; retaining execution: stop=%v kill=%v", id, err, killErr)
 		time.Sleep(5 * time.Second)
 	}
-}
-
-func containerName(project, job string) string {
-	name := "ebs-" + sanitizeDockerName(project) + "-" + sanitizeDockerName(job)
-	if len(name) <= 120 {
-		return name
-	}
-	return name[:120]
-}
-
-var invalidDockerNameChar = regexp.MustCompile(`[^a-zA-Z0-9_.-]+`)
-
-func sanitizeDockerName(value string) string {
-	value = invalidDockerNameChar.ReplaceAllString(value, "-")
-	value = strings.Trim(value, "-_.")
-	if value == "" {
-		return "default"
-	}
-	return value
 }
 
 func valueOrDefault(value, defaultValue string) string {

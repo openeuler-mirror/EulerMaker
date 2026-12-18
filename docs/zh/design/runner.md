@@ -581,6 +581,8 @@ runner agent
 
 Agent 为执行器和启动恢复注入同一个运行时实例。Docker 后端使用 Docker Engine Go SDK，默认连接 `/var/run/docker.sock`，不依赖 Docker 可执行文件；containerd 后端使用原生 Go Client 和独立 namespace（默认 `eulermaker`），不经过 CRI 或创建 PodSandbox。
 
+Docker 和 containerd 统一使用 `ebs-{jobUID}` 作为容器名，保留完整的 `Job.metadata.uid`，避免长工程名触发 containerd 的 76 字符限制。缺少 UID 时，执行器在准备工作目录前拒绝执行。重启恢复和清理按容器标签 `ebs.io/runner`、`ebs.io/project`、`ebs.io/job` 和 `ebs.io/job-uid` 核对归属，不解析容器名。
+
 Docker 后端读取 SDK 的 `DOCKER_HOST`、`DOCKER_TLS_VERIFY`、`DOCKER_CERT_PATH` 等环境变量并自动协商 API 版本（最低 1.40）。镜像拉取读取 Runner 用户的 Docker 登录配置，credential helper 需自行安装；不读取 Docker CLI context。日志采集对非 TTY 的 stdout/stderr 复用流解码后交给日志收集器，保留现有时间戳与上传流程。
 
 containerd 后端只接受 host 网络，不管理 CNI。镜像 config 提供默认入口、CMD、用户及环境变量，Job 的入口、命令、环境变量和挂载按既有 CT 规则覆盖。镜像采用原生 resolver 拉取公开仓库，不隐式使用 Docker 或 CRI 的仓库凭据。使用 `io.containerd.runc.v2`，快照驱动默认 `overlayfs`。

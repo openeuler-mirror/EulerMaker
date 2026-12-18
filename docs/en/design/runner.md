@@ -501,6 +501,8 @@ runtime defaults to ct. Check compatibility before handing runtimeSpec to an exe
 
 CT starts separate business containers, not build commands in Agent. Inject the same runtime instance into execution and startup recovery. Docker uses Engine Go SDK at /var/run/docker.sock, without Docker executable. containerd uses native Go client, namespace eulermaker by default, without CRI/PodSandbox.
 
+Docker and containerd name containers `ebs-{jobUID}` using the full `Job.metadata.uid`. This keeps long project names from exceeding containerd's 76-character limit. The executor rejects Jobs without a UID before preparing the workspace. Recovery and cleanup verify ownership using the `ebs.io/runner`, `ebs.io/project`, `ebs.io/job`, and `ebs.io/job-uid` labels, not the container name.
+
 Docker reads DOCKER_HOST, DOCKER_TLS_VERIFY, and DOCKER_CERT_PATH and negotiates API version (minimum 1.40). Image pulls use the Runner user's Docker login config; install credential helpers separately. It does not read Docker CLI contexts. Decode non-TTY stdout/stderr multiplexing before the existing timestamp/upload pipeline.
 
 containerd supports host networking only, no CNI. Image config supplies default entrypoint/CMD/user/environment; Job overrides follow CT rules. Native resolver pulls public registries without implicit Docker/CRI credentials. Use io.containerd.runc.v2 and overlayfs by default.
