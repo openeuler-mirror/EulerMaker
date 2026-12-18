@@ -14,7 +14,7 @@ import (
 
 func TestProjectUpdateReusesAuthorizedObject(t *testing.T) {
 	const path = "/apis/ebs/v1/projects/team"
-	const old = `{"apiVersion":"ebs/v1","kind":"Project","metadata":{"name":"team","resourceVersion":"7","labels":{"ebs.io/owner-user":"alice"}},"spec":{"description":"original"}}`
+	const old = `{"apiVersion":"ebs/v1","kind":"Project","metadata":{"name":"team","resourceVersion":"7","labels":{"ebs.io/member-user.alice":"owner"}},"spec":{"description":"original"}}`
 	for _, method := range []string{http.MethodPut, http.MethodPatch} {
 		for _, tc := range []struct {
 			name, subject string

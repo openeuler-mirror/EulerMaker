@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"sort"
 	"strconv"
+	"sync"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -54,6 +55,7 @@ func sourceFilter(ctx context.Context) (es.SourceFilter, bool) {
 }
 
 type Store struct {
+	writeLock         sync.Locker
 	deleteTransaction func(context.Context, runtime.Object, bool, func() (runtime.Object, bool, error)) (runtime.Object, bool, error)
 	client            *es.Client
 	resource          schema.GroupResource
@@ -116,6 +118,9 @@ func (s *Store) SetCreateHook(hook rest.ValidateObjectFunc) { s.createHook = hoo
 func (s *Store) SetPrepareCreateHook(hook func(context.Context, runtime.Object) error) {
 	s.prepareCreateHook = hook
 }
+
+// SetWriteLock coordinates admission and persistence across related stores in this server.
+func (s *Store) SetWriteLock(lock sync.Locker) { s.writeLock = lock }
 
 // SetUpdateHook registers resource-specific validation for ordinary updates.
 func (s *Store) SetUpdateHook(hook rest.ValidateObjectUpdateFunc) { s.updateHook = hook }
@@ -254,6 +259,10 @@ func (s *Store) create(ctx context.Context, obj runtime.Object, credential json.
 			return nil, err
 		}
 	}
+	if s.writeLock != nil {
+		s.writeLock.Lock()
+		defer s.writeLock.Unlock()
+	}
 	if s.createHook != nil {
 		if err := s.createHook(ctx, obj.DeepCopyObject()); err != nil {
 			return nil, err
@@ -350,6 +359,10 @@ func (s *Store) update(ctx context.Context, name string, objInfo rest.UpdatedObj
 	if err := rest.BeforeUpdate(strategy, ctx, newObj, oldObj); err != nil {
 		return nil, false, err
 	}
+	if s.writeLock != nil {
+		s.writeLock.Lock()
+		defer s.writeLock.Unlock()
+	}
 	if updateValidation != nil {
 		if err := updateValidation(ctx, newObj.DeepCopyObject(), oldObj.DeepCopyObject()); err != nil {
 			return nil, false, err
@@ -430,6 +443,10 @@ func (s *Store) Delete(ctx context.Context, name string, admission rest.Validate
 		if err := validator.ValidateDelete(ctx, obj); err != nil {
 			return nil, false, err
 		}
+	}
+	if s.writeLock != nil {
+		s.writeLock.Lock()
+		defer s.writeLock.Unlock()
 	}
 	if admission != nil {
 		if err := admission(ctx, obj.DeepCopyObject()); err != nil {

@@ -31,7 +31,7 @@ func TestPackageRefPreservedBeforeValidation(t *testing.T) {
 			{name: "unsupported default commit", branch: "0123456789012345678901234567890123456789", invalid: true},
 		} {
 			t.Run(operation+"/"+tc.name, func(t *testing.T) {
-				obj := &ebsv1.Project{ObjectMeta: metav1.ObjectMeta{Name: "project-a"}, Spec: ebsv1.ProjectSpec{
+				obj := &ebsv1.Project{ObjectMeta: metav1.ObjectMeta{Name: "project-a", Labels: map[string]string{"ebs.io/member-user.alice": "owner"}}, Spec: ebsv1.ProjectSpec{
 					DefaultRef: tc.branch,
 					Distro:     "openEuler", BuildArches: []string{"x86_64"},
 					PackageRepos: []ebsv1.PackageRepo{{Name: "gcc", URL: "https://example.com/gcc.git", Ref: tc.ref}},

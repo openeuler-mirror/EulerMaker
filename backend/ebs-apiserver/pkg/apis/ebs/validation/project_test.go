@@ -10,6 +10,27 @@ import (
 	ebsv1 "ebs-api/ebs/v1"
 )
 
+func TestProjectMemberLabels(t *testing.T) {
+	for _, tc := range []struct {
+		user, role string
+		valid      bool
+	}{
+		{"alice", "owner", true}, {"bob", "editor", false}, {"carol", "builder", true},
+		{"alice", "true", false}, {"alice", "", false}, {"alice", "admin", false},
+		{"", "builder", false}, {"invalid/user", "owner", false},
+	} {
+		obj := validProject()
+		key := ebsv1.ProjectMemberUserLabelPrefix + tc.user
+		obj.Labels[key] = tc.role
+		obj.Labels["custom"] = "true"
+		for op, errs := range map[string]field.ErrorList{"create": ValidateProject(obj), "update": ValidateProjectUpdate(obj, validProject())} {
+			if (len(errs) == 0) != tc.valid || len(errs) > 0 && errs[0].Field != "metadata.labels["+key+"]" {
+				t.Errorf("%s %s=%q: %v", op, key, tc.role, errs)
+			}
+		}
+	}
+}
+
 func TestValidateProjectBuildTargets(t *testing.T) {
 	content := &ebsv1.BuildTargetContent{Targets: map[string]ebsv1.BuildTargetConfigEntry{
 		"openEuler": {Arches: map[string]ebsv1.BuildTargetArch{"x86_64": {}, "aarch64": {}}},
@@ -70,7 +91,9 @@ func TestPackageRepoCommitID(t *testing.T) {
 func TestProjectBuildPurpose(t *testing.T) {
 	for _, labels := range []map[string]string{nil, {ebsv1.BuildPurposeLabel: ebsv1.BuildPurposeGating}, {ebsv1.BuildPurposeLabel: ""}, {ebsv1.BuildPurposeLabel: "other"}} {
 		project := validProject()
-		project.Labels = labels
+		for key, role := range labels {
+			project.Labels[key] = role
+		}
 		value, set := labels[ebsv1.BuildPurposeLabel]
 		for operation, errs := range map[string]field.ErrorList{
 			"create": ValidateProject(project), "update": ValidateProjectUpdate(project, validProject()),
@@ -261,6 +284,7 @@ func TestValidateProject(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			tt.project.Labels = validProject().Labels
 			errs := ValidateProject(tt.project)
 			assertErrorList(t, errs, tt.wantErrs, tt.wantFields)
 		})
@@ -302,26 +326,32 @@ func TestValidateProjectDefaultRef(t *testing.T) {
 
 func TestValidateProjectUpdate(t *testing.T) {
 	errs := ValidateProjectUpdate(&ebsv1.Project{}, validProject())
-	assertErrorList(t, errs, 4, map[string]field.ErrorType{
+	assertErrorList(t, errs, 5, map[string]field.ErrorType{
+		"metadata.labels":  field.ErrorTypeRequired,
 		"spec.distro":      field.ErrorTypeRequired,
 		"metadata.name":    field.ErrorTypeRequired,
 		"spec.buildArches": field.ErrorTypeRequired,
 	})
 }
 
-func TestProjectOwnerIsImmutable(t *testing.T) {
+func TestProjectRequiresOwner(t *testing.T) {
 	old := validProject()
-	old.Labels = map[string]string{ebsv1.ProjectOwnerUserLabel: "alice"}
-	for _, owner := range []string{"alice", "bob", ""} {
-		updated := old.DeepCopy()
-		if owner == "" {
-			delete(updated.Labels, ebsv1.ProjectOwnerUserLabel)
-		} else {
-			updated.Labels[ebsv1.ProjectOwnerUserLabel] = owner
-		}
-		errs := ValidateProjectUpdate(updated, old)
-		if (len(errs) == 0) != (owner == "alice") {
-			t.Fatalf("owner=%q errors=%v", owner, errs)
+	for _, tc := range []struct {
+		name   string
+		labels map[string]string
+		valid  bool
+	}{
+		{"missing", nil, false},
+		{"last owner demoted", map[string]string{"ebs.io/member-user.creator": "builder", "other": "owner"}, false},
+		{"multiple owners", map[string]string{"ebs.io/member-user.creator": "owner", "ebs.io/member-user.bob": "owner"}, true},
+		{"replacement", map[string]string{"ebs.io/member-user.bob": "owner"}, true},
+	} {
+		obj := old.DeepCopy()
+		obj.Labels = tc.labels
+		for _, errs := range []field.ErrorList{ValidateProject(obj), ValidateProjectUpdate(obj, old)} {
+			if (len(errs) == 0) != tc.valid {
+				t.Errorf("%s: %v", tc.name, errs)
+			}
 		}
 	}
 }
@@ -351,7 +381,7 @@ func TestValidateProjectUpdateRequiresPackageRepoName(t *testing.T) {
 func TestValidateProjectType(t *testing.T) {
 	for _, value := range []string{"personal", "community", "", "invalid"} {
 		p := validProject()
-		p.Labels = map[string]string{ebsv1.ProjectTypeLabel: value}
+		p.Labels[ebsv1.ProjectTypeLabel] = value
 		valid := value == "personal" || value == "community"
 		if errs := ValidateProject(p); (len(errs) == 0) != valid {
 			t.Fatalf("create %q: %v", value, errs)
@@ -369,7 +399,7 @@ func TestValidateProjectStatusUpdate(t *testing.T) {
 
 func validProject() *ebsv1.Project {
 	return &ebsv1.Project{
-		ObjectMeta: metav1.ObjectMeta{Name: "project-a"},
+		ObjectMeta: metav1.ObjectMeta{Name: "project-a", Labels: map[string]string{"ebs.io/member-user.creator": "owner"}},
 		Spec:       validProjectSpec(),
 	}
 }

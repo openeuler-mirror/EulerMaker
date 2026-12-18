@@ -12,6 +12,25 @@ import (
 
 func ValidateProject(obj *ebsv1.Project) field.ErrorList {
 	allErrs := validateBuildPayload(obj.Spec.BuildPayload)
+	hasOwner := false
+	for key, role := range obj.Labels {
+		username, member := strings.CutPrefix(key, ebsv1.ProjectMemberUserLabelPrefix)
+		if !member {
+			continue
+		}
+		path := field.NewPath("metadata", "labels").Key(key)
+		if len(validation.IsDNS1123Label(username)) != 0 {
+			allErrs = append(allErrs, field.Invalid(path, username, "invalid Project member username"))
+		}
+		if role == ebsv1.ProjectMemberOwner {
+			hasOwner = true
+		} else if !ebsv1.IsProjectMemberRole(role) {
+			allErrs = append(allErrs, field.NotSupported(path, role, []string{ebsv1.ProjectMemberOwner, ebsv1.ProjectMemberBuilder}))
+		}
+	}
+	if !hasOwner {
+		allErrs = append(allErrs, field.Required(field.NewPath("metadata", "labels"), "at least one Project owner is required"))
+	}
 	if value, exists := obj.Annotations[ebsv1.ProjectJobRetentionPeriodAnnotation]; exists {
 		if _, err := ebsv1.ParseJobRetentionPeriod(value); err != nil {
 			allErrs = append(allErrs, field.Invalid(field.NewPath("metadata", "annotations").Key(ebsv1.ProjectJobRetentionPeriodAnnotation), value, err.Error()))
@@ -119,9 +138,6 @@ func ValidateProjectBuildTargets(project *ebsv1.Project, content *ebsv1.BuildTar
 
 func ValidateProjectUpdate(newObj, oldObj *ebsv1.Project) field.ErrorList {
 	errs := ValidateProject(newObj)
-	if newObj.Labels[ebsv1.ProjectOwnerUserLabel] != oldObj.Labels[ebsv1.ProjectOwnerUserLabel] {
-		errs = append(errs, field.Forbidden(field.NewPath("metadata", "labels").Key(ebsv1.ProjectOwnerUserLabel), "owner is immutable"))
-	}
 	if newObj.Spec.Distro != oldObj.Spec.Distro {
 		errs = append(errs, field.Invalid(field.NewPath("spec", "distro"), newObj.Spec.Distro, "field is immutable"))
 	}

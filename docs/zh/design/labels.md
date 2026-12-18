@@ -11,8 +11,7 @@
 | 对象 | 标签 | 值 | 写入方 | 用途 |
 |------|------|----|--------|------|
 | Project | `ebs.io/project-type` | `community` / `personal` | 创建方；apiserver 默认 `personal` | 工程分类，详见 3.3 |
-| Project | `ebs.io/owner-user` | User `metadata.name` | Gateway（创建时） | 标识 Project owner；写入及不可变规则见 3.1 |
-| Project | `ebs.io/member-user.<username>` | 固定为 `"true"` | Project owner | 授予指定用户 Project 成员权限 |
+| Project | `ebs.io/member-user.<username>` | `owner` / `builder` | Gateway、工程所有者 | 工程成员角色，授权范围见下文 |
 | Project、Build、Job | `ebs.io/build-purpose` | `gating`；缺省为普通构建 | Ops/Admin owner 设置 Project；apiserver 固化到 Build；BuildInfo 传递到 Job | 门禁任务调度，详见 3.4 |
 | Build | `ebs.io/target-arch` | Build Target 的架构名称 | Build 创建方 | 按构建目标查询 Build |
 | Build | `ebs.io/build-type` | Build `spec.buildType` | Build 创建方 | 按构建类型查询 Build |
@@ -37,27 +36,18 @@
 ```yaml
 metadata:
   labels:
-    ebs.io/owner-user: alice
+    ebs.io/member-user.alice: owner
+    ebs.io/member-user.bob: builder
+    ebs.io/member-user.carol: owner
 ```
 
-普通用户、Ops 和 Admin 创建 Project 时，Gateway 统一将 `ebs.io/owner-user` 设置为 JWT `sub`，覆盖客户端提交的值。
-
-Project 创建后，Gateway 不允许任何身份修改、删除或清空 owner 标签；所有权转移不通过 Gateway 提供。
-
-apiserver 校验 owner 存在及不可变，并按 owner 统计当前工程数量；它不执行用户访问授权。新注册用户配额
-显式设为 20，缺失配额不限制；Gateway 仅允许 Admin 登录 JWT 管理配额，见[用户工程数量配额](ebs-apiserver.md#user-project-quota)。
+Gateway 创建工程时将当前用户的成员角色设为 `owner`。所有 owner 权限相同，可管理工程、成员和构建，各占一个[工程配额](ebs-apiserver.md#user-project-quota)。允许退出或降级，但必须保留至少一名已启用且未进入删除流程的 owner。停用或删除用户也受此约束。
 
 ### 3.2 成员
 
-```yaml
-metadata:
-  labels:
-    ebs.io/member-user.bob: "true"
-```
+每个用户名对应一个标签，角色为 `owner` 或 `builder`。两者均可发起和中止构建、中止 Job、Watch 工程 Job。builder 不能编辑工程、管理成员或删除 Build。Service Token 不可修改成员。工程子资源继承所属工程的权限。
 
-成员标签的用户名位于标签 key 中，值只能是字符串 `"true"`。仅 Project owner 可以增删成员；新增成员必须对应已存在且启用的 User。普通成员不能修改 owner 或成员标签。
-
-Project 子资源不重复保存访问标签，而是通过所属 Project 继承权限。apiserver 只存储这些标签，不解释其授权语义；授权由 Gateway 完成。
+升级前备份标签并暂停工程与用户变更。先升级全部 apiserver 副本，再通过内部 API 将 `ebs.io/owner-user: alice` 替换为 `ebs.io/member-user.alice: owner`，其他成员的旧值 `"true"` 改为 `builder`。逐项确认原 `editor` 的新角色及已有 `owner` 标记是否应授予所有权。核对归属和配额后再切换 Gateway 和客户端。系统不自动迁移或兼容旧格式。
 
 ### 3.3 工程分类
 
@@ -83,7 +73,7 @@ Project 子资源不重复保存访问标签，而是通过所属 Project 继承
 Project 可设置 `ebs.io/build-purpose=gating`；缺省表示普通构建，显式空值或其他值由 apiserver 拒绝。
 Gateway 创建工程时仅允许 Ops/Admin 指定该标签，owner 仍由创建者身份写入。
 更新时必须同时是工程 owner 和 Ops/Admin，才能增加、修改或删除该标签。普通 owner 可保留原标签修改其他配置。
-Ops/Admin owner 可同时修改 spec、annotation 或其他允许编辑的标签；非 owner 不允许修改工程。
+Ops/Admin owner 可同时修改 spec、annotation 或其他允许编辑的标签；非 owner 不允许修改用途标签。
 PUT 和 PATCH 使用同一候选对象校验，`/status` 不开放修改标签。
 
 apiserver 创建任意类型 Build 时从同一次 Project 查询中固化用途，覆盖客户端提供的用途标签；普通工程则移除该标签。

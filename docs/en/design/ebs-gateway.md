@@ -180,7 +180,7 @@ Cluster User `metadata.name` is the globally unique stable identity and equals u
 /apis/iam.ebs/v1/users/{name}
 ```
 
-Gateway injects permission labels and enforces owner/member authorization. Apiserver does not interpret end-user owner/member access, but checks owner existence/immutability and applies owner-based [project quotas](ebs-apiserver.md#user-project-count-quota).
+Gateway injects permission labels and enforces owner/member authorization. Apiserver does not interpret end-user owner/member access, but checks active ownership and applies owner-based [project quotas](ebs-apiserver.md#user-project-count-quota).
 
 ```yaml
 apiVersion: iam.ebs/v1
@@ -233,16 +233,14 @@ Apiserver maps `{project}` to metadata.namespace. Gateway injects no user fields
 ```yaml
 metadata:
   labels:
-    ebs.io/owner-user: alice
-    ebs.io/member-user.bob: "true"
-    ebs.io/member-user.carol: "true"
+    ebs.io/member-user.alice: owner
+    ebs.io/member-user.bob: builder
+    ebs.io/member-user.carol: owner
 ```
 
-Owner is one username; member labels have fixed value `"true"`. Members reference existing DNS1123 User names, valid both as owner label values and member-key fragments. All user/ops/admin Project creation overrides supplied owner with JWT sub, without an extra owner User lookup.
+The creator becomes an owner. All owners may manage members and edit the Project. Both owners and builders may create/abort Builds, abort Jobs and watch Project Jobs. Service may update under 4.3.1 grants but cannot change members. Gateway exposes no Project deletion; internal operations use apiserver. See [membership migration](../../zh/design/labels.md#32-成员).
 
-Gateway exposes no Project deletion; internal operations use apiserver. Only the owner User may update an existing Project; Service may update under 4.3.1 grants. Owner cannot change. Owner may edit members; newly added members must exist, be enabled, and have ebs:user or ebs:ops.
-
-Creating build-purpose requires Ops/Admin; updating it requires both ownership and Ops/Admin. Ordinary owners can only preserve it, including parent replacement or PATCH deletion cases. Ops/Admin owners may edit configuration, annotations, labels, and members, but not owner; non-owner Ops/Admin are denied. See [gating purpose](../../zh/design/labels.md#34-门禁构建用途). Public reads follow 4.1; authenticated Project-child writes follow ownership/member permissions. Runner uses its own token identity. User access requires an existing enabled User.
+Creating build-purpose requires Ops/Admin; updating it requires both ownership and Ops/Admin. Ordinary owners can only preserve it, including parent replacement or PATCH deletion cases. Ops/Admin owners may edit configuration, annotations, labels, and members; non-owner Ops/Admin cannot change the purpose label. See [gating purpose](../../zh/design/labels.md#34-门禁构建用途). Public reads follow 4.1; authenticated Project-child writes follow ownership/member permissions. Runner uses its own token identity. User access requires an existing enabled User.
 
 ## Authentication, authorization, and proxy contracts
 
@@ -386,7 +384,7 @@ MachineAccount spec projects/permissions follow the [account contract](ebs-apise
 
 Grants are independent. No separate build-type/publication/priority restrictions are added: accepted inputs still pass apiserver defaults/validation. Abort may target any Build in scope, regardless of creator; isolate projects/accounts for narrower grants.
 
-Service needs no owner/member relation and inherits no User/Runner/anonymous reads. Project writes use complete candidates and Merge/JSON Patch; owner, UID, version, and metadata protection remain. Service cannot change gating purpose; changed member labels still validate users. Build creation forwards unchanged after authorization, without prereading/rewriting its body; apiserver checks namespace/input/defaults/concurrency. Keep limits and upstream errors.
+Service needs no owner/member relation and inherits no User/Runner/anonymous reads. Project writes use complete candidates and Merge/JSON Patch; membership, UID, version, and metadata protection remain. Service cannot change gating purpose; changed member labels still validate users. Build creation forwards unchanged after authorization, without prereading/rewriting its body; apiserver checks namespace/input/defaults/concurrency. Keep limits and upstream errors.
 
 Build abort uses existing abort semantics, never main/status PUT/PATCH or direct Job abort. Apiserver handles absence, conflicts, and terminal state. Response is not proof that derived Jobs stopped or cleanup finished.
 
@@ -863,7 +861,7 @@ The following matrix applies to users/Runner. Service follows only 4.3.1. Regist
 
 | Resource | Owner | Member | Ops | Runner | Admin |
 | --- | --- | --- | --- | --- | --- |
-| Project | get/list/create/update/patch; purpose labels additionally require Ops/Admin; no delete | get/list only | Ordinary owner/member rules; owner can manage type/purpose labels | Denied | get/list/create; only owner can PUT/PATCH configuration, labels, members; no delete |
+| Project | get/list/create/update/patch; purpose labels additionally require Ops/Admin; no delete | get/list | Ordinary owner/member rules; owner can manage type/purpose labels | Denied | get/list/create; same role rules; only owners manage metadata and members; no delete |
 | Project Snapshot, BuildInfo, BuildGraph, RpmRepo | GET only | GET only | GET only | Denied | GET only |
 | Project historical Job (oldjobs) | GET only | GET only | GET only | Denied | GET only |
 | Project Build | Read/create/delete/abort; no PUT/PATCH | Read/create/abort; no delete/PUT/PATCH | Owner/member rules | Denied | Read; create/abort only as owner/member, delete only as owner; no PUT/PATCH |
@@ -879,7 +877,7 @@ Ops carries only ebs:ops, never combined with ebs:user. It adds Config writes an
 
 All identities are forbidden to delete Config/build-target, Config/build-resource, and Config/services. Other Configs follow the matrix.
 
-Build DELETE requires Token subject equal to the Project owner label, including Ops/Admin, and forwards deletion preconditions. With ebs.io/build-cleanup finalizer, success means deletion accepted, not cleanup completed. Observe deletionTimestamp/finalizers through GET; 404 means absent. Gateway does not enumerate/delete derived resources and exposes neither Build PUT/PATCH nor OldJob DELETE. See [Build cleanup](../../zh/design/controller-manager~build-controller.md#77-build-删除与派生-api-资源清理). Cleanup covers Job/OldJob logs, artifacts, upload metadata, and the Build's process/release repositories; child-resource Controllers own file cleanup via finalizers.
+Build DELETE requires the caller’s member role to be `owner`, including Ops/Admin, and forwards deletion preconditions. With ebs.io/build-cleanup finalizer, success means deletion accepted, not cleanup completed. Observe deletionTimestamp/finalizers through GET; 404 means absent. Gateway does not enumerate/delete derived resources and exposes neither Build PUT/PATCH nor OldJob DELETE. See [Build cleanup](../../zh/design/controller-manager~build-controller.md#77-build-删除与派生-api-资源清理). Cleanup covers Job/OldJob logs, artifacts, upload metadata, and the Build's process/release repositories; child-resource Controllers own file cleanup via finalizers.
 
 [API Server](ebs-apiserver.md#build-deletion-finalizers) validates deletion state eligibility; Gateway preserves 409 Conflict. Permission does not guarantee eligibility. Full-object/field constraints in 4.9 still apply. Users are created through dedicated registration. Admin may read admin Users but change only spec.quota, never delete them, change other fields, or reset another user's password. Runner Job status updates cannot change status.runner.
 
@@ -988,8 +986,7 @@ Ordinary paths permit only authorized metadata/spec changes. Gateway does not co
 
 | Caller/path | Allowed changes | Additional constraints |
 | --- | --- | --- |
-| Project owner | metadata.labels, metadata.annotations, spec | owner label unchanged; member labels follow 4.9.2 |
-| Project member | None | 403 under 4.8 |
+| Project owner | metadata.labels, metadata.annotations, spec | Authorize using the stored role; see 4.9.2 for membership changes |
 | Runner's ordinary object | runner-type/runner-arch/runner-capability.* labels; spec.type/arch | Own path; preserve unschedulable, taints, other labels, annotations, status, and server metadata under the normal-object status handling above |
 | Runner's /status | Forward PUT/PATCH for upstream status validation | Own path; API Server preserves spec/protected metadata and checks supplied version |
 | Assigned Job /status by Runner | status.phase/stage/result/startTime/endTime/message | Old/new status.runner equal sub and unchanged; API Server validates script results/missingDeps scope |
@@ -1000,20 +997,10 @@ These fields are upper bounds; API Server still validates states, immutable spec
 
 #### 4.9.2 Project access labels
 
-For ordinary users, Ops, and Admin creating a Project, inject/overwrite:
-
-```text
-metadata.labels["ebs.io/owner-user"] = jwt.sub
-```
-
-Protect these on PUT/PATCH:
-
-```text
-metadata.labels["ebs.io/owner-user"]
-metadata.labels["ebs.io/member-user.<username>"]
-```
-
-Members cannot change access labels. Owners may add/remove member labels, checking each added User exists and is enabled. Owners cannot transfer the owner label. Ops/Admin also must be owners to change Project/member labels; there is no cross-Project privilege. This protection applies to Project objects only; Snapshot, Build, BuildInfo, BuildGraph, RpmRepo, and Job inherit Project permissions.
+- On creation set `metadata.labels["ebs.io/member-user." + jwt.sub] = "owner"`, overriding any role supplied for the creator. Validate other members as additions.
+- Authorize updates against the stored object and check the complete PUT or merged PATCH candidate. Only owners can manage membership, including leaving or demoting themselves. Ops/Admin have no cross-project privilege. Added or reassigned users must be enabled, not deleting and have ebs:user or ebs:ops scope. Self-demotion requires no extra User lookup.
+- Gateway rejects removal of the last owner label. API Server checks active ownership and each new owner's quota, and blocks disabling or deleting any project's last active owner.
+- Project children inherit their parent’s permissions.
 
 ### 4.10 ReverseProxy
 
@@ -1096,7 +1083,7 @@ Service resource permissions follow only 4.3.1, never public/user permissions in
 | `/auth/register`, `/auth/login` | None | Anonymous local registration/password login when enabled |
 | `/auth/machine-token`, `/auth/check` | None | Machine Basic exchange for Runner/Service; Bearer identity check respectively |
 | `/auth/users/{name}/password`, `/auth/machineaccounts` | None | Own password with login JWT; Admin-only machine creation |
-| `/apis/ebs/v1/projects[/{name}]` | Anonymous/authenticated users | Users create; owner modifies; Service scoped projects:update; no delete/status/member writes |
+| `/apis/ebs/v1/projects[/{name}]` | Anonymous/authenticated users | Users create; owner modifies; Service scoped projects:update; no delete/status |
 | `/apis/ebs/v1/projects/{project}/{resource}[/{name}][/status]`, resource=snapshots/buildinfos/buildgraphs/rpmrepos | Anonymous/authenticated users | None; GET only |
 | `/apis/ebs/v1/projects/{project}/builds[/{name}][/status]`, `/apis/ebs/v1/projects/{project}/builds/{name}/abort` | Anonymous/authenticated users; no Watch | Create/abort per matrix, delete owner-only; no Build/status PUT/PATCH for any identity |
 | `/apis/ebs/v1/projects/{project}/jobs[/{name}][/status]` | Anonymous/authenticated users; Runner assigned named Job only; Watch needs authorization | No create/delete/main update; Runner assigned-Job /status PATCH only |
@@ -1298,7 +1285,7 @@ curl -N 'http://localhost:8080/apis/ebs/v1/runners/runner-001/jobs?watch=true&al
 | Deleted/disabled User access | UserResolve 403 before business authorization |
 | Unavailable User API | 503; fail closed |
 | Administrator User mutation/deletion | Admin reads allowed; deletion protected; complete candidate comparison permits only quota, rejecting mixed edits |
-| Forged Project owner | Creation always sets owner label to current user sub, including Ops/Admin |
+| Forged Project owner | Creation assigns the caller the owner role, including Ops/Admin |
 | Unauthorized member edits | Owner only; added members must exist and be enabled |
 | Unauthorized Project writes | Trusted owner/member lookup, mismatch 403; ordinary public GET remains unrestricted by write ownership |
 | Runner Job-filter bypass | Bind path identity, force upstream status.runner filter, reject client fieldSelector |

@@ -139,7 +139,7 @@ ebsctl get jobs --watch
 - `-l, --selector` 映射为 `labelSelector`；
 - `--field-selector` 映射为 `fieldSelector`；
 - `--limit` 和 `--continue` 原样使用服务端分页；
-- `--mine` 仅用于 `get projects`，通过 `/auth/check` 获取当前可信用户，并在客户端保留 owner 或 member labels 与该用户匹配的 Project；该参数只是显示过滤，不构成服务端权限边界；
+- `--mine` 仅用于 `get projects`，通过 `/auth/check` 获取当前可信用户，并在客户端保留当前用户成员标签值为 `owner` 或 `builder` 的 Project；该参数只是显示过滤，不构成服务端权限边界；
 - `-w, --watch` 建立 watch；
 - `--watch-only` 不先输出初始列表，只显示后续事件。
 

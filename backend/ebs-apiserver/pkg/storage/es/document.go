@@ -324,8 +324,12 @@ func (c *Client) SearchPITWithSourceFilter(ctx context.Context, pitID, keepAlive
 	}
 	defer resp.Body.Close()
 	var result struct {
-		PITID string `json:"pit_id"`
-		Hits  struct {
+		PITID    string `json:"pit_id"`
+		TimedOut bool   `json:"timed_out"`
+		Shards   struct {
+			Failed int `json:"failed"`
+		} `json:"_shards"`
+		Hits struct {
 			Total struct {
 				Value int64 `json:"value"`
 			} `json:"total"`
@@ -340,6 +344,9 @@ func (c *Client) SearchPITWithSourceFilter(ctx context.Context, pitID, keepAlive
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		return nil, err
+	}
+	if result.TimedOut || result.Shards.Failed > 0 || result.Hits.Hits == nil {
+		return nil, fmt.Errorf("elasticsearch PIT search returned an incomplete result")
 	}
 	out := &SearchResult{Total: result.Hits.Total.Value, PITID: result.PITID}
 	for _, h := range result.Hits.Hits {

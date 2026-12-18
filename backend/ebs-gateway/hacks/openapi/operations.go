@@ -46,7 +46,7 @@ func operations() object {
 			}
 			for _, method := range methods {
 				op := operation(method+r.kind+map[bool]string{false: "List", true: ""}[named], "IAM", method+" "+kind,
-					"Admin only. User reads include Admin accounts. Ordinary User updates may change permitted profile/scope fields and spec.quota. Admin User updates may change only spec.quota; all other fields must remain unchanged. Deleting Admin accounts and promoting users to Admin are forbidden. Missing quota or projects means unlimited, zero prevents new projects, and registration explicitly sets 20. Quota values are validated by apiserver. Credentials are managed through /auth. Both runner and service MachineAccounts allow spec.tokenTTLSeconds updates (300–86400 seconds); service accounts also allow spec.projects and spec.permissions updates. Type, metadata and credentials cannot be changed. Updates require the current resourceVersion; stale writes return 409. Token lifetime changes apply only to newly issued tokens; existing token expiry is unchanged. Updated grants apply to subsequent requests, including requests using existing tokens, without cancelling operations already accepted.",
+					"Admin only. User reads include Admin accounts. Ordinary User updates may change permitted profile/scope fields and spec.quota. Admin User updates may change only spec.quota; all other fields must remain unchanged. Deleting Admin accounts and promoting users to Admin are forbidden. Missing quota or projects means unlimited, zero prevents new ownership, and registration explicitly sets 20. Quota values are validated by apiserver. The last active owner of any Project cannot be disabled or deleted. Credentials are managed through /auth. Both runner and service MachineAccounts allow spec.tokenTTLSeconds updates (300–86400 seconds); service accounts also allow spec.projects and spec.permissions updates. Type, metadata and credentials cannot be changed. Updates require the current resourceVersion; stale writes return 409. Token lifetime changes apply only to newly issued tokens; existing token expiry is unchanged. Updated grants apply to subsequent requests, including requests using existing tokens, without cancelling operations already accepted.",
 					bearer, ref("ebs-api/iam/v1."+kind), "200")
 				setResourceRequest(op, method, ref("ebs-api/iam/v1."+r.kind), false)
 				if r.name == "machineaccounts" && (method == "put" || method == "patch") {
@@ -338,12 +338,12 @@ func permissions(resource, part, method string) ([]object, string) {
 	}
 	if resource == "projects" {
 		if method == "post" {
-			return bearer, "Authenticated user creation; Gateway sets the owner label to the caller. Project type uses metadata.labels[ebs.io/project-type] with personal or community values. Only Ops/Admin may select community Project type."
+			return bearer, "Authenticated user creation; Gateway makes the caller an owner. Member labels ebs.io/member-user.<username> accept owner or builder. Each owner is charged one Project against their own quota. Project type uses metadata.labels[ebs.io/project-type] with personal or community values. Only Ops/Admin may select community Project type."
 		}
 		if part == "object" && (method == "put" || method == "patch") {
-			return bearer, "Project owner with User, Ops or Admin scope; no cross-project override. Alternatively, a service token with this Project in MachineAccount.spec.projects and projects:update in spec.permissions. Both service grants are read on each request; missing grants return 403. Owner and server metadata remain protected; service cannot change build-purpose."
+			return bearer, "Project owners may manage members and edit the Project. At least one active owner must remain; newly assigned owners are subject to quota. No cross-project override. Alternatively, a service token with this Project in MachineAccount.spec.projects and projects:update in spec.permissions. Both service grants are read on each request; missing grants return 403. Server metadata remains protected; service cannot change members or build-purpose."
 		}
-		return bearer, "Project owner with User, Ops or Admin scope only; no cross-project override. Owner label is immutable."
+		return bearer, "Project owner with User, Ops or Admin scope only; no cross-project override."
 	}
 	if resource == "jobs" && part == "abort" {
 		return bearer, "Project owner/member only, including Ops/Admin. Completed Jobs are returned unchanged. UID is required; optional reason is recorded."

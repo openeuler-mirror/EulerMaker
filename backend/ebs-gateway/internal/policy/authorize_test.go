@@ -98,7 +98,7 @@ func TestReadAssignedJobBody(t *testing.T) {
 
 func TestAuthorizeObject(t *testing.T) {
 	client, err := upstream.New("https://api.example", roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		body := `{"metadata":{"name":"team","labels":{"ebs.io/owner-user":"alice","ebs.io/member-user.bob":"true"}}}`
+		body := `{"metadata":{"name":"team","labels":{"ebs.io/member-user.alice":"owner","ebs.io/member-user.bob":"builder"}}}`
 		if strings.Contains(r.URL.Path, "/jobs/") {
 			body = `{"status":{"runner":"runner-1"}}`
 		}

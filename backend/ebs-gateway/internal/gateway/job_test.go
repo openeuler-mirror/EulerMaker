@@ -120,7 +120,7 @@ func TestJobAbortForwarding(t *testing.T) {
 				case "/apis/iam.ebs/v1/users/" + tc.subject:
 					body = `{"metadata":{"name":"` + tc.subject + `"},"spec":{"enabled":true,"scopes":["` + string(scope) + `"]}}`
 				case "/apis/ebs/v1/projects/team":
-					body = `{"metadata":{"name":"team","labels":{"ebs.io/owner-user":"alice","ebs.io/member-user.carol":"true"}}}`
+					body = `{"metadata":{"name":"team","labels":{"ebs.io/member-user.alice":"owner","ebs.io/member-user.carol":"owner"}}}`
 				case "/apis/ebs/v1/projects/team/jobs/job-1/abort":
 					forwarded = true
 					raw, err := io.ReadAll(r.Body)
