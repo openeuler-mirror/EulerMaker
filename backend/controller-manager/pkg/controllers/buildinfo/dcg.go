@@ -11,6 +11,7 @@ import (
 
 // DcgNode mirrors ebsv1.BuildGraphNode. Version defaults to "NA" when empty (normalized by ToState).
 type DcgNode struct {
+	TriggerSeeds   []string
 	Version        string
 	OutDep         []string
 	InDep          map[string]ebsv1.VersionConstraint
@@ -47,6 +48,7 @@ func DcgDictFromState(state map[string]ebsv1.BuildGraphNode) *DcgDict {
 	for name, st := range state {
 		nodes[name] = &DcgNode{
 			Version:        st.Version,
+			TriggerSeeds:   append([]string(nil), st.TriggerSeeds...),
 			OutDep:         append([]string(nil), st.OutDep...),
 			InDep:          cloneVersionConstraintMap(st.InDep),
 			InstallInDep:   cloneVersionConstraintMap(st.InstallInDep),
@@ -66,6 +68,7 @@ func (d *DcgDict) ToState() map[string]ebsv1.BuildGraphNode {
 		}
 		out[name] = ebsv1.BuildGraphNode{
 			Version:        version,
+			TriggerSeeds:   append([]string(nil), n.TriggerSeeds...),
 			OutDep:         append([]string(nil), n.OutDep...),
 			InDep:          cloneVersionConstraintMap(n.InDep),
 			InstallInDep:   cloneVersionConstraintMap(n.InstallInDep),
@@ -81,6 +84,7 @@ func (d *DcgDict) Clone() *DcgDict {
 	for name, n := range d.nodes {
 		nodes[name] = &DcgNode{
 			Version:        n.Version,
+			TriggerSeeds:   append([]string(nil), n.TriggerSeeds...),
 			OutDep:         append([]string(nil), n.OutDep...),
 			InDep:          cloneVersionConstraintMap(n.InDep),
 			InstallInDep:   cloneVersionConstraintMap(n.InstallInDep),
@@ -381,6 +385,33 @@ func (d *DcgDict) refreshCycleNodes() {
 		}
 	}
 	d.cycleNodes = cycle
+}
+
+// Trigger matches can add waits absent from the provider graph. Ignore only waits
+// within a deadlock, without making these matches real edges or requiring rebuilds.
+func (d *DcgDict) triggerWaitCycles(round *reconcileRound) map[string]int {
+	waits := &DcgDict{nodes: map[string]*DcgNode{}}
+	for name := range d.nodes {
+		if round.specResult(name).Status == ebsv1.SpecPrepared {
+			waits.nodes[name] = &DcgNode{}
+		}
+	}
+	for name, n := range waits.nodes {
+		node := d.Node(name)
+		if !node.BootstrapBreak {
+			n.OutDep = upstreamNames(node)
+		}
+		n.OutDep = append(n.OutDep, node.TriggerSeeds...)
+	}
+	cycles := map[string]int{}
+	for i, group := range waits.sccs() {
+		if len(group) > 1 {
+			for _, name := range group {
+				cycles[name] = i + 1
+			}
+		}
+	}
+	return cycles
 }
 
 // sccs returns the strongly connected components of the merged build/install graph via Kosaraju, each component's

@@ -710,7 +710,7 @@ func dcgStateMatches(a, b map[string]ebsv1.BuildGraphNode) bool {
 		if left.Version != right.Version || left.BootstrapBreak != right.BootstrapBreak {
 			return false
 		}
-		if !stringSetEqual(left.OutDep, right.OutDep) {
+		if !stringSetEqual(left.OutDep, right.OutDep) || !slices.Equal(left.TriggerSeeds, right.TriggerSeeds) {
 			return false
 		}
 		if !versionConstMapEqual(left.InDep, right.InDep) ||

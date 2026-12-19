@@ -269,3 +269,18 @@ func TestBuildGraphOverlappingEdges(t *testing.T) {
 		t.Fatalf("overlapping build/install edges must round-trip with multiplicity: %v %v", result, err)
 	}
 }
+
+func TestTriggerSeedsSurviveGraphRecovery(t *testing.T) {
+	nodes := dcgStateAB()
+	b := nodes["b"]
+	b.TriggerSeeds = []string{"a"}
+	nodes["b"] = b
+	saved := DcgDictFromState(nodes).Clone().ToState()
+	if !dcgStateMatches(nodes, saved) || dcgStateMatches(dcgStateAB(), saved) {
+		t.Fatalf("lost trigger identity: %+v", saved)
+	}
+	saved["b"].TriggerSeeds[0] = "changed"
+	if nodes["b"].TriggerSeeds[0] != "a" {
+		t.Fatal("trigger seeds shared across graph copies")
+	}
+}

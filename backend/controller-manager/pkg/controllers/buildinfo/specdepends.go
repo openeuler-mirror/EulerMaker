@@ -504,11 +504,11 @@ func (c *Controller) determineBuildSet(
 	round *reconcileRound,
 	asm *specAssembly,
 	repoLayer *rpmver.RpmMetaSource,
-) (map[string]specparse.SpecDepend, error) {
+) (map[string]specparse.SpecDepend, map[string][]string, error) {
 	switch round.build.Spec.BuildType {
 	case ebsv1.BuildTypeFull:
 		// Full builds use the complete assembly without expansion.
-		return asm.depends, nil
+		return asm.depends, nil, nil
 	case ebsv1.BuildTypeIncremental, ebsv1.BuildTypeSpecified:
 		seeds := map[string]specparse.SpecDepend{}
 		for name, depend := range asm.depends {
@@ -517,9 +517,10 @@ func (c *Controller) determineBuildSet(
 				seeds[name] = depend
 			}
 		}
-		return expandBuildSet(seeds, asm.depends, repoLayer), nil
+		selected, triggers := expandBuildSet(seeds, asm.depends, repoLayer)
+		return selected, triggers, nil
 	default:
-		return nil, fmt.Errorf("unknown buildType %q", round.build.Spec.BuildType)
+		return nil, nil, fmt.Errorf("unknown buildType %q", round.build.Spec.BuildType)
 	}
 }
 
@@ -528,14 +529,15 @@ func (c *Controller) determineBuildSet(
 func expandBuildSet(
 	seeds, full map[string]specparse.SpecDepend,
 	repoLayer *rpmver.RpmMetaSource,
-) map[string]specparse.SpecDepend {
+) (map[string]specparse.SpecDepend, map[string][]string) {
 	buildSet := make(map[string]specparse.SpecDepend, len(seeds))
-	provides := map[string]struct{}{}
+	// Expansion matches capabilities, even when the graph selects a different RPM provider.
+	providers := map[string][]string{}
 	for name, depend := range seeds {
 		buildSet[name] = depend
-		provides[name] = struct{}{}
+		providers[name] = append(providers[name], name)
 		for _, provide := range depend.Provides {
-			provides[provide] = struct{}{}
+			providers[provide] = append(providers[provide], name)
 		}
 	}
 	if repoLayer != nil {
@@ -544,38 +546,38 @@ func expandBuildSet(
 				continue
 			}
 			for provide := range rpm.Provides {
-				provides[provide] = struct{}{}
+				providers[provide] = append(providers[provide], rpm.SpecName)
+			}
+		}
+	}
+	matches := map[string]map[string]bool{}
+	collect := func(name string, requires map[string]ebsv1.VersionConstraint) {
+		if _, seed := seeds[name]; seed {
+			return
+		}
+		for req := range requires {
+			for _, seed := range providers[req] {
+				if matches[name] == nil {
+					matches[name] = map[string]bool{}
+				}
+				matches[name][seed] = true
 			}
 		}
 	}
 	for name, depend := range full {
-		if _, ok := seeds[name]; ok {
-			continue
-		}
-		if keysIntersect(depend.BuildRequires, provides) {
-			buildSet[name] = depend
-		}
+		collect(name, depend.BuildRequires)
 	}
 	if repoLayer != nil {
 		for _, rpm := range repoLayer.RpmByName {
-			depend, produced := full[rpm.SpecName]
-			if !produced {
-				continue
-			}
-			if keysIntersect(rpm.Requires, provides) {
-				buildSet[rpm.SpecName] = depend
+			if _, ok := full[rpm.SpecName]; ok {
+				collect(rpm.SpecName, rpm.Requires)
 			}
 		}
 	}
-	return buildSet
-}
-
-// keysIntersect reports whether any constraint-map key is in the provide set.
-func keysIntersect(requires map[string]ebsv1.VersionConstraint, provides map[string]struct{}) bool {
-	for name := range requires {
-		if _, ok := provides[name]; ok {
-			return true
-		}
+	triggers := make(map[string][]string, len(matches))
+	for name, seeds := range matches {
+		buildSet[name] = full[name]
+		triggers[name] = sortedSpecNames(seeds)
 	}
-	return false
+	return buildSet, triggers
 }

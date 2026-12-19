@@ -275,6 +275,8 @@ type BuildGraphList struct {
 // upstream specs to the matched version constraints. BootstrapBreak marks
 // a cycle-break node; it is persisted and never re-selected on load.
 type BuildGraphNode struct {
+	// TriggerSeeds lists the original seeds that selected this direct downstream spec.
+	TriggerSeeds   []string                     `json:"triggerSeeds,omitempty"`
 	Version        string                       `json:"version,omitempty"`
 	OutDep         []string                     `json:"outDep,omitempty"`
 	InDep          map[string]VersionConstraint `json:"inDep,omitempty"`

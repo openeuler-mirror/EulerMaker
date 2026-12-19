@@ -104,7 +104,7 @@ export interface BuildInfo {
     phase?: string;
     specResults?: Record<string, {
       specName?: string;
-      status: "Pending" | "Prepared" | "PrepareFailed" | "Running" | "BuildFailed" | "RpmDependsMissing" | "InstallFailed" | "Succeeded" | "ArchUnsupported";
+      status: "Pending" | "Prepared" | "PrepareFailed" | "Running" | "BuildFailed" | "RpmDependsMissing" | "InstallFailed" | "Succeeded" | "ArchUnsupported" | "Skipped";
       message?: string;
       missingDeps?: Record<string, unknown>;
       dispatchCount?: number;

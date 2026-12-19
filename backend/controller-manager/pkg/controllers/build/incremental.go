@@ -93,7 +93,8 @@ func (r *reconciler) historicalFailureSeeds(name string) (map[string]bool, error
 				return nil, controller.NewPermanentError(fmt.Errorf("historical BuildInfo %s/%s has an empty package", r.project, name))
 			}
 			// A later round that reached a verdict supersedes an older repository-wide discovery failure.
-			if seenSpecs[key] || key == repo+"/" && seenRepos[repo] || !result.Status.IsTerminal() {
+			// Skipping an expansion says nothing about an earlier failed build of this spec.
+			if result.Status == ebsv1.SpecSkipped || seenSpecs[key] || key == repo+"/" && seenRepos[repo] || !result.Status.IsTerminal() {
 				continue
 			}
 			seenSpecs[key] = true
@@ -102,7 +103,7 @@ func (r *reconciler) historicalFailureSeeds(name string) (map[string]bool, error
 			}
 		}
 		for key, result := range info.Status.SpecResults {
-			if result.Status.IsTerminal() {
+			if result.Status != ebsv1.SpecSkipped && result.Status.IsTerminal() {
 				seenRepos[ebsv1.SpecResultRepo(key)] = true
 			}
 		}

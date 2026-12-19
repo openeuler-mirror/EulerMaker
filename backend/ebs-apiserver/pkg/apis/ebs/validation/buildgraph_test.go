@@ -27,6 +27,18 @@ func TestBuildGraphValidation(t *testing.T) {
 		valid  bool
 	}{
 		{"build edges", func(*ebsv1.BuildGraph) {}, true},
+		{"trigger without edge", func(g *ebsv1.BuildGraph) {
+			g.Status.Nodes["c"] = ebsv1.BuildGraphNode{TriggerSeeds: []string{"a", "b"}}
+		}, true},
+		{"unknown trigger", func(g *ebsv1.BuildGraph) { g.Status.Nodes["c"] = ebsv1.BuildGraphNode{TriggerSeeds: []string{"other"}} }, false},
+		{"self trigger", func(g *ebsv1.BuildGraph) { g.Status.Nodes["c"] = ebsv1.BuildGraphNode{TriggerSeeds: []string{"c"}} }, false},
+		{"duplicate trigger", func(g *ebsv1.BuildGraph) {
+			g.Status.Nodes["c"] = ebsv1.BuildGraphNode{TriggerSeeds: []string{"a", "a"}}
+		}, false},
+		{"transitive trigger", func(g *ebsv1.BuildGraph) {
+			g.Status.Nodes["c"] = ebsv1.BuildGraphNode{TriggerSeeds: []string{"b"}}
+			g.Status.Nodes["d"] = ebsv1.BuildGraphNode{TriggerSeeds: []string{"c"}}
+		}, false},
 		{"shared build and install provider", func(g *ebsv1.BuildGraph) {
 			a, b := g.Status.Nodes["a"], g.Status.Nodes["b"]
 			b.InstallInDep = map[string]ebsv1.VersionConstraint{"a": {}}
@@ -72,6 +84,11 @@ func TestBuildGraphStatusUpdate(t *testing.T) {
 	for _, change := range []func(*ebsv1.BuildGraph){
 		func(g *ebsv1.BuildGraph) { n := g.Status.Nodes["a"]; n.Version = "new"; g.Status.Nodes["a"] = n },
 		func(g *ebsv1.BuildGraph) { g.Status.Nodes["c"] = ebsv1.BuildGraphNode{} },
+		func(g *ebsv1.BuildGraph) {
+			n := g.Status.Nodes["b"]
+			n.TriggerSeeds = []string{"a"}
+			g.Status.Nodes["b"] = n
+		},
 		func(g *ebsv1.BuildGraph) { g.OwnerReferences[0].UID = "replacement" },
 	} {
 		g := old.DeepCopy()

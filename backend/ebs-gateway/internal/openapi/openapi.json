@@ -1797,6 +1797,13 @@
             },
             "type": "array"
           },
+          "triggerSeeds": {
+            "description": "TriggerSeeds lists the original seeds that selected this direct downstream spec.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "version": {
             "type": "string"
           }

@@ -19,7 +19,16 @@
     <p v-else-if="errorKey" class="inline-error" role="alert">{{ t(errorKey) }}</p>
     <template v-if="buildInfo">
       <dl class="detail-list build-detail-list">
-        <div><dt>{{ t('project.status') }}</dt><dd class="build-info-status-row"><StatusBadge :value="buildInfo.status?.phase" /><span class="status-badge success"><span class="status-dot" aria-hidden="true"></span>{{ t('project.buildInfoSucceededCount') }} {{ specBuildCounts.succeeded }}</span><span class="status-badge danger"><span class="status-dot" aria-hidden="true"></span>{{ t('project.buildInfoFailedCount') }} {{ specBuildCounts.failed }}</span><span class="status-badge"><span class="status-dot" aria-hidden="true"></span>{{ t('project.buildInfoArchUnsupportedCount') }} {{ specBuildCounts.archUnsupported }}</span></dd></div>
+        <div>
+          <dt>{{ t('project.status') }}</dt>
+          <dd class="build-info-status-row">
+            <StatusBadge :value="buildInfo.status?.phase" />
+            <span class="status-badge success"><span class="status-dot" aria-hidden="true"></span>{{ t('project.buildInfoSucceededCount') }} {{ specBuildCounts.succeeded }}</span>
+            <span class="status-badge danger"><span class="status-dot" aria-hidden="true"></span>{{ t('project.buildInfoFailedCount') }} {{ specBuildCounts.failed }}</span>
+            <span class="status-badge"><span class="status-dot" aria-hidden="true"></span>{{ t('project.buildInfoArchUnsupportedCount') }} {{ specBuildCounts.archUnsupported }}</span>
+            <span v-if="specBuildCounts.skipped" class="status-badge"><span class="status-dot" aria-hidden="true"></span>{{ t('status.skipped') }} {{ specBuildCounts.skipped }}</span>
+          </dd>
+        </div>
         <div><dt>{{ t('project.buildInfoFailedPackages') }}</dt><dd class="build-info-failed-packages"><template v-if="failedPackages.length">
           <span v-for="(item, index) in visibleFailedPackages" :key="`${item}-${index}`" class="status-badge">{{ item }}</span>
           <button v-if="failedPackages.length > 10" class="text-button" type="button" :aria-expanded="failedPackagesExpanded" @click="failedPackagesExpanded = !failedPackagesExpanded">{{ t(failedPackagesExpanded ? 'project.collapsePackageList' : 'project.expandPackageList', { count: failedPackages.length }) }}</button>
@@ -117,6 +126,7 @@ const visibleFailedPackages = computed(() => failedPackagesExpanded.value ? fail
 const specBuildCounts = computed(() => ({
   succeeded: specRows.value.filter((row) => row.buildStatus === 'Succeeded').length,
   failed: specRows.value.filter((row) => ['PrepareFailed', 'BuildFailed', 'RpmDependsMissing'].includes(row.buildStatus)).length,
+  skipped: specRows.value.filter((row) => row.buildStatus === 'Skipped').length,
   archUnsupported: specRows.value.filter((row) => row.buildStatus === 'ArchUnsupported').length,
 }));
 const specStatusOptions = computed(() => [

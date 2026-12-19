@@ -57,9 +57,8 @@ const (
 	ReasonSnapshotQueryFailed         = "SnapshotQueryFailed"
 )
 
-func failedSpecBuildStatus(status ebsv1.SpecResultPhase) bool {
-	return status == ebsv1.SpecBuildFailed || status == ebsv1.SpecRpmDependsMissing ||
-		status == ebsv1.SpecArchUnsupported || status == ebsv1.SpecPrepareFailed
+func specWithoutOutput(status ebsv1.SpecResultPhase) bool {
+	return status.IsTerminal() && !status.BuildSucceeded()
 }
 
 // conditionMessageMax bounds a persisted condition message (apiserver limit).

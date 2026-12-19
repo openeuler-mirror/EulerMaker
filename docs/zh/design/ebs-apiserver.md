@@ -415,6 +415,7 @@ Project 创建和普通更新时将缺失的 `ebs.io/project-type` 补为 `perso
 - `BuildInfo` 创建默认 `status.phase = Pending`。
 - `BuildGraph` 创建时保留完整 `status.nodes`，不默认 phase/stage。其字段及归属见 [数据模型](data-models.md#buildgraph构建依赖图)，校验要求如下：
   - 不含 spec；nodes 必须为对象，可为 `{}`。必须有同 Project、同名 BuildInfo 的 controller ownerReference，创建时核验其 UID，创建后 owner 不可变。
+  - 可选的 `triggerSeeds` 按 spec 名严格升序排列，只能引用图中其他未设置触发种子的节点，创建后不可变。BuildInfo 的 `Skipped` 结果必须满足 `dispatchCount=0`。
   - 每个节点的边必须引用图内节点，outDep 与 build/install 入边对应；允许环和自环，不按 DAG 拒绝。
   - `/status` 使用图自身 resourceVersion，保留 metadata；普通更新不得修改 status。状态更新保持节点集合、Version、初始 InDep 和既有 BootstrapBreak，不删除已记录 install 边，仅允许运行期补边、对应 outDep 更新和新增破环点。
   - 复用通用请求大小限制。拆分降低 BuildInfo 高频写入的正文大小，但不取消完整图创建、更新的大小限制。

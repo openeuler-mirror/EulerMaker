@@ -27,6 +27,7 @@ func TestSpecResultsFailedPackages(t *testing.T) {
 		"bash/bash.spec":       {Status: SpecPrepareFailed},
 		"missing/missing.spec": {SpecName: "missing", Status: SpecRpmDependsMissing},
 		"unreadable/":          {Status: SpecBuildFailed},
+		"skip/skip.spec":       {SpecName: "skip", Status: SpecSkipped},
 		"arch/arch.spec":       {SpecName: "arch", Status: SpecArchUnsupported},
 		"ok/ok.spec":           {SpecName: "ok", Status: SpecSucceeded},
 		"pending/pending.spec": {Status: SpecPending},

@@ -65,7 +65,7 @@ test("build failure messages are exposed directly for diagnostics", () => {
 });
 
 test("installation failures display as build success without changing API data or diagnostics", () => {
-  for (const status of ["Pending", "Prepared", "PrepareFailed", "Running", "BuildFailed", "RpmDependsMissing", "InstallFailed", "Succeeded", "ArchUnsupported"]) {
+  for (const status of ["Pending", "Prepared", "PrepareFailed", "Running", "BuildFailed", "RpmDependsMissing", "InstallFailed", "Succeeded", "Skipped", "ArchUnsupported"]) {
     const result = { specName: "foo", status, message: "diagnostic" };
     const [row] = buildInfoSpecRows({ status: { specResults: { "foo/foo.spec": result } } }, null);
     const expected = status === "InstallFailed" ? "Succeeded" : status;
@@ -77,7 +77,7 @@ test("installation failures display as build success without changing API data o
 });
 
 test("Spec summaries group installation failures with success and keep unsupported architectures separate", () => {
-  const statuses = ["Succeeded", "InstallFailed", "PrepareFailed", "BuildFailed", "RpmDependsMissing", "ArchUnsupported", "Running"];
+  const statuses = ["Succeeded", "InstallFailed", "PrepareFailed", "BuildFailed", "RpmDependsMissing", "ArchUnsupported", "Skipped", "Running"];
   const rows = buildInfoSpecRows({ status: { specResults: Object.fromEntries(statuses.map(status => [
     `${status}/test.spec`, { specName: status, status },
   ])) } }, null);
@@ -90,7 +90,7 @@ test("Spec summaries group installation failures with success and keep unsupport
     "return { failedPackages, specBuildCounts, specStatusOptions, filteredSpecRows };")(
     computed, ref, specRows, {}, key => key, () => true, ref(""), selected,
   );
-  assert.deepEqual(state.specBuildCounts.value, { succeeded: 2, failed: 3, archUnsupported: 1 });
+  assert.deepEqual(state.specBuildCounts.value, { succeeded: 2, failed: 3, skipped: 1, archUnsupported: 1 });
   assert.deepEqual(state.failedPackages.value, ["BuildFailed", "PrepareFailed", "RpmDependsMissing"]);
   assert.ok(!state.specStatusOptions.value.some(option => option.value === "InstallFailed"));
   assert.equal(state.specStatusOptions.value.filter(option => option.value === "Succeeded").length, 1);
@@ -98,6 +98,8 @@ test("Spec summaries group installation failures with success and keep unsupport
   assert.deepEqual(state.filteredSpecRows.value.map(row => row.packageName), ["InstallFailed", "Succeeded"]);
   selected.value = ["BuildFailed"];
   assert.deepEqual(state.filteredSpecRows.value.map(row => row.packageName), ["BuildFailed"]);
+  selected.value = ["Skipped"];
+  assert.deepEqual(state.filteredSpecRows.value.map(row => row.packageName), ["Skipped"]);
   selected.value = ["ArchUnsupported"];
   assert.deepEqual(state.filteredSpecRows.value.map(row => row.packageName), ["ArchUnsupported"]);
 
@@ -105,7 +107,7 @@ test("Spec summaries group installation failures with success and keep unsupport
     "foo/unsupported.spec": { specName: "foo", status: "ArchUnsupported" },
   } } }, null);
   assert.deepEqual(state.failedPackages.value, []);
-  assert.deepEqual(state.specBuildCounts.value, { succeeded: 0, failed: 0, archUnsupported: 1 });
+  assert.deepEqual(state.specBuildCounts.value, { succeeded: 0, failed: 0, skipped: 0, archUnsupported: 1 });
   specRows.value.push(...buildInfoSpecRows({ status: { specResults: {
     "foo/broken.spec": { status: "PrepareFailed" },
     "foo/failed.spec": { specName: "foo-failed", status: "BuildFailed" },

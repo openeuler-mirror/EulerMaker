@@ -450,6 +450,7 @@ type SpecResult struct {
 | `BuildFailed` | 构建失败或派发前确定性失败，终态 |
 | `InstallFailed` | 构建成功，但安装检查失败或缺少合法安装结果；构建产物仍可用，终态 |
 | `Succeeded` | 构建及安装检查成功，终态 |
+| `Skipped` | 触发扩散的种子均未产出，终态，无 Job，派发次数为 0，不计入失败包或增量重试 |
 | `ArchUnsupported` | 不支持目标架构，不创建 Job，终态 |
 
 依赖推进中的“构建成功”包括 `Succeeded` 和 `InstallFailed`；它们均需经过过程仓发布确认及有效派发次数门禁。
@@ -534,6 +535,7 @@ type BuildGraphList struct {
 
 ```go
 type BuildGraphNode struct {
+    TriggerSeeds   []string                `json:"triggerSeeds,omitempty"`
     Version        string                  `json:"version,omitempty"`
     OutDep         []string                `json:"outDep,omitempty"`
     InDep          map[string]VersionConstraint `json:"inDep,omitempty"`
@@ -548,6 +550,7 @@ type BuildGraphNode struct {
 | `outDep` | []string | 依赖本 spec 的下游 spec 列表，与 build/install 入边的次数保持一致；同一下游同时具有两类入边时记录两次 |
 | `inDep` | map[string]VersionConstraint | 本 spec 依赖的上游 spec → 版本约束，初始建图后冻结 |
 | `installInDep` | map[string]VersionConstraint | 安装期依赖的上游 spec → 版本约束；运行期只追加缺失边 |
+| `triggerSeeds` | []string | 直接扩散包的原始种子 spec 名，去重排序，创建后不可变。种子包与全量构建省略 |
 | `bootstrapBreak` | bool | 破环点标记；已有标记保留，新环可追加，重启不重选 |
 
 ## 五、RpmRepo（过程仓与正式发布状态）

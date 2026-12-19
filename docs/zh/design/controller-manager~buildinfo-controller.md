@@ -199,7 +199,7 @@ InstallFailed 的 missingDeps 用于动态补边；下一代结果覆盖旧状�
 ### 5.4 全部终态判定 <a id="64-全部终态判定"></a>
 
 所有结果必须为终态；Succeeded 和 InstallFailed 还需达到有效 required（普通节点 1、环内节点 2，确定性构建失败上游可取消重建；single 为 1）。
-PrepareFailed、BuildFailed、RpmDependsMissing、ArchUnsupported 不等待派发次数。创建任何 Job 前，先为已解析构建集持久化 Prepared 条目，
+PrepareFailed、BuildFailed、RpmDependsMissing、ArchUnsupported、Skipped 不等待派发次数。创建任何 Job 前，先为已解析构建集持久化 Prepared 条目，
 准备失败条目也必须保留，防止同仓库部分成功掩盖失败。BuildInfo Completed 表示调谐结束，不表示全部成功。
 父 Build 按结果非空且全部 Succeeded 判断成功。Job 单独 Aborted 回填 BuildFailed；父 Build 中止走前置守卫。
 
@@ -409,6 +409,15 @@ buildSet = buildSet ∪ direct                                                # 
 - `full` 与 `single` 不做扩散；所有类型均不由本控制器查询历史基准轮次。`incremental` 种子为空时扩散结果为空，构建集可为空。spec 下载/解析失败的处理见 E-23。
 - 本节及全文「本轮全量 specDepends / 本轮组装的 specDepends」均指本轮调谐持有的 BuildInfo 级 specDepends 视图（per-BuildInfo 内存缓存 `Cache.specDependsCache`，B.11——Processing 命中轮直接复用；Pending 重入 / miss 轮组装写入并覆盖写回），非落库字段。
 
+**扩散包首次派发**
+
+仅 `incremental` 与 `specified` 在首次建图时为扩散包写入 `triggerSeeds`。按能力名合并构建依赖和安装依赖命中的全部原始种子，去重后按 spec 名排序。种子自身即使依赖其他种子也不记录该字段。它与按版本选出的实际依赖边分开保存，重启后读取原图。已有图缺少该字段时沿用原调度规则。
+
+- 初始化时将扩散包保留为 `Prepared`，包括没有匹配到提供者的零入度节点和破环点。Processing 在首次派发前检查种子。
+- 等待所有触发种子终态。只要有一个种子产出 RPM（`Succeeded` 或 `InstallFailed`），等待产出种子的最新 Job 均进入过程仓 `sourceJobNames`，再按正常依赖、架构和资源规则调度。
+- 若全部种子均无产出，即使仓库中有旧 RPM，也将扩散包标为 `Skipped`，message 为 `UpstreamBuildFailed: a, c`（列出触发种子），不创建 Job。该终态不计入失败包，也不消除历史失败。
+- 若种子又在等待该扩散包，按尚未派发节点的实际等待关系和种子等待关系检测环，仅豁免环内的种子等待。仍检查构建依赖可用性。此规则不改变依赖图、破环点、重建次数或已派发的 Job。
+
 #### 6.2.3 单包构建（single） <a id="723-单包构建single"></a>
 
 `single` 类型走**直通路径**：specDepends 仅组装 `Build.spec.packages` 指定的仓库或文件，跳过建图与全部下发门禁；先持久化构建集全部 `specResults` 条目，再按每轮最多 20 次 `CreateJob` 请求分轮直接下发。各 spec 之间无构建排序、无上下游等待。本节为 `single` 的语义总纲；其余章节通用流程对 `single` 的豁免均以本节为准。
@@ -474,9 +483,9 @@ buildSet = buildSet ∪ direct                                                # 
 
 #### 6.4.1 "依赖满足"的精确定义 <a id="741-依赖满足的精确定义"></a>
 
-一个 spec S 的依赖满足，当且仅当**两个条件同时满足**：
+扩散包首次派发先执行上述种子检查。通过后，一个 spec S 的依赖满足，当且仅当**两个条件同时满足**：
 
-1. **上游 spec 全部终态（Succeeded/InstallFailed/PrepareFailed/BuildFailed/RpmDependsMissing/ArchUnsupported）**：`Cache.dcgDict.nodes[S].InDep ∪ Cache.dcgDict.nodes[S].InstallInDep`（build/install 边合并后的上游全集）中的所有上游 spec 均达终态。全部 `Succeeded` → 正常路径；存在 `Failed` 上游 → **不做上游级产物可用性裁决**（已下发的下游重建取消见 6.4.2；未下发的下游 Failed 上游跳过——失败的 Job 产物凭据不存在），其影响统一经下方条件 2 的依赖存在性裁决表达（缺失 → **S 自身**标 `RpmDependsMissing`，不创建 Job）——**自判非传播**（不沿 outDep 递归标记，其下游在各自判定时逐跳传导），见 E-17。
+1. **上游 spec 全部终态（Succeeded/InstallFailed/PrepareFailed/BuildFailed/RpmDependsMissing/ArchUnsupported/Skipped）**：`Cache.dcgDict.nodes[S].InDep ∪ Cache.dcgDict.nodes[S].InstallInDep`（build/install 边合并后的上游全集）中的所有上游 spec 均达终态。全部 `Succeeded` → 正常路径；存在 `Failed` 上游 → **不做上游级产物可用性裁决**（已下发的下游重建取消见 6.4.2；未下发的下游 Failed 上游跳过——失败的 Job 产物凭据不存在），其影响统一经下方条件 2 的依赖存在性裁决表达（缺失 → **S 自身**标 `RpmDependsMissing`，不创建 Job）——**自判非传播**（不沿 outDep 递归标记，其下游在各自判定时逐跳传导），见 E-17。
 2. **构建依赖统一可用性裁决**：S 的全部 `buildRequires`（取自本轮组装的 specDepends（B.11），剔除 `buildRemoves` 排除项）逐项在 RpmMetaSources 分层缓存中可查到（先 RpmRepo 层、后 BootstrapRepo 层按声明顺序兜底，两阶段匹配：provide 能力名反查 → rpm 名兜底，见 C.1；缓存机制见 B.10），且满足对应 `VersionConstraint` 版本约束。发布确认门禁通过（Succeeded 直接上游产物已发布，6.4.5）、Failed 上游不再产出 → 此时仍不可用即**真缺失**，标 `RpmDependsMissing`（message 记缺失依赖名），不创建 Job——依赖存在（上轮/v1 产物、替代提供方或 bootstrap 基础包已可用）则照常下发（best-effort）。仓库查询及元数据读取错误统一按 B.10 分类处理，未完成读取时依赖裁决保持待定；contentURL 为空（首轮/全量构建本轮首个物理版本物化前，B.4）为正常空态——RpmRepo 层无 XML 可解析、视为空数据源，分层查询自然短路至 BootstrapRepo 层照常裁决，不构成待定、不计入失败计数。install 依赖不参与本校验（不阻断下发，残余由 6.4.6 运行期 install 校验兜底）；install 边仅承担构建排序（把提供方纳入本批构建，见 C.1）。
 
 > **spec 级依赖边推导**（dcgDict 构建依据）：spec S 依赖 spec U，当且仅当 S 的 `buildRequires`（build 边）或 install 依赖集（install 边，见 C.1）声明的 RPM 名命中了 U 的 `provides` 产出的 RPM 名（版本感知反查：providesInfo + prefer + 版本约束过滤；算法细则见 C.1）。由此得到 `outDep[S]`（S 的下游，两类边合并）、`inDep[S]`（S 的 build 边上游）与 `installInDep[S]`（S 的 install 边上游）。
@@ -487,7 +496,7 @@ buildSet = buildSet ∪ direct                                                # 
 >
 > **版本比较**：`VersionSatisfies` 为 RPM 版本比较的 Go 实现，（epoch:version-release 分段比较）。
 >
-> **推论**：对入度 0（`inDep` 为空）的 spec，条件 1 天然满足；条件 2（构建依赖）仍需校验——`initBuildInfo` 阶段仅在 `RpmRepo` 存在且构建依赖全部可用时才创建 Job，否则按缺失依赖标 `RpmDependsMissing`，或在元数据尚不可用时等待下一轮。`single` 类型直通路径不执行条件 2（不校验任何门禁依赖，见 6.2.3）。
+> **推论**：对已通过种子检查的入度 0（`inDep` 和 `installInDep` 为空）的 spec，条件 1 天然满足；条件 2（构建依赖）仍需校验——`initBuildInfo` 阶段仅在 `RpmRepo` 存在且构建依赖全部可用时才创建 Job，否则按缺失依赖标 `RpmDependsMissing`，或在元数据尚不可用时等待下一轮。`single` 类型直通路径不执行条件 2（不校验任何门禁依赖，见 6.2.3）。
 
 #### 6.4.2 "破环"的精确语义 <a id="742-破环的精确语义"></a>
 
@@ -500,7 +509,7 @@ buildSet = buildSet ∪ direct                                                # 
 
 **失败场景的两条放宽规则（G-03 例外）**：
 
-1. **重建取消（有效 required）**：定义 `effectiveRequired(S) = 1` 当 S 的任一直接上游（`inDep ∪ installInDep`）为 `BuildFailed`、`RpmDependsMissing`、`PrepareFailed` 或 `ArchUnsupported`，否则 `DispatchRequirements(S)`（环内 2 / 普通 1）。任一上游构建失败或架构不支持 ⟹ S 的重建（第 2 次下发）取消、v1 即终——重建的目的是"基于上游最终产物重建"，Failed 上游不会再产出新产物，重建无意义；已 `Succeeded` 未达 required 的节点**不翻转 Failed**。allTerminal（5.4）、6.3 步骤 4 的"未达下发次数"判断、6.4.5 一致性门禁均按**有效 required** 判定。
+1. **重建取消（有效 required）**：定义 `effectiveRequired(S) = 1` 当 S 的任一直接上游（`inDep ∪ installInDep`）为 `BuildFailed`、`RpmDependsMissing`、`PrepareFailed`、`Skipped` 或 `ArchUnsupported`，否则 `DispatchRequirements(S)`（环内 2 / 普通 1）。任一上游构建失败或架构不支持 ⟹ S 的重建（第 2 次下发）取消、v1 即终——重建的目的是"基于上游最终产物重建"，Failed 上游不会再产出新产物，重建无意义；已 `Succeeded` 未达 required 的节点**不翻转 Failed**。allTerminal（5.4）、6.3 步骤 4 的"未达下发次数"判断、6.4.5 一致性门禁均按**有效 required** 判定。
 2. **best-effort 末代**：重建 Job 自身失败（`DispatchCount >= required` 的末代）且存在前代 `Succeeded` 产物 → 统一结果 **以最后一个 Job 为准标 `BuildFailed`**（spec 状态无"保持前代"例外），首次和重建失败均在 message 中记录失败 Job（见 6.4.4/8.1.1）；下游按 E-17 自判——构建依赖统一存在性裁决（6.4.1 条件 2）见 v1 产物已发布可用则照常下发（best-effort 效果由依赖存在性裁决承担）。发布确认门禁（6.4.5）从本轮 Job 列表取得最新一代 Job 名称，不依赖 `specResults` 保存名称。
 
 `backfillJobs` 回填时将 `DispatchCount` 提升到当前值与同 spec 已核验 Job 最大派发代次的较大值，避免状态写入丢失后重复下发；Job 缺少派发代次 annotation 时不参与回填。
@@ -1675,7 +1684,7 @@ func rpmAvailable(sources []rpmMetaSource, name, constraint) bool {
 | E-15 | 多代 Job 时间字段缺失或非法 | 按多代排序规则处理 | 6.4.3 |
 | E-32 | single 稳定发布入口确认 | 仅 404/ReleaseNotPublished 正常省略稳定仓；网络、超时、408/429/5xx、其他 404 及损坏/不完整响应均可重试，不消耗包级失败预算；401/403、非法请求、Config 缺失/实例缺失等配置错误返回 PermanentError。这些请求错误暂停新派发但不阻止已有 Job 回填；恢复后重新确认，不使用过期探测结果。确认尚未发布且 bootstrap 仓为空时，写 RpmRepoUnavailable=True（reason=BootstrapRepoRequired），按 5.5 停止派发并失败收敛，不再等待仓库恢复 | 6.2.3 / Artifact Manager 9.3 |
 | E-16 | **RpmRepo 资源不存在** | 非 single 写 `RpmRepoRetrying=True`（reason=`RpmRepoNotFound`）并记录日志，本轮不持有 RpmRepo；首次建图与依赖裁决等待后续轮次，已有 Job 仍可回填。资源及所需元数据就绪后清除该条件，不因 404 次数停止。single 不调用 RpmRepo GET。contentURL 为空也是正常空态；XML 下载失败继续重试，连续解析失败与确定性错误按 E-29 处理 | 6.1 / B.4 / B.10 / E-29 |
-| E-17 | 直接上游 Failed | 不递归传播失败；按有效 required 和依赖存在性裁决 | 6.4.2 / 6.4.1 |
+| E-17 | 直接上游 Failed | 先检查扩散包的触发种子，再按有效 required 和依赖存在性裁决 | 6.4.2 / 6.4.1 |
 | E-18 | 构建依赖缺失或版本不满足 | 依赖不可满足与数据暂不可用分别处理 | 6.4.1 / B.10 / E-29 |
 | E-19 | **目标架构不在 spec 的 exclusiveArch 白名单内** | `specResults[key].status=ArchUnsupported`，message 留空，不提交 Job；其下游按 E-17 自判（不传播标记）；已有进行中 Job 的 spec 不回溯标记。判定基准/空列表解析期归一（运行期不出现空列表）/父 Build 同轮持有与查询失败处理/挂载点（initBuildInfo 步骤 3、advanceDownstream 步骤 4 创建 Job 前，`single` 同样在创建前执行）见权威节；**arch 为空**（Build/标签缺失或 arch 值为空，异常数据）→ 本轮跳过 exclusiveArch 校验（视为通过，数据缺失不误杀构建）+ 告警日志，后续轮次数据恢复后恢复校验 | 6.2 步骤 1.5 / 6.2 步骤 3 / C.3 / 8.1.1 |
 | E-20 | **所属 Project 处于 `Terminating`** | parentAbortGuard 置 BuildInfo 为 `Aborted` 中止终态并保留对象（Project 级联回收）+ 失效 dcgDict 缓存；Project 名 = `BuildInfo.metadata.namespace`（无 project-name label，取值来源唯一） | 6.1 级联路径 |

@@ -174,7 +174,7 @@ InstallFailed means building succeeded but install checking failed; artifacts ma
 
 ### 5.4 All-terminal predicate
 
-Every result must be terminal. Succeeded and InstallFailed must also reach effective required (ordinary nodes 1, cycle nodes 2; deterministic upstream build failure may cancel rebuilding; single uses 1). PrepareFailed, BuildFailed, RpmDependsMissing, and ArchUnsupported do not wait for dispatch counts.
+Every result must be terminal. Succeeded and InstallFailed must also reach effective required (ordinary nodes 1, cycle nodes 2; deterministic upstream build failure may cancel rebuilding; single uses 1). PrepareFailed, BuildFailed, RpmDependsMissing, Skipped, and ArchUnsupported do not wait for dispatch counts.
 
 Persist Prepared entries for the parsed build set before creating any Job. Retain preparation failures so partial success in a repository cannot hide failures. Completed means reconciliation ended, not universal success. Parent Build requires nonempty results with every entry Succeeded. An individually Aborted Job backfills BuildFailed; parent Build abort uses the entry guard.
 
@@ -333,6 +333,15 @@ buildSet = buildSet ∪ direct   # Do not repeat lookup using direct's provides
 - Full/single do not expand; no type queries historical rounds here. Empty incremental seeds yield an empty set. E-23 defines parse failures.
 - Throughout this document, “this round's complete specDepends” means the BuildInfo-level in-memory view held by reconciliation: reused on Processing hit, replaced on Pending reassembly/miss, never a persisted field.
 
+**First dispatch of direct dependents**
+
+Only `incremental` and `specified` record `triggerSeeds` at graph creation. For each non-seed, combine the original seeds matched by build and installation capabilities, deduplicate and sort by spec name. A seed keeps its independent build intent. Persist these names separately from version-aware provider edges and reuse them after restart. Graphs without the field retain their existing dispatch behavior.
+
+- Leave dependents `Prepared` during initialization, including zero-degree nodes and bootstrap breaks. Check triggers in Processing before the first dispatch.
+- Wait for all triggers to finish. If any produced RPMs (`Succeeded` or `InstallFailed`), wait for each productive seed's latest Job in the process repository's `sourceJobNames`, then apply normal dependency, architecture and resource checks.
+- If none produced output, set `Skipped` with a message such as `UpstreamBuildFailed: a, c` listing the triggers. Create no Job even if older RPMs remain available. This terminal result neither counts as a failed package nor clears an earlier failure.
+- Detect cycles among undispatched nodes using dependency waits and trigger waits. Waive only trigger waits within such a cycle so a seed can obtain its own prerequisite. Build dependency availability still applies. This does not change graph edges, bootstrap breaks, rebuild counts or existing Jobs.
+
 #### 6.2.3 Single builds (single)
 
 Single uses a **direct path**: assemble only selected specs, skip graphs and dependency gates, persist all result entries, then dispatch directly in batches of at most 20 CreateJob requests. Specs have no ordering or upstream waits. This subsection governs all single exemptions.
@@ -377,7 +386,7 @@ Shared init/advance writes deep-copy the old status and use reflect.DeepEqual fo
 
 Both conditions must hold for spec S:
 
-1. Every upstream in InDep ∪ InstallInDep is terminal: Succeeded, InstallFailed, PrepareFailed, BuildFailed, RpmDependsMissing, or ArchUnsupported. Failed upstreams do not trigger a separate upstream-artifact decision. Rebuild cancellation follows 6.4.2; undispatched downstream specs instead decide their own availability under condition 2. Missing dependencies mark **S itself** RpmDependsMissing without creating a Job, not recursively propagating failure through outDep (E-17).
+1. Every upstream in InDep ∪ InstallInDep is terminal: Succeeded, InstallFailed, PrepareFailed, BuildFailed, RpmDependsMissing, Skipped, or ArchUnsupported. Failed upstreams do not trigger a separate upstream-artifact decision. Rebuild cancellation follows 6.4.2; after the trigger check, undispatched downstream specs decide their own availability under condition 2. Missing dependencies mark **S itself** RpmDependsMissing without creating a Job, not recursively propagating failure through outDep (E-17).
 2. Every buildRequires entry in this round's specDepends, excluding buildRemoves, is available with its VersionConstraint in layered RpmMetaSources: RpmRepo first, then bootstrap sources in declared order. Within each source, try providesInfo capability lookup then RpmByName fallback (C.1/B.10). After successful upstream publication confirmation and terminal failed upstreams, remaining absence is real: set RpmDependsMissing with missing names. Existing v1/historical/alternative/bootstrap packages permit best-effort dispatch. Incomplete repository/metadata reads leave the decision pending, never “missing.” Empty contentURL is a normal empty RpmRepo layer: fall through to bootstrap without a failure count or pending decision. Install dependencies order builds but do not participate in this existence gate; runtime checking handles residual failures (6.4.6).
 
 Graph edges derive from version-aware matches of buildRequires or install dependency names to provider outputs (C.1), producing merged outDep, build inDep, and installInDep. Capability names need not equal RPM names (virtual provides/sonames); both lookup stages remain within each source before falling through to later layers. Invalid comparison candidates such as empty versions are unavailable, but RpmDependsMissing may be decided only after successful metadata reads. VersionSatisfies uses RPM epoch:version-release comparison.
@@ -390,7 +399,7 @@ During init, GetBootstrapBreaks supplies nodes whose first Job ignores indegree 
 
 Two failure relaxations apply:
 
-1. `effectiveRequired(S)=1` if any direct build/install upstream is BuildFailed, RpmDependsMissing, PrepareFailed, or ArchUnsupported; otherwise use DispatchRequirements(S). Cancel S's rebuild because failed upstreams will produce no new final artifacts. A successful v1 does not flip to failure merely because its required count was reduced. Completion, dispatch-count checks, and consistency gates all use effective required.
+1. `effectiveRequired(S)=1` if any direct build/install upstream is BuildFailed, RpmDependsMissing, PrepareFailed, Skipped, or ArchUnsupported; otherwise use DispatchRequirements(S). Cancel S's rebuild because failed upstreams will produce no new final artifacts. A successful v1 does not flip to failure merely because its required count was reduced. Completion, dispatch-count checks, and consistency gates all use effective required.
 2. If a final rebuild fails despite a successful earlier generation, the latest Job still yields BuildFailed with diagnostics—never retain the earlier result as the spec outcome. Downstream availability checks may nevertheless find usable published v1 artifacts and dispatch best-effort. Publication gates obtain the latest Job name from this round's listing, not a stored specResults name.
 
 backfillJobs raises DispatchCount to max(current count, highest verified generation for this spec), recovering lost status writes. Jobs without generation annotation do not contribute.
@@ -1444,7 +1453,7 @@ This table indexes scenarios and handling. The referenced sections are authorita
 | E-15 | Missing/invalid Job generation timestamps | Use the generation ordering rules | 6.4.3 |
 | E-32 | single stable publication probe | Only 404/ReleaseNotPublished normally omits the stable repo. Network/timeout, 408/429/5xx, other 404, or malformed/incomplete responses retry without consuming package failure budget. 401/403, invalid requests, missing Config/instance, and configuration errors return PermanentError. Pause new dispatch but allow existing Job backfill; probe again after recovery, without stale results. Confirmed unpublished state with no bootstrap repos persists RpmRepoUnavailable, reason BootstrapRepoRequired, and stops permanently under 5.5 | 6.2.3 / Artifact Manager 9.3 |
 | E-16 | RpmRepo absent | Non-single records RpmRepoRetrying, reason RpmRepoNotFound, and holds no RpmRepo that round. Initial graph/dependency decisions wait while Job backfill continues. Clear after resource/metadata readiness; repeated 404 does not stop dispatch permanently. single does not GET RpmRepo. Empty contentURL is normal; download failures retry, parse/deterministic failures follow E-29 | 6.1 / B.4 / B.10 |
-| E-17 | Direct upstream Failed | Do not propagate failure recursively; decide using effective required and dependency availability | 6.4.2 / 6.4.1 |
+| E-17 | Direct upstream Failed | Check expansion triggers first, then decide using effective required and dependency availability | 6.4.2 / 6.4.1 |
 | E-18 | Missing dependency or unsatisfied version | Distinguish unsatisfiable dependencies from temporarily unavailable data | 6.4.1 / B.10 |
 | E-19 | Target architecture outside exclusiveArch | Set ArchUnsupported with empty message, without a Job or downstream marker propagation. Do not retroactively mark specs with active Jobs. Check before initialization/advancement dispatch, including single. Missing/empty arch is anomalous: warn and skip the check this round, resuming when data recovers | 6.2 steps 1.5/3 / C.3 / 8.1.1 |
 | E-20 | Project Terminating | parentAbortGuard sets Aborted, retains BuildInfo for cascading cleanup, and invalidates dcgDict. Project name comes only from BuildInfo.namespace | 6.1 |

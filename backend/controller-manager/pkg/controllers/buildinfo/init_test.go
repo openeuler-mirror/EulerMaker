@@ -476,6 +476,18 @@ func TestInitSpecSeedsBeforeExpansion(t *testing.T) {
 				t.Fatalf("unexpected preparation failures: %+v", bi.Status.SpecResults)
 			}
 			jobs := jobSpecNames(t, client)
+			if slices.Contains(tc.seeds, "kernel") {
+				graph, err := client.GetBuildGraph(context.Background(), testNS, testBuild, false)
+				if err != nil || len(graph.Status.Nodes["consumer"].TriggerSeeds) != 0 || !slices.Equal(graph.Status.Nodes["kernel-user"].TriggerSeeds, []string{"kernel"}) {
+					t.Fatalf("repository seeds must remain independent: %v %+v", err, graph)
+				}
+			} else if slices.Contains(tc.want, "consumer") {
+				graph, err := client.GetBuildGraph(context.Background(), testNS, testBuild, false)
+				if err != nil || !slices.Equal(graph.Status.Nodes["consumer"].TriggerSeeds, []string{"haoc"}) ||
+					jobs["consumer"] || bi.Status.SpecResults.Entry("consumer").Status != ebsv1.SpecPrepared {
+					t.Fatalf("must persist expansion and wait even without an RPM provider: %v %+v %v", err, graph, jobs)
+				}
+			}
 			if tc.buildType == "single" && (len(jobs) != 3 || git.callCount() != 5) {
 				t.Fatalf("single must list two repositories and fetch only three specs: jobs=%v calls=%v", jobs, git.calls)
 			}

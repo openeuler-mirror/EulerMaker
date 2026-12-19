@@ -3,6 +3,7 @@ package buildinfo
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -239,13 +240,35 @@ func TestExpandBuildSetUsesOnlyOriginalSeeds(t *testing.T) {
 		"c": {SpecName: "c", BuildRequires: map[string]ebsv1.VersionConstraint{"b": {}}},
 	}
 
-	got := expandBuildSet(map[string]specparse.SpecDepend{"a": full["a"]}, full, nil)
+	got, triggers := expandBuildSet(map[string]specparse.SpecDepend{"a": full["a"]}, full, nil)
+	if len(triggers) != 1 || len(triggers["b"]) != 1 || triggers["b"][0] != "a" {
+		t.Fatal(triggers)
+	}
 	if len(got) != 2 || got["a"].SpecName != "a" || got["b"].SpecName != "b" {
 		t.Fatalf("build set = %v, want only a and b", got)
 	}
 
-	got = expandBuildSet(map[string]specparse.SpecDepend{"a": full["a"], "b": full["b"]}, full, nil)
+	got, triggers = expandBuildSet(map[string]specparse.SpecDepend{"a": full["a"], "b": full["b"]}, full, nil)
+	if len(triggers) != 1 || len(triggers["c"]) != 1 || triggers["c"][0] != "b" {
+		t.Fatal(triggers)
+	}
 	if len(got) != 3 || got["c"].SpecName != "c" {
 		t.Fatalf("build set with two seeds = %v, want a, b and c", got)
+	}
+}
+
+func TestExpansionCombinesBuildAndInstallTriggers(t *testing.T) {
+	seeds := map[string]specparse.SpecDepend{
+		"a": {Provides: []string{"virtual", "virtual"}},
+		"c": {Provides: []string{"virtual"}},
+		"d": {},
+	}
+	full := map[string]specparse.SpecDepend{
+		"b": {BuildRequires: map[string]ebsv1.VersionConstraint{"virtual": {}, "a": {}}},
+	}
+	repo := testSources(testRpm("libd", "d", "1"), testRpm("b", "b", "1", "libd")).RepoLayer
+	_, triggers := expandBuildSet(seeds, full, repo)
+	if !slices.Equal(triggers["b"], []string{"a", "c", "d"}) {
+		t.Fatal(triggers)
 	}
 }

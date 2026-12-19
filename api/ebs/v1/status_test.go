@@ -96,7 +96,7 @@ func TestBuildEnumsJSON(t *testing.T) {
 
 func TestSpecResultPhase(t *testing.T) {
 	checkEnum[SpecResultPhase](t, SpecResultPhaseValues,
-		"Pending Prepared PrepareFailed Running BuildFailed RpmDependsMissing InstallFailed Succeeded ArchUnsupported")
+		"Pending Prepared PrepareFailed Running BuildFailed RpmDependsMissing InstallFailed Succeeded Skipped ArchUnsupported")
 	for _, tc := range []struct {
 		phase          SpecResultPhase
 		terminal       bool
@@ -110,6 +110,7 @@ func TestSpecResultPhase(t *testing.T) {
 		{SpecRpmDependsMissing, true, false},
 		{SpecInstallFailed, true, true},
 		{SpecSucceeded, true, true},
+		{SpecSkipped, true, false},
 		{SpecArchUnsupported, true, false},
 	} {
 		t.Run(string(tc.phase), func(t *testing.T) {

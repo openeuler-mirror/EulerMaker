@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 
 	"controller-manager/pkg/controller"
 	"controller-manager/pkg/controllers/buildinfo/rpmver"
@@ -166,6 +167,73 @@ func (c *Controller) appendInstallEdges(
 	return persisted, controller.ReconcileResult{}, nil
 }
 
+// checkTriggerSeeds decides only first dispatches. A skipped spec did not attempt a build,
+// so it cannot count as a failure or supersede a previous failure.
+func (c *Controller) checkTriggerSeeds(
+	ctx context.Context,
+	round *reconcileRound,
+	dcg *DcgDict,
+	published map[string]bool,
+) (map[string]bool, controller.ReconcileResult, error) {
+	if round.build.Spec.BuildType != ebsv1.BuildTypeIncremental && round.build.Spec.BuildType != ebsv1.BuildTypeSpecified {
+		return nil, controller.ReconcileResult{}, nil
+	}
+	waiting := map[string]bool{}
+	var cycles map[string]int
+	var next *ebsv1.BuildInfo
+	for name, node := range dcg.nodes {
+		if len(node.TriggerSeeds) == 0 {
+			continue
+		}
+		result := round.specResult(name)
+		if result.DispatchCount != 0 || result.Status != ebsv1.SpecPrepared {
+			continue
+		}
+		hasOutput, pending := false, false
+		for _, seed := range node.TriggerSeeds {
+			status := round.specResult(seed).Status
+			if status.BuildSucceeded() {
+				hasOutput = true
+			}
+			if status.IsTerminal() {
+				continue
+			}
+			pending = true
+			if status != ebsv1.SpecPrepared {
+				waiting[name] = true
+				break
+			}
+			if cycles == nil {
+				cycles = dcg.triggerWaitCycles(round)
+			}
+			if cycles[name] == 0 || cycles[name] != cycles[seed] {
+				waiting[name] = true
+				break
+			}
+		}
+		if waiting[name] {
+			continue
+		}
+		if hasOutput || pending {
+			if !outputsPublished(round, node.TriggerSeeds, published) {
+				waiting[name] = true
+			}
+			continue
+		}
+		if next == nil {
+			next = round.current.DeepCopy()
+		}
+		result.Status = ebsv1.SpecSkipped
+		setSpecMessage(&result, "UpstreamBuildFailed: "+strings.Join(node.TriggerSeeds, ", "))
+		next.Status.SpecResults[round.specKey(name)] = result
+	}
+	if next != nil {
+		result, err := c.writeStatus(ctx, round, next)
+		return waiting, result, err
+	}
+	return waiting, controller.ReconcileResult{}, nil
+}
+
 // advanceDownstream traverses specs in graph order, skipping those already complete or running. An initial bootstrap
 // dispatch skips upstream gates but still checks architecture and build-requires availability.
 func (c *Controller) advanceDownstream(
@@ -183,13 +251,21 @@ func (c *Controller) advanceDownstream(
 		return c.handleArtifactURLFailure(ctx, round, err)
 	}
 	dispatch := &roundDispatch{arch: round.build.Spec.Arch, contentURL: contentURL}
+	published := publishedSpecs(round, bySpec)
+	waiting, result, err := c.checkTriggerSeeds(ctx, round, dcg, published)
+	if err != nil || result != (controller.ReconcileResult{}) {
+		return result, err
+	}
 	for _, name := range dcg.SortedNodes() {
+		if waiting[name] {
+			continue
+		}
 		ss := round.specResult(name)
 		node := dcg.Node(name)
 		if ss.DispatchCount >= effectiveRequired(dcg, round, name, required) {
 			continue
 		}
-		if ss.Status == ebsv1.SpecRunning || failedSpecBuildStatus(ss.Status) {
+		if ss.Status == ebsv1.SpecRunning || specWithoutOutput(ss.Status) {
 			continue // do not redispatch an in-flight or failed spec
 		}
 		depend, ok := asm.depends[name]
@@ -216,7 +292,7 @@ func (c *Controller) advanceDownstream(
 				}
 			}
 			// Successful upstream outputs must be published before dispatch.
-			if !upstreamOutputsPublished(round, dcg, name, bySpec) {
+			if !outputsPublished(round, upstreamNames(node), published) {
 				continue
 			}
 		}
@@ -225,7 +301,7 @@ func (c *Controller) advanceDownstream(
 			result != (controller.ReconcileResult{}) {
 			return result, err
 		}
-		if ss = round.specResult(name); failedSpecBuildStatus(ss.Status) {
+		if ss = round.specResult(name); specWithoutOutput(ss.Status) {
 			continue
 		}
 		// Build-requires availability is checked even for bootstrap dispatches.
@@ -233,7 +309,7 @@ func (c *Controller) advanceDownstream(
 			result != (controller.ReconcileResult{}) {
 			return result, err
 		}
-		if ss = round.specResult(name); failedSpecBuildStatus(ss.Status) {
+		if ss = round.specResult(name); specWithoutOutput(ss.Status) {
 			continue
 		}
 		if result, err := c.dispatchSpec(
@@ -275,7 +351,7 @@ func upstreamsTerminal(dcg *DcgDict, round *reconcileRound, spec string) bool {
 // hasFailedUpstream reports whether any direct upstream failed.
 func hasFailedUpstream(dcg *DcgDict, round *reconcileRound, spec string) bool {
 	for _, up := range upstreamNames(dcg.Node(spec)) {
-		if failedSpecBuildStatus(round.specResult(up).Status) {
+		if specWithoutOutput(round.specResult(up).Status) {
 			return true
 		}
 	}
@@ -318,26 +394,27 @@ func rebuildConsistencySatisfied(
 	return true
 }
 
-// upstreamOutputsPublished checks publish confirmation:
-// for every Succeeded direct upstream, the latest-generation Job's name must be a member of the same-name RpmRepo
-// status.repository.sourceJobNames (the only publish credential). Failed upstreams are skipped (their Job is never
-// consumed). The RpmRepo object is the guard-held one, and Jobs come from this round's List — no extra queries.
-func upstreamOutputsPublished(round *reconcileRound, dcg *DcgDict, spec string, bySpec map[string][]ebsv1.Job) bool {
+// Only the latest Job of each spec can confirm publication for this round.
+func publishedSpecs(round *reconcileRound, bySpec map[string][]ebsv1.Job) map[string]bool {
+	if !round.rpmRepoHeld || round.rpmRepo.Status.Repository == nil {
+		return nil
+	}
+	jobs := map[string]bool{}
+	for _, name := range round.rpmRepo.Status.Repository.SourceJobNames {
+		jobs[name] = true
+	}
 	published := map[string]bool{}
-	if round.rpmRepoHeld && round.rpmRepo.Status.Repository != nil {
-		for _, name := range round.rpmRepo.Status.Repository.SourceJobNames {
+	for name, group := range bySpec {
+		if latest := latestJob(group); latest != nil && jobs[latest.Name] {
 			published[name] = true
 		}
 	}
-	for _, up := range upstreamNames(dcg.Node(spec)) {
-		if !round.specResult(up).Status.BuildSucceeded() {
-			continue
-		}
-		group := bySpec[up]
-		if len(group) == 0 {
-			return false
-		}
-		if !published[latestJob(group).Name] {
+	return published
+}
+
+func outputsPublished(round *reconcileRound, upstreams []string, published map[string]bool) bool {
+	for _, up := range upstreams {
+		if round.specResult(up).Status.BuildSucceeded() && !published[up] {
 			return false
 		}
 	}
@@ -357,7 +434,7 @@ func effectiveRequired(dcg *DcgDict, round *reconcileRound, spec string, require
 	}
 	if node := dcg.Node(spec); node != nil {
 		for _, up := range upstreamNames(node) {
-			if failedSpecBuildStatus(round.specResult(up).Status) {
+			if specWithoutOutput(round.specResult(up).Status) {
 				return 1
 			}
 		}

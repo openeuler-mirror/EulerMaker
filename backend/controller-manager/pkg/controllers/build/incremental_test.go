@@ -281,6 +281,8 @@ func TestIncrementalInheritsUnresolvedFailuresAcrossSpecifiedRounds(t *testing.T
 				"now-unsupported/a.spec":     {Status: ebsv1.SpecArchUnsupported},
 				"unsupported-changed/a.spec": {Status: ebsv1.SpecArchUnsupported},
 				"siblings/c.spec":            {Status: ebsv1.SpecArchUnsupported},
+				"siblings/b.spec":            {Status: ebsv1.SpecSkipped},
+				"siblings/d.spec":            {Status: ebsv1.SpecSkipped},
 			})
 			c := newTestController(t, api, newTestClock())
 			if _, err := c.sync(context.Background(), "project-a/build-a"); err != nil {
