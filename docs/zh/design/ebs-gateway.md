@@ -1350,6 +1350,8 @@ Service Token 的资源权限仅按 4.3.1，不继承下表中的公开读取或
 
 未列出的资源、子资源和 `/api/*` 别名不对外开放；匿名不能 watch 或写入。Project 范围资源的原生全局路径也不开放。完整的角色差异、Runner 字段限制和 Job 中止特例以第 4.8 节为准。
 
+工程 Job 列表透传 `sortBy=-status.startTime` 和 `continue`，由 API Server 在分页前按开始时间倒序排列。每页仍以 100 条为上限，Watch 不支持该排序参数。
+
 历史 Job 的 [oldjobs 路由](ebs-apiserver.md#历史-job-归档ebs-oldjobs) 加入公开读取白名单，沿用普通 Job 读取的 Token 校验、限流、分页及字段选择透传规则。不注册 `/status`、Watch 或写方法；全局 oldjobs 和 Job `/archive` 仅用于内部访问，不经过 Gateway 对外开放。既有 jobs 路由不自动回退到归档数据。
 
 ### 5.2 Watch 透传

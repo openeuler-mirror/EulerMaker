@@ -2301,6 +2301,7 @@ func TestJobListRoute(t *testing.T) {
 		want                        int
 	}{
 		{"anonymous list", "", "", "100", 200},
+		{"package history", "", "limit=20&sortBy=-status.startTime&continue=next&labelSelector=ebs.io%2Fpackage-name%3Drpm", "20", 200},
 		{"public user list", "outsider", "limit=200", "100", 200},
 		{"watch owner", "alice", "watch=true&limit=500", "500", 200},
 		{"watch member", "bob", "watch=true", "", 200},
@@ -2326,6 +2327,10 @@ func TestJobListRoute(t *testing.T) {
 					body = `{"metadata":{"name":"team","labels":{"ebs.io/member-user.alice":"owner","ebs.io/member-user.bob":"builder","ebs.io/member-user.admin-member":"builder"}}}`
 				case "/apis/ebs/v1/projects/team/jobs":
 					forwarded = true
+					if tc.name == "package history" && (r.URL.Query().Get("sortBy") != "-status.startTime" ||
+						r.URL.Query().Get("continue") != "next" || r.URL.Query().Get("labelSelector") != "ebs.io/package-name=rpm") {
+						t.Fatalf("history query changed: %s", r.URL.RawQuery)
+					}
 					if r.URL.Query().Get("limit") != tc.limit {
 						t.Fatalf("unexpected query: %s", r.URL.RawQuery)
 					}

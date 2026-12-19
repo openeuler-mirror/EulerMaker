@@ -2,11 +2,13 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/emicklei/go-restful/v3"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -17,27 +19,16 @@ import (
 	"k8s.io/apiserver/pkg/endpoints"
 	genericapirequest "k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/registry/rest"
+	genericapiserver "k8s.io/apiserver/pkg/server"
+	"k8s.io/apiserver/pkg/storage"
 
 	ebsv1 "ebs-api/ebs/v1"
+	jobstore "ebs-apiserver/pkg/registry/ebs/job"
 	esclient "ebs-apiserver/pkg/storage/es"
 )
 
-func TestOldJobsHTTPRoutes(t *testing.T) {
-	deletes := 0
-	client := esclient.NewClientForTesting("http://es", &http.Client{Transport: confTransport(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Path != "/ebs-oldjobs/_doc/project/job" {
-			t.Fatalf("ES path=%s", r.URL.Path)
-		}
-		if r.Method == http.MethodPut {
-			deletes++
-			q := r.URL.Query()
-			if q.Get("if_seq_no") != "99" || q.Get("if_primary_term") != "1" || q.Get("refresh") != "wait_for" {
-				t.Fatalf("delete query=%s", r.URL.RawQuery)
-			}
-			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"_seq_no":100,"_primary_term":1}`))}, nil
-		}
-		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"_id":"project/job","_seq_no":99,"_primary_term":1,"_source":{"data":{"apiVersion":"ebs/v1","kind":"Job","metadata":{"name":"job","namespace":"project","uid":"uid","resourceVersion":"123","labels":{"ebs.io/build-name":"build"}},"spec":{"priority":1},"status":{"phase":"Succeeded"}}}}`))}, nil
-	})})
+func jobRoutes(t *testing.T, client *esclient.Client) (*restful.Container, *jobstore.Lifecycle) {
+	t.Helper()
 	info, _, err := CreateAPIGroupInfo(testRESTOptions(), client)
 	if err != nil {
 		t.Fatal(err)
@@ -59,6 +50,26 @@ func TestOldJobsHTTPRoutes(t *testing.T) {
 	if _, _, err := group.InstallREST(container); err != nil {
 		t.Fatal(err)
 	}
+	return container, storage["jobs"].(*jobstore.Lifecycle)
+}
+
+func TestOldJobsHTTPRoutes(t *testing.T) {
+	deletes := 0
+	client := esclient.NewClientForTesting("http://es", &http.Client{Transport: confTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/ebs-oldjobs/_doc/project/job" {
+			t.Fatalf("ES path=%s", r.URL.Path)
+		}
+		if r.Method == http.MethodPut {
+			deletes++
+			q := r.URL.Query()
+			if q.Get("if_seq_no") != "99" || q.Get("if_primary_term") != "1" || q.Get("refresh") != "wait_for" {
+				t.Fatalf("delete query=%s", r.URL.RawQuery)
+			}
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"_seq_no":100,"_primary_term":1}`))}, nil
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"_id":"project/job","_seq_no":99,"_primary_term":1,"_source":{"data":{"apiVersion":"ebs/v1","kind":"Job","metadata":{"name":"job","namespace":"project","uid":"uid","resourceVersion":"123","labels":{"ebs.io/build-name":"build"}},"spec":{"priority":1},"status":{"phase":"Succeeded"}}}}`))}, nil
+	})})
+	container, _ := jobRoutes(t, client)
 	methods := map[string][]string{}
 	for _, service := range container.RegisteredWebServices() {
 		for _, route := range service.Routes() {
@@ -176,4 +187,90 @@ func TestRunnerJobWatchIsLongRunning(t *testing.T) {
 			t.Errorf("check(%q)=%v want %v", test.path, got, test.want)
 		}
 	}
+}
+
+type historyStorage struct {
+	fakeStorage
+	t       *testing.T
+	resumed bool
+}
+
+func (s *historyStorage) GetList(_ context.Context, key string, opts storage.ListOptions, obj runtime.Object) error {
+	if key != "/test/demo" || opts.Predicate.Label.String() != "ebs.io/package-name=rpm" {
+		s.t.Fatalf("scope or selector lost: %s %v", key, opts.Predicate.Label)
+	}
+	out := obj.(*ebsv1.JobList)
+	out.ResourceVersion = "42"
+	add := func(name string, start int64) {
+		job := ebsv1.Job{ObjectMeta: metav1.ObjectMeta{Name: name, CreationTimestamp: metav1.NewTime(time.Unix(30, 0))}}
+		if start != 0 {
+			job.Status.StartTime = metav1.NewTime(time.Unix(start, 0))
+		}
+		out.Items = append(out.Items, job)
+	}
+	if opts.Predicate.Continue == "" {
+		if s.resumed && (opts.ResourceVersion != "42" || opts.ResourceVersionMatch != metav1.ResourceVersionMatchExact) {
+			s.t.Fatalf("unexpected snapshot: %+v", opts)
+		}
+		add("a", 10)
+		add("b", 20)
+		out.Continue = "native"
+		return nil
+	}
+	if opts.Predicate.Continue != "native" || opts.ResourceVersion != "" || opts.ResourceVersionMatch != "" {
+		s.t.Fatalf("invalid native continuation: %+v", opts)
+	}
+	add("c", 20)
+	add("d", 0)
+	return nil
+}
+
+func TestProjectJobHistoryPagination(t *testing.T) {
+	container, jobs := jobRoutes(t, esclient.NewClientForTesting("http://es", http.DefaultClient))
+	db := &historyStorage{t: t}
+	jobs.Storage.Storage = db
+	handler := &genericapiserver.APIServerHandler{GoRestfulContainer: container}
+	handler.FullHandlerChain = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		info := &genericapirequest.RequestInfo{IsResourceRequest: true, APIGroup: "ebs", APIVersion: "v1", Resource: "jobs", Namespace: "demo", Verb: "list"}
+		container.ServeHTTP(w, r.WithContext(genericapirequest.WithRequestInfo(r.Context(), info)))
+	})
+	installProjectAliasRoutes(&genericapiserver.GenericAPIServer{Handler: handler})
+	get := func(query string, status int) ebsv1.JobList {
+		t.Helper()
+		r := httptest.NewRequest("GET", "/apis/ebs/v1/projects/demo/jobs?"+query, nil)
+		w := httptest.NewRecorder()
+		withFieldProjection(container).ServeHTTP(w, r)
+		if w.Code != status {
+			t.Fatalf("query=%s status=%d body=%s", query, w.Code, w.Body)
+		}
+		var result ebsv1.JobList
+		if status == 200 {
+			if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || strings.Contains(w.Body.String(), `"status"`) {
+				t.Fatalf("projected response: %s", w.Body)
+			}
+		}
+		return result
+	}
+	const filter = "labelSelector=ebs.io%2Fpackage-name%3Drpm&includeFields=metadata.name&limit=2"
+	native := get(filter, 200)
+	if native.Continue != "native" || native.Items[0].Name != "a" {
+		t.Fatalf("default ordering changed: %+v", native)
+	}
+	const sorted = filter + "&sortBy=-status.startTime"
+	first := get(sorted, 200)
+	if len(first.Items) != 2 || first.Items[0].Name != "d" || first.Items[1].Name != "b" || first.Continue == "" || first.RemainingItemCount == nil || *first.RemainingItemCount != 2 {
+		t.Fatalf("first page: %+v", first)
+	}
+	db.resumed = true
+	second := get(sorted+"&continue="+first.Continue, 200)
+	if len(second.Items) != 2 || second.Items[0].Name != "c" || second.Items[1].Name != "a" || second.Continue != "" || second.RemainingItemCount == nil || *second.RemainingItemCount != 0 {
+		t.Fatalf("second page: %+v", second)
+	}
+	get(sorted+"&continue=invalid", 400)
+	get(sorted+"&continue="+first.Continue+"&excludeFields=spec", 400)
+	get(sorted+"&resourceVersion=42", 400)
+	get(filter+"&sortBy=unknown", 400)
+	get(sorted+"&watch=true", 400)
+	get(sorted+"&sortBy=-status.startTime", 400)
+	get(strings.Replace(sorted, "limit=2", "limit=101", 1), 400)
 }
