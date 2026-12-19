@@ -12,7 +12,7 @@ EulerMaker 是面向 openEuler 及其衍生发行版的软件包构建系统，�
 - 构建管理：支持全量、增量、指定增量和 single 构建。指定增量和 single 可通过 API 选择仓库或具体文件（如 `kernel/haoc-kernel.spec`）；single 仅指定一项时可通过 `ebs.io/git-ref` 指定 PR 等完整引用。软件包构建历史按开始时间倒序分页，展示 Build 显式指定的 Git ref 和实际构建的 Commit ID。非 single 构建可控制是否发布。
 - 调度与执行：支持构建优先级、资源匹配、标签选择及污点容忍，通过门禁资源池隔离任务；Runner 支持 Docker 和 containerd 原生客户端。
 - 产物与仓库服务：提供日志查看与下载、产物上传、可选 RPM 签名、构建阶段文件签名、过程仓物化及正式仓发布。
-- 访问控制：支持本地或 OAuth 登录、个人访问凭证、工程 owner/member 授权及 Runner/Service 机器账号；ebsctl 使用个人访问凭证登录，Service 账号按工程范围和操作权限接入自动化流程。
+- 访问控制：支持本地或 OAuth 登录、个人访问凭证、工程多所有者与构建者分级授权及 Runner/Service 机器账号；ebsctl 使用个人访问凭证登录，Service 账号按工程范围和操作权限接入自动化流程。
 - 集中运维：Web 控制台支持构建状态、依赖图谱、Runner 详情及标签/污点管理，统一维护构建配置、按软件包名和架构匹配的资源规则、服务地址、脚本和账号；工程 owner 可在工程配置页编辑注解；`ebs.io/artifacts` 仅 Ops/Admin owner 可设置；用户可管理个人访问凭证，Admin 可调整按工程 owner 统计的工程数量软配额。
 - 软件包清单同步：可选 Release Management 插件周期读取社区清单，更新工程软件包列表，提供差异预览和手动同步。
 

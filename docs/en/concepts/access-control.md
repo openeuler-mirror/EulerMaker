@@ -7,13 +7,14 @@ Reading public build information and modifying a project require different permi
 
 ## Users and project members
 
-Users log in with local passwords or OAuth and have User, Ops, or Admin roles. Ops/Admin handle operations or account administration, but project operations still follow specific owner/member rules. These roles do not automatically grant write access to every project.
+Users log in with local passwords or OAuth and have User, Ops, or Admin roles. Ops/Admin handle operations or account administration, but project operations still follow specific owner/builder rules. These roles do not automatically grant write access to every project.
 
 | Operation | Main permission boundary |
 | --- | --- |
 | Read public project and build resources | Public reads allowed; supplied Tokens must still be valid |
-| Modify project configuration | Project owner; some system labels additionally require Ops/Admin |
-| Create or abort builds | Project owner/member |
+| Modify project configuration (spec) | Project owner |
+| Manage members, labels and annotations | Project owner; some fields also require Ops/Admin |
+| Create or abort builds, abort jobs, watch project jobs | Project owner or builder |
 | Delete builds | Project owner, subject to resource state and other conditions |
 | Manage user project quotas | Admin login JWT |
 
@@ -44,7 +45,7 @@ Gateway reads current authorization on every request, so changing account grants
 User quotas limit owned Project counts. Newly registered users default to 20; existing users without a quota are unlimited.
 Zero prevents new projects; removing the quota configuration removes the limit.
 
-Quotas count by owner and apply equally to Admin, Ops, and ordinary users. Exceeding the limit neither deletes existing projects nor prevents their builds.
+A project can have multiple owners. It counts once against each owner’s quota, never a builder’s. Assign another active owner before removing, demoting, disabling or deleting the last active owner. Quotas apply equally to Admin, Ops, and ordinary users. Exceeding the limit neither deletes existing projects nor prevents their builds.
 These are currently soft quotas: concurrent creation and delayed query visibility may temporarily exceed limits.
 
 Project-count quotas are neither CPU/memory quotas nor build-concurrency limits. Task resource matching follows [scheduling and execution](scheduling.md).
