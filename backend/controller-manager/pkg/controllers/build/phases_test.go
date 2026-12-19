@@ -383,11 +383,13 @@ func TestProcessingBuildSingleAggregation(t *testing.T) {
 
 func TestAggregateSpecResultsIsIndependentOfMapOrder(t *testing.T) {
 	first := map[string]ebsv1.SpecResult{}
+	first["consumer"] = ebsv1.SpecResult{Status: ebsv1.SpecSkipped}
 	first["gcc"] = ebsv1.SpecResult{Status: ebsv1.SpecSucceeded}
 	first["glibc"] = ebsv1.SpecResult{Status: ebsv1.SpecBuildFailed}
 	second := map[string]ebsv1.SpecResult{}
 	second["glibc"] = ebsv1.SpecResult{Status: ebsv1.SpecBuildFailed}
 	second["gcc"] = ebsv1.SpecResult{Status: ebsv1.SpecSucceeded}
+	second["consumer"] = ebsv1.SpecResult{Status: ebsv1.SpecSkipped}
 	firstResult, firstSpec := aggregateSpecResults(testSpecResults(first))
 	secondResult, secondSpec := aggregateSpecResults(testSpecResults(second))
 	if firstResult != secondResult || firstSpec != secondSpec || firstResult || firstSpec != "glibc" {

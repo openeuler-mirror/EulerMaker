@@ -769,3 +769,127 @@ func TestAdvanceEmptySpecResultsWaits(t *testing.T) {
 		t.Fatalf("jobs = %d, want 0", got)
 	}
 }
+
+func TestDispatchAfterSeedFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind     string
+		expanded, skip bool
+	}{
+		{"incremental downstream", "incremental", true, true},
+		{"specified downstream", "specified", true, true},
+		{"independent seed", "specified", false, false},
+		{"legacy graph", "incremental", false, false},
+		{"full uses available RPM", "full", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, client, _, _ := newTestController(t)
+			bi := testBuildInfoObj(ebsv1.BuildInfoProcessing)
+			nodes := dcgStateAB()
+			b := nodes["b"]
+			if tc.expanded {
+				b.TriggerSeeds = []string{"a"}
+				nodes["b"] = b
+			}
+			client.SeedBuildGraph(bi, nodes)
+			bi.Status.SpecResults = testSpecResults(map[string]ebsv1.SpecResult{
+				"a": {Status: ebsv1.SpecBuildFailed, DispatchCount: 1}, "b": {},
+			})
+			dep := dependEntry("b")
+			dep.BuildRequires = map[string]ebsv1.VersionConstraint{"a": {}}
+			seedProcessingRound(client, c, bi, map[string]specparse.SpecDepend{"a": dependEntry("a"), "b": dep}, testSources(testRpm("a", "a", "1")))
+			build := testBuildObj(tc.kind, "repo1/a.spec")
+			if tc.name == "independent seed" {
+				build.Spec.Packages = append(build.Spec.Packages, "repo1/b.spec")
+			}
+			client.SeedBuild(build)
+			reconcileOnce(t, c)
+			got := getBuildInfo(t, client)
+			result := got.Status.SpecResults.Entry("b")
+			if tc.skip {
+				requirePhase(t, got, ebsv1.BuildInfoCompleted)
+				if result.Status != ebsv1.SpecSkipped || result.Message != "UpstreamBuildFailed: a" || result.DispatchCount != 0 || len(listJobs(t, client)) != 0 {
+					t.Fatalf("unexpected downstream result %+v", result)
+				}
+			} else if !jobSpecNames(t, client)["b"] {
+				t.Fatalf("expected downstream job, got %+v", result)
+			}
+		})
+	}
+}
+
+func TestMultipleTriggersWithoutProviderEdges(t *testing.T) {
+	c, client, _, _ := newTestController(t)
+	bi := testBuildInfoObj(ebsv1.BuildInfoProcessing)
+	client.SeedBuildGraph(bi, map[string]ebsv1.BuildGraphNode{
+		"a": {}, "b": {TriggerSeeds: []string{"a", "c"}}, "c": {},
+	})
+	bi.Status.SpecResults = testSpecResults(map[string]ebsv1.SpecResult{
+		"a": {Status: ebsv1.SpecBuildFailed}, "b": {}, "c": {Status: ebsv1.SpecRunning, DispatchCount: 1},
+	})
+	seeded := seedProcessingRound(client, c, bi, map[string]specparse.SpecDepend{
+		"a": dependEntry("a"), "b": dependEntry("b"), "c": dependEntry("c"),
+	}, testSources())
+	client.SeedBuild(testBuildObj("specified", "repo1/a.spec", "repo1/c.spec"))
+	reconcileOnce(t, c)
+	if getBuildInfo(t, client).Status.SpecResults.Entry("b").Status != ebsv1.SpecPrepared {
+		t.Fatal("must wait for c")
+	}
+	job := seedJobAt(client, seeded, "c", 1, ebsv1.JobSucceeded, testStart)
+	reconcileOnce(t, c)
+	if jobSpecNames(t, client)["b"] {
+		t.Fatal("must wait for publication")
+	}
+	repo := testRpmRepoObj(testRepoURL)
+	repo.Status.Repository.SourceJobNames = []string{job.Name}
+	client.SeedRpmRepo(repo)
+	reconcileOnce(t, c)
+	if !jobSpecNames(t, client)["b"] {
+		t.Fatal("one published trigger should suffice")
+	}
+}
+
+func TestExpansionCannotBlockItsOwnSeed(t *testing.T) {
+	for _, bootstrap := range []bool{false, true} {
+		c, client, _, _ := newTestController(t)
+		bi := testBuildInfoObj(ebsv1.BuildInfoProcessing)
+		a := ebsv1.BuildGraphNode{InDep: map[string]ebsv1.VersionConstraint{"b": {}}}
+		b := ebsv1.BuildGraphNode{TriggerSeeds: []string{"a"}, OutDep: []string{"a"}}
+		if bootstrap {
+			a.OutDep = []string{"b"}
+			b.InDep = map[string]ebsv1.VersionConstraint{"a": {}}
+			b.BootstrapBreak = true
+		}
+		client.SeedBuildGraph(bi, map[string]ebsv1.BuildGraphNode{"a": a, "b": b})
+		bi.Status.SpecResults = testSpecResults(map[string]ebsv1.SpecResult{"a": {}, "b": {}})
+		seedProcessingRound(client, c, bi, map[string]specparse.SpecDepend{"a": dependEntry("a"), "b": dependEntry("b")}, testSources())
+		client.SeedBuild(testBuildObj("incremental", "repo1/a.spec"))
+		reconcileOnce(t, c)
+		if !jobSpecNames(t, client)["b"] {
+			t.Fatalf("seed waits on downstream, need dispatch (bootstrap=%t)", bootstrap)
+		}
+	}
+}
+
+func TestAllTriggersWithoutOutputSkipDependents(t *testing.T) {
+	c, client, _, _ := newTestController(t)
+	bi := testBuildInfoObj(ebsv1.BuildInfoProcessing)
+	client.SeedBuildGraph(bi, map[string]ebsv1.BuildGraphNode{
+		"a": {}, "b": {TriggerSeeds: []string{"a", "c"}}, "c": {}, "d": {TriggerSeeds: []string{"a", "c"}},
+	})
+	bi.Status.SpecResults = testSpecResults(map[string]ebsv1.SpecResult{
+		"a": {Status: ebsv1.SpecRpmDependsMissing}, "b": {}, "c": {Status: ebsv1.SpecBuildFailed}, "d": {},
+	})
+	seedProcessingRound(client, c, bi, map[string]specparse.SpecDepend{
+		"a": dependEntry("a"), "b": dependEntry("b"), "c": dependEntry("c"), "d": dependEntry("d"),
+	}, testSources())
+	client.SeedBuild(testBuildObj("incremental", "repo1/a.spec", "repo1/c.spec"))
+	reconcileOnce(t, c)
+	got := getBuildInfo(t, client)
+	requirePhase(t, got, ebsv1.BuildInfoCompleted)
+	for _, name := range []string{"b", "d"} {
+		result := got.Status.SpecResults.Entry(name)
+		if result.Status != ebsv1.SpecSkipped || result.Message != "UpstreamBuildFailed: a, c" || len(listJobs(t, client)) != 0 {
+			t.Fatalf("expected skipped dependent %s, got %+v", name, result)
+		}
+	}
+}

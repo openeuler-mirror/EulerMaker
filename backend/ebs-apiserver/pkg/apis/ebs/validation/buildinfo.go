@@ -55,6 +55,9 @@ func ValidateBuildInfoStatusUpdate(newObj, oldObj *ebsv1.BuildInfo) field.ErrorL
 			}
 			names[result.SpecName] = key
 		}
+		if result.Status == ebsv1.SpecSkipped && result.DispatchCount != 0 {
+			allErrs = append(allErrs, field.Invalid(p.Child("dispatchCount"), result.DispatchCount, "skipped specs cannot have dispatches"))
+		}
 		if result.DispatchCount < 0 {
 			allErrs = append(allErrs, field.Invalid(p.Child("dispatchCount"), result.DispatchCount, "must not be negative"))
 		}

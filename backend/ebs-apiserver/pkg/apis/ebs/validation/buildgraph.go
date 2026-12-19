@@ -2,6 +2,7 @@ package validation
 
 import (
 	"reflect"
+	"slices"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -28,6 +29,15 @@ func ValidateBuildGraph(obj *ebsv1.BuildGraph) field.ErrorList {
 	for name, node := range nodes {
 		if name == "" {
 			errs = append(errs, field.Invalid(path, name, "node name must not be empty"))
+		}
+		for i, seed := range node.TriggerSeeds {
+			p := path.Key(name).Child("triggerSeeds").Index(i)
+			target, exists := nodes[seed]
+			if !exists || seed == name || len(target.TriggerSeeds) != 0 {
+				errs = append(errs, field.Invalid(p, seed, "must reference an original seed in this graph"))
+			} else if i > 0 && seed <= node.TriggerSeeds[i-1] {
+				errs = append(errs, field.Invalid(p, seed, "must be sorted and unique"))
+			}
 		}
 		for edgeKind, edges := range map[string]map[string]ebsv1.VersionConstraint{"inDep": node.InDep, "installInDep": node.InstallInDep} {
 			for upstream := range edges {
@@ -70,6 +80,9 @@ func ValidateBuildGraphStatusUpdate(obj, old *ebsv1.BuildGraph) field.ErrorList 
 		next, exists := obj.Status.Nodes[name]
 		if !exists || prev.Version != next.Version || !sameBuildEdges(prev.InDep, next.InDep) || (prev.BootstrapBreak && !next.BootstrapBreak) {
 			errs = append(errs, field.Forbidden(path.Key(name), "nodes, versions, build edges and existing breakpoints are immutable"))
+		}
+		if !slices.Equal(prev.TriggerSeeds, next.TriggerSeeds) {
+			errs = append(errs, field.Forbidden(path.Key(name).Child("triggerSeeds"), "trigger seeds are immutable"))
 		}
 		for upstream, constraint := range prev.InstallInDep {
 			if value, ok := next.InstallInDep[upstream]; !ok || value != constraint {

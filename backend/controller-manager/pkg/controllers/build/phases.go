@@ -258,8 +258,14 @@ func aggregateSpecResults(specStatus ebsv1.SpecResults) (bool, string) {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	allSucceeded := true
 	for _, name := range names {
 		status := specStatus[name]
+		if status.Status == ebsv1.SpecSkipped {
+			// Report the failed seed, even when a skipped dependent sorts first.
+			allSucceeded = false
+			continue
+		}
 		if status.Status != ebsv1.SpecSucceeded {
 			if status.SpecName != "" {
 				return false, status.SpecName
@@ -267,7 +273,7 @@ func aggregateSpecResults(specStatus ebsv1.SpecResults) (bool, string) {
 			return false, name
 		}
 	}
-	return true, ""
+	return allSucceeded, ""
 }
 
 func conditionStatus(succeeded bool) metav1.ConditionStatus {

@@ -281,6 +281,20 @@ func schema_ebs_api_ebs_v1_BuildGraphNode(ref common.ReferenceCallback) common.O
 				Description: "BuildGraphNode records one spec's dependency edges. OutDep lists downstream specs that depend on this spec; InDep/InstallInDep map upstream specs to the matched version constraints. BootstrapBreak marks a cycle-break node; it is persisted and never re-selected on load.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
+					"triggerSeeds": {
+						SchemaProps: spec.SchemaProps{
+							Description: "TriggerSeeds lists the original seeds that selected this direct downstream spec.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
 					"version": {
 						SchemaProps: spec.SchemaProps{
 							Type:   []string{"string"},

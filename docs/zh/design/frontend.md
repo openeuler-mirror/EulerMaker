@@ -230,7 +230,7 @@ Project 默认引用保留 Branch/Tag 类型选择及名称输入；软件包引
 构建详情读取 BuildInfo 的 `status.specResults`，Spec 状态列按准备和构建结果展示：`InstallFailed` 在前端归入
 `Succeeded`，计入成功数量并参与成功状态筛选，不单独提供安装失败筛选项，也不因此加入失败仓库列表。
 后端安装检查状态不变，包级诊断仍直接展示 `message`。PrepareFailed、BuildFailed、RpmDependsMissing 计入失败，
-RpmDependsMissing 展示“依赖不满足”并参与状态过滤，ArchUnsupported 单独统计。解析失败时显示来源 key，
+RpmDependsMissing 展示“依赖不满足”并参与状态过滤，ArchUnsupported 和 Skipped 分别统计。Skipped 显示为“已跳过”，可按状态筛选并查看触发种子，不加入失败列表。解析失败时显示来源 key，
 只有存在 specName 的条目可以展开 Job 列表。失败仓库列表仅从 PrepareFailed、BuildFailed、RpmDependsMissing
 条目的 key 去重推导，ArchUnsupported 不加入失败列表，但仍保留独立计数、Spec 状态展示和筛选。
 Snapshot、BuildInfo 和 RpmRepo 为控制器维护的只读资源，前端不提供创建入口。

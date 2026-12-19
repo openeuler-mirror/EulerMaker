@@ -414,6 +414,7 @@ Repository ownership is the portion before the first slash; keys never change wi
 | BuildFailed | Build failure or deterministic pre-dispatch failure; terminal |
 | InstallFailed | Build succeeded but install check failed or lacked a valid result; artifacts usable; terminal |
 | Succeeded | Build/install checks succeeded; terminal |
+| Skipped | No triggering seed produced output. Terminal with zero dispatches and no Job. Excluded from failures and incremental retries. |
 | ArchUnsupported | Unsupported architecture; terminal without Job |
 
 Dependency advancement treats Succeeded and InstallFailed as build success, subject to confirmed process-repository publication and valid dispatch-count gates. Build Controller requires nonempty, all-Succeeded results for overall Completed success. Derive sorted, unique failed repositories from result keys without storing duplicate failure lists or spec-to-repository maps. `InstallFailed` and `ArchUnsupported` retain their terminal status but neither counts as a failed package or triggers an incremental retry.
@@ -480,6 +481,7 @@ type BuildGraphList struct {
 
 ```go
 type BuildGraphNode struct {
+    TriggerSeeds   []string                `json:"triggerSeeds,omitempty"`
     Version        string                  `json:"version,omitempty"`
     OutDep         []string                `json:"outDep,omitempty"`
     InDep          map[string]VersionConstraint `json:"inDep,omitempty"`
@@ -494,6 +496,7 @@ type BuildGraphNode struct {
 | outDep | []string | Downstream dependents; multiplicity matches build/install incoming edges, including two entries when a downstream has both kinds |
 | inDep | map[string]VersionConstraint | Upstream build dependencies; frozen after initial graph |
 | installInDep | map[string]VersionConstraint | Upstream install dependencies; runtime only adds missing edges |
+| triggerSeeds | []string | Sorted, unique original seed spec names for a direct dependent. Immutable after creation. Omitted for seeds and full builds. |
 | bootstrapBreak | bool | Preserve existing cycle-break marks; new cycles may add marks; restart does not reselect |
 
 ## 5. RpmRepo

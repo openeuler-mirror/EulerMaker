@@ -54,7 +54,7 @@ func (c *Controller) initBuildInfo(ctx context.Context, round *reconcileRound) (
 		return result, err
 	}
 
-	buildSet, err := c.determineBuildSet(round, asm, sources.RepoLayer)
+	buildSet, triggers, err := c.determineBuildSet(round, asm, sources.RepoLayer)
 	if err != nil {
 		return controller.ReconcileResult{}, err
 	}
@@ -68,7 +68,7 @@ func (c *Controller) initBuildInfo(ctx context.Context, round *reconcileRound) (
 
 	// Persist the graph before caching it or creating graph-based Jobs.
 	prefer := payloadPrefer(c.parseBuildPayload(round.key, round.current.Spec.BuildPayload))
-	dcg, result, err := c.obtainDcg(ctx, round, buildSet, sources, prefer)
+	dcg, result, err := c.obtainDcg(ctx, round, buildSet, triggers, sources, prefer)
 	if err != nil || result != (controller.ReconcileResult{}) || dcg == nil {
 		return result, err
 	}
@@ -102,7 +102,8 @@ func (c *Controller) initBuildInfo(ctx context.Context, round *reconcileRound) (
 	}
 	dispatch := &roundDispatch{arch: arch, contentURL: contentURL}
 	for _, name := range dcg.SortedNodes() {
-		if dcg.Node(name).InDegree() != 0 {
+		// Processing evaluates trigger seeds, including matches without a graph edge.
+		if dcg.Node(name).InDegree() != 0 || len(dcg.Node(name).TriggerSeeds) != 0 {
 			continue
 		}
 		if result, err = c.dispatchInitSpec(ctx, round, dispatch, name, buildSet[name], snapshot, sources); err != nil ||
@@ -111,6 +112,9 @@ func (c *Controller) initBuildInfo(ctx context.Context, round *reconcileRound) (
 		}
 	}
 	for _, name := range dcg.GetBootstrapBreaks() {
+		if len(dcg.Node(name).TriggerSeeds) != 0 {
+			continue
+		}
 		if result, err = c.dispatchInitSpec(ctx, round, dispatch, name, buildSet[name], snapshot, sources); err != nil ||
 			result != (controller.ReconcileResult{}) {
 			return result, err
@@ -176,14 +180,14 @@ func (c *Controller) dispatchInitSpec(
 		result != (controller.ReconcileResult{}) {
 		return result, err
 	}
-	if ss = round.specResult(specName); failedSpecBuildStatus(ss.Status) {
+	if ss = round.specResult(specName); specWithoutOutput(ss.Status) {
 		return controller.ReconcileResult{}, nil
 	}
 	if result, err := c.checkBuildRequires(ctx, round, specName, &depend, sources); err != nil ||
 		result != (controller.ReconcileResult{}) {
 		return result, err
 	}
-	if ss = round.specResult(specName); failedSpecBuildStatus(ss.Status) {
+	if ss = round.specResult(specName); specWithoutOutput(ss.Status) {
 		return controller.ReconcileResult{}, nil
 	}
 	return c.dispatchSpec(ctx, round, specName, &depend, snapshot, round.current.Spec.Image, dispatch.contentURL, sources)
@@ -247,6 +251,7 @@ func (c *Controller) obtainDcg(
 	ctx context.Context,
 	round *reconcileRound,
 	buildSet map[string]specparse.SpecDepend,
+	triggers map[string][]string,
 	sources *rpmver.RpmMetaSources,
 	prefer []string,
 ) (*DcgDict, controller.ReconcileResult, error) {
@@ -255,6 +260,9 @@ func (c *Controller) obtainDcg(
 	}
 	// First build requires the held RpmRepo and ready metadata (the caller refreshed the sources this round).
 	nodes := BuildDcgNodes(buildSet, sources, prefer)
+	for name, seeds := range triggers {
+		nodes[name].TriggerSeeds = seeds
+	}
 	d := NewDcgDict(nodes)
 	persisted, result, err := c.writeGraph(ctx, round, d)
 	if err != nil || result != (controller.ReconcileResult{}) || persisted == nil {
@@ -595,7 +603,7 @@ func (c *Controller) initSingle(ctx context.Context, round *reconcileRound) (con
 			result != (controller.ReconcileResult{}) {
 			return result, err
 		}
-		if ss = round.specResult(name); failedSpecBuildStatus(ss.Status) {
+		if ss = round.specResult(name); specWithoutOutput(ss.Status) {
 			continue
 		}
 		if result, err = c.dispatchSpec(ctx, round, name, &depend, snapshot, round.current.Spec.Image, dispatch.contentURL, nil); err != nil ||

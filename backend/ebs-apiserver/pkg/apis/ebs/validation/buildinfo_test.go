@@ -20,6 +20,10 @@ func TestBuildInfoSpecResultsEnums(t *testing.T) {
 	if errs := ValidateBuildInfoStatusUpdate(info, old); len(errs) != 0 {
 		t.Fatalf("valid spec statuses: %v", errs)
 	}
+	info.Status.SpecResults["repo/Skipped.spec"] = ebsv1.SpecResult{SpecName: "Skipped", Status: ebsv1.SpecSkipped, DispatchCount: 1}
+	if errs := ValidateBuildInfoStatusUpdate(info, old); len(errs) == 0 {
+		t.Fatal("skipped result cannot have a job")
+	}
 }
 
 func TestBuildInfoImageValidation(t *testing.T) {

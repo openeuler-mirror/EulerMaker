@@ -105,6 +105,7 @@ const (
 	SpecRpmDependsMissing SpecResultPhase = "RpmDependsMissing"
 	SpecInstallFailed     SpecResultPhase = "InstallFailed"
 	SpecSucceeded         SpecResultPhase = "Succeeded"
+	SpecSkipped           SpecResultPhase = "Skipped"
 	SpecArchUnsupported   SpecResultPhase = "ArchUnsupported"
 )
 
@@ -118,6 +119,7 @@ func SpecResultPhaseValues() []string {
 		string(SpecRpmDependsMissing),
 		string(SpecInstallFailed),
 		string(SpecSucceeded),
+		string(SpecSkipped),
 		string(SpecArchUnsupported),
 	}
 }
@@ -125,7 +127,7 @@ func SpecResultPhaseValues() []string {
 func (s SpecResultPhase) IsValid() bool {
 	switch s {
 	case SpecPending, SpecPrepared, SpecPrepareFailed, SpecRunning, SpecBuildFailed, SpecRpmDependsMissing,
-		SpecInstallFailed, SpecSucceeded, SpecArchUnsupported:
+		SpecInstallFailed, SpecSucceeded, SpecSkipped, SpecArchUnsupported:
 		return true
 	default:
 		return false
@@ -138,7 +140,7 @@ func (s SpecResultPhase) BuildSucceeded() bool {
 }
 
 func (s SpecResultPhase) IsTerminal() bool {
-	return s.BuildSucceeded() || s.IsPackageFailure() || s == SpecArchUnsupported
+	return s.BuildSucceeded() || s.IsPackageFailure() || s == SpecSkipped || s == SpecArchUnsupported
 }
 
 // IsPackageFailure identifies failures counted in package summaries and retried by incremental builds.

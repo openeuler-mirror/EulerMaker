@@ -357,6 +357,8 @@ Resource strategies preserve old status on ordinary updates and old spec on `/st
 | BuildGraph | Preserve complete status.nodes; do not default phase/stage |
 | RpmRepo | Retain only the paired repositoryUID/contentURL baseline and explicit release.phase=Skipped; clear other repository/release fields and conditions. An omitted repository remains nil |
 
+Optional `triggerSeeds` must be strictly sorted by spec name and reference other nodes with no triggers. The list is immutable. BuildInfo results with status `Skipped` require `dispatchCount=0`.
+
 BuildGraph has no spec; nodes must be an object, including `{}`. Creation requires a controller ownerReference to the same-project, same-name BuildInfo, verifies its UID, and makes ownership immutable. Edges must reference graph nodes with outDep matching build/install incoming edges; cycles and self-loops are allowed. Status updates use the graph's own resourceVersion and retain metadata, node set, Version, initial InDep, and existing BootstrapBreak. Recorded install edges cannot be removed; runtime additions, corresponding outDep changes, and new break points are allowed. Main updates cannot modify status. Generic request-size limits still apply to full graph creation/updates. See the [BuildGraph data model](data-models.md#buildgraph).
 
 RpmRepo creation rejects an unpaired repositoryUID/contentURL with 422. It also requires nonempty `ebs.io/target-arch`, set by Build Controller from the corresponding Build spec.arch. This label-presence check applies at creation, not ordinary/status updates. Repository state has no phase; RpmRepo Controller maintains subsequent status.
