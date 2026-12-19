@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cgi"
 	"net/http/httptest"
@@ -701,11 +702,7 @@ func fileSigningTestScript(t *testing.T, dir string) string {
 	if !found {
 		t.Fatal("default script main call not found")
 	}
-	return strings.NewReplacer(
-		"rpm_dir=/usr/lib/rpm", `rpm_dir="$TEST_DIR/rpm"`,
-		"/workspace/rpmbuild", filepath.Join(dir, "rpmbuild"),
-		"/run/ebs-signing/client.py", filepath.Join(dir, "client.py"),
-	).Replace(script)
+	return strings.ReplaceAll(script, "/workspace/rpmbuild", filepath.Join(dir, "rpmbuild"))
 }
 
 func runSigningScript(t *testing.T, dir, script string) ([]byte, error) {
@@ -719,104 +716,106 @@ func runSigningScript(t *testing.T, dir, script string) ([]byte, error) {
 	return cmd.CombinedOutput()
 }
 
-func TestDefaultRpmbuildFileSigningShim(t *testing.T) {
+func TestDefaultRpmbuildSigningCompatibility(t *testing.T) {
+	dir := t.TempDir()
+	mount := filepath.Join(dir, "runner")
+	rpm := filepath.Join(dir, "rpm")
+	helper := filepath.Join(rpm, "brp-ebs-sign")
+	script := strings.NewReplacer(
+		"/run/ebs-signing", mount,
+		"rpm_dir=/usr/lib/rpm", `rpm_dir="$TEST_DIR/rpm"`,
+	).Replace(fileSigningTestScript(t, dir))
+	install := func(t *testing.T) {
+		t.Helper()
+		if output, err := runSigningScript(t, dir, script+"\ninstall_signing_compatibility\n"); err != nil {
+			t.Fatalf("install signing helper: %v\n%s", err, output)
+		}
+	}
+	install(t)
+	if _, err := os.Stat(helper); !os.IsNotExist(err) {
+		t.Fatalf("unexpected signing helper without Runner: %v", err)
+	}
+	if err := os.Mkdir(mount, 0755); err != nil {
+		t.Fatal(err)
+	}
+	install(t)
+	client, err := os.ReadFile(helper)
+	if err != nil || !bytes.Contains(client, []byte(filepath.Join(mount, "sign.sock"))) {
+		t.Fatalf("missing socket client: %v", err)
+	}
+	const publisher = "PROJECT_CONF=/lkp/scheduled/job.yaml\n"
 	for _, tc := range []struct {
-		name, flag, file, kind, key, result string
-		wantFailure                         bool
+		name, original string
+		replace        bool
 	}{
-		{"EFI", "--efi", "kernel image.efi", "efi", "default-x509ee", "ok", false},
-		{"kernel", "--kernel", "vmlinuz", "efi", "default-x509ee", "ok", false},
-		{"module", "--module", "module.ko", "kernel-module", "openeuler-kernel-module-ee", "ok", false},
-		{"IMA", "--ima-digestlist", "digest-list", "ima-digestlist", "openeuler-ima-ee", "ok", false},
-		{"denied", "--module", "module.ko", "kernel-module", "openeuler-kernel-module-ee", "denied", true},
-		{"empty output", "--efi", "kernel.efi", "efi", "default-x509ee", "empty", true},
-		{"unsupported", "--unknown", "module.ko", "", "", "ok", true},
-		{"compressed module", "--module", "module.ko.xz", "", "", "ok", true},
+		{"standalone", "python3 " + mount + "/client.py\n", true},
+		{"embedded", "SOCKET_PATH=" + mount + "/sign.sock\n" + publisher, false},
+		{"custom", "exec my-signer\n", false},
+		{"publisher", publisher, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			if err := os.Mkdir(filepath.Join(dir, "rpmbuild"), 0755); err != nil {
+			if err := os.WriteFile(helper, []byte(tc.original), 0755); err != nil {
 				t.Fatal(err)
 			}
-			for path, content := range map[string]string{
-				"example.spec": "Name: example\n", tc.file: "original", tc.file + ".sig": "stale",
-				"client.py": `import argparse, json, os, pathlib, shutil, sys
-p = argparse.ArgumentParser()
-p.add_argument('--type')
-p.add_argument('--key-name')
-p.add_argument('--file')
-a = p.parse_args()
-pathlib.Path(os.environ['TEST_DIR'], 'request.json').write_text(json.dumps(vars(a)))
-if os.environ['TEST_RESULT'] == 'denied':
-    sys.exit(2)
-shutil.copy2(a.file, a.file + '.sig')
-pathlib.Path(a.file + '.sig').write_bytes(b'signed' if os.environ['TEST_RESULT'] == 'ok' else b'')
-`,
-			} {
-				if err := os.WriteFile(filepath.Join(dir, path), []byte(content), 0640); err != nil {
-					t.Fatal(err)
-				}
+			install(t)
+			want := []byte(tc.original)
+			if tc.replace {
+				want = client
 			}
-			script := fileSigningTestScript(t, dir)
-			setup := `
-spec=$TEST_DIR/example.spec
-install_file_signing_compatibility
-test -x "$TEST_DIR/rpm/brp-ebs-sign"
-sh -n "$TEST_DIR/rpm/brp-ebs-sign"
-`
-			if output, err := runSigningScript(t, dir, script+setup); err != nil {
-				t.Fatalf("install: %v\n%s", err, output)
-			}
-			cmd := exec.Command("sh", filepath.Join(dir, "rpm/brp-ebs-sign"), tc.flag, filepath.Join(dir, tc.file))
-			cmd.Env = append(os.Environ(), "TEST_DIR="+dir, "TEST_RESULT="+tc.result)
-			output, err := cmd.CombinedOutput()
-			if (err != nil) != tc.wantFailure {
-				t.Fatalf("sign: %v\n%s", err, output)
-			}
-			if tc.wantFailure && cmd.ProcessState.ExitCode() == 2 {
-				t.Fatal("legacy permission-fallback code leaked")
-			}
-			if data, err := os.ReadFile(filepath.Join(dir, tc.file)); err != nil || string(data) != "original" {
-				t.Fatalf("input changed: %q %v", data, err)
-			}
-			_, markerErr := os.Stat(filepath.Join(dir, "rpmbuild/.file-signing-failed"))
-			if (markerErr == nil) != tc.wantFailure {
-				t.Fatalf("failure marker: %v", markerErr)
-			}
-			if _, err := runSigningScript(t, dir, script+"\ncheck_file_signing_result\n"); (err != nil) != tc.wantFailure {
-				t.Fatalf("failure gate: %v", err)
-			}
-			data, err := os.ReadFile(filepath.Join(dir, tc.file+".sig"))
-			if tc.wantFailure {
-				if !os.IsNotExist(err) {
-					t.Fatal("failure left a stale signature")
-				}
-			} else {
-				if err != nil || string(data) != "signed" {
-					t.Fatalf("signature: %q %v", data, err)
-				}
-				info, _ := os.Stat(filepath.Join(dir, tc.file+".sig"))
-				if info.Mode().Perm() != 0640 {
-					t.Fatalf("signature mode: %v", info.Mode())
-				}
-			}
-			if tc.kind != "" {
-				data, err := os.ReadFile(filepath.Join(dir, "request.json"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				var request map[string]string
-				if err := json.Unmarshal(data, &request); err != nil {
-					t.Fatal(err)
-				}
-				if request["type"] != tc.kind || request["key_name"] != tc.key || request["file"] != filepath.Join(dir, tc.file) {
-					t.Fatalf("request: %v", request)
-				}
-			}
-			if _, err := os.Stat(filepath.Join(dir, "digest-list.ko")); !os.IsNotExist(err) {
-				t.Fatal("IMA created an unnecessary KO copy")
+			if got, err := os.ReadFile(helper); err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("unexpected helper after installation: %v", err)
 			}
 		})
+	}
+
+	if err := os.WriteFile(helper, client, 0755); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("unix", filepath.Join(mount, "sign.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.Path != "/sign" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if strings.Contains(r.FormValue("metadata"), "vmlinuz") {
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("X-Content-SHA256", fmt.Sprintf("%x", sha256.Sum256([]byte("signed"))))
+			io.WriteString(w, "signed")
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+		io.WriteString(w, `{"code":"SigningDenied","retryable":false}`)
+	})}
+	go server.Serve(listener)
+	defer server.Close()
+
+	output, err := runSigningScript(t, dir, script+`
+test -x rpm/brp-ebs-sign
+echo kernel > vmlinuz
+sh rpm/brp-ebs-sign --kernel vmlinuz
+test "$(cat vmlinuz.sig)" = signed
+echo > test_openEuler_sign.ko
+echo stale > test_openEuler_sign.ko.sig
+status=0
+sh rpm/brp-ebs-sign --module test_openEuler_sign.ko || status=$?
+test "$status" = 2
+test ! -e test_openEuler_sign.ko.sig
+echo 'real data' > test_openEuler_sign.ko
+status=0
+sh rpm/brp-ebs-sign --module test_openEuler_sign.ko || status=$?
+test "$status" = 1
+echo module > real.ko
+status=0
+sh rpm/brp-ebs-sign --module real.ko || status=$?
+test "$status" = 1
+test ! -e real.ko.sig
+`)
+	if err != nil {
+		t.Fatalf("sign through socket: %v\n%s", err, output)
 	}
 }
 
@@ -876,12 +875,10 @@ exit 0
 				content = strings.Replace(content, "&> /dev/null", "2>/dev/null", 1)
 			}
 			path := filepath.Join(sources, "sign-modules-openeuler")
-			for name, value := range map[string]string{path: content, filepath.Join(dir, "example.spec"): "Name: kernel\n"} {
-				if err := os.WriteFile(name, []byte(value), 0644); err != nil {
-					t.Fatal(err)
-				}
+			if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+				t.Fatal(err)
 			}
-			output, err := runSigningScript(t, dir, fileSigningTestScript(t, dir)+"\nspec=$TEST_DIR/example.spec\ninstall_file_signing_compatibility\n")
+			output, err := runSigningScript(t, dir, fileSigningTestScript(t, dir)+"\nadapt_kernel_signing\n")
 			if (err != nil) != tc.unknown {
 				t.Fatalf("install: %v\n%s", err, output)
 			}
@@ -930,136 +927,9 @@ exit 0
 	}
 }
 
-func TestDefaultRpmbuildReplacesOnlyKnownKernelSigningProbe(t *testing.T) {
-	const probe = `%define openEuler_check_EBS_perm openEuler_has_sign_perm=0 \
-echo "" >> test_openEuler_sign.ko \
-sh /usr/lib/rpm/brp-ebs-sign --module test_openEuler_sign.ko || \
-[ $? -ne 2 ] && openEuler_has_sign_perm=1 \
-%global flag_openEuler_has_sign_perm $openEuler_has_sign_perm \
-rm -f test_openEuler_sign.ko test_openEuler_sign.ko.sig
-`
-	const prefix = "Name: kernel-signing-test\nVersion: 1\nRelease: 1\nSummary: signing test\nLicense: MIT\n"
-	const suffix = `%description
-signing test
-%build
-%{openEuler_check_EBS_perm}
-test "$openEuler_has_sign_perm" -eq 1
-%install
-%{openEuler_check_EBS_perm}
-test %flag_openEuler_has_sign_perm -eq 1
-# The original spec remains responsible for decompression and consuming .sig.
-gunzip -c image.gz > image.efi
-sh /usr/lib/rpm/brp-ebs-sign --efi image.efi
-mv image.efi.sig image.efi
-gzip -c image.efi > image.gz
-`
-	for _, mode := range []string{"known", "unknown", "duplicate", "ordinary"} {
-		t.Run(mode, func(t *testing.T) {
-			dir := t.TempDir()
-			content := prefix + probe + suffix
-			switch mode {
-			case "unknown":
-				content = strings.Replace(content, "openEuler_has_sign_perm=0", "openEuler_has_sign_perm=9", 1)
-			case "duplicate":
-				content = prefix + probe + probe + suffix
-			case "ordinary":
-				content = prefix + "%description\nordinary package\n"
-			}
-			path := filepath.Join(dir, "kernel.spec")
-			if err := os.WriteFile(path, []byte(content), 0644); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(dir, "source.spec"), []byte(content), 0644); err != nil {
-				t.Fatal(err)
-			}
-			output, err := runSigningScript(t, dir, fileSigningTestScript(t, dir)+"\nspec=$TEST_DIR/kernel.spec\ninstall_file_signing_compatibility\n")
-			wantFailure := mode == "unknown" || mode == "duplicate"
-			if (err != nil) != wantFailure {
-				t.Fatalf("adapt: %v\n%s", err, output)
-			}
-			data, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if mode != "known" && string(data) != content {
-				t.Fatal("unrelated or unrecognized spec changed")
-			}
-			if source, err := os.ReadFile(filepath.Join(dir, "source.spec")); err != nil || string(source) != content {
-				t.Fatal("source spec changed")
-			}
-			if mode == "known" {
-				if strings.Contains(string(data), "test_openEuler_sign.ko") || !strings.HasSuffix(string(data), suffix) {
-					t.Fatal("probe remains or real signing changed")
-				}
-				if _, err := exec.LookPath("rpmspec"); err != nil {
-					t.Skip("rpmspec is required for macro expansion verification")
-				}
-				cmd := exec.Command("rpmspec", "-P", path)
-				expanded, err := cmd.CombinedOutput()
-				if err != nil {
-					t.Fatalf("macro expansion: %v\n%s", err, expanded)
-				}
-				for _, expected := range []string{`test "$openEuler_has_sign_perm" -eq 1`, "test $openEuler_has_sign_perm -eq 1"} {
-					if !strings.Contains(string(expanded), expected) {
-						t.Fatalf("expanded spec misses %q:\n%s", expected, expanded)
-					}
-				}
-			}
-		})
-	}
-}
-
-func TestDefaultRpmbuildSigningShimRunsAsNonRoot(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("requires root to launch the helper with a different UID")
-	}
-	dir, err := os.MkdirTemp("", "ebs-signing-shim-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
-	if err := os.Chmod(dir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	topdir := filepath.Join(dir, "rpmbuild")
-	if err := os.Mkdir(topdir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chown(topdir, 65534, 65534); err != nil {
-		t.Fatal(err)
-	}
-	for path, content := range map[string]string{
-		"example.spec": "Name: example\n",
-		"client.py":    "import pathlib, sys\npathlib.Path(sys.argv[-1] + '.sig').write_bytes(b'signed')\n",
-	} {
-		if err := os.WriteFile(filepath.Join(dir, path), []byte(content), 0644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	input := filepath.Join(topdir, "module.ko")
-	if err := os.WriteFile(input, []byte("original"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if output, err := runSigningScript(t, dir, fileSigningTestScript(t, dir)+"\nspec=$TEST_DIR/example.spec\ninstall_file_signing_compatibility\n"); err != nil {
-		t.Fatalf("install: %v\n%s", err, output)
-	}
-	cmd := exec.Command("sh", filepath.Join(dir, "rpm/brp-ebs-sign"), "--module", input)
-	cmd.Dir = dir
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65534, Gid: 65534}}
-	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("non-root signing: %v\n%s", err, output)
-	}
-	if data, err := os.ReadFile(input + ".sig"); err != nil || string(data) != "signed" {
-		t.Fatalf("non-root result: %q %v", data, err)
-	}
-}
-
-func TestDefaultRpmbuildSigningFailureBlocksCollection(t *testing.T) {
+func TestDefaultRpmbuildFailureBlocksCollection(t *testing.T) {
 	for _, failed := range []bool{false, true} {
 		dir := t.TempDir()
-		if err := os.Mkdir(filepath.Join(dir, "rpmbuild"), 0755); err != nil {
-			t.Fatal(err)
-		}
 		setup := fmt.Sprintf(`
 check_environment() { :; }
 load_payload() { :; }
@@ -1069,14 +939,14 @@ prepare_sources() { :; }
 cleanup_source_dir() { :; }
 configure_repositories() { :; }
 install_build_dependencies() { echo dependencies >> "$TEST_DIR/calls"; }
-install_file_signing_compatibility() { echo signing-shim >> "$TEST_DIR/calls"; }
+install_signing_compatibility() { echo signing-helper >> "$TEST_DIR/calls"; }
+adapt_kernel_signing() { echo kernel-signing >> "$TEST_DIR/calls"; }
 adapt_package_sources() { :; }
 download_source_files() { :; }
 archive_source_directories() { :; }
 build_rpm() {
   echo build >> "$TEST_DIR/calls"
-  if %t; then : > "$topdir/.file-signing-failed"; fi
-  return 0
+  ! %t
 }
 collect_artifacts() { echo collect >> "$TEST_DIR/calls"; }
 check_installation() { echo install >> "$TEST_DIR/calls"; }
@@ -1087,7 +957,7 @@ main
 			t.Fatalf("build: %v\n%s", err, output)
 		}
 		data, err := os.ReadFile(filepath.Join(dir, "calls"))
-		want := "dependencies\nsigning-shim\nbuild\n"
+		want := "dependencies\nsigning-helper\nkernel-signing\nbuild\n"
 		if !failed {
 			want += "collect\ninstall\n"
 		}
@@ -1320,7 +1190,8 @@ macro_home=$TEST_DIR/root
 EBS_BUILD_UID=
 check_environment() { :; }
 prepare_sources() { :; }
-install_file_signing_compatibility() { :; }
+install_signing_compatibility() { :; }
+adapt_kernel_signing() { :; }
 configure_repositories() { dnf_args=(); }
 configure_maven() { :; }
 archive_source_directories() { :; }
@@ -1416,7 +1287,8 @@ prepare_sources() {
 }
 configure_repositories() { :; }
 install_build_dependencies() { :; }
-install_file_signing_compatibility() { :; }
+install_signing_compatibility() { :; }
+adapt_kernel_signing() { :; }
 adapt_package_sources() {
   test -s "$source_dir/.git/objects/data"
   if [[ "$TEST_MODE" == adapt-failed ]]; then return 19; fi

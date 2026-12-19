@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
-	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -28,9 +27,6 @@ const (
 	maxRequestSize = 512<<20 + 64<<10 + 1<<20 // File, metadata and multipart framing.
 	requestTimeout = 11 * time.Minute
 )
-
-//go:embed client.py
-var clientScript []byte
 
 // Manager shares credentials and transport across independently bound Job proxies.
 type Manager struct {
@@ -101,9 +97,6 @@ func (m *Manager) Start(ctx context.Context, root, target string) (*Session, err
 		}
 	}()
 	if err := os.Chmod(dir, 0o755); err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(filepath.Join(dir, "client.py"), clientScript, 0o555); err != nil {
 		return nil, err
 	}
 	listener, err := net.Listen("unix", filepath.Join(dir, "sign.sock"))
