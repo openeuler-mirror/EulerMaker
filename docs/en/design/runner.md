@@ -146,7 +146,7 @@ The following reference retains detailed APIs, state transitions, configuration,
 | pkg/container | Runtime interface, native Docker/containerd clients and queries |
 | pkg/service | Endpoint snapshots, per-Job pinning, logical URLs, upload routing |
 | pkg/artifact | Log/artifact upload, receipts, retention cleanup |
-| pkg/signing | Job-isolated socket proxy, streaming, embedded build client |
+| pkg/signing | Job-isolated socket proxy and streaming |
 
 Dependencies: runner → service/executor/artifact/gateway/container; service → artifact/gateway; executor → artifact/gateway/container; artifact → gateway. Agent refreshes endpoints and injects payload resolution, so executor need not depend directly on service. Gateway owns lightweight resource transfer types; container does not depend on business resources. Agent injects the signing capability; service fixes its destination and signing reuses Gateway Token support without depending on Agent. Deployment selects the CT backend, Docker by default.
 
@@ -770,16 +770,16 @@ Cover pre-execution/Running/startup/PostRun abort, cancellation before start con
 
 #### 8.8.1 Role and Scope
 
-Runner provides a proxy, embedded build client, and CT integration for Docker/containerd. Default Script has temporary brp-ebs-sign integration; real signing-environment acceptance remains outstanding. See [Artifact Manager signing](artifact-manager.md#7-build-time-file-signing). No new Project/Build/Job fields or shell/VM executor expansion.
+Runner provides a proxy and CT integration for Docker/containerd. Build environments use the signing client embedded in `brp-ebs-sign`. Real signing-environment acceptance remains outstanding. See [Artifact Manager signing](artifact-manager.md#7-build-time-file-signing). No new Project/Build/Job fields or shell/VM executor expansion.
 
 ```text
-spec / brp-ebs-sign -> in-container client.py -> Job-specific Unix socket
+spec -> brp-ebs-sign -> Job-specific Unix socket
                    -> Runner injects Token and streams -> Artifact Manager -> Signatrust
 ```
 
 | Participant | Responsibility |
 | --- | --- |
-| Build client | Read container file, multipart/hash, retry, verify response, deliver .sig |
+| `brp-ebs-sign` | Read container file, multipart/hash, retry, verify response, deliver .sig |
 | Runner | Pin identity/target, socket, Token, streaming, per-request size/deadline, cancellation |
 | Artifact Manager | Verify ownership/community eligibility, sign, validate output, return synchronously |
 
@@ -789,9 +789,9 @@ Runner accepts no host-file-open instruction/path mapping, saves no bodies, hash
 
 Each execution attempt gets a proxy bound to Project/name/UID and service.Routes.Pin destination. Clients cannot override identity, upstream URL, authorization, or other-Job routing. Endpoint refresh never changes this proxy's internal/external target.
 
-Host ${rootDir}/signing/{random-directory}/ contains only sign.sock/client.py. Parent mode 0700, attempt directory 0755, client 0555, socket 0666. Mount only this attempt directory read-only at /run/ebs-signing. Root/non-root users can connect but cannot modify client/replace socket. Isolation depends on exclusive mount and private host parent, not secret socket names. Never mount parent/other Jobs.
+Host ${rootDir}/signing/{random-directory}/ contains only `sign.sock`. Parent mode 0700, attempt directory 0755, socket 0666. Mount only this attempt directory read-only at /run/ebs-signing. Root/non-root users can connect but cannot replace the socket. Isolation depends on exclusive mount and private host parent, not secret socket names. Never mount parent/other Jobs.
 
-Fixed socket/client paths do not rely on runuser environment. Reject mounts shadowing them; internal runtime assembly does not grant arbitrary host mounts. Overlong host socket paths fail, never truncate. Runtime requires same-path access to the directory.
+The fixed socket path `/run/ebs-signing/sign.sock` is independent of the runuser environment. Reject mounts shadowing the socket directory; internal runtime assembly does not grant arbitrary host mounts. Overlong host socket paths fail, never truncate. Runtime requires same-path access to the directory.
 
 Proxy is ready before startup and follows execution context. Ordinary builds need not call it; no signing-enabled/empty-file permission probes. No new Runner flag; server enablement remains deployment-owned. Close on PostRun. UID isolates local attempts while remote paths use name and fixed request UID; deletion/terminal/recreation cancels old execution per 8.7 without claiming to eliminate observation races.
 
@@ -811,16 +811,15 @@ Proxy absolute deadline is 11 minutes across Token acquisition/upload/headers/bo
 
 #### 8.8.4 Build Client and Retries
 
-Use Python 3 standard library from the build image, delivered with Runner rather than duplicate HTTP code in Scripts:
+The updated `openEuler-rpm-config` helper and the temporary copy in the default build script both use the build image’s Python 3 standard library. For example, sign an uncompressed kernel module with
 
 ```sh
-python3 /run/ebs-signing/client.py --type kernel-module \
-  --key-name openeuler-kernel-module-ee --file "$file"
+sh /usr/lib/rpm/brp-ebs-sign --module "$file"
 ```
 
---file is local to the container client, never an instruction for Runner to open a file. Reject empty files, symlinks, special files, and excess size. Open a regular file, calculate size/SHA-256, use basename as metadata.fileName. Regenerate multipart from original input for every attempt; never resign returned/partial output. Lock the source against concurrent signing and recheck unchanged input before delivery. Changed/unreadable input or unwritable output fails.
+Only the build script opens the local input path. Reject empty files, symlinks, special files, and excess size. Open a regular file, calculate size/SHA-256, use basename as metadata.fileName. Regenerate multipart from original input for every attempt; never resign returned/partial output. Lock the source against concurrent signing and recheck unchanged input before delivery. Changed/unreadable input or unwritable output fails.
 
-Require 200, application/octet-stream, positive Content-Length <=512 MiB, and valid X-Content-SHA256. Stream to a random same-directory temporary file; ignore Content-Disposition for path choice. After full length/hash validation, preserve source mode/ownership and atomically replace <original>.sig. Failure to preserve metadata fails; clean temporary output and retain original. Do not automatically replace original. brp-ebs-sign consumes .sig only after current-call success, never a stale file.
+Require 200, application/octet-stream, positive Content-Length <=512 MiB, and valid X-Content-SHA256. Stream to a random same-directory temporary file; ignore Content-Disposition for path choice. After full length/hash validation, preserve source mode/ownership and atomically replace <original>.sig. Failure to preserve metadata fails; clean temporary output and retain original. Do not automatically replace original. Callers consume `.sig` only after `brp-ebs-sign` succeeds for the current invocation.
 
 Per-file total retry budget is 30 minutes; each client request at most 12 minutes, absolute deadlines not extended by progress. Job context may stop earlier. Backoff starts at one second, caps at 30 seconds with jitter, and waits at least Retry-After. Exceeding remaining budget fails; any error/cancellation exits nonzero, never silently skips signing.
 
@@ -833,17 +832,17 @@ Per-file total retry budget is 30 minutes; each client request at most 12 minute
 | 403/404/409 or other permanent input errors | Fail without changing Job/instance/identity |
 | Abort, execution timeout, SIGTERM/SIGINT | Close and clean temp output; no more retries |
 
-Runner owns the Token provider; build clients hold no Token. On upstream 401, terminate the stream without retaining/replaying consumed input and call RefreshAfterUnauthorized. Successful refresh returns local 401 SigningTokenRefreshed, retryable=true, so the client reopens the original file. A client invocation accepts at most one such retransmission; second 401 fails. Temporary refresh failure → retryable 503 SigningTokenUnavailable; rejected credentials → non-retryable 401. 403 never refreshes. Neither side logs Token/Cookie/body/raw authentication errors.
+Runner owns the Token provider; build clients hold no Token. On upstream 401, terminate the stream without retaining/replaying consumed input and call RefreshAfterUnauthorized. Successful refresh returns local 401 SigningTokenRefreshed, retryable=true, so the client resends the original file from the beginning. A client invocation accepts at most one such retransmission; second 401 fails. Temporary refresh failure → retryable 503 SigningTokenUnavailable; rejected credentials → non-retryable 401. 403 never refreshes. Neither side logs Token/Cookie/body/raw authentication errors.
 
 Handle early rejection before upload finishes: stop sending and read the available 401/413 rather than waiting for remaining bytes. Incomplete responses follow disconnection handling. End both send/receive before retry; leave no background upload behind.
 
 #### 8.8.5 Lifecycle and Implementation
 
-CTExecutor.Execute creates socket/client mount and waits for proxy readiness before starting the container; startup failure also closes it. Exit/abort/timeout/shutdown stops admission, cancels requests, waits for network/proxy goroutines, removes this socket directory, then releases local execution occupancy. Closing listener alone does not end existing connections; force deadlines/closure for blocked I/O. Failed cleanup retains the directory and never reuses it.
+CTExecutor.Execute mounts the socket directory read-only and waits for proxy readiness before starting the container; startup failure also closes it. Exit/abort/timeout/shutdown stops admission, cancels requests, waits for network/proxy goroutines, removes this socket directory, then releases local execution occupancy. Closing listener alone does not end existing connections; force deadlines/closure for blocked I/O. Failed cleanup retains the directory and never reuses it.
 
 No signing recovery record is added. Restart first stops owned old containers per 8.7, then cleans leftover signing attempt directories without symlinks/foreign workspaces. Never share rootDir among Agents. Normal .sig/temp outputs follow workspace cleanup; that also handles client SIGKILL residue. No Runner body cache/artifact index.
 
-pkg/signing owns proxy/client; pkg/service supplies pinned target; Agent injects capability. pkg/executor owns lifecycle/mounts, pkg/container internal read-only mounts, pkg/gateway Token refresh. Streaming signing does not use artifact disk-upload retries or duplicate retry code in default Script. Lower layers never depend on Agent.
+pkg/signing owns the proxy; pkg/service supplies pinned target; Agent injects capability. pkg/executor owns lifecycle/mounts, pkg/container internal read-only mounts, pkg/gateway Token refresh. The `brp-ebs-sign` helper handles retries for signing requests. Lower layers never depend on Agent.
 
 #### 8.8.6 Acceptance Boundaries
 
@@ -856,7 +855,7 @@ pkg/signing owns proxy/client; pkg/service supplies pinned target; Agent injects
 | Containers/cleanup | Docker/containerd, root/non-root, read-only/shadowing checks, start/signing/connection/shutdown/restart failures leave no active streams or reused sockets |
 | Integration | EFI/KO/IMA consumed before RPM packaging; RPM finalization signing remains separate; ordinary nonsigning builds unaffected |
 
-Automated coverage includes local proxy, Python client, executor lifecycle, and both backends' mount settings. Real root/non-root runtime calls and EFI/KO/IMA usability still require deployment acceptance. See [Script signing](data-models~script.md#build-stage-file-signing). Deploy Runner/Script/Artifact Manager compatibly and update existing Script/rpmbuild contents; Runner-only upgrade does not change old scripts.
+Automated coverage includes local proxy, executor lifecycle, and both backends' mount settings. Real root/non-root runtime calls and EFI/KO/IMA usability still require deployment acceptance. See [Script signing](data-models~script.md#build-stage-file-signing). Update existing `Script/rpmbuild` resources and custom callers, then let jobs that depend on the standalone client finish before upgrading Runner. Custom build scripts must provide a `brp-ebs-sign` helper that supports the socket.
 
 ### 8.9 Build Container Memory Statistics
 
@@ -1037,7 +1036,7 @@ End-to-end testing starts Gateway, Artifact Manager, Runner, and a container pro
 | Auth/endpoints | pkg/gateway, pkg/service | Shared refresh, writes, endpoint pinning, per-source conversion |
 | Execution/runtime | pkg/executor, pkg/container | Script cache, mounts, exit results, backend differences |
 | Logs/artifacts | pkg/artifact | Chunk confirmation, finalization, receipts, recovery/retention |
-| Signing | pkg/signing | Socket isolation, streaming, auth retries, cancellation/output |
+| Signing | pkg/signing | Socket isolation, streaming, credential refresh, cancellation and cleanup |
 
 Unit tests, race checks, and real-runtime integration provide different evidence. Client/runtime substitutes do not prove production Docker/containerd, external signing, or disk-failure recovery. Documentation-only work does not claim these business tests ran.
 

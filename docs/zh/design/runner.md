@@ -155,7 +155,7 @@ Runner 实现在 `backend/runner`，按职责分包：
 | `pkg/container` | 容器运行时接口、Docker 与 containerd 原生 Go Client 后端、容器查询 |
 | `pkg/service` | 服务地址快照与 Job 地址固定、Artifact 和 Git 逻辑 URL 解析、上传客户端路由 |
 | `pkg/artifact` | 日志与产物上传、回执与保留期清理 |
-| `pkg/signing` | Job 隔离的本地签名代理、流式转发与内嵌构建侧客户端 |
+| `pkg/signing` | Job 隔离的本地签名代理与流式转发 |
 
 依赖方向为 `runner → service/executor/artifact/gateway/container`，`service → artifact/gateway`，
 `executor → artifact/gateway/container`，`artifact → gateway`。Agent 定时刷新服务地址，并向 executor 注入 payload 解析函数，执行器无需直接依赖 service。`gateway` 承载 Runner 使用的轻量资源传输类型；`container` 不依赖业务资源。
@@ -884,16 +884,16 @@ Runner 不需要在 Artifact Manager 已可靠接管普通产物正文后继续�
 
 #### 8.8.1 职责与范围
 
-Runner 已提供文件签名代理、内嵌构建侧客户端及 CT 执行器接入，支持 Docker、containerd 两种后端；默认 Script 已提供临时 `brp-ebs-sign` 适配，真实签名环境验收仍待完成。服务端协议见 [Artifact Manager 文件签名](artifact-manager.md#十九构建阶段文件签名)。不增加 Project、Build、Job 字段，不扩展 shell/VM 执行器。
+Runner 提供文件签名代理及 CT 执行器接入，支持 Docker、containerd 两种后端；构建环境使用 `brp-ebs-sign` 内嵌的签名客户端，真实签名环境验收仍待完成。服务端协议见 [Artifact Manager 文件签名](artifact-manager.md#十九构建阶段文件签名)。不增加 Project、Build、Job 字段，不扩展 shell/VM 执行器。
 
 ```text
-spec / brp-ebs-sign → 容器内 client.py → Job 专属 Unix Socket
+spec → brp-ebs-sign → Job 专属 Unix Socket
                    → Runner 添加 Token 并流式转发 → Artifact Manager → Signatrust
 ```
 
 | 参与方 | 职责 |
 |---|---|
-| 构建侧客户端 | 读取容器内文件、生成 multipart、计算摘要、重试、验证返回文件并交付 `.sig` |
+| `brp-ebs-sign` | 读取容器内文件、生成 multipart、计算摘要、重试、验证返回文件并交付 `.sig` |
 | Runner | 固定 Job 与目标地址、提供 Socket、添加 Token、流式转发、限制单请求大小与期限、取消在途请求 |
 | Artifact Manager | 实时核验 Job 归属和社区工程资格、执行签名、检查输出并同步返回 |
 
@@ -905,9 +905,9 @@ Runner 不接收需要其打开的文件路径，不做宿主机路径映射，�
 
 CT 执行器为每次执行尝试建立独立代理，绑定 Project、Job name、Job UID 和已由 `service.Routes.Pin` 固定的制品实例地址。构建侧不能覆盖绑定值，不接受上游 URL、认证头或其他 Job 的路由参数。实例与 internal/external 地址选择沿用 3.4，刷新 endpoints 不改变本次代理目标。
 
-宿主机目录为 `${rootDir}/signing/{随机目录}/`，仅包含 `sign.sock` 和随 Runner 提供的 `client.py`。父目录 `signing` 权限为 `0700`，单次目录为 `0755`，客户端为 `0555`，Socket 为 `0666`；只将当前单次目录以只读方式挂载到该 Job 容器的 `/run/ebs-signing`。容器内 root 和非 root 构建用户均能连接 Socket，但不能修改客户端或替换 Socket 入口。隔离依赖独立挂载与宿主机私有父目录，而不是把 Socket 名称作为凭据；不得把父目录或其他 Job 的目录挂入容器。
+宿主机目录为 `${rootDir}/signing/{随机目录}/`，仅包含 `sign.sock`。父目录 `signing` 权限为 `0700`，单次目录为 `0755`，Socket 为 `0666`；只将当前单次目录以只读方式挂载到该 Job 容器的 `/run/ebs-signing`。容器内 root 和非 root 构建用户均能连接 Socket，但无法通过只读挂载替换 Socket 入口。隔离依赖独立挂载与宿主机私有父目录，而不是把 Socket 名称作为凭据；不得把父目录或其他 Job 的目录挂入容器。
 
-Socket 路径固定为 `/run/ebs-signing/sign.sock`，客户端固定为 `/run/ebs-signing/client.py`，不依赖 `runuser` 传递环境变量。保留这些路径，不允许 runtimeSpec 的额外挂载遮蔽；只读挂载由 Runner 内部装配，不向 Job 开放任意宿主机挂载能力。宿主机实际 Socket 路径超出系统限制时明确失败，不截断目录名。运行时必须能访问 Runner 创建的同路径目录，沿用现有 Runner 根目录同路径挂载要求。
+Socket 路径固定为 `/run/ebs-signing/sign.sock`，不依赖 `runuser` 传递环境变量。runtimeSpec 的额外挂载不得遮蔽签名目录；只读挂载由 Runner 内部装配，不向 Job 开放任意宿主机挂载能力。宿主机实际 Socket 路径超出系统限制时明确失败，不截断目录名。运行时必须能访问 Runner 创建的同路径目录，沿用现有 Runner 根目录同路径挂载要求。
 
 代理在容器启动前就绪，随当前执行 context 运行；普通构建不调用该接口即可，不预先查询 Artifact Manager 是否启用签名，也不发送空文件探测权限。首版不新增 Runner 命令行开关；Artifact Manager 的启用开关仍由部署方控制。只有运行中的执行尝试提供代理，进入 PostRun 后关闭。UID 用于本地执行隔离，远端仍沿用现有按 name 寻址和请求内固定 UID 的协议；发现删除、终态或 UID 变化按 8.7 取消旧执行，不宣称消除远端状态变化与本地观察之间的窗口。
 
@@ -935,16 +935,15 @@ Job 中止或客户端取消会终止在途转发；请求正文不在 Runner �
 
 #### 8.8.4 构建侧客户端与重试
 
-客户端使用构建镜像已有的 Python 3 和标准库，随 Runner 一起交付并挂载，避免默认 Script 与 Runner 各维护一份 HTTP 客户端。调用形式固定为：
+新版 `openEuler-rpm-config` 和默认构建脚本的临时兼容版本均使用 Python 3 标准库，通过 Job 专属 Socket 提交文件。内核模块调用示例如下。
 
 ```sh
-python3 /run/ebs-signing/client.py --type kernel-module \
-  --key-name openeuler-kernel-module-ee --file "$file"
+sh /usr/lib/rpm/brp-ebs-sign --module "$file"
 ```
 
-`--file` 仅是容器内客户端参数，不发送给 Runner 作为文件打开指令。客户端拒绝空文件、符号链接、特殊文件及超限输入；打开普通文件后计算 size/SHA-256，metadata.fileName 只使用 basename。每次尝试从原始输入开头重新生成 multipart，重试期间保留原输入，不将服务端返回或部分接收的正文再次作为待签文件。同一源文件不得并发签名，客户端持有文件锁并在交付前复核输入未变化；输入变化、不可读或输出目录不可写时明确失败。
+文件路径仅供容器内脚本使用。客户端拒绝空文件、符号链接、特殊文件及超限输入；打开普通文件后计算 size/SHA-256，metadata.fileName 只使用 basename。每次尝试从原始输入开头重新生成 multipart，重试期间保留原输入，不将服务端返回或部分接收的正文再次作为待签文件。同一源文件不得并发签名，客户端持有文件锁并在交付前复核输入未变化；输入变化、不可读或输出目录不可写时明确失败。
 
-客户端只接受 200、application/octet-stream、正值且不超过 512 MiB 的 Content-Length，以及合法的 X-Content-SHA256。返回正文流式写入输入文件同目录的随机临时文件，不采信 Content-Disposition 作为落盘路径；完整验证 HTTP 正文长度和摘要后，保留源文件权限及归属，原子替换为 `<原文件>.sig`。不能保持必要元数据时失败，失败清理临时输出并保留原文件；不自动把原文件替换掉。`brp-ebs-sign` 只在客户端本次返回成功后消费 `.sig`，按原调用约定替换构建文件，不能误用上次遗留的 `.sig`。
+客户端只接受 200、application/octet-stream、正值且不超过 512 MiB 的 Content-Length，以及合法的 X-Content-SHA256。返回正文流式写入输入文件同目录的随机临时文件，不采信 Content-Disposition 作为落盘路径；完整验证 HTTP 正文长度和摘要后，保留源文件权限及归属，原子替换为 `<原文件>.sig`。不能保持必要元数据时失败，失败清理临时输出并保留原文件；不自动把原文件替换掉。调用方只在 `brp-ebs-sign` 本次返回成功后消费 `.sig`，按原调用约定替换构建文件，不能误用上次遗留的 `.sig`。
 
 一个文件的总重试预算为 30 分钟，构建侧每次请求最多 12 分钟，均使用绝对期限、不因读写有进展而重置；Runner 的 Job context 可更早终止请求。退避从 1 秒开始、上限 30 秒，加少量抖动，并等待不短于 Retry-After 的时间，超过剩余预算直接失败。异常或终止退出非零，不静默跳过签名。
 
@@ -957,7 +956,7 @@ python3 /run/ebs-signing/client.py --type kernel-module \
 | 403、404、409 或其余不可重试输入错误 | 立即失败，不切换 Job、实例或凭据身份 |
 | Job 中止、执行超时、客户端 SIGTERM/SIGINT | 关闭连接并清理临时输出，不继续重试 |
 
-Token 由 Runner 复用现有并发安全 provider 获取，构建侧不持有 Token。遇到上游 401，Runner 终止本次正文转发，不保留或重放已经消费的输入，调用 `RefreshAfterUnauthorized`；刷新成功后返回本地 `401 SigningTokenRefreshed`、`retryable=true`，让构建侧重新打开原文件并提交。每次客户端调用最多接受一次这种 401 重传，第二次 401 直接失败，避免无效凭据循环。刷新发生暂时故障时返回可重试 `503 SigningTokenUnavailable`；凭据被拒绝则返回不可重试 401。403 不触发刷新。两端均不得记录 Token、Cookie、文件正文或原始认证错误内容。
+Token 由 Runner 复用现有并发安全 provider 获取，构建侧不持有 Token。遇到上游 401，Runner 终止本次正文转发，不保留或重放已经消费的输入，调用 `RefreshAfterUnauthorized`；刷新成功后返回本地 `401 SigningTokenRefreshed`、`retryable=true`，让构建侧从原始文件开头重新提交。每次客户端调用最多接受一次这种 401 重传，第二次 401 直接失败，避免无效凭据循环。刷新发生暂时故障时返回可重试 `503 SigningTokenUnavailable`；凭据被拒绝则返回不可重试 401。403 不触发刷新。两端均不得记录 Token、Cookie、文件正文或原始认证错误内容。
 
 双方必须处理正文尚未发送完就收到拒绝响应的情况：停止发送并读取可用的错误响应，不等待剩余正文发送完成才处理 401/413；无法取得完整响应时按断连处理。重试前先结束上一请求的发送和接收，不能留下后台上传占用并发槽。
 
@@ -965,11 +964,11 @@ Token 由 Runner 复用现有并发安全 provider 获取，构建侧不持有 T
 
 #### 8.8.5 生命周期与实现位置
 
-`CTExecutor.Execute` 在启动容器前创建 Socket 和客户端挂载，确认代理可接受请求后启动容器；启动失败也要关闭代理。容器退出、中止、超时或 Runner 停机时，停止准入并取消全部在途代理请求，等待网络读写和代理 goroutine 退出后，删除本次 Socket 目录，再释放 Job 本地执行占用。不能仅关闭 listener 就认为已有连接结束；对阻塞上传和响应传输都需强制 deadline/关闭连接。清理失败保留待清理目录，不能复用于新 Job。
+`CTExecutor.Execute` 在启动容器前创建 Socket 并只读挂载其目录，确认代理可接受请求后启动容器；启动失败也要关闭代理。容器退出、中止、超时或 Runner 停机时，停止准入并取消全部在途代理请求，等待网络读写和代理 goroutine 退出后，删除本次 Socket 目录，再释放 Job 本地执行占用。不能仅关闭 listener 就认为已有连接结束；对阻塞上传和响应传输都需强制 deadline/关闭连接。清理失败保留待清理目录，不能复用于新 Job。
 
 Runner 不为签名增加恢复记录。重启先按 8.7 停止受管旧容器，确认它们不能再使用旧 Socket，然后清理专属 signing 目录内的遗留实例目录；不跟随符号链接、不清理其他工作区。同一个 rootDir 不允许多个 Runner 进程同时使用。正常执行后的 `.sig` 和临时输出位于容器工作目录，沿用既有工作目录回收；客户端 SIGKILL 未清理的临时文件也由此兜底，不增加 Runner 的正文缓存或产物索引。
 
-`pkg/signing` 放置本地代理及内嵌构建侧客户端；`pkg/service` 只提供当前 Job 已固定的签名目标，Agent 将绑定好的调用能力注入执行器。`pkg/executor` 管理代理生命周期和容器挂载，`pkg/container` 处理内部只读挂载，`pkg/gateway` 复用 Token 刷新。流式签名不使用 `pkg/artifact` 的落盘上传重试，也不在默认 Script 内实现另一套重试。底层代理不反向引用 Agent，状态与正文处理各自只有一个归属模块。
+`pkg/signing` 实现本地代理；`pkg/service` 只提供当前 Job 已固定的签名目标，Agent 将绑定好的调用能力注入执行器。`pkg/executor` 管理代理生命周期和容器挂载，`pkg/container` 处理内部只读挂载，`pkg/gateway` 复用 Token 刷新。流式签名的重试由 `brp-ebs-sign` 负责。底层代理不反向引用 Agent，状态与正文处理各自只有一个归属模块。
 
 <a id="136-验收与落地顺序"></a>
 
@@ -984,7 +983,7 @@ Runner 不为签名增加恢复记录。重启先按 8.7 停止受管旧容器�
 | 容器与清理 | Docker/containerd、root/非 root、只读挂载、防遮蔽；创建/启动失败、签名中止、断连、停机与重启均不遗留活动连接或复用旧 Socket |
 | 业务联调 | kernel 的 EFI/KO 及 IMA 在 RPM 打包前使用返回文件；RPM 封账签名仍独立运行；未触发文件签名的普通包不受影响 |
 
-自动化测试覆盖本地 Socket 代理、Python 客户端、执行器生命周期及两种运行时的只读挂载配置；真实 Docker/containerd 容器的 root/非 root 调用，以及 EFI/KO/IMA 签名文件可用性仍需部署验收。默认构建脚本的临时适配及边界见 [Script 契约](data-models~script.md#构建阶段文件签名)。Runner、Script 和 Artifact Manager 须配套部署，已有 `Script/rpmbuild` 须更新内容，仅升级 Runner 不会改变旧脚本的调用方式。
+自动化测试覆盖本地 Socket 代理、执行器生命周期及两种运行时的只读挂载配置；真实 Docker/containerd 容器的 root/非 root 调用，以及 EFI/KO/IMA 签名文件可用性仍需部署验收。默认构建脚本的 kernel 临时适配及边界见 [Script 契约](data-models~script.md#构建阶段文件签名)。先更新已有的 `Script/rpmbuild` 和自定义调用，等待依赖独立客户端的任务结束后再升级 Runner。使用自定义构建脚本的环境需自行提供支持 Socket 的 `brp-ebs-sign`。
 
 ### 8.9 构建容器内存统计
 
@@ -1169,7 +1168,7 @@ secrets:
 | 认证与服务地址 | `backend/runner/pkg/gateway`、`pkg/service` | Token 并发刷新、资源写入、端点固定及逐源地址转换 |
 | 执行与运行时 | `backend/runner/pkg/executor`、`pkg/container` | Script 缓存、挂载、退出结果、Docker/containerd 差异 |
 | 日志与产物 | `backend/runner/pkg/artifact` | chunk 确认、封账、回执、上传恢复和保留期 |
-| 签名代理 | `backend/runner/pkg/signing` | Socket 隔离、流式正文、认证重试、取消和客户端输出 |
+| 签名代理 | `backend/runner/pkg/signing` | Socket 隔离、流式正文、认证刷新、取消和目录清理 |
 
 受影响模块的单元测试、并发检查与真实容器联调分别提供不同证据。仅通过客户端或运行时替身测试不能证明目标 Docker/containerd 环境、外部签名服务和磁盘故障恢复已验证；仅调整文档时不声称执行了这些业务测试。
 
