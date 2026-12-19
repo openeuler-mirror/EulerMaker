@@ -1249,7 +1249,7 @@ Artifact Manager 异常退出后，构建侧客户端经 Runner 重新提交原�
 
 Runner 已实现[构建阶段文件签名代理](runner.md#十三构建阶段文件签名代理)：构建侧处理文件，Runner 通过每个 Job 独立的 Unix Socket 接收 multipart 正文，固定转发到该 Job 的签名接口并添加 Token。代理不接收宿主机路径或任意 URL，不向容器暴露 Runner Token、Signatrust 凭据或服务器密钥。
 
-实例选择复用 Job 的 `ebs.io/artifacts`、service endpoints 及 internal/external 模式，整个执行尝试及其重试固定同一实例；Artifact Manager 不增加实例标识校验。构建侧 `brp-ebs-sign` 的临时适配见 [Script 契约](data-models~script.md#构建阶段文件签名)，类型与密钥名仍使用 7.2 的约定。
+实例选择复用 Job 的 `ebs.io/artifacts`、service endpoints 及 internal/external 模式，整个执行尝试及其重试固定同一实例；Artifact Manager 不增加实例标识校验。构建侧 `brp-ebs-sign` 的依赖和调用方式见 [Script 契约](data-models~script.md#构建阶段文件签名)，类型与密钥名仍使用 7.2 的约定。
 
 本地接口、凭据刷新、并发和取消由 Runner 文档定义；本章只规定服务端协议，不重复定义构建侧重试或文件替换流程。
 
