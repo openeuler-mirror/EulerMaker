@@ -18,12 +18,13 @@ var indices = map[string]string{
 	"machineaccount": "ebs-machineaccounts",
 
 	// Project-scoped resources.
-	"build":      "ebs-builds",
-	"snapshot":   "ebs-snapshots",
-	"buildinfo":  "ebs-buildinfos",
-	"buildgraph": "ebs-buildgraphs",
-	"rpmrepo":    "ebs-rpmrepos",
-	"oldjob":     "ebs-oldjobs",
+	"build":       "ebs-builds",
+	"snapshot":    "ebs-snapshots",
+	"buildinfo":   "ebs-buildinfos",
+	"buildgraph":  "ebs-buildgraphs",
+	"buildresult": "ebs-buildresults",
+	"rpmrepo":     "ebs-rpmrepos",
+	"oldjob":      "ebs-oldjobs",
 
 	// Auxiliary indices.
 	"buildclaim":         "ebs-build-target-claims",
@@ -32,7 +33,7 @@ var indices = map[string]string{
 
 var coreResources = []string{
 	"project", "config", "script",
-	"build", "snapshot", "buildinfo", "buildgraph", "rpmrepo", "oldjob",
+	"build", "snapshot", "buildinfo", "buildgraph", "buildresult", "rpmrepo", "oldjob",
 	"buildclaim",
 }
 

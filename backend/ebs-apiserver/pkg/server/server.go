@@ -32,6 +32,7 @@ import (
 	buildstore "ebs-apiserver/pkg/registry/ebs/build"
 	buildgraphstore "ebs-apiserver/pkg/registry/ebs/buildgraph"
 	buildinfostore "ebs-apiserver/pkg/registry/ebs/buildinfo"
+	buildresultstore "ebs-apiserver/pkg/registry/ebs/buildresult"
 	configstore "ebs-apiserver/pkg/registry/ebs/config"
 	jobstore "ebs-apiserver/pkg/registry/ebs/job"
 	oldjobstore "ebs-apiserver/pkg/registry/ebs/oldjob"
@@ -195,7 +196,7 @@ func (o *EulerMakerServerOptions) Config() (*genericapiserver.RecommendedConfig,
 	config.MaxRequestBodyBytes = maxRequestBodyBytes
 	buildHandlerChain := config.BuildHandlerChainFunc
 	config.BuildHandlerChainFunc = func(handler http.Handler, serverConfig *genericapiserver.Config) http.Handler {
-		return buildHandlerChain(withOldJobReadOptions(withFieldProjection(handler)), serverConfig)
+		return buildHandlerChain(withImmutableReadOptions(withFieldProjection(handler)), serverConfig)
 	}
 	config.LongRunningFunc = runnerJobLongRunningCheck(config.LongRunningFunc)
 	config.OpenAPIV3Config = genericapiserver.DefaultOpenAPIV3Config(
@@ -424,6 +425,10 @@ func CreateAPIGroupInfo(restOptionsGetter generic.RESTOptionsGetter, esClient *e
 	rpmRepoES := esstore.New(esClient, "rpmrepo", "RpmRepo", rpmRepoStorage.Resource.(*genericregistry.Store))
 	v1Storage["rpmrepos"] = rpmRepoES
 	v1Storage["rpmrepos/status"] = esstore.NewStatus(rpmRepoES, rpmRepoStorage.Status.(*genericregistry.Store))
+
+	buildResultStorage := buildresultstore.NewStorage()
+	buildResultES := esstore.New(esClient, "buildresult", "BuildResult", buildResultStorage.Resource.(*genericregistry.Store))
+	v1Storage["buildresults"] = buildresultstore.NewREST(buildResultES, buildES, rpmRepoES)
 
 	jobStorage := jobstore.NewStorage()
 	if err := jobStorage.CompleteWithOptions(storeOptions); err != nil {

@@ -31,12 +31,10 @@ func ValidateBuildInfoStatusUpdate(newObj, oldObj *ebsv1.BuildInfo) field.ErrorL
 	names := map[string]string{}
 	for key, result := range newObj.Status.SpecResults {
 		p := statusPath.Key(key)
-		repo, file, found := strings.Cut(key, "/")
+		file, valid := specResultFile(key)
 		// Dispatch may stop before a spec is parsed or a Job is created.
 		unparsedFailure := result.Status == ebsv1.SpecBuildFailed && result.SpecName == "" && result.DispatchCount == 0
-		if !found || repo == "" || repo == "." || repo == ".." || strings.ContainsAny(repo, "\\") ||
-			strings.ContainsAny(file, "/\\") ||
-			(file != "" && !strings.HasSuffix(file, ".spec")) {
+		if !valid {
 			allErrs = append(allErrs, field.Invalid(p, key, "expected repository/root-spec-filename"))
 		}
 		if file == "" && result.Status != ebsv1.SpecPrepareFailed && !unparsedFailure {

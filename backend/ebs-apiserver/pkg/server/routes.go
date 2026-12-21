@@ -19,26 +19,35 @@ import (
 )
 
 var projectScopedResources = map[string]struct{}{
-	"snapshots":   {},
-	"builds":      {},
-	"buildinfos":  {},
-	"buildgraphs": {},
-	"rpmrepos":    {},
-	"jobs":        {},
-	"oldjobs":     {},
+	"snapshots":    {},
+	"builds":       {},
+	"buildinfos":   {},
+	"buildgraphs":  {},
+	"buildresults": {},
+	"rpmrepos":     {},
+	"jobs":         {},
+	"oldjobs":      {},
 }
 
 // Named GET handlers do not decode ListOptions, so reject watch/version options before routing.
-func withOldJobReadOptions(next http.Handler) http.Handler {
+func withImmutableReadOptions(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		info, ok := genericapirequest.RequestInfoFrom(r.Context())
-		if ok && info.APIGroup == "ebs" && (info.Resource == "oldjobs" || info.Resource == "projects" && info.Subresource == "oldjobs") {
+		if !ok || info.APIGroup != "ebs" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		resource := info.Resource
+		if resource == "projects" {
+			resource = info.Subresource
+		}
+		if resource == "oldjobs" || resource == "buildresults" {
 			for key, values := range r.URL.Query() {
 				for _, value := range values {
 					invalid := (key == "resourceVersion" || key == "resourceVersionMatch") && value != ""
 					invalid = invalid || key == "watch" && value != "" && value != "false" && value != "0"
 					if invalid {
-						responsewriters.ErrorNegotiated(apierrors.NewBadRequest(fmt.Sprintf("oldjobs does not support %s", key)), Codecs, ebsv1.SchemeGroupVersion, w, r)
+						responsewriters.ErrorNegotiated(apierrors.NewBadRequest(fmt.Sprintf("%s does not support %s", resource, key)), Codecs, ebsv1.SchemeGroupVersion, w, r)
 						return
 					}
 				}

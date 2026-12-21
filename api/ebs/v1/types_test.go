@@ -160,6 +160,29 @@ func TestBuildInfoBootstrapRepo(t *testing.T) {
 	}
 }
 
+func TestBuildResultRoundTripAndDeepCopy(t *testing.T) {
+	const key = "kernel/haoc-kernel.spec"
+	for _, results := range []map[string]SpecResultPhase{
+		{},
+		{key: SpecBuildFailed, "kernel/kernel.spec": SpecSucceeded},
+	} {
+		obj := &BuildResult{Status: BuildResultStatus{SpecResults: results}}
+		data, err := json.Marshal(obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded BuildResult
+		if err := json.Unmarshal(data, &decoded); err != nil || !reflect.DeepEqual(&decoded, obj) {
+			t.Fatalf("round trip %s: %+v, %v", data, decoded, err)
+		}
+		copy := obj.DeepCopy()
+		copy.Status.SpecResults[key] = SpecSucceeded
+		if obj.Status.SpecResults[key] == SpecSucceeded {
+			t.Fatal("DeepCopy shares the spec results map")
+		}
+	}
+}
+
 func TestBuildGraphRoundTripAndDeepCopy(t *testing.T) {
 	graph := &BuildGraph{Status: BuildGraphStatus{Nodes: map[string]BuildGraphNode{
 		"a": {OutDep: []string{"b"}}, "b": {InDep: map[string]VersionConstraint{"a": {GE: "1"}}},

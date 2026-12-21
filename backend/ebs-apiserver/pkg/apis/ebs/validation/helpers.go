@@ -13,6 +13,14 @@ import (
 var uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 var commitIDPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
+// An empty filename denotes a failure before spec discovery.
+func specResultFile(key string) (string, bool) {
+	repo, file, found := strings.Cut(key, "/")
+	valid := found && repo != "" && repo != "." && repo != ".." && !strings.Contains(key, "\\") &&
+		!strings.Contains(file, "/") && (file == "" || strings.HasSuffix(file, ".spec"))
+	return file, valid
+}
+
 func validateBuildPayload(raw string) field.ErrorList {
 	// Use the same YAML decoder as BuildInfo so integers remain distinct from strings and floats.
 	var payload map[string]any

@@ -34,9 +34,19 @@ type fieldPathNode struct {
 type projectionBypassKey struct{}
 
 var projectableResourceKinds = map[string]struct{}{
-	"Config": {}, "Script": {}, "Project": {}, "Snapshot": {}, "Build": {},
-	"BuildInfo": {}, "BuildGraph": {}, "RpmRepo": {}, "Job": {}, "Runner": {},
-	"User": {}, "MachineAccount": {},
+	"Config":         {},
+	"Script":         {},
+	"Project":        {},
+	"Snapshot":       {},
+	"Build":          {},
+	"BuildInfo":      {},
+	"BuildGraph":     {},
+	"BuildResult":    {},
+	"RpmRepo":        {},
+	"Job":            {},
+	"Runner":         {},
+	"User":           {},
+	"MachineAccount": {},
 }
 
 func parseFieldProjection(r *http.Request) (fieldProjection, bool, error) {

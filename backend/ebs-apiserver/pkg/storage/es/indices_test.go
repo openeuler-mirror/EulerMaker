@@ -39,6 +39,7 @@ func TestEnsureIndicesOnlyCreatesESPrimaryResources(t *testing.T) {
 		"ebs-snapshots-v1":           true,
 		"ebs-buildinfos-v1":          true,
 		"ebs-buildgraphs-v1":         true,
+		"ebs-buildresults-v1":        true,
 		"ebs-rpmrepos-v1":            true,
 		"ebs-oldjobs-v1":             true,
 		"ebs-build-target-claims-v1": true,

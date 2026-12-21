@@ -30,8 +30,8 @@ metav1.ObjectMeta `json:"metadata,omitempty"`
 | 字段 | Go 类型 | JSON | 说明 |
 |------|---------|------|------|
 | `apiVersion` | string | `apiVersion` | `ebs/v1` |
-| `kind` | string | `kind` | Project / Snapshot / Build / BuildInfo / BuildGraph / RpmRepo / Config / Script / Job / Runner |
-| `name` | string | `name` | 资源名称。Project/Runner/Config/Script 为集群内唯一；Snapshot/Build/BuildInfo/BuildGraph/RpmRepo/Job 在所属 Project 内唯一。Project 名需满足 DNS1123 label 约束，只能使用小写字母、数字和 `-`；`default` 是系统保留名称，不能用于 Project |
+| `kind` | string | `kind` | Project / Snapshot / Build / BuildInfo / BuildGraph / BuildResult / RpmRepo / Config / Script / Job / Runner |
+| `name` | string | `name` | 资源名称。Project/Runner/Config/Script 为集群内唯一；Snapshot/Build/BuildInfo/BuildGraph/BuildResult/RpmRepo/Job 在所属 Project 内唯一。Project 名需满足 DNS1123 label 约束，只能使用小写字母、数字和 `-`；`default` 是系统保留名称，不能用于 Project |
 | `uid` | string | `uid` | 系统生成的唯一 ID |
 | `resourceVersion` | string | `resourceVersion` | 乐观锁版本号 |
 | `generation` | int64 | `generation` | spec 变更递增 |
@@ -61,7 +61,7 @@ Items           []Xxx `json:"items"`
 | <a id="joblist"></a>`JobList` | `Job` |
 | <a id="runnerlist"></a>`RunnerList` | `Runner` |
 
-Project 下的子资源使用嵌套路由，路径中的 `{project}` 是 Snapshot、Build、BuildInfo、BuildGraph、RpmRepo、Job 的唯一项目归属来源。Config 和 Script 为集群级资源。
+Project 下的子资源使用嵌套路由，路径中的 `{project}` 是 Snapshot、Build、BuildInfo、BuildGraph、BuildResult、RpmRepo、Job 的唯一项目归属来源。Config 和 Script 为集群级资源。
 
 调度器和控制器可使用全局系统 API 跨 Project list 大部分对象。在 Project 级资源中，只有 Job 的全局 API 支持 watch。集群级资源 Runner 的 API 同样支持 list/watch。用户侧和项目侧调用使用 Project API。
 
@@ -74,6 +74,7 @@ Project 下的子资源使用嵌套路由，路径中的 `{project}` 是 Snapsho
 | Job | `/apis/ebs/v1/projects/{project}/jobs` | `/apis/ebs/v1/jobs` | etcd | `/registry/ebs/jobs/{project}/{name}` |
 | BuildInfo | `/apis/ebs/v1/projects/{project}/buildinfos` | `/apis/ebs/v1/buildinfos` | Elasticsearch | `ebs-buildinfos` / `{project}/{name}` |
 | BuildGraph | `/apis/ebs/v1/projects/{project}/buildgraphs` | `/apis/ebs/v1/buildgraphs` | Elasticsearch | `ebs-buildgraphs` / `{project}/{name}` |
+| BuildResult | `/apis/ebs/v1/projects/{project}/buildresults` | 不提供 | Elasticsearch | `ebs-buildresults` / `{project}/{name}` |
 | RpmRepo | `/apis/ebs/v1/projects/{project}/rpmrepos` | `/apis/ebs/v1/rpmrepos` | Elasticsearch | `ebs-rpmrepos` / `{project}/{name}` |
 | Config | 不提供 | `/apis/ebs/v1/configs` | Elasticsearch | `ebs-configs` / `{name}` |
 
@@ -84,12 +85,13 @@ Project 下的子资源使用嵌套路由，路径中的 `{project}` 是 Snapsho
 ## 结构体总览
 
 ```
-主资源: Project Snapshot Build BuildInfo BuildGraph RpmRepo Config Script Job Runner
-列表类型: ProjectList SnapshotList BuildList BuildInfoList BuildGraphList RpmRepoList ConfigList ScriptList JobList RunnerList
+主资源: Project Snapshot Build BuildInfo BuildGraph BuildResult RpmRepo Config Script Job Runner
+列表类型: ProjectList SnapshotList BuildList BuildInfoList BuildGraphList BuildResultList RpmRepoList ConfigList ScriptList JobList RunnerList
 辅助结构体: ProjectSpec ProjectStatus SnapshotSpec SnapshotStatus
                   BuildSpec BuildStatus BootstrapRepo JobSpec JobStatus
                   BuildInfoSpec BuildInfoStatus SpecResults SpecResult MissingDep
                   BuildGraphStatus BuildGraphNode
+                  BuildResultStatus
                   RpmRepoStatus
                   ConfigSpec PackageResourceConfig
                   RunnerSpec RunnerTaint RunnerStatus RunnerAddress RunnerInfo
@@ -552,6 +554,34 @@ type BuildGraphNode struct {
 | `installInDep` | map[string]VersionConstraint | 安装期依赖的上游 spec → 版本约束；运行期只追加缺失边 |
 | `triggerSeeds` | []string | 直接扩散包的原始种子 spec 名，去重排序，创建后不可变。种子包与全量构建省略 |
 | `bootstrapBreak` | bool | 破环点标记；已有标记保留，新环可追加，重启不重选 |
+
+## BuildResult（发布版本累计构建结果） <a id="build-result"></a>
+
+[API Server 存储与准入](ebs-apiserver.md#build-result) 已实现。以下发布流程待 Build Controller 接入。
+
+BuildInfo 记录本轮构建集，BuildResult 保存截至该次发布的完整累计结果。以父 Build 的 `Success/publish` 为对外可见的提交点，仓库激活或结果写入本身不代表提交。每个版本对应同一 Project 下与 Build 同名的不可变对象，架构取自父 Build，不另设最新指针。不新增 Build、BuildInfo 字段。
+
+```yaml
+apiVersion: ebs/v1
+kind: BuildResult
+metadata:
+  namespace: demo
+  name: 22222222-2222-4222-8222-222222222222
+  ownerReferences:
+    - apiVersion: ebs/v1
+      kind: Build
+      name: 22222222-2222-4222-8222-222222222222
+      uid: aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
+      controller: true
+status:
+  specResults:
+    kernel/kernel.spec: Succeeded
+    kernel/haoc-kernel.spec: BuildFailed
+```
+
+`status.specResults` 必填，类型为 `map[string]SpecResultPhase`，允许空表 `{}`。键沿用 BuildInfo 的 `仓库名/根目录文件名.spec`，同仓不同文件独立记录。发现文件前失败使用 `仓库名/`，仅允许 `PrepareFailed` 或 `BuildFailed`。
+
+值只保存最近一次有效终态：`Succeeded`、`InstallFailed`、`PrepareFailed`、`BuildFailed`、`RpmDependsMissing` 或 `ArchUnsupported`。不保存中间态或 `Skipped`，也不记录来源构建和诊断。结果不等价于发布仓内实际保留的 RPM。创建、继承和删除流程待 Build Controller 接入。
 
 ## 五、RpmRepo（过程仓与正式发布状态）
 

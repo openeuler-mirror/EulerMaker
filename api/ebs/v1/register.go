@@ -39,6 +39,7 @@ func ResourceRegistrations() []ResourceRegistration {
 		{"builds", &Build{}, &BuildList{}},
 		{"buildinfos", &BuildInfo{}, &BuildInfoList{}},
 		{"buildgraphs", &BuildGraph{}, &BuildGraphList{}},
+		{"buildresults", &BuildResult{}, &BuildResultList{}},
 		{"rpmrepos", &RpmRepo{}, &RpmRepoList{}},
 		{"jobs", &Job{}, &JobList{}},
 		{"oldjobs", &Job{}, &JobList{}},

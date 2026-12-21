@@ -28,7 +28,7 @@ metav1.ObjectMeta `json:"metadata,omitempty"`
 | Field | Go type | JSON | Meaning |
 |-------|---------|------|---------|
 | apiVersion | string | apiVersion | ebs/v1 |
-| kind | string | kind | Project / Snapshot / Build / BuildInfo / BuildGraph / RpmRepo / Config / Script / Job / Runner |
+| kind | string | kind | Project / Snapshot / Build / BuildInfo / BuildGraph / BuildResult / RpmRepo / Config / Script / Job / Runner |
 | name | string | name | Project/Runner/Config/Script names are cluster-unique; other resources are unique within Project. Project names must be DNS1123 labels: lowercase letters, digits, and hyphens. `default` is reserved and unavailable for Project |
 | uid | string | uid | System-generated unique identity |
 | resourceVersion | string | resourceVersion | Optimistic concurrency version |
@@ -57,7 +57,7 @@ Items           []Xxx `json:"items"`
 | <a id="joblist"></a>JobList | Job |
 | <a id="runnerlist"></a>RunnerList | Runner |
 
-BuildGraph, Config, and Script Lists follow the same rule. Nested routes make `{project}` the sole Project ownership source for Snapshot, Build, BuildInfo, BuildGraph, RpmRepo, and Job. Config and Script are cluster-scoped.
+BuildGraph, Config, and Script Lists follow the same rule. Nested routes make `{project}` the sole Project ownership source for Snapshot, Build, BuildInfo, BuildGraph, BuildResult, RpmRepo, and Job. Config and Script are cluster-scoped.
 
 Schedulers/controllers can list most objects across Projects through global system APIs. Among Project-scoped resources, only Job's global API supports Watch. Cluster-scoped Runner also supports list/watch. User/Project-side calls use Project APIs.
 
@@ -70,6 +70,7 @@ GenericAPIServer rewrites Project routes to scoped storage paths, requiring DNS1
 | Job | /apis/ebs/v1/projects/{project}/jobs | /apis/ebs/v1/jobs | etcd | /registry/ebs/jobs/{project}/{name} |
 | BuildInfo | /apis/ebs/v1/projects/{project}/buildinfos | /apis/ebs/v1/buildinfos | Elasticsearch | ebs-buildinfos / {project}/{name} |
 | BuildGraph | /apis/ebs/v1/projects/{project}/buildgraphs | /apis/ebs/v1/buildgraphs | Elasticsearch | ebs-buildgraphs / {project}/{name} |
+| BuildResult | /apis/ebs/v1/projects/{project}/buildresults | None | Elasticsearch | ebs-buildresults / {project}/{name} |
 | RpmRepo | /apis/ebs/v1/projects/{project}/rpmrepos | /apis/ebs/v1/rpmrepos | Elasticsearch | ebs-rpmrepos / {project}/{name} |
 | Config | None | /apis/ebs/v1/configs | Elasticsearch | ebs-configs / {name} |
 
@@ -78,12 +79,13 @@ Elasticsearch locations are index / document ID. Project-scoped IDs use {project
 ## Structure overview
 
 ```
-Resources: Project Snapshot Build BuildInfo BuildGraph RpmRepo Config Script Job Runner
-List types: ProjectList SnapshotList BuildList BuildInfoList BuildGraphList RpmRepoList ConfigList ScriptList JobList RunnerList
+Resources: Project Snapshot Build BuildInfo BuildGraph BuildResult RpmRepo Config Script Job Runner
+List types: ProjectList SnapshotList BuildList BuildInfoList BuildGraphList BuildResultList RpmRepoList ConfigList ScriptList JobList RunnerList
 Supporting structures: ProjectSpec ProjectStatus SnapshotSpec SnapshotStatus
                   BuildSpec BuildStatus BootstrapRepo JobSpec JobStatus
                   BuildInfoSpec BuildInfoStatus SpecResults SpecResult MissingDep
                   BuildGraphStatus BuildGraphNode
+                  BuildResultStatus
                   RpmRepoStatus
                   ConfigSpec PackageResourceConfig
                   RunnerSpec RunnerTaint RunnerStatus RunnerAddress RunnerInfo
@@ -498,6 +500,34 @@ type BuildGraphNode struct {
 | installInDep | map[string]VersionConstraint | Upstream install dependencies; runtime only adds missing edges |
 | triggerSeeds | []string | Sorted, unique original seed spec names for a direct dependent. Immutable after creation. Omitted for seeds and full builds. |
 | bootstrapBreak | bool | Preserve existing cycle-break marks; new cycles may add marks; restart does not reselect |
+
+## BuildResult (cumulative results per release) <a id="build-result"></a>
+
+[API Server storage and admission](ebs-apiserver.md#build-result) are implemented. The publication workflow below still requires Build Controller integration.
+
+BuildInfo covers one build set. BuildResult captures cumulative results at publication. The parent Build's `Success/publish` commits visibility; neither repository activation nor persistence alone is sufficient. Each version is an immutable same-name object in the Build's Project. The parent supplies the architecture. No mutable latest pointer or new Build or BuildInfo fields are needed.
+
+```yaml
+apiVersion: ebs/v1
+kind: BuildResult
+metadata:
+  namespace: demo
+  name: 22222222-2222-4222-8222-222222222222
+  ownerReferences:
+    - apiVersion: ebs/v1
+      kind: Build
+      name: 22222222-2222-4222-8222-222222222222
+      uid: aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
+      controller: true
+status:
+  specResults:
+    kernel/kernel.spec: Succeeded
+    kernel/haoc-kernel.spec: BuildFailed
+```
+
+`status.specResults` is a required `map[string]SpecResultPhase` and may be empty (`{}`). Use BuildInfo's `repository/root-file.spec` keys, keeping sibling files independent. A failure before file discovery uses `repository/` and permits only `PrepareFailed` or `BuildFailed`.
+
+Each value is the latest effective terminal state: `Succeeded`, `InstallFailed`, `PrepareFailed`, `BuildFailed`, `RpmDependsMissing` or `ArchUnsupported`. Do not store intermediate states, `Skipped`, provenance or diagnostics. The result does not necessarily describe the RPM retained in the repository. Build Controller support for creation, inheritance and deletion is planned.
 
 ## 5. RpmRepo
 
