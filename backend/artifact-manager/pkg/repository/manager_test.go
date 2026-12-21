@@ -7,6 +7,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -48,9 +49,10 @@ func TestRepositoryCompletionWaitsForDurableResult(t *testing.T) {
 			if state == RepositoryFailed {
 				materializeErr = errors.New("materialization failed")
 			}
-			m.finish(record, Result{Digest: "digest"}, materializeErr)
+			warnings := []RepositoryWarning{{Code: "PackageConflict", JobName: "job", Message: "RPM filename conflict: x.rpm"}}
+			m.finish(record, Result{Digest: "digest", Warnings: warnings}, materializeErr)
 			got, ok, err := m.Get(record.RepositoryUID)
-			if err != nil || !ok || got.State != RepositoryCreating || got.Failure != nil || got.ContentURL != "" {
+			if err != nil || !ok || got.State != RepositoryCreating || got.Failure != nil || got.ContentURL != "" || len(got.Warnings) != 0 {
 				t.Fatalf("unpersisted completion exposed: %+v, %v", got, err)
 			}
 			if done, err := m.StopBuild(record.Project, record.BuildName); err != nil || done {
@@ -83,6 +85,12 @@ func TestRepositoryCompletionWaitsForDurableResult(t *testing.T) {
 			if err != nil || !ok || got.State != state {
 				t.Fatalf("persisted completion: %+v, %v", got, err)
 			}
+			if state == RepositoryFailed {
+				warnings = nil
+			}
+			if !slices.Equal(ResponseFor(got).Warnings, warnings) {
+				t.Fatalf("unexpected warnings for %s: %+v", state, got.Warnings)
+			}
 			if done, err := m.StopBuild(record.Project, record.BuildName); err != nil || !done {
 				t.Fatalf("durable completion still pending: %t, %v", done, err)
 			}
@@ -93,7 +101,7 @@ func TestRepositoryCompletionWaitsForDurableResult(t *testing.T) {
 	}
 }
 
-func TestRepositoryRecoveryContentURL(t *testing.T) {
+func TestRepositoryRecoveryRestoresReadyResponse(t *testing.T) {
 	m := &Manager{root: t.TempDir(), records: map[string]*RepositoryRecord{}}
 	record := &RepositoryRecord{
 		RepositoryUID: "repo", Project: "project", TargetArch: "arch", BuildName: "build",
@@ -104,6 +112,7 @@ func TestRepositoryRecoveryContentURL(t *testing.T) {
 	}
 	indexPath := filepath.Join(m.RepositoryPath(record), ".repository.json")
 	index := Index{RepositoryUID: record.RepositoryUID, RequestDigest: record.RequestDigest}
+	index.Warnings = []RepositoryWarning{{Code: "PackageConflict", JobName: "job", Message: "RPM NEVRA conflict: x.rpm"}}
 	if err := fileutil.AtomicJSON(indexPath, index); err != nil {
 		t.Fatal(err)
 	}
@@ -124,6 +133,9 @@ func TestRepositoryRecoveryContentURL(t *testing.T) {
 	got, ok, err := m.Get(record.RepositoryUID)
 	if err != nil || !ok || got.State != RepositoryReady || got.ContentURL != "/repositories/project/builds/build/repo/" {
 		t.Fatalf("recovered repository = %+v, error = %v", got, err)
+	}
+	if !slices.Equal(ResponseFor(got).Warnings, index.Warnings) {
+		t.Fatalf("recovered warnings = %+v", got.Warnings)
 	}
 }
 

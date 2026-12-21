@@ -661,6 +661,7 @@ Build/BuildInfo 不持久化子资源创建请求登记。删除按当前可见�
 | Type | Status | Reason | 场景 |
 | --- | --- | --- | --- |
 | `CleanupReady` | `True` | `OperationsDrained` | 已停止新操作，所有登记的外部操作已结束；确认不可撤销 |
+| `PackageConflict` | `True` | `PackageConflict` | 本构建有 RPM 文件名或 NEVRA 冲突。仅跳过冲突文件，Job 计入 `sourceJobNames`，后续批次保留告警 |
 | `RepositoryReady` | `True` | `RepositoryCreated` | 最近一次过程仓批次成功提升 |
 | `RepositoryReady` | `False` | `RepositoryCreationFailed` | 过程仓不可重试失败或重试耗尽 |
 | `PublishSucceed` | `True` | `ReleaseActivated` | 正式发布已成功激活 |

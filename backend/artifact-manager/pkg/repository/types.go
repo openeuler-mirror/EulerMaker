@@ -63,6 +63,7 @@ type RepositoryRecord struct {
 	ContentURL         string                       `json:"contentURL,omitempty"`
 	RPMs               map[string]RepositoryRPMMeta `json:"rpms,omitempty"`
 	Failure            *FailureInfo                 `json:"failure,omitempty"`
+	Warnings           []RepositoryWarning          `json:"warnings,omitempty"`
 	CreatedAt          time.Time                    `json:"createdAt"`
 	UpdatedAt          time.Time                    `json:"updatedAt"`
 	CompletedAt        *time.Time                   `json:"completedAt,omitempty"`
@@ -84,20 +85,28 @@ type RepositoryRPMMeta struct {
 	Requires []string `json:"requires,omitempty"`
 }
 
+type RepositoryWarning struct {
+	Code    string `json:"code"`
+	JobName string `json:"jobName"`
+	Message string `json:"message"`
+}
+
 type RepositoryResponse struct {
-	RepositoryUID    string          `json:"repositoryUID"`
-	State            RepositoryState `json:"state"`
-	Attempt          int             `json:"attempt"`
-	PollAfterSeconds int             `json:"pollAfterSeconds,omitempty"`
-	ContentURL       string          `json:"contentURL,omitempty"`
-	Failure          *FailureInfo    `json:"failure,omitempty"`
-	CreatedAt        time.Time       `json:"createdAt"`
-	UpdatedAt        time.Time       `json:"updatedAt"`
-	CompletedAt      *time.Time      `json:"completedAt,omitempty"`
+	RepositoryUID    string              `json:"repositoryUID"`
+	State            RepositoryState     `json:"state"`
+	Attempt          int                 `json:"attempt"`
+	PollAfterSeconds int                 `json:"pollAfterSeconds,omitempty"`
+	ContentURL       string              `json:"contentURL,omitempty"`
+	Failure          *FailureInfo        `json:"failure,omitempty"`
+	Warnings         []RepositoryWarning `json:"warnings,omitempty"`
+	CreatedAt        time.Time           `json:"createdAt"`
+	UpdatedAt        time.Time           `json:"updatedAt"`
+	CompletedAt      *time.Time          `json:"completedAt,omitempty"`
 }
 
 type Result struct {
-	Digest string
+	Digest   string
+	Warnings []RepositoryWarning
 }
 
 type Index struct {
@@ -107,6 +116,7 @@ type Index struct {
 	SigningFingerprint string                       `json:"signingFingerprint,omitempty"`
 	RepositoryDigest   string                       `json:"repositoryDigest"`
 	RPMs               map[string]RepositoryRPMMeta `json:"rpms"`
+	Warnings           []RepositoryWarning          `json:"warnings,omitempty"`
 }
 
 type Materializer interface {

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -18,9 +19,10 @@ import (
 )
 
 type testRepositoryMaterializer struct {
-	started chan struct{}
-	release chan struct{}
-	root    string
+	started  chan struct{}
+	release  chan struct{}
+	root     string
+	warnings []repository.RepositoryWarning
 }
 
 type badManifestMaterializer struct{}
@@ -71,7 +73,7 @@ func (m *testRepositoryMaterializer) Materialize(ctx context.Context, record rep
 			return repository.Result{}, err
 		}
 	}
-	return repository.Result{Digest: "digest"}, nil
+	return repository.Result{Digest: "digest", Warnings: m.warnings}, nil
 }
 
 func newRepositoryTestServer(t *testing.T, materializer repository.Materializer) (*Server, repository.CreateRepositoryRequest) {
@@ -139,12 +141,18 @@ func buildManagementPath(project, build string) string {
 }
 
 func TestRepositoryMaterializationLifecycle(t *testing.T) {
-	materializer := &testRepositoryMaterializer{started: make(chan struct{}, 1), release: make(chan struct{})}
+	materializer := &testRepositoryMaterializer{
+		started: make(chan struct{}, 1), release: make(chan struct{}),
+		warnings: []repository.RepositoryWarning{{Code: "PackageConflict", JobName: "job-1", Message: "RPM filename conflict: x.rpm"}},
+	}
 	server, request := newRepositoryTestServer(t, materializer)
 
 	response := repositoryRequest(t, server, http.MethodPost, buildManagementPath(request.Project, request.BuildName)+"/repositories", request)
 	if response.Code != http.StatusAccepted {
 		t.Fatalf("submit status = %d: %s", response.Code, response.Body.String())
+	}
+	if strings.Contains(response.Body.String(), `"warnings"`) {
+		t.Fatalf("unexpected warnings while Creating: %s", response.Body.String())
 	}
 	location := buildManagementPath(request.Project, request.BuildName) + "/repositories/" + request.RepositoryUID
 	if response.Header().Get("Location") != location {
@@ -168,6 +176,9 @@ func TestRepositoryMaterializationLifecycle(t *testing.T) {
 			if state.ContentURL != want {
 				t.Fatalf("content URL = %q, want %q", state.ContentURL, want)
 			}
+			if state.Failure != nil || !slices.Equal(state.Warnings, materializer.warnings) {
+				t.Fatalf("unexpected Ready response: %s", response.Body.String())
+			}
 			break
 		}
 		if time.Now().After(deadline) {
@@ -175,8 +186,9 @@ func TestRepositoryMaterializationLifecycle(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if response := repositoryRequest(t, server, http.MethodPost, buildManagementPath(request.Project, request.BuildName)+"/repositories", request); response.Code != http.StatusOK {
-		t.Fatalf("ready replay status = %d", response.Code)
+	replay := repositoryRequest(t, server, http.MethodPost, buildManagementPath(request.Project, request.BuildName)+"/repositories", request)
+	if replay.Code != http.StatusOK || !bytes.Equal(replay.Body.Bytes(), response.Body.Bytes()) {
+		t.Fatalf("ready replay differs from GET: %d %s", replay.Code, replay.Body.String())
 	}
 	for _, scope := range [][2]string{{"other-project", request.BuildName}, {request.Project, "other-build"}} {
 		path := buildManagementPath(scope[0], scope[1]) + "/repositories/" + request.RepositoryUID

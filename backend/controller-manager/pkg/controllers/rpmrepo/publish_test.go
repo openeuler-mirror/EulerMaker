@@ -31,6 +31,8 @@ func releasableRpmRepo(name string) *ebsv1.RpmRepo {
 func TestReconcileReleaseSubmitsPollsAndCollects(t *testing.T) {
 	client := NewFakeClient()
 	repo := releasableRpmRepo(testBuild)
+	repo.Status.Conditions, _ = MergeCondition(repo.Status.Conditions, ebsv1.RpmRepoConditionPackageConflict,
+		metav1.ConditionTrue, ebsv1.RpmRepoReasonPackageConflict, "job-a: RPM filename conflict: x.rpm", 1, metav1.Now())
 	client.RpmRepos[key(testProject, testBuild)] = repo
 	client.RpmRepoSet[testProject] = []ebsv1.RpmRepo{*repo.DeepCopy()}
 	client.Builds[key(testProject, testBuild)] = newBuild(testBuild)
@@ -76,6 +78,9 @@ func TestReconcileReleaseSubmitsPollsAndCollects(t *testing.T) {
 	}
 	if !conditionMatches(updated.Status.Conditions, ebsv1.RpmRepoConditionPublishSucceed, metav1.ConditionTrue, ebsv1.RpmRepoReasonReleaseActivated) {
 		t.Fatalf("PublishSucceed=True/ReleaseActivated missing: %+v", updated.Status.Conditions)
+	}
+	if !conditionMatches(updated.Status.Conditions, ebsv1.RpmRepoConditionPackageConflict, metav1.ConditionTrue, ebsv1.RpmRepoReasonPackageConflict) {
+		t.Fatalf("release dropped the package conflict: %+v", updated.Status.Conditions)
 	}
 	if len(artifacts.SubmitReleaseRequests) != 1 || len(artifacts.GetReleaseBuildNames) != 1 {
 		t.Fatalf("expected one submit and one poll, got %d/%d", len(artifacts.SubmitReleaseRequests), len(artifacts.GetReleaseBuildNames))

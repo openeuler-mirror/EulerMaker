@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -212,7 +213,7 @@ func TestMaterializeSkipsOnlyConflictingRPMs(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := NewFilesystemMaterializer(root, Config{RPMQueryCommand: query, CreateRepoCommand: create, CreateRepoWorkers: 1}, store, "")
-	materialize := func(t *testing.T, uid, base string, jobs ...string) string {
+	materialize := func(t *testing.T, uid, base string, jobs ...string) (string, []RepositoryWarning) {
 		t.Helper()
 		record := RepositoryRecord{
 			Project: "project", BuildName: "build", TargetArch: "x86_64",
@@ -221,12 +222,15 @@ func TestMaterializeSkipsOnlyConflictingRPMs(t *testing.T) {
 		for _, job := range jobs {
 			record.Manifests = append(record.Manifests, ManifestReference{JobName: job})
 		}
-		if _, err := m.Materialize(ctx, record); err != nil {
+		result, err := m.Materialize(ctx, record)
+		if err != nil {
 			t.Fatal(err)
 		}
-		return VersionPath(root, record.Project, record.TargetArch, record.BuildName, uid)
+		return VersionPath(root, record.Project, record.TargetArch, record.BuildName, uid), result.Warnings
 	}
-	materialize(t, "base", "", "split-v")
+	if _, warnings := materialize(t, "base", "", "split-v"); len(warnings) != 0 {
+		t.Fatalf("unexpected base warnings: %+v", warnings)
+	}
 	for _, tc := range []struct {
 		uid, base string
 		jobs      []string
@@ -236,14 +240,18 @@ func TestMaterializeSkipsOnlyConflictingRPMs(t *testing.T) {
 	} {
 		t.Run(tc.uid, func(t *testing.T) {
 			output := captureRepositoryLogs(t)
-			path := materialize(t, tc.uid, tc.base, tc.jobs...)
+			path, warnings := materialize(t, tc.uid, tc.base, tc.jobs...)
 			logs := output.String()
-			for _, want := range []string{
-				`cause="RPM filename conflict: soul.rpm from split-y has a different SHA-256, keeping the file from split-v"`,
-				`cause="RPM NEVRA conflict: skipping alias.rpm from split-y, keeping doc.rpm from split-v"`,
+			if len(warnings) != 2 {
+				t.Fatalf("expected two file conflicts, got %+v", warnings)
+			}
+			for _, message := range []string{
+				"RPM filename conflict: soul.rpm from split-y has a different SHA-256, keeping the file from split-v",
+				"RPM NEVRA conflict: skipping alias.rpm from split-y, keeping doc.rpm from split-v",
 			} {
-				if !strings.Contains(logs, want) {
-					t.Fatalf("missing conflict details %q: %s", want, logs)
+				want := RepositoryWarning{Code: "PackageConflict", JobName: "split-y", Message: message}
+				if !slices.Contains(warnings, want) || !strings.Contains(logs, fmt.Sprintf("cause=%q", message)) {
+					t.Fatalf("missing conflict details %+v in warnings %+v or logs %s", want, warnings, logs)
 				}
 			}
 			for _, unwanted := range []string{" file=", " keptFile=", " spec=", " keptSpec=", root} {
@@ -254,6 +262,9 @@ func TestMaterializeSkipsOnlyConflictingRPMs(t *testing.T) {
 			index, err := LoadIndex(path, tc.uid)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if !slices.Equal(index.Warnings, warnings) {
+				t.Fatalf("index warnings = %+v, want %+v", index.Warnings, warnings)
 			}
 			if len(index.RPMs) != 3 || index.RPMs["soul.rpm"].SpecName != "split-v" || index.RPMs["doc.rpm"].SpecName != "split-v" || index.RPMs["unique.rpm"].SpecName != "split-y" {
 				t.Fatalf("unexpected repository contents: %+v", index.RPMs)

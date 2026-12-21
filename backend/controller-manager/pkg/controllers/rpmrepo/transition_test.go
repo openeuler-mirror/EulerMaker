@@ -8,8 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	clientpkg "controller-manager/pkg/clients/apiserver"
 	"controller-manager/pkg/controller"
 	ebsv1 "ebs-api/ebs/v1"
 )
@@ -213,6 +215,81 @@ func TestRepositoryAdvancesWhileBuildInfoIsStillProcessing(t *testing.T) {
 	}
 }
 
+func TestPromoteWithPackageConflictsAndKeepWarningsAcrossBatches(t *testing.T) {
+	client, artifacts := NewFakeClient(), NewFakeArtifactManager()
+	k := key(testProject, testBuild)
+	client.RpmRepos[k] = inFlightRepo()
+	client.Builds[k] = newBuild(testBuild)
+	client.BuildInfos[k] = newBuildInfo(testBuild, ebsv1.BuildInfoProcessing)
+	client.Jobs[testProject] = []ebsv1.Job{
+		newSucceededJob("job-a", "gcc", "uid-job-a", time.Unix(1, 0)),
+		newSucceededJob("job-b", "glibc", "uid-job-b", time.Unix(2, 0)),
+	}
+	warning := RepositoryWarning{Code: "PackageConflict", JobName: "job-a", Message: "RPM filename conflict: x.rpm"}
+	artifacts.GetRepositoryFunc = func(_ context.Context, _, _ string, uid string) (RepositoryResponse, error) {
+		return RepositoryResponse{
+			RepositoryUID: uid, State: RepositoryReady, Attempt: 1, UpdatedAt: time.Now(),
+			ContentURL: "/repositories/project/builds/build/next-1/", Warnings: []RepositoryWarning{warning, warning},
+		}, nil
+	}
+	c := newTestController(t, client, artifacts, testConfig())
+	result, err := c.sync(context.Background(), rpmRepoKey(testProject, testBuild))
+	if err != nil || !result.Requeue || len(client.StatusWrites) != 1 {
+		t.Fatalf("promotion must commit once and requeue the remaining Job: %+v, %v", result, err)
+	}
+	first := client.StatusWrites[0].Status
+	conflict := meta.FindStatusCondition(first.Conditions, ebsv1.RpmRepoConditionPackageConflict)
+	if conflict == nil || conflict.Status != metav1.ConditionTrue || conflict.Reason != ebsv1.RpmRepoReasonPackageConflict ||
+		conflict.Message != "job-a: "+warning.Message || !meta.IsStatusConditionTrue(first.Conditions, ebsv1.RpmRepoConditionRepositoryReady) {
+		t.Fatalf("unexpected promotion conditions: %+v", first.Conditions)
+	}
+	if first.Repository.Transition != nil || len(first.Repository.SkippedJobNames) != 0 ||
+		!reflect.DeepEqual(first.Repository.SourceJobNames, []string{"job-a"}) {
+		t.Fatalf("conflict must not skip the Job: %+v", first.Repository)
+	}
+	artifacts.SubmitRepositoryFunc = func(_ context.Context, req CreateRepositoryRequest) (RepositoryResponse, error) {
+		if !reflect.DeepEqual(req.Manifests, []ManifestReference{{JobName: "job-b"}}) {
+			t.Fatalf("unexpected next batch: %+v", req)
+		}
+		return RepositoryResponse{RepositoryUID: req.RepositoryUID, State: RepositoryReady, Attempt: 1,
+			ContentURL: "/repositories/project/builds/build/next-2/", UpdatedAt: time.Now()}, nil
+	}
+	c = newTestController(t, client, artifacts, testConfig())
+	if _, err := c.sync(context.Background(), rpmRepoKey(testProject, testBuild)); err != nil {
+		t.Fatal(err)
+	}
+	last := client.RpmRepos[k].Status
+	if !reflect.DeepEqual(meta.FindStatusCondition(last.Conditions, ebsv1.RpmRepoConditionPackageConflict), conflict) ||
+		!reflect.DeepEqual(last.Repository.SourceJobNames, []string{"job-a", "job-b"}) || len(last.Repository.SkippedJobNames) != 0 {
+		t.Fatalf("clean batch after restart lost conflict or inputs: %+v", last)
+	}
+}
+
+func TestUnknownPromotionRequiresConflictMessage(t *testing.T) {
+	client, artifacts := NewFakeClient(), NewFakeArtifactManager()
+	k := key(testProject, testBuild)
+	client.RpmRepos[k] = inFlightRepo()
+	client.Builds[k] = newBuild(testBuild)
+	artifacts.GetRepositoryFunc = func(_ context.Context, _, _ string, uid string) (RepositoryResponse, error) {
+		return RepositoryResponse{
+			RepositoryUID: uid, State: RepositoryReady, Attempt: 1, UpdatedAt: time.Now(),
+			ContentURL: "/repositories/project/builds/build/next/",
+			Warnings:   []RepositoryWarning{{Code: "PackageConflict", JobName: "job-a", Message: "RPM NEVRA conflict: x.rpm"}},
+		}, nil
+	}
+	client.UpdateStatusHook = func(obj, current *ebsv1.RpmRepo) (*ebsv1.RpmRepo, error) {
+		current.Status = obj.Status
+		meta.FindStatusCondition(current.Status.Conditions, ebsv1.RpmRepoConditionPackageConflict).Message = "stale"
+		client.RpmRepos[k] = current
+		return nil, &clientpkg.WriteError{Outcome: clientpkg.WriteUnknown, Err: errors.New("response lost")}
+	}
+	c := newTestController(t, client, artifacts, testConfig())
+	result, err := c.sync(context.Background(), rpmRepoKey(testProject, testBuild))
+	if err != nil || result.RequeueAfter != conflictRequeueDelay {
+		t.Fatalf("incomplete promotion should requeue: %+v, %v", result, err)
+	}
+}
+
 func TestGetRepositoryResponseDispatch(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -238,6 +315,12 @@ func TestGetRepositoryResponseDispatch(t *testing.T) {
 			name:       "non-retryable-failure",
 			state:      RepositoryFailed,
 			failure:    &FailureInfo{Retryable: false},
+			wantFailed: true,
+		},
+		{
+			name:       "failed-conflict-without-ready-content",
+			state:      RepositoryFailed,
+			failure:    &FailureInfo{Code: "PackageConflict", JobName: "job-a"},
 			wantFailed: true,
 		},
 		{
@@ -578,13 +661,13 @@ func TestReconcileBuildNoPublishableArtifactsWritesReleaseSideOnly(t *testing.T)
 func TestSkippableInputFailure(t *testing.T) {
 	for _, code := range []string{
 		"ManifestNotReady", "ManifestInvalid", "ManifestContainsNoPackages", "MaterializationInputExpired",
-		"PackageMetadataInvalid", "PackageArchitectureMismatch", "PackageConflict",
+		"PackageMetadataInvalid", "PackageArchitectureMismatch",
 	} {
 		if !skippableInputFailure(code) {
 			t.Fatalf("input error %q must be skippable", code)
 		}
 	}
-	for _, code := range []string{"", "BaseRepositoryNotReady", "RepositoryFilesystemMismatch", "RepositoryCommandFailed"} {
+	for _, code := range []string{"", "PackageConflict", "BaseRepositoryNotReady", "RepositoryFilesystemMismatch", "RepositoryCommandFailed"} {
 		if skippableInputFailure(code) {
 			t.Fatalf("batch error %q must not be skipped", code)
 		}

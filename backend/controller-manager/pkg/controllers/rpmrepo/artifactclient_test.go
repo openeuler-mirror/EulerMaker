@@ -148,10 +148,17 @@ func TestArtifactClientBuildsRequestsAndParsesResponses(t *testing.T) {
 	})
 
 	t.Run("get-repository", func(t *testing.T) {
-		server := newScriptedArtifactServer(t, http.StatusOK, repositoryResponseBody(t, "repo-1"), nil)
+		body := `{"repositoryUID":"repo-1","state":"Ready","attempt":1,"contentURL":"/repositories/project/builds/build/repo-1/",
+			"warnings":[{"code":"PackageConflict","jobName":"job-a","message":"RPM filename conflict: x.rpm"}]}`
+		server := newScriptedArtifactServer(t, http.StatusOK, body, nil)
 		client := server.client(t)
-		if _, err := client.GetRepository(ctx, testProject, testBuild, "repo-1"); err != nil {
+		response, err := client.GetRepository(ctx, testProject, testBuild, "repo-1")
+		if err != nil {
 			t.Fatalf("GetRepository: %v", err)
+		}
+		want := []RepositoryWarning{{Code: "PackageConflict", JobName: "job-a", Message: "RPM filename conflict: x.rpm"}}
+		if response.State != RepositoryReady || response.Failure != nil || !reflect.DeepEqual(response.Warnings, want) {
+			t.Fatalf("unexpected response %+v", response)
 		}
 		if server.requests[0].Method != http.MethodGet || server.requests[0].URL.Path != buildPath(testProject, testBuild)+"/repositories/repo-1" {
 			t.Fatalf("unexpected request %s %s", server.requests[0].Method, server.requests[0].URL.Path)

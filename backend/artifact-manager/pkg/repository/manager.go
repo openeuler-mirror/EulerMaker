@@ -87,6 +87,7 @@ func (m *Manager) recover(workTTL time.Duration) error {
 			continue
 		}
 		record.State, record.RepositoryDigest = RepositoryReady, digest
+		record.Warnings = index.Warnings
 		record.ContentURL, record.UpdatedAt, record.CompletedAt = repositoryContentURL(record), now, &now
 		if err := m.persist(record); err != nil {
 			return err
@@ -429,6 +430,7 @@ func (m *Manager) finish(completed *RepositoryRecord, result Result, materialize
 		}
 	} else {
 		record.State, record.RepositoryDigest = RepositoryReady, result.Digest
+		record.Warnings = result.Warnings
 		record.ContentURL = repositoryContentURL(record)
 		record.CompletedAt = &now
 	}
@@ -632,6 +634,9 @@ func ResponseFor(record *RepositoryRecord) RepositoryResponse {
 	}
 	if record.State == RepositoryCreating {
 		response.PollAfterSeconds = 5
+	}
+	if record.State == RepositoryReady {
+		response.Warnings = record.Warnings
 	}
 	return response
 }
