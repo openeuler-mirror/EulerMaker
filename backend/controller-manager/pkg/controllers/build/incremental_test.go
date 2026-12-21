@@ -20,6 +20,8 @@ import (
 
 func unresolvedIncremental(base string) *ebsv1.Build {
 	build := newBuild("project-a", "build-a", "incremental", nil)
+	// Exercise seed selection independently of the publication baseline check.
+	build.Spec.Publish = new(false)
 	build.Status.BaseBuildRef = &ebsv1.BaseBuildRef{Name: base}
 	return build
 }

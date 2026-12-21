@@ -784,7 +784,9 @@ func TestCreateRejectionLogsTheChildKind(t *testing.T) {
 }
 
 func seedIncrementalHistory(api *fakeAPI) {
-	api.storeBuild(newBuild("project-a", "build-prev", ebsv1.BuildTypeFull, nil))
+	base := withPhaseStage(newBuild("project-a", "build-prev", ebsv1.BuildTypeFull, nil), ebsv1.BuildSuccess, ebsv1.BuildStagePublish)
+	api.storeBuild(base)
+	api.buildResults[key(base.Namespace, base.Name)] = storedResult(base, map[string]ebsv1.SpecResultPhase{})
 	api.storeSnapshot(snapshotWithCommits("build-a", map[string]string{"gcc": "commit"}))
 	api.storeSnapshot(snapshotWithCommits("build-prev", map[string]string{"gcc": "commit"}))
 	api.storeBuildInfo(&ebsv1.BuildInfo{
@@ -826,7 +828,7 @@ func TestPendingSeedsRpmRepoBaseFromHistory(t *testing.T) {
 			api := newFakeAPI()
 			api.builds[key("project-a", "build-a")] = withBaseBuildRefName(newBuild("project-a", "build-a", buildType, []string{"gcc"}), "build-prev")
 			api.storeSnapshot(activeSnapshot("project-a", "build-a"))
-			if buildType == "incremental" {
+			if buildType != "full" {
 				seedIncrementalHistory(api)
 			}
 			api.storeRpmRepo(historicalRpmRepo("project-a", "build-prev", seededRepositoryUID, repositoryContentURL(seededRepositoryUID)))
@@ -862,7 +864,7 @@ func TestPendingSeedsRpmRepoBaseFromHistory(t *testing.T) {
 
 func TestPendingSkipsRpmRepoBaseWithoutHistory(t *testing.T) {
 	api := newFakeAPI()
-	api.builds[key("project-a", "build-a")] = withBaseBuildRef(newBuild("project-a", "build-a", "incremental", []string{"gcc"}))
+	api.builds[key("project-a", "build-a")] = withBaseBuildRef(newBuild("project-a", "build-a", "full", nil))
 	api.storeSnapshot(activeSnapshot("project-a", "build-a"))
 	c := newTestController(t, api, newTestClock())
 	if _, err := c.sync(context.Background(), "project-a/build-a"); err != nil {
@@ -883,7 +885,7 @@ func TestPendingSkipsRpmRepoBaseWithoutHistory(t *testing.T) {
 
 func TestPendingDoesNotBackfillLabelsOnExistingRpmRepo(t *testing.T) {
 	api := newFakeAPI()
-	api.builds[key("project-a", "build-a")] = withBaseBuildRef(newBuild("project-a", "build-a", "incremental", []string{"gcc"}))
+	api.builds[key("project-a", "build-a")] = withBaseBuildRef(newBuild("project-a", "build-a", "full", nil))
 	api.storeSnapshot(activeSnapshot("project-a", "build-a"))
 	api.storeRpmRepo(&ebsv1.RpmRepo{ObjectMeta: metav1.ObjectMeta{Name: "build-a", Namespace: "project-a"}})
 	c := newTestController(t, api, newTestClock())

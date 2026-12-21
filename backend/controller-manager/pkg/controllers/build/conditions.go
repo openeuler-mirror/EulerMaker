@@ -16,6 +16,8 @@ const (
 const (
 	ReasonBuildSucceeded          = "BuildSucceeded"
 	ReasonBuildFailed             = "BuildFailed"
+	ReasonBuildResultMissing      = "BuildResultMissing"
+	ReasonBuildResultInvalid      = "BuildResultInvalid"
 	ReasonBuildPayloadParseFailed = "BuildPayloadParseFailed"
 	ReasonPublishSucceeded        = "PublishSucceeded"
 	ReasonPublishFailed           = "PublishFailed"

@@ -85,10 +85,11 @@ func (r *reconciler) drainCheckpoints(repo *ebsv1.RpmRepo) (controller.Reconcile
 		return controller.ReconcileResult{}, classifyReadError(err)
 	}
 	deleting := err == nil && build.DeletionTimestamp != nil
-	published := deleting && build.Status.Phase == ebsv1.BuildSuccess && build.Status.Stage == ebsv1.BuildStagePublish
-	if published {
+	// Activation may finish before the Build records success, even if it is later aborted.
+	rollback := deleting && build.Spec.BuildType != ebsv1.BuildTypeSingle && (build.Spec.Publish == nil || *build.Spec.Publish)
+	if rollback {
 		if build.Status.BaseBuildRef == nil {
-			return controller.ReconcileResult{}, fmt.Errorf("published Build baseline is not recorded")
+			return controller.ReconcileResult{}, fmt.Errorf("cannot roll back Build %s/%s without a resolved baseline", r.project, repo.Name)
 		}
 		done, err := r.artifactClient().RollbackBuildRelease(r.ctx, r.project, repo.Name, build.Spec.Arch, build.Status.BaseBuildRef.Name)
 		if err != nil {
@@ -108,7 +109,7 @@ func (r *reconciler) drainCheckpoints(repo *ebsv1.RpmRepo) (controller.Reconcile
 	if !done {
 		return controller.ReconcileResult{RequeueAfter: 5 * time.Second}, nil
 	}
-	if deleting && !published {
+	if deleting && !rollback {
 		if err := r.controller.client.ReleaseBuildAdmission(r.ctx, build); err != nil {
 			return controller.ReconcileResult{}, err
 		}
