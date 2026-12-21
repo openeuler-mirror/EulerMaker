@@ -11,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 
 	"controller-manager/pkg/controller"
+	"controller-manager/pkg/source"
 	ebsv1 "ebs-api/ebs/v1"
 )
 
@@ -20,9 +21,9 @@ func (c *Controller) cleanupBuild(ctx context.Context, build *ebsv1.Build) (cont
 		return controller.ReconcileResult{}, nil
 	}
 	wait := controller.ReconcileResult{RequeueAfter: time.Second}
-	if build.Status.Phase == ebsv1.BuildSuccess && build.Status.Stage == ebsv1.BuildStagePublish {
+	if publishes(build) {
 		repo, err := c.client.GetRpmRepo(ctx, build.Namespace, build.Name)
-		if err != nil && !apierrors.IsNotFound(err) {
+		if err != nil && !namedNotFound(err, source.RpmReposGVR, build.Name) {
 			return controller.ReconcileResult{}, err
 		}
 		if err == nil && !meta.IsStatusConditionTrue(repo.Status.Conditions, ebsv1.RpmRepoConditionCleanupReady) {
@@ -39,6 +40,13 @@ func (c *Controller) cleanupBuild(ctx context.Context, build *ebsv1.Build) (cont
 	if err != nil {
 		return controller.ReconcileResult{}, err
 	}
+	resultDone := true
+	if publishes(build) {
+		resultDone, err = c.cleanupBuildResult(ctx, build)
+		if err != nil {
+			return controller.ReconcileResult{}, err
+		}
+	}
 	// Keep repositories available until BuildInfo and its descendants have disappeared.
 	if !infoDone {
 		return wait, nil
@@ -47,7 +55,7 @@ func (c *Controller) cleanupBuild(ctx context.Context, build *ebsv1.Build) (cont
 	if err != nil {
 		return controller.ReconcileResult{}, err
 	}
-	if !snapshotDone || !repoDone {
+	if !snapshotDone || !repoDone || !resultDone {
 		return wait, nil
 	}
 	// Finalize only after all directly created resources have disappeared.
@@ -137,4 +145,25 @@ func (c *Controller) cleanupRpmRepo(ctx context.Context, build *ebsv1.Build) (bo
 	log.Printf("controller=build key=%q resource=rpmrepos uid=%q reason=ChildDeletionRequested",
 		repo.Namespace+"/"+repo.Name, repo.UID)
 	return false, nil
+}
+
+func (c *Controller) cleanupBuildResult(ctx context.Context, build *ebsv1.Build) (bool, error) {
+	result, err := c.client.GetBuildResult(ctx, build.Namespace, build.Name, true)
+	if namedNotFound(err, source.BuildResultsGVR, build.Name) {
+		return true, nil
+	}
+	if err != nil {
+		return false, classifyReadError(err)
+	}
+	if !ownedResult(result, build) {
+		return false, controller.NewPermanentError(fmt.Errorf("BuildResult %s/%s has a different owner", build.Namespace, build.Name))
+	}
+	if result.DeletionTimestamp != nil {
+		return false, nil
+	}
+	err = c.client.DeleteBuildResult(ctx, result)
+	if namedNotFound(err, source.BuildResultsGVR, build.Name) {
+		return true, nil
+	}
+	return false, err
 }

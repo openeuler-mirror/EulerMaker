@@ -27,8 +27,13 @@ type Client interface {
 	GetBuild(ctx context.Context, project, name string) (*ebsv1.Build, error)
 	GetLastPublishedBuild(ctx context.Context, project, targetArch string) (*ebsv1.Build, error)
 	GetSnapshot(ctx context.Context, project, name string) (*ebsv1.Snapshot, error)
+	GetResultSnapshot(ctx context.Context, project, name string) (*ebsv1.Snapshot, error)
 	GetRpmRepo(ctx context.Context, project, name string) (*ebsv1.RpmRepo, error)
 	GetBuildInfo(ctx context.Context, project, name string) (*ebsv1.BuildInfo, error)
+
+	GetBuildResult(ctx context.Context, project, name string, metadataOnly bool) (*ebsv1.BuildResult, error)
+	CreateBuildResult(ctx context.Context, project string, obj *ebsv1.BuildResult) (*ebsv1.BuildResult, error)
+	DeleteBuildResult(context.Context, *ebsv1.BuildResult) error
 
 	CreateSnapshot(ctx context.Context, project string, obj *ebsv1.Snapshot) (*ebsv1.Snapshot, error)
 	CreateRpmRepo(ctx context.Context, project string, obj *ebsv1.RpmRepo) (*ebsv1.RpmRepo, error)
@@ -149,7 +154,16 @@ func (c *apiClient) GetLastPublishedBuild(ctx context.Context, project, targetAr
 }
 
 func (c *apiClient) GetSnapshot(ctx context.Context, project, name string) (*ebsv1.Snapshot, error) {
-	obj, err := c.client.Get(ctx, source.SnapshotsGVR, project, name)
+	return c.getSnapshot(ctx, project, name, "")
+}
+
+// GetResultSnapshot omits source manifests and per-repository status for result aggregation.
+func (c *apiClient) GetResultSnapshot(ctx context.Context, project, name string) (*ebsv1.Snapshot, error) {
+	return c.getSnapshot(ctx, project, name, "metadata,spec.packageRepos,status.phase")
+}
+
+func (c *apiClient) getSnapshot(ctx context.Context, project, name, fields string) (*ebsv1.Snapshot, error) {
+	obj, err := c.client.GetWithFields(ctx, source.SnapshotsGVR, project, name, fields)
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +187,7 @@ func (c *apiClient) GetRpmRepo(ctx context.Context, project, name string) (*ebsv
 }
 
 func (c *apiClient) GetBuildInfo(ctx context.Context, project, name string) (*ebsv1.BuildInfo, error) {
-	obj, err := c.client.Get(ctx, source.BuildInfosGVR, project, name)
+	obj, err := c.client.GetWithFields(ctx, source.BuildInfosGVR, project, name, "metadata,status.phase,status.specResults")
 	if err != nil {
 		return nil, err
 	}
@@ -182,6 +196,44 @@ func (c *apiClient) GetBuildInfo(ctx context.Context, project, name string) (*eb
 		return nil, contractErrorf("unexpected BuildInfo response for %s/%s: %T", project, name, obj)
 	}
 	return value, nil
+}
+
+func (c *apiClient) GetBuildResult(ctx context.Context, project, name string, metadataOnly bool) (*ebsv1.BuildResult, error) {
+	fields := ""
+	if metadataOnly {
+		fields = "metadata"
+	}
+	obj, err := c.client.GetWithFields(ctx, source.BuildResultsGVR, project, name, fields)
+	if err != nil {
+		return nil, err
+	}
+	value, ok := obj.(*ebsv1.BuildResult)
+	if !ok || value == nil || value.Name != name || value.Namespace != project || value.UID == "" ||
+		value.ResourceVersion == "" || (!metadataOnly && value.Status.SpecResults == nil) {
+		return nil, contractErrorf("unexpected BuildResult response for %s/%s: %T", project, name, obj)
+	}
+	return value, nil
+}
+
+func (c *apiClient) CreateBuildResult(ctx context.Context, project string, obj *ebsv1.BuildResult) (*ebsv1.BuildResult, error) {
+	if obj == nil {
+		return nil, notSentWrite("create", source.BuildResultsGVR, fmt.Errorf("BuildResult request is required"))
+	}
+	created, err := c.client.Create(ctx, source.BuildResultsGVR, project, obj)
+	if err != nil {
+		return nil, err
+	}
+	value, ok := created.(*ebsv1.BuildResult)
+	if !ok || value == nil || value.Name != obj.Name || value.Namespace != project || value.UID == "" ||
+		value.ResourceVersion == "" || value.Status.SpecResults == nil || metav1.GetControllerOf(value) == nil {
+		return nil, unknownWrite("create", source.BuildResultsGVR, fmt.Errorf("unexpected BuildResult create response: %T", created))
+	}
+	return value, nil
+}
+
+func (c *apiClient) DeleteBuildResult(ctx context.Context, obj *ebsv1.BuildResult) error {
+	return c.client.Delete(ctx, source.BuildResultsGVR, obj.Namespace, obj.Name,
+		clientpkg.DeletePreconditions{UID: obj.UID, ResourceVersion: obj.ResourceVersion})
 }
 
 func (c *apiClient) CreateSnapshot(ctx context.Context, project string, obj *ebsv1.Snapshot) (*ebsv1.Snapshot, error) {

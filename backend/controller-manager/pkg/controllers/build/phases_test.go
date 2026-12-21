@@ -104,12 +104,14 @@ func TestPendingAdvancesToPrepared(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			api := newFakeAPI()
-			api.builds[key("project-a", "build-a")] = withBaseBuildRef(newBuild("project-a", "build-a", tc.buildType, []string{"gcc"}))
+			build := withBaseBuildRef(newBuild("project-a", "build-a", tc.buildType, []string{"gcc"}))
+			if tc.buildType == ebsv1.BuildTypeIncremental || tc.buildType == ebsv1.BuildTypeSpecified {
+				build.Status.BaseBuildRef.Name = "build-prev"
+				seedIncrementalHistory(api)
+			}
+			api.builds[key("project-a", "build-a")] = build
 			api.projects["project-a"] = newProject("project-a", newPackageRepo("gcc"))
-			api.storeSnapshot(&ebsv1.Snapshot{
-				ObjectMeta: metav1.ObjectMeta{Name: "build-a", Namespace: "project-a"},
-				Status:     ebsv1.SnapshotStatus{Phase: ebsv1.SnapshotActive},
-			})
+			api.storeSnapshot(snapshotWithCommits("build-a", map[string]string{"gcc": "commit"}))
 			c := newTestController(t, api, newTestClock())
 			result, err := c.sync(context.Background(), "project-a/build-a")
 			if err != nil || result != (controller.ReconcileResult{}) {
@@ -495,6 +497,7 @@ func TestProcessingPublishWaitsForReleaseOutcome(t *testing.T) {
 
 func TestProcessingPublishReadyWritesSuccess(t *testing.T) {
 	api := newFakeAPI()
+	api.storeBuildInfo(newBuildInfoObject("project-a", "build-a", ebsv1.BuildInfoCompleted, nil))
 	build := withPhaseStage(newBuild("project-a", "build-a", "full", []string{"gcc"}), ebsv1.BuildProcessing, ebsv1.BuildStagePublish)
 	build.Status.Conditions = []metav1.Condition{{
 		Type: ConditionBuildSucceed, Status: metav1.ConditionTrue, Reason: ReasonBuildSucceeded,

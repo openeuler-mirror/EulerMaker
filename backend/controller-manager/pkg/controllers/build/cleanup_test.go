@@ -19,6 +19,7 @@ func cleanupFixture(t *testing.T) (*fakeAPI, *Controller, *ebsv1.Build) {
 	b := newBuild("project-a", "build-a", ebsv1.BuildTypeFull, nil)
 	now := metav1.Now()
 	b.DeletionTimestamp, b.Finalizers = &now, []string{ebsv1.BuildCleanupFinalizer, "another/controller"}
+	b.Spec.Publish = new(false)
 	b.Status.Phase = ebsv1.BuildSuccess
 	f.builds[key(b.Namespace, b.Name)] = b.DeepCopy()
 	return f, newTestController(t, f, newTestClock()), b
@@ -246,6 +247,7 @@ func TestBuildCleanupHandlesChildDisappearingDuringDelete(t *testing.T) {
 
 func TestPublishedBuildWaitsForRollbackBeforeDeletingChildren(t *testing.T) {
 	f, c, b := cleanupFixture(t)
+	b.Spec.Publish = nil
 	b.Status.Stage = ebsv1.BuildStagePublish
 	k := key(b.Namespace, b.Name)
 	f.builds[k] = b.DeepCopy()
@@ -261,5 +263,62 @@ func TestPublishedBuildWaitsForRollbackBeforeDeletingChildren(t *testing.T) {
 	}
 	if len(f.cleanupWrites) == 0 {
 		t.Fatal("cleanup did not proceed after rollback")
+	}
+}
+
+func TestAbortedBuildCleansOnlyOwnedResultAfterRollback(t *testing.T) {
+	f, c, b := cleanupFixture(t)
+	b.Spec.Publish = new(true)
+	b.Status.Phase, b.Status.Stage = ebsv1.BuildAborted, ebsv1.BuildStagePublish
+	b.Status.BaseBuildRef = &ebsv1.BaseBuildRef{Name: "previous"}
+	k := key(b.Namespace, b.Name)
+	f.builds[k] = b
+	f.rpmRepos[k] = &ebsv1.RpmRepo{ObjectMeta: metav1.ObjectMeta{Name: b.Name, Namespace: b.Namespace}}
+	f.buildResults[k] = storedResult(b, map[string]ebsv1.SpecResultPhase{})
+	previous := newBuild(b.Namespace, "previous", "full", nil)
+	f.buildResults["project-a/previous"] = storedResult(previous, nil)
+	if res, err := c.sync(context.Background(), k); err != nil || res.RequeueAfter == 0 || f.CallCount("GetBuildResult") != 0 {
+		t.Fatalf("touched result before rollback: %v %v %v", res, err, f.Calls())
+	}
+	f.rpmRepos[k].Status.Conditions = []metav1.Condition{{Type: ebsv1.RpmRepoConditionCleanupReady, Status: metav1.ConditionTrue}}
+	f.buildResults[k].OwnerReferences[0].UID = "other"
+	if _, err := c.sync(context.Background(), k); err == nil || len(f.cleanupWrites) > 0 {
+		t.Fatalf("foreign result: %v %v", err, f.cleanupWrites)
+	}
+	f.buildResults[k].OwnerReferences[0].UID = b.UID
+	f.hooks.deleteResource = func(gvr schema.GroupVersionResource, project, name string, pre clientpkg.DeletePreconditions) error {
+		if gvr.Resource != "buildresults" || key(project, name) != k || pre.UID != "result-uid" || pre.ResourceVersion != "2" {
+			t.Fatalf("bad deletion: %v %v", gvr, pre)
+		}
+		delete(f.buildResults, k)
+		return context.DeadlineExceeded
+	}
+	if _, err := c.sync(context.Background(), k); err == nil || !slices.Contains(f.builds[k].Finalizers, ebsv1.BuildCleanupFinalizer) {
+		t.Fatal("finalized without confirmation")
+	}
+	f.hooks.deleteResource = nil
+	for range 2 {
+		if _, err := c.sync(context.Background(), k); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if slices.Contains(f.builds[k].Finalizers, ebsv1.BuildCleanupFinalizer) || f.buildResults["project-a/previous"] == nil ||
+		!slices.Equal(f.cleanupWrites, []string{"buildresults", "rpmrepos"}) {
+		t.Fatal(f.cleanupWrites)
+	}
+}
+
+func TestCleanupSkipsUnpublishedResults(t *testing.T) {
+	for _, typ := range []ebsv1.BuildType{ebsv1.BuildTypeSingle, ebsv1.BuildTypeFull} {
+		f, c, b := cleanupFixture(t)
+		b.Spec.BuildType = typ
+		if typ == ebsv1.BuildTypeSingle {
+			b.Spec.Publish = nil
+		}
+		k := key(b.Namespace, b.Name)
+		f.builds[k] = b
+		if _, err := c.sync(context.Background(), k); err != nil || f.CallCount("GetBuildResult") != 0 {
+			t.Fatal(err, f.Calls())
+		}
 	}
 }

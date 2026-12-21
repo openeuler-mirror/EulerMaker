@@ -18,6 +18,15 @@ func (r *reconciler) pending() (controller.ReconcileResult, error) {
 	if r.current.Spec.BuildType != ebsv1.BuildTypeSingle && r.current.Status.BaseBuildRef == nil {
 		return r.recordBaseBuildRef()
 	}
+	if needsResultBaseline(r.current) {
+		_, reason, err := r.resultBaseline(true)
+		if err != nil {
+			return controller.ReconcileResult{}, err
+		}
+		if reason != "" {
+			return r.failResultBaseline(reason)
+		}
+	}
 	snapshot, outcome := r.ensureSnapshot()
 	if !outcome.ready {
 		return outcome.result(), outcome.err
@@ -160,7 +169,7 @@ func (r *reconciler) advanceNonSingleBuild(succeeded bool, failing string) (cont
 		uid: target.UID, phase: target.Status.Phase, stage: target.Status.Stage,
 		setConditions: true, conditions: merged, conditionIntents: []conditionIntent{intent},
 	}
-	if r.current.Spec.Publish == nil || *r.current.Spec.Publish {
+	if publishes(r.current) {
 		target.Status.Stage = ebsv1.BuildStagePublish
 		write.stage = target.Status.Stage
 		return r.apply(target, write, nil)
@@ -191,11 +200,19 @@ func (r *reconciler) processingPublish() (controller.ReconcileResult, error) {
 		}
 		return controller.ReconcileResult{}, classifyReadError(err)
 	}
+	if repo.DeletionTimestamp != nil {
+		return controller.ReconcileResult{}, nil
+	}
 	release := repo.Status.Release
 	if release == nil || (release.Phase != ebsv1.RpmRepoReleaseReady && release.Phase != ebsv1.RpmRepoReleaseFailed) {
 		return controller.ReconcileResult{}, nil
 	}
 	succeeded := release.Phase == ebsv1.RpmRepoReleaseReady
+	if succeeded && publishes(r.current) {
+		if outcome := r.ensureBuildResult(); !outcome.ready {
+			return outcome.result(), outcome.err
+		}
+	}
 	target := r.current.DeepCopy()
 	target.Status.Stage = ebsv1.BuildStagePublish
 	target.Status.EndTime = r.now

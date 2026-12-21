@@ -115,6 +115,7 @@ func TestRepositoryCleanupFailureRetainsFinalizer(t *testing.T) {
 func TestCleanupDrainsCreatingRelease(t *testing.T) {
 	client, artifacts := NewFakeClient(), NewFakeArtifactManager()
 	build := newBuild(testBuild)
+	build.Status.BaseBuildRef = &ebsv1.BaseBuildRef{}
 	now := metav1.Now()
 	build.DeletionTimestamp = &now
 	client.Builds[key(testProject, testBuild)] = build
@@ -190,6 +191,7 @@ func TestRpmRepoFinalizerWriteRecovery(t *testing.T) {
 func TestDeletingBuildWaitsForSubmissionFence(t *testing.T) {
 	client, artifacts := NewFakeClient(), NewFakeArtifactManager()
 	build := newBuild(testBuild)
+	build.Status.BaseBuildRef = &ebsv1.BaseBuildRef{}
 	now := metav1.Now()
 	build.DeletionTimestamp = &now
 	client.Builds[key(testProject, testBuild)] = build
@@ -227,6 +229,7 @@ func TestDeletingBuildRetainsCheckpointUntilReleaseDeletionConfirmed(t *testing.
 	client, artifacts := NewFakeClient(), NewFakeArtifactManager()
 	build := newBuild(testBuild)
 	build.Status.Phase = ebsv1.BuildFailed
+	build.Spec.Publish = new(false)
 	now := metav1.Now()
 	build.DeletionTimestamp = &now
 	client.Builds[key(testProject, testBuild)] = build
@@ -298,6 +301,7 @@ func TestDeletingBuildInfoDrainsFailedRelease(t *testing.T) {
 func TestCleanupAcknowledgmentStopsFutureProduction(t *testing.T) {
 	client, artifacts := NewFakeClient(), NewFakeArtifactManager()
 	build := newBuild(testBuild)
+	build.Status.BaseBuildRef = &ebsv1.BaseBuildRef{}
 	now := metav1.Now()
 	build.DeletionTimestamp = &now
 	client.Builds[key(testProject, testBuild)] = build
@@ -395,5 +399,59 @@ func TestPublishedDeletionRollsBackBeforeDraining(t *testing.T) {
 	}
 	if !drained || !meta.IsStatusConditionTrue(client.RpmRepos[key(testProject, testBuild)].Status.Conditions, ebsv1.RpmRepoConditionCleanupReady) {
 		t.Fatal("cleanup not acknowledged")
+	}
+}
+
+func TestDeletionDetachesReleaseBeforeTerminalSuccess(t *testing.T) {
+	for _, phase := range []ebsv1.BuildPhase{ebsv1.BuildAborted, ebsv1.BuildFailed} {
+		t.Run(string(phase), func(t *testing.T) {
+			client, artifacts := NewFakeClient(), NewFakeArtifactManager()
+			k := key(testProject, testBuild)
+			build := newBuild(testBuild)
+			now := metav1.Now()
+			build.DeletionTimestamp = &now
+			build.Status.Phase = phase
+			client.Builds[k] = build
+			client.RpmRepos[k] = inFlightReleaseRepo(testBuild)
+			c := newTestController(t, client, artifacts, testConfig())
+			var attempts int
+			previous := ""
+			if phase == ebsv1.BuildAborted {
+				previous = "previous"
+			}
+			artifacts.RollbackBuildReleaseFunc = func(_ context.Context, project, name, arch, target string) (bool, error) {
+				if build.Status.BaseBuildRef == nil || project != testProject || name != testBuild || arch != testArch || target != previous {
+					t.Fatal("unexpected rollback target")
+				}
+				attempts++
+				switch attempts {
+				case 1:
+					return false, nil
+				case 2:
+					return false, context.DeadlineExceeded
+				}
+				return true, nil
+			}
+			artifacts.DeleteBuildReleasesFunc = func(context.Context, string, string) (bool, error) {
+				if attempts != 3 || client.ReleaseAdmissionCalls != 1 {
+					t.Fatal("premature release cleanup")
+				}
+				return true, nil
+			}
+			if _, err := c.sync(context.Background(), k); err == nil {
+				t.Fatal("unresolved baseline allowed rollback")
+			}
+			build.Status.BaseBuildRef = &ebsv1.BaseBuildRef{Name: previous}
+			if res, err := c.sync(context.Background(), k); err != nil || res.RequeueAfter == 0 {
+				t.Fatal(res, err)
+			}
+			if _, err := c.sync(context.Background(), k); err == nil || client.ReleaseAdmissionCalls != 0 ||
+				client.RpmRepos[k].Status.Release.Transition == nil {
+				t.Fatal("rollback failure lost checkpoint or admission")
+			}
+			if _, err := c.sync(context.Background(), k); err != nil || !meta.IsStatusConditionTrue(client.RpmRepos[k].Status.Conditions, ebsv1.RpmRepoConditionCleanupReady) {
+				t.Fatal("rollback retry failed", err)
+			}
+		})
 	}
 }

@@ -46,6 +46,8 @@ func (s *fakeSource) HasSynced() bool { return true }
 func (s *fakeSource) Ready() bool { return true }
 
 type fakeHooks struct {
+	getBuildResult        func(project, name string, metadataOnly bool) (*ebsv1.BuildResult, error)
+	createBuildResult     func(request *ebsv1.BuildResult) (*ebsv1.BuildResult, error)
 	getBuildTargetContent func() (*ebsv1.BuildTargetContent, error)
 	getProject            func(project string) (*ebsv1.Project, error)
 	getBuild              func(project, name string) (*ebsv1.Build, error)
@@ -70,6 +72,7 @@ type fakeAPI struct {
 	builds        map[string]*ebsv1.Build
 	snapshots     map[string]*ebsv1.Snapshot
 	rpmRepos      map[string]*ebsv1.RpmRepo
+	buildResults  map[string]*ebsv1.BuildResult
 	buildInfos    map[string]*ebsv1.BuildInfo
 	revision      int
 	calls         []string
@@ -101,6 +104,8 @@ func (f *fakeAPI) deleteResource(gvr schema.GroupVersionResource, project, name 
 	k := key(project, name)
 	var current metav1.Object
 	switch resource {
+	case "buildresults":
+		current = f.buildResults[k]
 	case "buildinfos":
 		current = f.buildInfos[k]
 	case "snapshots":
@@ -126,7 +131,9 @@ func (f *fakeAPI) deleteResource(gvr schema.GroupVersionResource, project, name 
 		current.SetDeletionTimestamp(&now)
 		return nil
 	}
-	if resource == "snapshots" {
+	if resource == "buildresults" {
+		delete(f.buildResults, k)
+	} else if resource == "snapshots" {
 		delete(f.snapshots, k)
 	} else {
 		delete(f.rpmRepos, k)
@@ -136,12 +143,13 @@ func (f *fakeAPI) deleteResource(gvr schema.GroupVersionResource, project, name 
 
 func newFakeAPI() *fakeAPI {
 	return &fakeAPI{
-		projects:   map[string]*ebsv1.Project{},
-		builds:     map[string]*ebsv1.Build{},
-		snapshots:  map[string]*ebsv1.Snapshot{},
-		rpmRepos:   map[string]*ebsv1.RpmRepo{},
-		buildInfos: map[string]*ebsv1.BuildInfo{},
-		revision:   100,
+		projects:     map[string]*ebsv1.Project{},
+		builds:       map[string]*ebsv1.Build{},
+		snapshots:    map[string]*ebsv1.Snapshot{},
+		rpmRepos:     map[string]*ebsv1.RpmRepo{},
+		buildResults: map[string]*ebsv1.BuildResult{},
+		buildInfos:   map[string]*ebsv1.BuildInfo{},
+		revision:     100,
 	}
 }
 
@@ -620,4 +628,43 @@ func activeSnapshot(project, name string) *ebsv1.Snapshot {
 func withBaseBuildRefName(build *ebsv1.Build, name string) *ebsv1.Build {
 	build.Status.BaseBuildRef = &ebsv1.BaseBuildRef{Name: name}
 	return build
+}
+
+func (f *fakeAPI) GetBuildResult(_ context.Context, project, name string, metadataOnly bool) (*ebsv1.BuildResult, error) {
+	f.record("GetBuildResult " + key(project, name))
+	if f.hooks.getBuildResult != nil {
+		return f.hooks.getBuildResult(project, name, metadataOnly)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	result := f.buildResults[key(project, name)].DeepCopy()
+	if result == nil {
+		return nil, apierrors.NewNotFound(source.BuildResultsGVR.GroupResource(), name)
+	}
+	if metadataOnly {
+		result.Status = ebsv1.BuildResultStatus{}
+	}
+	return result, nil
+}
+
+func (f *fakeAPI) CreateBuildResult(_ context.Context, project string, request *ebsv1.BuildResult) (*ebsv1.BuildResult, error) {
+	f.record("CreateBuildResult " + key(project, request.Name))
+	if f.hooks.createBuildResult != nil {
+		return f.hooks.createBuildResult(request)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	result := request.DeepCopy()
+	result.UID = types.UID("result-" + request.Name)
+	result.ResourceVersion = f.nextRevision()
+	f.buildResults[key(project, request.Name)] = result
+	return result.DeepCopy(), nil
+}
+
+func (f *fakeAPI) DeleteBuildResult(_ context.Context, obj *ebsv1.BuildResult) error {
+	return f.deleteResource(source.BuildResultsGVR, obj.Namespace, obj.Name, clientpkg.DeletePreconditions{UID: obj.UID, ResourceVersion: obj.ResourceVersion})
+}
+
+func (f *fakeAPI) GetResultSnapshot(ctx context.Context, project, name string) (*ebsv1.Snapshot, error) {
+	return f.GetSnapshot(ctx, project, name)
 }

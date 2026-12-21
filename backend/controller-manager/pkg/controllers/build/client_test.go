@@ -33,6 +33,7 @@ type stubSharedClient struct {
 	mu                  sync.Mutex
 	gets                []getCall
 	lists               []listCall
+	fields              string
 	getResult           runtime.Object
 	getErr              error
 	listResult          source.ListPage
@@ -71,8 +72,9 @@ func (s *stubSharedClient) Get(_ context.Context, gvr schema.GroupVersionResourc
 	return s.getResult, s.getErr
 }
 
-func (s *stubSharedClient) GetWithFields(context.Context, schema.GroupVersionResource, string, string, string) (runtime.Object, error) {
-	return nil, errors.New("unexpected GetWithFields call")
+func (s *stubSharedClient) GetWithFields(ctx context.Context, gvr schema.GroupVersionResource, project, name, fields string) (runtime.Object, error) {
+	s.fields = fields
+	return s.Get(ctx, gvr, project, name)
 }
 
 func (s *stubSharedClient) PostSubresource(context.Context, schema.GroupVersionResource, string, string, string, any) (runtime.Object, error) {
@@ -98,13 +100,15 @@ func (s *stubSharedClient) Delete(_ context.Context, gvr schema.GroupVersionReso
 }
 
 func TestAPIClientDeletesTypedChildren(t *testing.T) {
-	for _, resource := range []string{"buildinfos", "snapshots", "rpmrepos"} {
+	for _, resource := range []string{"buildinfos", "buildresults", "snapshots", "rpmrepos"} {
 		t.Run(resource, func(t *testing.T) {
 			shared := &stubSharedClient{}
 			client := newAPIClient(shared)
 			meta := metav1.ObjectMeta{Namespace: "project-a", Name: "build-a", UID: "child", ResourceVersion: "7"}
 			var err error
 			switch resource {
+			case "buildresults":
+				err = client.DeleteBuildResult(context.Background(), &ebsv1.BuildResult{ObjectMeta: meta})
 			case "buildinfos":
 				err = client.DeleteBuildInfo(context.Background(), &ebsv1.BuildInfo{ObjectMeta: meta})
 			case "snapshots":
@@ -367,5 +371,34 @@ func TestUpdateBuildChecksResponseIdentity(t *testing.T) {
 	var writeErr *clientpkg.WriteError
 	if !errors.As(err, &writeErr) || writeErr.Outcome != clientpkg.WriteUnknown {
 		t.Fatalf("unexpected update response error = %v", err)
+	}
+}
+
+func TestBuildResultClient(t *testing.T) {
+	b := newBuild("project-a", "build-a", ebsv1.BuildTypeFull, nil)
+	obj := storedResult(b, nil)
+	shared := &stubSharedClient{getResult: obj, createResult: obj}
+	client := newAPIClient(shared)
+	ctx := context.Background()
+	if _, err := client.GetBuildResult(ctx, b.Namespace, b.Name, true); err != nil || shared.fields != "metadata" || shared.gets[0].gvr != source.BuildResultsGVR {
+		t.Fatalf("metadata read: %v %+v", err, shared.gets)
+	}
+	if _, err := client.GetBuildResult(ctx, b.Namespace, b.Name, false); err == nil || shared.fields != "" {
+		t.Fatal("missing result map accepted")
+	}
+	var write *clientpkg.WriteError
+	if _, err := client.CreateBuildResult(ctx, b.Namespace, obj); !errors.As(err, &write) || write.Outcome != clientpkg.WriteUnknown {
+		t.Fatalf("incomplete response: %v", err)
+	}
+	obj.Status.SpecResults = map[string]ebsv1.SpecResultPhase{}
+	if _, err := client.GetBuildResult(ctx, b.Namespace, b.Name, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.CreateBuildResult(ctx, b.Namespace, obj); err != nil {
+		t.Fatal(err)
+	}
+	shared.getResult = b
+	if _, err := client.GetBuildResult(ctx, b.Namespace, b.Name, true); err == nil {
+		t.Fatal("wrong response kind accepted")
 	}
 }
