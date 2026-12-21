@@ -747,6 +747,9 @@ func (s *Store) documentForUpdate(hit *es.Hit, doc es.Document) (any, error) {
 
 func (s *Store) apiError(err error, name string) error {
 	switch {
+	case s.resourceName == "buildresult" && es.IsStatus(err, 404) && !es.IsDocumentNotFound(err):
+		// Only a confirmed missing document can terminate an incremental Build.
+		return apierrors.NewServiceUnavailable("BuildResult storage is unavailable")
 	case es.IsStatus(err, 404):
 		return apierrors.NewNotFound(s.resource, name)
 	case es.IsStatus(err, 409):

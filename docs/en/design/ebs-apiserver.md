@@ -102,6 +102,7 @@ Config contents and service addresses are defined in [Config design](data-models
 | Build | ES | `/apis/ebs/v1/projects/{project}/builds` | `/apis/ebs/v1/builds` | No | `/status`, `/abort` |
 | BuildInfo | ES | `/apis/ebs/v1/projects/{project}/buildinfos` | `/apis/ebs/v1/buildinfos` | No | `/status` |
 | BuildGraph | ES | `/apis/ebs/v1/projects/{project}/buildgraphs` | `/apis/ebs/v1/buildgraphs` | No | `/status` |
+| BuildResult | ES | `/apis/ebs/v1/projects/{project}/buildresults` | — | No | — |
 | RpmRepo | ES | `/apis/ebs/v1/projects/{project}/rpmrepos` | `/apis/ebs/v1/rpmrepos` | No | `/status` |
 | Job | etcd | `/apis/ebs/v1/projects/{project}/jobs` | `/apis/ebs/v1/jobs` | Yes | `/status`, `/abort`, `/archive`, `/finalizers` |
 | Historical Job (`oldjobs`) | ES | `/apis/ebs/v1/projects/{project}/oldjobs` | `/apis/ebs/v1/oldjobs` (List only) | No | `/finalizers` |
@@ -109,9 +110,11 @@ Config contents and service addresses are defined in [Config design](data-models
 | Config | ES | — | `/apis/ebs/v1/configs` | No | — |
 | Script | ES | — | `/apis/ebs/v1/scripts` | No | — |
 
+[BuildResult](data-models.md#build-result) supports only collection POST, GET by Build name and conditional DELETE. GET accepts `includeFields=metadata`. A missing result returns 404 with the resource and name. An unavailable ES index returns 503 and leaves baseline existence undetermined. Build Controller writes and Gateway reads are pending.
+
 OldJob supports read/delete internally; Gateway exposes reads only. Job `/archive` and the finalizers subresources are internal lifecycle endpoints. See [Job archival and deletion](#job-archival-and-deletion-ebs-oldjobs). The primary Job remains in etcd.
 
-Snapshot, Build, BuildInfo, BuildGraph, RpmRepo, and Job are project children; `{project}` identifies ownership. Global Job List/Watch supports cross-project scheduling; global Snapshot, Build, BuildInfo, BuildGraph, and RpmRepo APIs support cross-project listing and queries. Project, Runner, Config, and Script are cluster-scoped.
+Snapshot, Build, BuildInfo, BuildGraph, BuildResult, RpmRepo, and Job are project children; `{project}` identifies ownership. Global Job List/Watch supports cross-project scheduling; global Snapshot, Build, BuildInfo, BuildGraph, and RpmRepo APIs support cross-project listing and queries. Project, Runner, Config, and Script are cluster-scoped.
 
 Config and Script share the `ebs/v1` API group and generic routing/storage conventions. Generic routes do not register HEAD. DELETE can use UID/resourceVersion preconditions; Gateway separately protects built-in Config deletion.
 
@@ -191,6 +194,7 @@ ebs-builds
 ebs-snapshots
 ebs-buildinfos
 ebs-buildgraphs
+ebs-buildresults
 ebs-rpmrepos
 ebs-oldjobs
 ```
@@ -287,6 +291,7 @@ Documents store the complete API object in `data` and explicitly index query fie
 - `documentID`, metadata name/namespace, kind, and apiVersion are keywords; metadata.creationTimestamp is a date.
 - `metadata.labels` is a nested array of keyword `key/value` pairs. This avoids mapping expansion and supports Kubernetes label keys containing `.` and `/`.
 - `data` is `object` with `dynamic:false`, preserving the full object in `_source`. Generic mappings index `data.status.phase/stage` as keywords; RpmRepo instead indexes `data.status.release.phase`. Build targets use labels for architecture queries; `Project.spec.distro` is not part of target exclusion or repository partitioning.
+- BuildResult uses the base mapping. The `ebs-buildresults` alias initially points to `ebs-buildresults-v1`. Each document uses `{project}/{buildName}` as its ID. ES stores the complete map in `_source.data.status.specResults` without dynamically indexing spec filenames.
 - `_source` filtering changes only the read response, not mappings or stored documents. Fields retained under `dynamic:false` remain selectable without reindexing.
 - Explicitly map every business field needed for queries; do not dynamically index all of spec/status.
 
@@ -355,11 +360,18 @@ Resource strategies preserve old status on ordinary updates and old spec on `/st
 | Snapshot, Build, BuildInfo, Job | Default phase `Pending` |
 | Runner | Default phase `Offline`; the agent reports `Online` after local initialization and readiness to accept work |
 | BuildGraph | Preserve complete status.nodes; do not default phase/stage |
+| BuildResult | Preserve the complete `status.specResults` map without defaulting phase or stage |
 | RpmRepo | Retain only the paired repositoryUID/contentURL baseline and explicit release.phase=Skipped; clear other repository/release fields and conditions. An omitted repository remains nil |
 
 Optional `triggerSeeds` must be strictly sorted by spec name and reference other nodes with no triggers. The list is immutable. BuildInfo results with status `Skipped` require `dispatchCount=0`.
 
 BuildGraph has no spec; nodes must be an object, including `{}`. Creation requires a controller ownerReference to the same-project, same-name BuildInfo, verifies its UID, and makes ownership immutable. Edges must reference graph nodes with outDep matching build/install incoming edges; cycles and self-loops are allowed. Status updates use the graph's own resourceVersion and retain metadata, node set, Version, initial InDep, and existing BootstrapBreak. Recorded install edges cannot be removed; runtime additions, corresponding outDep changes, and new break points are allowed. Main updates cannot modify status. Generic request-size limits still apply to full graph creation/updates. See the [BuildGraph data model](data-models.md#buildgraph).
+
+<a id="build-result"></a>BuildResult is immutable. A duplicate POST returns 409 and preserves the existing result.
+
+- Verify that the controller ownerReference UID matches the same-name Build in the same Project. The Build must be in `Processing/publish` with publishing enabled and a build type other than `single`. Its same-name RpmRepo must have `status.release.phase=Ready`. Neither resource may be pending deletion.
+- Validate spec keys and terminal states in `status.specResults`. Allow an empty map (`{}`). The planned Build Controller integration will merge baseline results. The API Server does not read historical objects per spec.
+- Reject finalizers on creation. DELETE requires the result’s own UID and resourceVersion in `DeleteOptions.preconditions`. A missing precondition returns 400 and a mismatch returns 409. Deleting the result leaves the parent Build intact.
 
 RpmRepo creation rejects an unpaired repositoryUID/contentURL with 422. It also requires nonempty `ebs.io/target-arch`, set by Build Controller from the corresponding Build spec.arch. This label-presence check applies at creation, not ordinary/status updates. Repository state has no phase; RpmRepo Controller maintains subsequent status.
 
@@ -1126,6 +1138,7 @@ Clients use `--apiserver-client-cert` and `--apiserver-client-key` together and 
 | Project | get |
 | Build | get, list, update, update/status |
 | Snapshot, BuildGraph | get, list, create, update/status, delete |
+| BuildResult | get, create, delete |
 | BuildInfo, RpmRepo | get, list, create, update, update/status, delete |
 | Job | get, list, watch, create, update/status, create/abort, get/archive, create/archive, update/finalizers, delete |
 | oldjobs | get, list, delete, update/finalizers |
@@ -1335,6 +1348,8 @@ Field, error, and state tables are the test contract. Protocol sections add thei
 | Component: fields/identity | Spec/status separation, private-field retention, dry-run without persistence/data effects, component identity/development exceptions, account state/role/hash checks, no sensitive or raw storage details in output/logs; Gateway tests end-user/Service Token authorization |
 | Fault/concurrency | Crashes around commits, lost responses, replicas, late writes, recovery scans, idempotent deletion, inert default finalizers, removal of only owned entries, terminal-result preservation, physical deletion under each protocol, no fail-open or unknown-record release |
 | Deployment/upgrade | TLS/rotation, dependency failures/probes, shutdown/Watch reconnects, mapping changes, backups/restores, rollback, capacity limits |
+
+BuildResult interface and storage tests also cover owner mismatches, premature creation, invalid entries and valid empty maps. Verify that a valid 5 MiB request succeeds and an oversized request returns 413 without a partial write.
 
 These are acceptance requirements, not claims of full automation or production verification. Fakes cannot prove real storage concurrency/late-write behavior. Record target environment and results for performance, recovery time, and mixed-version operation.
 

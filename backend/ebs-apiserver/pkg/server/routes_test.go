@@ -16,7 +16,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/managedfields"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apiserver/pkg/endpoints"
+	"k8s.io/apiserver/pkg/endpoints/filters"
 	genericapirequest "k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/registry/rest"
 	genericapiserver "k8s.io/apiserver/pkg/server"
@@ -27,7 +29,7 @@ import (
 	esclient "ebs-apiserver/pkg/storage/es"
 )
 
-func jobRoutes(t *testing.T, client *esclient.Client) (*restful.Container, *jobstore.Lifecycle) {
+func testResourceRoutes(t *testing.T, client *esclient.Client) (*restful.Container, *jobstore.Lifecycle) {
 	t.Helper()
 	info, _, err := CreateAPIGroupInfo(testRESTOptions(), client)
 	if err != nil {
@@ -37,7 +39,8 @@ func jobRoutes(t *testing.T, client *esclient.Client) (*restful.Container, *jobs
 	container := restful.NewContainer()
 	group := &endpoints.APIGroupVersion{
 		Storage: map[string]rest.Storage{
-			"oldjobs": storage["oldjobs"], "jobs": storage["jobs"], "jobs/archive": storage["jobs/archive"],
+			"buildresults": storage["buildresults"],
+			"oldjobs":      storage["oldjobs"], "jobs": storage["jobs"], "jobs/archive": storage["jobs/archive"],
 			"jobs/finalizers": storage["jobs/finalizers"], "oldjobs/finalizers": storage["oldjobs/finalizers"],
 		},
 		Root: "/apis", GroupVersion: ebsv1.SchemeGroupVersion, OptionsExternalVersion: &schema.GroupVersion{Version: "v1"},
@@ -46,11 +49,168 @@ func jobRoutes(t *testing.T, client *esclient.Client) (*restful.Container, *jobs
 		TypeConverter:              managedfields.NewDeducedTypeConverter(),
 		EquivalentResourceRegistry: runtime.NewEquivalentResourceRegistry(),
 		ParameterCodec:             metav1.ParameterCodec, Serializer: Codecs,
+		MaxRequestBodyBytes: maxRequestBodyBytes,
 	}
 	if _, _, err := group.InstallREST(container); err != nil {
 		t.Fatal(err)
 	}
 	return container, storage["jobs"].(*jobstore.Lifecycle)
+}
+
+func TestBuildResultHTTPRoutes(t *testing.T) {
+	const name = "22222222-2222-4222-8222-222222222222"
+	const id = "demo/" + name
+	const base = "/apis/ebs/v1/projects/demo/buildresults"
+	const path = base + "/" + name
+	const header = `{"apiVersion":"ebs/v1","kind":"BuildResult","metadata":{"name":"` + name + `","namespace":"demo",
+		"ownerReferences":[{"apiVersion":"ebs/v1","kind":"Build","name":"` + name + `","uid":"parent","controller":true}]},
+		"status":{"specResults":`
+	const payload = header + `{"kernel/kernel.spec":"Succeeded","kernel/haoc-kernel.spec":"BuildFailed"}}}`
+	const empty = header + `{}}}`
+	const metadata = `"metadata":{"name":"` + name + `","namespace":"demo","uid":"parent"}`
+	const build = `{` + metadata + `,"spec":{"buildType":"incremental","publish":true},"status":{"phase":"Processing","stage":"publish"}}`
+	const repo = `{` + metadata + `,"status":{"release":{"phase":"Ready"}}}`
+	parent, release := build, repo
+	var stored json.RawMessage
+	missing := `{"found":false}`
+	response := func(code int, body string) (*http.Response, error) {
+		return &http.Response{StatusCode: code, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+	}
+	client := esclient.NewClientForTesting("http://es", &http.Client{Transport: confTransport(func(r *http.Request) (*http.Response, error) {
+		q := r.URL.Query()
+		switch r.Method + " " + r.URL.Path {
+		case "GET /ebs-builds/_doc/" + id:
+			if parent == "" {
+				return response(404, `{"found":false}`)
+			}
+			return response(200, `{"_source":{"data":`+parent+`}}`)
+		case "GET /ebs-rpmrepos/_doc/" + id:
+			if release == "" {
+				return response(503, "{}")
+			}
+			return response(200, `{"_source":{"data":`+release+`}}`)
+		case "PUT /ebs-buildresults/_doc/" + id:
+			if q.Get("op_type") != "create" || q.Get("refresh") != "wait_for" {
+				t.Errorf("not create-only: %v", q)
+			}
+			if stored != nil {
+				return response(409, "{}")
+			}
+			if err := json.NewDecoder(r.Body).Decode(&stored); err != nil {
+				t.Error(err)
+			}
+			return response(201, `{"_seq_no":3,"_primary_term":1}`)
+		case "GET /ebs-buildresults/_doc/" + id:
+			if stored == nil {
+				return response(404, missing)
+			}
+			return response(200, `{"_id":"`+id+`","_seq_no":3,"_primary_term":1,"_source":`+string(stored)+`}`)
+		case "DELETE /ebs-buildresults/_doc/" + id:
+			if q.Get("if_seq_no") != "3" || q.Get("if_primary_term") != "1" {
+				t.Errorf("not a conditional delete: %v", q)
+			}
+			stored = nil
+			return response(200, "{}")
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			return response(500, "{}")
+		}
+	})})
+	container, _ := testResourceRoutes(t, client)
+	resolver := &genericapirequest.RequestInfoFactory{APIPrefixes: sets.NewString("apis")}
+	handler := &genericapiserver.APIServerHandler{
+		GoRestfulContainer: container,
+		FullHandlerChain:   filters.WithRequestInfo(withImmutableReadOptions(withFieldProjection(container)), resolver),
+	}
+	installProjectAliasRoutes(&genericapiserver.GenericAPIServer{Handler: handler})
+	request := func(method, target, body string, want int) string {
+		t.Helper()
+		r := httptest.NewRequest(method, target, strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("%s %s: got %d, want %d: %.500s", method, target, w.Code, want, w.Body.String())
+		}
+		return w.Body.String()
+	}
+	for _, resource := range container.RegisteredWebServices() {
+		for _, route := range resource.Routes() {
+			if !strings.Contains(route.Path, "/buildresults") {
+				continue
+			}
+			switch route.Method + " " + route.Path {
+			case "POST /apis/ebs/v1/namespaces/{namespace}/buildresults",
+				"GET /apis/ebs/v1/namespaces/{namespace}/buildresults/{name}",
+				"DELETE /apis/ebs/v1/namespaces/{namespace}/buildresults/{name}":
+			default:
+				t.Errorf("unexpected route %s %s", route.Method, route.Path)
+			}
+		}
+	}
+	for _, invalid := range []string{
+		strings.Replace(build, "parent", "other", 1),
+		strings.Replace(build, "demo", "other", 1),
+		strings.Replace(build, "incremental", "single", 1),
+		strings.Replace(build, "true", "false", 1),
+		strings.Replace(build, "Processing", "Aborted", 1),
+		strings.Replace(build, `"stage":"publish"`, `"stage":"build"`, 1),
+		strings.Replace(build, `"uid"`, `"deletionTimestamp":"2026-01-01T00:00:00Z","uid"`, 1),
+	} {
+		parent = invalid
+		request("POST", base, payload, 422)
+	}
+	parent = ""
+	if got := request("POST", base, payload, 404); !strings.Contains(got, `"kind":"builds"`) {
+		t.Fatalf("missing parent not identified: %s", got)
+	}
+	parent = build
+	release = ""
+	request("POST", base, payload, 503)
+	release = strings.Replace(repo, "Ready", "Creating", 1)
+	request("POST", base, payload, 422)
+	release = repo
+	request("POST", base, header+`{"kernel/kernel.spec":{"status":"Succeeded"}}}}`, 400)
+	request("POST", base, strings.Replace(payload, "Succeeded", "Skipped", 1), 422)
+	padded := payload + strings.Repeat(" ", maxRequestBodyBytes-len(payload))
+	request("POST", base, padded+" ", 413)
+	if stored != nil {
+		t.Fatal("rejected writes persisted a result")
+	}
+	var result ebsv1.BuildResult
+	created := request("POST", base, padded, 201)
+	if err := json.Unmarshal([]byte(created), &result); err != nil || result.UID == "" || result.ResourceVersion != "v1:3:1" {
+		t.Fatalf("created result: %s, err=%v", created, err)
+	}
+	if got := request("POST", base, empty, 409); !strings.Contains(got, `"reason":"AlreadyExists"`) {
+		t.Fatalf("unexpected conflict: %s", got)
+	}
+	request("GET", path+"?watch=true", "", 400)
+	if projected := request("GET", path+"?includeFields=metadata", "", 200); strings.Contains(projected, `"status"`) || !strings.Contains(projected, string(result.UID)) {
+		t.Fatalf("metadata projection: %s", projected)
+	}
+	got := request("GET", path, "", 200)
+	if !strings.Contains(got, `"kernel/kernel.spec":"Succeeded"`) || !strings.Contains(got, `"kernel/haoc-kernel.spec":"BuildFailed"`) {
+		t.Fatalf("lost sibling spec results: %s", got)
+	}
+	const version = "v1:3:1"
+	pre := `{"preconditions":{"uid":"` + string(result.UID) + `","resourceVersion":"` + version + `"}}`
+	request("DELETE", path, "{}", 400)
+	request("DELETE", path, `{"preconditions":{"uid":"only"}}`, 400)
+	request("DELETE", path, strings.Replace(pre, string(result.UID), "wrong", 1), 409)
+	request("DELETE", path, strings.Replace(pre, version, "v1:2:1", 1), 409)
+	request("DELETE", path, strings.Replace(pre, "{", `{"dryRun":["All"],`, 1), 200)
+	request("GET", path, "", 200)
+	request("DELETE", path, pre, 200)
+	if got := request("GET", path, "", 404); !strings.Contains(got, name) || !strings.Contains(got, "buildresults") {
+		t.Fatalf("missing result not identified: %s", got)
+	}
+	missing = `{"error":{"type":"index_not_found_exception"}}`
+	request("GET", path, "", 503)
+	request("POST", base, empty, 201)
+	if got := request("GET", path, "", 200); !strings.Contains(got, `"specResults":{}`) {
+		t.Fatalf("empty result not preserved: %s", got)
+	}
 }
 
 func TestOldJobsHTTPRoutes(t *testing.T) {
@@ -69,7 +229,7 @@ func TestOldJobsHTTPRoutes(t *testing.T) {
 		}
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"_id":"project/job","_seq_no":99,"_primary_term":1,"_source":{"data":{"apiVersion":"ebs/v1","kind":"Job","metadata":{"name":"job","namespace":"project","uid":"uid","resourceVersion":"123","labels":{"ebs.io/build-name":"build"}},"spec":{"priority":1},"status":{"phase":"Succeeded"}}}}`))}, nil
 	})})
-	container, _ := jobRoutes(t, client)
+	container, _ := testResourceRoutes(t, client)
 	methods := map[string][]string{}
 	for _, service := range container.RegisteredWebServices() {
 		for _, route := range service.Routes() {
@@ -106,7 +266,7 @@ func TestOldJobsHTTPRoutes(t *testing.T) {
 		ctx := genericapirequest.WithRequestInfo(r.Context(), &genericapirequest.RequestInfo{IsResourceRequest: true, APIGroup: "ebs", APIVersion: "v1", Resource: "oldjobs", Namespace: "project", Name: "job", Verb: "get"})
 		r = r.WithContext(genericapirequest.WithNamespace(ctx, "project"))
 		w := httptest.NewRecorder()
-		withOldJobReadOptions(withFieldProjection(container)).ServeHTTP(w, r)
+		withImmutableReadOptions(withFieldProjection(container)).ServeHTTP(w, r)
 		if w.Code != tc.status {
 			t.Fatalf("query=%s status=%d body=%s", tc.query, w.Code, w.Body)
 		}
@@ -131,7 +291,7 @@ func TestOldJobsHTTPRoutes(t *testing.T) {
 		})
 		r = r.WithContext(genericapirequest.WithNamespace(ctx, "project"))
 		w := httptest.NewRecorder()
-		withOldJobReadOptions(withFieldProjection(container)).ServeHTTP(w, r)
+		withImmutableReadOptions(withFieldProjection(container)).ServeHTTP(w, r)
 		if w.Code != tc.status || deletes != tc.deletes {
 			t.Fatalf("DELETE status=%d deletes=%d body=%s", w.Code, deletes, w.Body)
 		}
@@ -226,7 +386,7 @@ func (s *historyStorage) GetList(_ context.Context, key string, opts storage.Lis
 }
 
 func TestProjectJobHistoryPagination(t *testing.T) {
-	container, jobs := jobRoutes(t, esclient.NewClientForTesting("http://es", http.DefaultClient))
+	container, jobs := testResourceRoutes(t, esclient.NewClientForTesting("http://es", http.DefaultClient))
 	db := &historyStorage{t: t}
 	jobs.Storage.Storage = db
 	handler := &genericapiserver.APIServerHandler{GoRestfulContainer: container}

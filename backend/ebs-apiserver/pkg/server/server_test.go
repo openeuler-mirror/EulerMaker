@@ -38,6 +38,7 @@ import (
 	buildstore "ebs-apiserver/pkg/registry/ebs/build"
 	buildgraphstore "ebs-apiserver/pkg/registry/ebs/buildgraph"
 	buildinfostore "ebs-apiserver/pkg/registry/ebs/buildinfo"
+	buildresultstore "ebs-apiserver/pkg/registry/ebs/buildresult"
 	configstore "ebs-apiserver/pkg/registry/ebs/config"
 	jobstore "ebs-apiserver/pkg/registry/ebs/job"
 	projectstore "ebs-apiserver/pkg/registry/ebs/project"
@@ -62,7 +63,7 @@ func TestEBSSchemeRegistration(t *testing.T) {
 		if err := tc.register(scheme); err != nil {
 			t.Fatal(err)
 		}
-		for _, kind := range []string{"Config", "Script", "Project", "Snapshot", "Build", "BuildInfo", "BuildGraph", "RpmRepo", "Job", "Runner"} {
+		for _, kind := range []string{"Config", "Script", "Project", "Snapshot", "Build", "BuildInfo", "BuildGraph", "BuildResult", "RpmRepo", "Job", "Runner"} {
 			for _, suffix := range []string{"", "List"} {
 				gvk := schema.GroupVersionKind{Group: ebsapi.GroupName, Version: tc.version, Kind: kind + suffix}
 				for _, registered := range []*runtime.Scheme{scheme, Scheme} {
@@ -118,6 +119,8 @@ func TestOpenAPIDefinitionsExposeObjectFields(t *testing.T) {
 		return spec.MustCreateRef("#/components/schemas/" + path)
 	})
 	tests := map[string][]string{
+		"ebs-api/ebs/v1.BuildResult":             {"metadata", "status"},
+		"ebs-api/ebs/v1.BuildResultStatus":       {"specResults"},
 		"ebs-api/ebs/v1.RpmRepoRepositoryStatus": {"repositoryUID", "contentURL"},
 		"ebs-api/ebs/v1.RpmRepoReleaseStatus":    {"phase", "contentURL"},
 		"ebs-api/ebs/v1.PackageRepo":             {"name", "url", "ref"},
@@ -160,6 +163,10 @@ func TestOpenAPIDefinitionsExposeObjectFields(t *testing.T) {
 				t.Errorf("OpenAPI definition %q is missing property %q", name, field)
 			}
 		}
+	}
+	values := definitions["ebs-api/ebs/v1.BuildResultStatus"].Schema.Properties["specResults"].AdditionalProperties
+	if values == nil || values.Schema == nil || !values.Schema.Type.Contains("string") {
+		t.Error("BuildResult specResults must map spec keys to strings")
 	}
 }
 
@@ -207,6 +214,7 @@ func TestResourceStorageConstruction(t *testing.T) {
 		{"builds", "Build", buildstore.NewStorage, false, true},
 		{"buildinfos", "BuildInfo", buildinfostore.NewStorage, false, true},
 		{"buildgraphs", "BuildGraph", buildgraphstore.NewStorage, false, true},
+		{"buildresults", "BuildResult", buildresultstore.NewStorage, false, false},
 		{"rpmrepos", "RpmRepo", rpmrepostore.NewStorage, false, true},
 		{"jobs", "Job", jobstore.NewStorage, false, true},
 		{"runners", "Runner", runnerstore.NewStorage, true, true},
@@ -465,7 +473,10 @@ func TestStorageCapabilitiesFollowPrimaryStore(t *testing.T) {
 		}
 	}
 
-	for _, resource := range []string{"projects", "snapshots", "builds", "buildinfos", "buildgraphs", "rpmrepos"} {
+	if storageMap["buildresults/status"] != nil {
+		t.Error("BuildResult must not expose a status subresource")
+	}
+	for _, resource := range []string{"projects", "snapshots", "builds", "buildinfos", "buildgraphs", "buildresults", "rpmrepos"} {
 		if _, ok := storageMap[resource].(rest.Watcher); ok {
 			t.Errorf("%s unexpectedly implements watch", resource)
 		}

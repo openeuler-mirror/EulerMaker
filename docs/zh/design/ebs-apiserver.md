@@ -113,6 +113,7 @@ apiVersion: ebs/v1
 | Build | Elasticsearch | `/apis/ebs/v1/projects/{project}/builds` | `/apis/ebs/v1/builds` | 否 | `/status`, `/abort` |
 | BuildInfo | Elasticsearch | `/apis/ebs/v1/projects/{project}/buildinfos` | `/apis/ebs/v1/buildinfos` | 否 | `/status` |
 | BuildGraph | Elasticsearch | `/apis/ebs/v1/projects/{project}/buildgraphs` | `/apis/ebs/v1/buildgraphs` | 否 | `/status` |
+| BuildResult | Elasticsearch | `/apis/ebs/v1/projects/{project}/buildresults` | - | 否 | - |
 | RpmRepo | Elasticsearch | `/apis/ebs/v1/projects/{project}/rpmrepos` | `/apis/ebs/v1/rpmrepos` | 否 | `/status` |
 | Job | etcd | `/apis/ebs/v1/projects/{project}/jobs` | `/apis/ebs/v1/jobs` | 是 | `/status`, `/abort`, `/archive`, `/finalizers` |
 | 历史 Job（oldjobs） | Elasticsearch | `/apis/ebs/v1/projects/{project}/oldjobs` | `/apis/ebs/v1/oldjobs`（仅 List） | 否 | `/finalizers` |
@@ -120,9 +121,11 @@ apiVersion: ebs/v1
 | Config | Elasticsearch | - | `/apis/ebs/v1/configs` | 否 | - |
 | Script | Elasticsearch | - | `/apis/ebs/v1/scripts` | 否 | - |
 
+[BuildResult](data-models.md#build-result) 仅支持集合 POST、按 Build 名称 GET 和条件 DELETE。GET 支持 `includeFields=metadata`。结果不存在时返回 404，响应标明资源和名称。ES 索引不可用时返回 503，调用方不能据此判定基线缺失。Build Controller 写入和 Gateway 查询尚未接入。
+
 历史 Job 提供 `oldjobs` 读删入口，Gateway 仅开放读取。Job `/archive` 及 finalizers 子资源供内部生命周期处理使用；接口与存储契约见 [历史 Job 归档](#历史-job-归档ebs-oldjobs)。Job 的主存储仍为 etcd。
 
-其中 `Snapshot`、`Build`、`BuildInfo`、`BuildGraph`、`RpmRepo`、`Job` 是 Project 下的子资源，路径中的 `{project}` 是项目归属来源。Job 的全局 API 用于调度器跨 Project list/watch；Snapshot、Build、BuildInfo、BuildGraph 和 RpmRepo 的全局 API 用于跨 Project list 和查询。`Project`、`Runner`、`Config` 和 `Script` 为集群级资源。
+其中 `Snapshot`、`Build`、`BuildInfo`、`BuildGraph`、`BuildResult`、`RpmRepo`、`Job` 是 Project 下的子资源，路径中的 `{project}` 是项目归属来源。Job 的全局 API 用于调度器跨 Project list/watch；Snapshot、Build、BuildInfo、BuildGraph 和 RpmRepo 的全局 API 用于跨 Project list 和查询。`Project`、`Runner`、`Config` 和 `Script` 为集群级资源。
 
 `Config` 和 `Script` 与其他资源一起注册到 `ebs/v1` APIGroup，共用通用资源路由、请求处理规则与 ES 存储能力；两者均不支持 Watch，通用路由不注册 HEAD。删除可选用 UID 与 resourceVersion 前置条件来避免误删，Gateway 另行限制内置 Config 的删除权限。
 
@@ -219,6 +222,7 @@ ebs-builds
 ebs-snapshots
 ebs-buildinfos
 ebs-buildgraphs
+ebs-buildresults
 ebs-rpmrepos
 ebs-oldjobs
 ```
@@ -335,6 +339,7 @@ mapping 约束：
 - `metadata.creationTimestamp` 使用 `date`。
 - `metadata.labels` 使用包含 `key/value` 两个 `keyword` 字段的 `nested` 数组。这样既避免 label key 动态展开导致 mapping 膨胀，也能正确处理包含 `.`、`/` 的 Kubernetes label key。
 - 所有 ES 文档的 `data` 使用 `object` 且 `dynamic: false`：完整对象保留在 `_source` 中。通用 mapping 将 `data.status.phase`、`data.status.stage` 建立为 `keyword`；RpmRepo 使用独立 mapping，仅将 `data.status.release.phase` 建立为 `keyword`。Build 的构建目标暂不建立字段 mapping，调用方通过 Build label 表达并过滤架构；Project.spec.distro 保存构建环境的发行版标识，不作为目标互斥或仓库分区条件。
+- BuildResult 复用通用 mapping。别名 `ebs-buildresults` 指向初始索引 `ebs-buildresults-v1`，文档 ID 为 `{project}/{buildName}`。完整结果保存在 `_source.data.status.specResults`，不按 Spec 文件名动态建索引。
 - GET/LIST 的字段选择可在查询时使用 ES `_source` filtering；它只控制本次响应中的字段，不修改 mapping 或已存文档，无需重建索引。`dynamic: false` 不影响保留在 `_source` 中的字段被选择。
 - 需要查询的业务字段必须显式定义 mapping，禁止将整个 `spec/status` 动态索引。
 
@@ -419,6 +424,10 @@ Project 创建和普通更新时将缺失的 `ebs.io/project-type` 补为 `perso
   - 每个节点的边必须引用图内节点，outDep 与 build/install 入边对应；允许环和自环，不按 DAG 拒绝。
   - `/status` 使用图自身 resourceVersion，保留 metadata；普通更新不得修改 status。状态更新保持节点集合、Version、初始 InDep 和既有 BootstrapBreak，不删除已记录 install 边，仅允许运行期补边、对应 outDep 更新和新增破环点。
   - 复用通用请求大小限制。拆分降低 BuildInfo 高频写入的正文大小，但不取消完整图创建、更新的大小限制。
+- <a id="build-result"></a>`BuildResult` 创建后不可修改。重名创建返回 409，保留已有结果。
+  - 创建时核对同工程、同名父 Build 的 UID 与 controller ownerReference 一致。父 Build 必须是开启发布的非单包构建，且处于 `Processing/publish`。父 Build 和同名 RpmRepo 均不得处于删除中，RpmRepo 的 `status.release.phase` 必须为 `Ready`。
+  - 校验 `status.specResults` 的键和终态，允许空表 `{}`，完整保存映射，不默认填充 phase 或 stage。基线合并待 Build Controller 接入，API Server 不逐 Spec 查询历史对象。
+  - 创建时禁止携带 finalizer。删除时须在 `DeleteOptions.preconditions` 中同时指定结果自身的 UID 和 resourceVersion，缺项返回 400，不匹配返回 409。删除结果不影响父 Build。
 - `RpmRepo` 创建时仅保留 `status.repository.repositoryUID` 与 `status.repository.contentURL` 作为过程仓基线，两者必须成对提供，否则返回 422；未提供 `status.repository` 时保持 `nil`。显式传入的 `status.release.phase=Skipped` 保留；`repository`、`release` 的其余字段及 `status.conditions` 清空。过程仓没有 phase 字段，创建后的 status 由 RpmRepo Controller 维护。
 - `RpmRepo` 创建时还要求 `metadata.labels[ebs.io/target-arch]` 存在且非空（由 Build Controller 写入，取值等于同名 Build 的 `spec.arch`），缺失或为空返回 422；该校验只在创建路径生效，不影响普通更新与 `/status` 更新。
 - `Job` 创建默认 `status.phase = Pending`。
@@ -1342,6 +1351,7 @@ Controller Manager 的目标权限逐项列出如下。`update/status` 与普通
 | Project | get |
 | Build | get、list、update、update/status |
 | Snapshot、BuildGraph | get、list、create、update/status、delete |
+| BuildResult | get、create、delete |
 | BuildInfo、RpmRepo | get、list、create、update、update/status、delete |
 | Job | get、list、watch、create、update/status、create/abort、get/archive、create/archive、update/finalizers、delete |
 | oldjobs（历史 Job 归档） | get、list、delete、update/finalizers |
@@ -1553,6 +1563,8 @@ mapping 更新没有本方案可用的版本 CAS，alias 的前后核验也不�
 | 组件集成：字段与身份 | spec/status 隔离、私有凭据保留、dry-run 无持久化或数据面副作用；内部组件身份及开发模式例外、账号状态、角色和凭据摘要核验；公开响应及日志不暴露凭据、摘要或存储原始错误。最终用户和 Service Token 授权由 Gateway 测试覆盖 |
 | 故障与并发 | 提交点前后崩溃、响应丢失、多实例竞争、迟到写入及恢复扫描；重复删除幂等，默认 finalizer 不启动清理，只移除本组件条目，不改写业务终态，物理删除遵循资源协议；失败不得自动放行或释放未知记录 |
 | 部署与升级 | TLS 及证书轮换、存储故障与探针表现、进程退出与 Watch 重连、mapping 变更、备份恢复、版本回滚和容量上限 |
+
+BuildResult 的接口与存储测试还须覆盖归属不符、发布未就绪、非法条目和合法空表。验证大小恰好为 5 MiB 的合法请求能完整写入，超限请求返回 413 且不留下部分结果。
 
 以上是验收要求，不代表全部场景已有自动化覆盖或生产验证。Fake 不能证明 ES/etcd 的真实并发和迟到写入行为；性能、恢复时限与版本混跑须记录目标环境及实测结果。
 
