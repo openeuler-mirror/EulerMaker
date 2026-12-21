@@ -1,13 +1,7 @@
 import { ApiError, request } from "@/api";
 import type { Build, BuildResult, BuildResultPhase, ResourceList } from "@/types";
 
-export function isPublishedBuild(build: Build): boolean {
-  return Boolean(build.metadata?.name && !build.metadata.deletionTimestamp &&
-    build.spec?.buildType !== "single" && build.spec?.publish !== false &&
-    build.status?.phase === "Success" && build.status.stage === "publish");
-}
-
-export async function loadBuildResult(project: string, arch: string, signal: AbortSignal, buildName?: string) {
+export async function loadBuildResult(project: string, arch: string, signal: AbortSignal) {
   const base = `/apis/ebs/v1/projects/${encodeURIComponent(project)}`;
   async function latestPublishedName() {
     const query = new URLSearchParams({
@@ -33,10 +27,10 @@ export async function loadBuildResult(project: string, arch: string, signal: Abo
     }
   }
 
-  const name = buildName || await latestPublishedName();
+  const name = await latestPublishedName();
   if (!name) return null;
   const entries = await readResult(name);
-  if (!entries && !buildName) {
+  if (!entries) {
     // The latest release may have been deleted between the two requests.
     const current = await latestPublishedName();
     if (!current) return null;

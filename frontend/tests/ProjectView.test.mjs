@@ -383,6 +383,12 @@ function packageHistorySetup(list) {
   `)(...Object.values(state));
 }
 
+test("build history shows the selected BuildInfo and keeps cumulative results in the overview", () => {
+  const history = descriptor.template.content.match(/<section [^>]*id="project-panel-builds"[\s\S]*?(?=<section [^>]*id="project-panel-graph")/)[0];
+  assert.match(history, /<BuildInfoPanel [^>]*:build-name="selectedBuildName"/);
+  assert.doesNotMatch(history, /BuildResultPanel|build-result-switch/);
+});
+
 test("package selection hides the mounted cumulative result until history is closed", async () => {
   const fragment = descriptor.template.content.match(/<BuildResultPanel v-show[\s\S]*?<\/article>/)[0];
   const render = new Function("Vue", compile(`<div>${fragment}</div>`, { mode: "function", prefixIdentifiers: true }).code)(Vue);
