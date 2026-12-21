@@ -11,7 +11,7 @@ import (
 
 func main() {
 	if err := app.NewServerCommand().Execute(); err != nil {
-		klog.ErrorS(nil, "Artifact Manager stopped", "cause", diagnostics.Cause(err))
+		diagnostics.LogError(err, "Artifact Manager stopped")
 		klog.Flush()
 		os.Exit(1)
 	}

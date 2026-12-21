@@ -2,9 +2,12 @@ package repository
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"artifact-manager/pkg/fileutil"
@@ -159,5 +162,109 @@ esac
 	subpackage := inspect("texlive-dhua-svn24035.0.11-2.noarch.rpm")
 	if subpackage.SpecName != "texlive-split-g" || subpackage.Version != "svn24035.0.11" {
 		t.Fatalf("subpackage origin = %+v", subpackage)
+	}
+}
+
+func TestMaterializeSkipsOnlyConflictingRPMs(t *testing.T) {
+	root := t.TempDir()
+	store, err := upload.NewStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	// Each test RPM contains the header fields returned by rpm -qp.
+	seal := func(job string, packages map[string]string) {
+		t.Helper()
+		var files []upload.ManifestFile
+		for filename, name := range packages {
+			data := []byte(name + "\t0\t1\t1\tnoarch\t" + job + "-1-1.src.rpm")
+			meta := upload.UploadMetadata{
+				Category: upload.CategoryArtifact, FileName: filename, RelativePath: "packages/" + filename,
+				Size: int64(len(data)), SHA256: fmt.Sprintf("%x", sha256.Sum256(data)),
+			}
+			a, _, err := store.BeginUpload("project", job, filename, meta, 4096)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tmp := store.TemporaryUploadPath("project", job, a.ID)
+			if err := os.WriteFile(tmp, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.CompleteUpload("project", job, a, tmp); err != nil {
+				t.Fatal(err)
+			}
+			files = append(files, upload.ManifestFile{
+				ArtifactID: a.ID, Category: a.Category, RelativePath: a.RelativePath, Size: a.Size, SHA256: a.SHA256, Required: true,
+			})
+		}
+		if _, err := store.CompleteManifest(ctx, "project", job, "runner", upload.CompleteManifestRequest{Files: files}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seal("split-v", map[string]string{"soul.rpm": "soul", "doc.rpm": "doc"})
+	seal("split-y", map[string]string{"soul.rpm": "soul", "alias.rpm": "doc", "unique.rpm": "unique"})
+	query := filepath.Join(root, "rpm")
+	if err := os.WriteFile(query, []byte("#!/bin/sh\nif [ \"$2\" = --qf ]; then cat \"$4\"; fi\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	create := filepath.Join(root, "createrepo")
+	if err := os.WriteFile(create, []byte("#!/bin/sh\nset -e\nmkdir -p \"$4/repodata\"\nls \"$4/Packages\" > \"$4/repodata/repomd.xml\"\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	m := NewFilesystemMaterializer(root, Config{RPMQueryCommand: query, CreateRepoCommand: create, CreateRepoWorkers: 1}, store, "")
+	materialize := func(t *testing.T, uid, base string, jobs ...string) string {
+		t.Helper()
+		record := RepositoryRecord{
+			Project: "project", BuildName: "build", TargetArch: "x86_64",
+			RepositoryUID: uid, BaseRepositoryUID: base, baseBuildName: "build",
+		}
+		for _, job := range jobs {
+			record.Manifests = append(record.Manifests, ManifestReference{JobName: job})
+		}
+		if _, err := m.Materialize(ctx, record); err != nil {
+			t.Fatal(err)
+		}
+		return VersionPath(root, record.Project, record.TargetArch, record.BuildName, uid)
+	}
+	materialize(t, "base", "", "split-v")
+	for _, tc := range []struct {
+		uid, base string
+		jobs      []string
+	}{
+		{"same-batch", "", []string{"split-v", "split-y"}},
+		{"inherited", "base", []string{"split-y"}},
+	} {
+		t.Run(tc.uid, func(t *testing.T) {
+			output := captureRepositoryLogs(t)
+			path := materialize(t, tc.uid, tc.base, tc.jobs...)
+			logs := output.String()
+			for _, want := range []string{
+				`cause="RPM filename conflict: soul.rpm from split-y has a different SHA-256, keeping the file from split-v"`,
+				`cause="RPM NEVRA conflict: skipping alias.rpm from split-y, keeping doc.rpm from split-v"`,
+			} {
+				if !strings.Contains(logs, want) {
+					t.Fatalf("missing conflict details %q: %s", want, logs)
+				}
+			}
+			for _, unwanted := range []string{" file=", " keptFile=", " spec=", " keptSpec=", root} {
+				if strings.Contains(logs, unwanted) {
+					t.Fatalf("unexpected conflict log field or local path: %s", logs)
+				}
+			}
+			index, err := LoadIndex(path, tc.uid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(index.RPMs) != 3 || index.RPMs["soul.rpm"].SpecName != "split-v" || index.RPMs["doc.rpm"].SpecName != "split-v" || index.RPMs["unique.rpm"].SpecName != "split-y" {
+				t.Fatalf("unexpected repository contents: %+v", index.RPMs)
+			}
+			files, err := os.ReadFile(filepath.Join(path, "repodata", "repomd.xml"))
+			if err != nil || string(files) != "doc.rpm\nsoul.rpm\nunique.rpm\n" {
+				t.Fatalf("createrepo saw %q, error: %v", files, err)
+			}
+			if digest, err := digestDirectory(path); err != nil || digest != index.RepositoryDigest {
+				t.Fatalf("digest mismatch: %q, want %q, error: %v", digest, index.RepositoryDigest, err)
+			}
+		})
 	}
 }

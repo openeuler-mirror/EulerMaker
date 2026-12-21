@@ -175,11 +175,11 @@ RpmRepo Controller 根据 Job phase 与 labels 选批，不预查 Manifest；Art
 
 统一使用 `klog/v2` 的结构化键值日志，默认输出到 stderr。失败 HTTP 请求记录方法、路由模板、状态码、错误码、耗时和可用的 Project、Job、Build、repositoryUID 标识；4xx 使用 `InfoS`，5xx 和 panic 使用 `ErrorS`。上传、日志封账等高频成功请求不打印访问日志。后台物化、发布、激活、状态落盘、删除和签名失败使用 `ErrorS`，记录对应操作及资源标识，结合查询 API 和持久化记录诊断。
 
-日志不记录 Token、请求头、查询参数、请求正文、外部命令输出或原始 panic 值。底层原因只提取文件系统操作、系统错误、超时和命令退出码等安全诊断；未知错误仅记录类型，不直接输出可能包含凭据或正文的错误字符串。已提供 `/metrics` 文件签名指标，上传、日志、仓库队列与容量指标尚待补充。
+日志不记录 Token、请求头、查询参数、请求正文、外部命令输出或原始 panic 值。底层原因只提取文件系统操作、系统错误、超时和命令退出码等安全诊断；没有可安全记录的补充原因时省略 `cause`，不输出 Go 类型名或未经处理的错误文本。已提供 `/metrics` 文件签名指标，上传、日志、仓库队列与容量指标尚待补充。
 
 命令行接入 klog 参数，包括 `--v`、`--vmodule`、`--logtostderr`。启动和正常退出使用 `InfoS`，启动或关闭失败使用 `ErrorS`，进程退出前执行 `klog.Flush()`。klog 本身不提供自动脱敏，所有错误日志仍通过上述安全诊断提取，不能直接传入未经处理的原始 error。
 
-启动失败的 `cause` 保留初始化阶段和代码中明确标记为安全的错误说明，包括参数校验、Gateway 认证、上传存储、RPM 签名、Manifest 封账、过程仓/发布恢复及文件签名。安全说明只使用固定文案或程序内定义的参数名、约束，不拼接实际配置值、文件路径或外部错误正文；底层错误保留用于分类，日志仅提取系统原因、JSON 格式类别或命令退出码。例如 `initialize file signing client: file signing requires --signatrust-config`。未标记的未知错误仍仅输出类型，不通过提高日志级别暴露原文。
+启动失败的 `cause` 保留初始化阶段和代码中明确标记为安全的错误说明，包括参数校验、Gateway 认证、上传存储、RPM 签名、Manifest 封账、过程仓/发布恢复及文件签名。安全说明只使用固定文案或程序内定义的参数名、约束，不拼接实际配置值、文件路径或外部错误正文；底层错误保留用于分类，日志仅提取系统原因、JSON 格式类别或命令退出码。例如 `initialize file signing client: file signing requires --signatrust-config`。未识别的底层错误只保留外层的安全说明，提高日志级别也不会暴露原文。
 
 审计记录 requestID、工程、Job UID、Runner、类型、keyName、输入/输出摘要、耗时和稳定错误码；
 `--v=2` 在文件签名 Handler 入口立即记录 `File signing request started`（工程、Job），不等待鉴权、正文接收或签名完成；
@@ -1470,7 +1470,7 @@ GET /repositories/{project}/builds/{buildName}/{repositoryUID}/{path...}
 
 ##### 8.6.5 错误分类与停机
 
-以下错误不可使用相同 UID 自动重试：请求或身份冲突、Manifest 内容非法、RPM 无法解析、包冲突、架构不兼容、输入已经过期以及本地文件系统布局不满足硬链接要求。单个 Job 的清单、RPM 或产物错误在失败记录的 `failure.jobName` 中标明对应输入；无法归属到单个 Job 时留空。命令超时、`createrepo_c` 临时失败、瞬时 I/O 错误和磁盘空间不足标记为 `retryable=true`；调用方仍必须遵守退避，不能无限快速重试。服务端错误信息不得包含本地绝对路径、Token 或命令环境。
+以下错误不可使用相同 UID 自动重试：请求或身份冲突、Manifest 内容非法、RPM 无法解析、架构不兼容、输入已经过期以及本地文件系统布局不满足硬链接要求。单个 Job 的清单、RPM 或产物错误在失败记录的 `failure.jobName` 中标明对应输入；无法归属到单个 Job 时留空。命令超时、`createrepo_c` 临时失败、瞬时 I/O 错误和磁盘空间不足标记为 `retryable=true`；调用方仍必须遵守退避，不能无限快速重试。服务端错误信息不得包含本地绝对路径、Token 或命令环境。
 
 停机先调用 HTTP `Shutdown`，在 `--shutdown-timeout` 内等待活动 HTTP 请求结束，随后关闭服务并取消后台 Manager context。当前不等待后台 worker 全部退出，也不保证退出前持久化中断状态；未完成任务依靠下次启动恢复。探针行为见[可观测性与健康检查](#可观测性与健康检查)。
 
@@ -1485,10 +1485,10 @@ GET /repositories/{project}/builds/{buildName}/{repositoryUID}/{path...}
 3. 按 Job 名称逐个读取唯一的 Job 上传清单，要求状态为 `Completed`，并在 Artifact Manager 内部重新计算清单摘要以验证本地元数据完整性。
 4. 每个输入 Job 至少包含一个 `relativePath` 位于 `packages/` 下且以 `.rpm` 结尾的 Artifact（二进制 RPM 或源码 RPM 均可，不要求必须有二进制 RPM）。完全没有 RPM 时返回 `422 ManifestContainsNoPackages`，即使构建脚本已报告成功也不例外；通过产物读取接口取得 Manifest 指定的最终文件，流式计算 SHA-256 并与最终清单比对，不与原始上传摘要混用。缺少 RPM、清单损坏或输入产物过期时在失败记录中标明该 Job 名称。
 5. 使用 RPM 解析工具读取头信息，确定 `specName`。二进制 RPM 从 `SOURCERPM` 文件名末尾的版本、发行号分隔符推导源包名，不要求它与子包版本一致；source RPM 使用自身名称推导，并按 `src` 架构建立仓库身份，即使 RPM 头中报告了构建目标架构。无法确定归属时记录出错的 Job 名称并使本次请求失败。
-6. 同一请求内同一 spec 可以产生多个 RPM，但同一仓库文件名只能对应一个摘要；同名不同内容、同一 NEVRA 不同内容或目标架构不兼容均返回 `422 PackageConflict`。源码包与同名同版本的二进制包不视为同一 NEVRA。
+6. 每个 RPM 都必须匹配目标架构、`noarch` 或 `src`，否则返回 `PackageArchitectureMismatch`。源码包与同名同版本的二进制包使用不同的 NEVRA。
 7. 在对应 `repositories/{project}/{arch}/history/{buildName}/.work/{repositoryUID}-{random}` 创建工作目录，与最终 `steps/{repositoryUID}/` 位于同一文件系统。
 8. 基础仓存在时，读取其不可变 `.repository.json` 中的 RPM 元数据，只将非本批输入 spec 的旧 RPM 硬链接到工作目录，并复制 `repodata` 供 `--update` 复用；校验目录项与元数据一致，但不重新解析或哈希旧 RPM。基础仓和工作目录必须位于同一文件系统；硬链接失败不静默退化为完整复制。
-9. 按 8.7.1 检查输入和基础仓的签名指纹，将本批最终 RPM 硬链接到工作目录；最终产物与仓库工作目录必须位于同一文件系统。物化不调用签名后端，不修改原始上传、最终产物或基础仓硬链接。
+9. 按 8.7.1 检查签名指纹。优先保留第 8 步继承的文件，再按 Job 名称和清单相对路径升序逐个处理 RPM。同名同摘要文件去重。同名不同摘要或同一 NEVRA 不同文件名时，保留先入仓的文件，记录 `PackageConflict` 日志并继续处理该 Job 的其他文件。`cause` 区分文件名冲突与 NEVRA 冲突，并说明涉及的 RPM 文件名和双方 spec，以及保留哪一方。仅将接收的文件硬链接到工作目录并写入索引。物化不调用签名后端，不修改原始上传、最终产物或基础仓。
 10. 执行 `createrepo_c --update`。命令使用参数数组而非 shell 拼接，设置超时、固定 locale 和受限环境。失败时记录稳定错误码，不向调用方返回原始命令输出。
 11. 确认生成的 `repodata/repomd.xml` 存在且为普通文件。
 12. 计算本次最终内容的 `repositoryDigest`：按仓库相对路径排序，对每个文件的路径、大小和 SHA-256 编码后计算整体 SHA-256；RPM 复用已校验的基础仓元数据或本批 Manifest 的最终 RPM 摘要，其他文件现场计算摘要。物化重试始终读取同一封账版本，不重新生成签名字节。
@@ -2000,7 +2000,7 @@ Project 配额、单 Job 文件数、服务端 Runner 上传并发、速率和 S
 | 场景 | 必须验证 |
 |---|---|
 | 首次生成与迭代 | 无基础仓、多 Job 生成 DNF 可用版本；替换同 spec 全部旧 RPM，保留未涉及 RPM；后续请求可显式继承已确认版本 |
-| 身份与输入一致性 | 同 UID 同请求并发只生成一次；不同请求冲突；清单、RPM、同名内容、NEVRA、架构、签名指纹和跨文件系统错误不发布半成品 |
+| 身份与输入一致性 | 同 UID 同请求并发只生成一次；不同请求冲突；同批和跨批文件名或 NEVRA 冲突仅跳过冲突文件，目录、索引和摘要一致。清单、RPM 解析、架构、签名指纹和跨文件系统错误不发布半成品 |
 | 提交与状态恢复 | Creating 落盘后入队前、外部命令执行中、最终目录提交后及结果落盘时中断，恢复同 UID；控制面状态回填失败不重新物化 |
 | 输入生命周期 | 原 Artifact 删除不破坏已有硬链接；尚未打开的输入被删除以 MaterializationInputExpired 失败，不发布半成品 |
 | 内容访问 | Ready 前不可读，按路径和末级文件类型检查；不提供目录列表，父目录竞态按安全限制验收 |

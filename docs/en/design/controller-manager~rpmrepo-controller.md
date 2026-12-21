@@ -234,7 +234,7 @@ Validate the sole project/buildName key; invalid format is PermanentError. Read 
 | --- | --- |
 | 202 or 200 Creating | Keep checkpoint, wait pollAfterSeconds via RequeueAfter, no status write. 202 covers first attempt=1, unchanged already-queued/running requests, and atomic retryable-Failed→Creating with incremented attempt |
 | 404 | Replay exactly the checkpoint request, then classify the response. This recovers persisted-checkpoint/before-acceptance crashes. A newly recreated record starts attempt=1 |
-| 200 Ready | Promote at step 4 |
+| 200 Ready | Promote at step 4. Artifact Manager skips conflicting RPMs individually. A successful batch still includes those Jobs in `sourceJobNames`. The `PackageConflict` failure rule below applies only to batches reported as failed |
 | 200 Failed, retryable=true | Retry only below limit+1 and after the updatedAt-anchored backoff; otherwise wait or close failure |
 | 429/503, network/timeout/unparseable response without a recorded new execution | Preserve checkpoint; wait Retry-After/backoff and recover the same request. No new accepted attempt means no budget consumption or status write |
 | Nonretryable input failure with a valid current-batch failure.jobName | For ManifestNotReady, ManifestInvalid, ManifestContainsNoPackages, MaterializationInputExpired, PackageMetadataInvalid, PackageArchitectureMismatch, or PackageConflict: CAS sorted/deduplicated skippedJobNames, clear transition, update repository.updatedAt, and Requeue=true. Preserve current version, conditions, and release. Unknown requires every intended field. Rebatch next round |

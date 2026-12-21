@@ -106,47 +106,52 @@ func (m *filesystemMaterializer) Materialize(ctx context.Context, record Reposit
 		}
 	}
 
-	nevra := make(map[string]string)
-	inputHashes := make(map[string]string)
+	// Retained base RPMs take precedence, then the first accepted file in
+	// normalized manifest order. Check both keys before linking or indexing.
+	byNEVRA := make(map[string]string, len(metadata)+len(inputs))
 	for name, meta := range metadata {
-		nevra[rpmIdentity(meta)] = name + "\x00" + meta.SHA256
+		byNEVRA[rpmIdentity(meta)] = name
 	}
 	for i, input := range inputs {
 		meta := inputMetadata[i]
-		if old, ok := inputHashes[meta.FileName]; ok && old != meta.SHA256 {
-			return result, &Error{Code: "PackageConflict", Status: 422, JobName: input.JobName}
-		}
-		if old, ok := inputHashes[rpmIdentity(meta)]; ok && old != meta.SHA256 {
-			return result, &Error{Code: "PackageConflict", Status: 422, JobName: input.JobName}
-		}
-		inputHashes[meta.FileName], inputHashes[rpmIdentity(meta)] = meta.SHA256, meta.SHA256
-		destination := filepath.Join(packages, meta.FileName)
-		if _, err := os.Stat(destination); os.IsNotExist(err) {
-			if err := os.Link(input.Path, destination); err != nil {
-				return result, classifyLinkError(err)
+		identity := rpmIdentity(meta)
+		kept, exists := metadata[meta.FileName]
+		if !exists {
+			if name, ok := byNEVRA[identity]; ok {
+				kept, exists = metadata[name]
 			}
-		} else if err != nil {
-			return result, retryableRepositoryError(err)
-		} else if old, ok := metadata[meta.FileName]; ok {
-			if old.SHA256 != meta.SHA256 {
-				return result, &Error{Code: "PackageConflict", Status: 422, JobName: input.JobName}
+		}
+		if exists {
+			if kept.FileName == meta.FileName && kept.SHA256 == meta.SHA256 {
+				continue
 			}
-			meta = old
+			var cause string
+			if kept.FileName == meta.FileName {
+				cause = fmt.Sprintf("RPM filename conflict: %s from %s has a different SHA-256, keeping the file from %s",
+					meta.FileName, meta.SpecName, kept.SpecName)
+			} else {
+				cause = fmt.Sprintf("RPM NEVRA conflict: skipping %s from %s, keeping %s from %s",
+					meta.FileName, meta.SpecName, kept.FileName, kept.SpecName)
+			}
+			klog.InfoS("Skipping conflicting RPM", "component", "repository", "operation", "materialize",
+				"project", record.Project, "build", record.BuildName, "repository", record.RepositoryUID,
+				"job", input.JobName, "code", "PackageConflict", "cause", cause)
+			continue
+		}
+		if err := os.Link(input.Path, filepath.Join(packages, meta.FileName)); err != nil {
+			return result, classifyLinkError(err)
 		}
 		metadata[meta.FileName] = meta
-		if old, ok := nevra[rpmIdentity(meta)]; ok && !strings.HasPrefix(old, meta.FileName+"\x00") {
-			return result, &Error{Code: "PackageConflict", Status: 422, JobName: input.JobName}
-		}
-		nevra[rpmIdentity(meta)] = meta.FileName + "\x00" + meta.SHA256
+		byNEVRA[identity] = meta.FileName
 	}
 
 	command := exec.CommandContext(ctx, m.createRepoCommand, "--update", "--workers", strconv.Itoa(m.createRepoWorkers), work)
 	command.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"}
 	output, err := command.CombinedOutput()
 	if err != nil {
-		klog.ErrorS(nil, "repository createrepo failed",
+		diagnostics.LogError(err, "repository createrepo failed",
 			"component", "repository", "operation", "createrepo", "project", record.Project,
-			"build", record.BuildName, "repository", record.RepositoryUID, "cause", diagnostics.Cause(err))
+			"build", record.BuildName, "repository", record.RepositoryUID)
 		_ = output // Command output must not leak paths through the public failure response.
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.Canceled) {
 			return result, &Error{Code: "RepositoryCommandTimeout", Retryable: true}
@@ -441,8 +446,8 @@ func classifyLinkError(err error) error {
 }
 
 func retryableRepositoryError(err error) error {
-	klog.ErrorS(nil, "repository storage failed",
-		"component", "repository", "operation", "storage", "cause", diagnostics.Cause(err))
+	diagnostics.LogError(err, "repository storage failed",
+		"component", "repository", "operation", "storage")
 	if errors.Is(err, syscall.ENOSPC) {
 		return &Error{Code: "InsufficientStorage", Retryable: true}
 	}

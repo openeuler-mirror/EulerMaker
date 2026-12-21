@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"syscall"
+
+	"k8s.io/klog/v2"
 )
 
 type safeError struct {
@@ -17,10 +19,10 @@ type safeError struct {
 }
 
 func (e *safeError) Error() string {
-	if e.cause == nil {
-		return e.message
+	if cause := Cause(e.cause); cause != "" {
+		return e.message + ": " + cause
 	}
-	return e.message + ": " + Cause(e.cause)
+	return e.message
 }
 
 func (e *safeError) Unwrap() error { return e.cause }
@@ -40,6 +42,14 @@ func Wrap(message string, err error) error {
 	return &safeError{message: message, cause: err}
 }
 
+// LogError preserves the caller's location and omits cause when no safe detail is available.
+func LogError(err error, message string, fields ...any) {
+	if cause := Cause(err); cause != "" {
+		fields = append(fields, "cause", cause)
+	}
+	klog.ErrorSDepth(1, nil, message, fields...)
+}
+
 // Cause reports system failures without copying URLs, filenames, command output or arbitrary error text.
 func Cause(err error) string {
 	if err == nil {
@@ -57,7 +67,11 @@ func Cause(err error) string {
 	}
 	var path *os.PathError
 	if errors.As(err, &path) {
-		return fmt.Sprintf("filesystem %s: %s", Code(path.Op), Cause(path.Err))
+		operation := "filesystem " + Code(path.Op)
+		if cause := Cause(path.Err); cause != "" {
+			return operation + ": " + cause
+		}
+		return operation
 	}
 	var errno syscall.Errno
 	if errors.As(err, &errno) {
@@ -84,7 +98,7 @@ func Cause(err error) string {
 		}
 	}
 	// Unknown errors can contain upstream responses or uploaded content.
-	return fmt.Sprintf("error type %T", err)
+	return ""
 }
 
 // Code accepts protocol error identifiers, not free-form messages.

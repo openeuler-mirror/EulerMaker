@@ -86,8 +86,8 @@ func (s *Server) startTemporaryCleanup(cleanup func(context.Context) error) {
 	go func() {
 		defer close(s.cleanupDone)
 		if err := cleanup(ctx); err != nil && !errors.Is(err, context.Canceled) {
-			klog.ErrorS(nil, "upload cleanup-temporary failed",
-				"component", "upload", "operation", "cleanup-temporary", "cause", diagnostics.Cause(err))
+			diagnostics.LogError(err, "upload cleanup-temporary failed",
+				"component", "upload", "operation", "cleanup-temporary")
 		}
 	}()
 }
