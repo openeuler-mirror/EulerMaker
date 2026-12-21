@@ -22,6 +22,7 @@ import (
 	"artifact-manager/pkg/diagnostics"
 	"artifact-manager/pkg/fileutil"
 	"artifact-manager/pkg/upload"
+	ebsv1 "ebs-api/ebs/v1"
 )
 
 type filesystemMaterializer struct {
@@ -112,6 +113,8 @@ func (m *filesystemMaterializer) Materialize(ctx context.Context, record Reposit
 	for name, meta := range metadata {
 		byNEVRA[rpmIdentity(meta)] = name
 	}
+	// Bound the control response even when an entire package set conflicts. Logs retain every conflict.
+	remainingWarningBytes := 64 << 10
 	for i, input := range inputs {
 		meta := inputMetadata[i]
 		identity := rpmIdentity(meta)
@@ -135,7 +138,19 @@ func (m *filesystemMaterializer) Materialize(ctx context.Context, record Reposit
 			}
 			klog.InfoS("Skipping conflicting RPM", "component", "repository", "operation", "materialize",
 				"project", record.Project, "build", record.BuildName, "repository", record.RepositoryUID,
-				"job", input.JobName, "code", "PackageConflict", "cause", cause)
+				"job", input.JobName, "code", ebsv1.RpmRepoReasonPackageConflict, "cause", cause)
+			if remainingWarningBytes < len(input.JobName)+len("…") {
+				remainingWarningBytes = 0
+				continue
+			}
+			remainingWarningBytes -= len(input.JobName)
+			if len(cause) > remainingWarningBytes {
+				cause = strings.ToValidUTF8(cause[:remainingWarningBytes-len("…")], "") + "…"
+			}
+			result.Warnings = append(result.Warnings, RepositoryWarning{
+				Code: ebsv1.RpmRepoReasonPackageConflict, JobName: input.JobName, Message: cause,
+			})
+			remainingWarningBytes -= len(cause)
 			continue
 		}
 		if err := os.Link(input.Path, filepath.Join(packages, meta.FileName)); err != nil {
@@ -171,6 +186,7 @@ func (m *filesystemMaterializer) Materialize(ctx context.Context, record Reposit
 		RequestDigest:      record.RequestDigest,
 		SigningFingerprint: record.SigningFingerprint,
 		RepositoryDigest:   digest,
+		Warnings:           result.Warnings,
 		RPMs:               metadata,
 	}
 	if err := fileutil.AtomicJSON(filepath.Join(work, ".repository.json"), repositoryJSON); err != nil {
@@ -191,7 +207,8 @@ func (m *filesystemMaterializer) Materialize(ctx context.Context, record Reposit
 		_ = dir.Sync()
 		_ = dir.Close()
 	}
-	return Result{Digest: digest}, nil
+	result.Digest = digest
+	return result, nil
 }
 
 func (m *filesystemMaterializer) inspectRPM(ctx context.Context, path string, artifact upload.Artifact) (RepositoryRPMMeta, error) {

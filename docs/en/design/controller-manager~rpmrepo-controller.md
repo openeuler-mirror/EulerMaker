@@ -136,6 +136,7 @@ Condition types distinguish process materialization from formal publication, fol
 | Type | Meaning | True | False |
 | --- | --- | --- | --- |
 | CleanupReady | Irreversible confirmation that producers stopped and registered external work ended | Both transitions drained; OperationsDrained | Never write False/Unknown placeholders; absent until confirmed |
+| PackageConflict | A promoted batch in this Build skipped an RPM due to a filename or NEVRA conflict | First PackageConflict warning from a current batch Job, with reason PackageConflict | Never written as False. Later batches retain the warning |
 | RepositoryReady | Result of the most recent batch, not a statement about inherited baseline availability | Successful version promotion | Failed batch closure, RepositoryCreationFailed; absent before any batch result |
 | PublishSucceed | Formal-publication outcome | Ready | Permanent release failure; materialization failure/exhaustion; no publishable output; restored failure after external release clearing; BuildAborted; BuildInfoFailed |
 
@@ -145,7 +146,7 @@ func MergeCondition(conditions []metav1.Condition, condType string, status metav
 
 Pass the single clock.Now() value captured for Sync. The helper reads no clock. Initial insertion or status change sets lastTransitionTime to metav1.NewTime(now.UTC()); changing only reason/message/observedGeneration preserves that time. Use RpmRepo.metadata.generation, sort by type, and return changed=false when all fields match, even if now differs. Skip unchanged status writes.
 
-Reuse api/ebs/v1/status.go RpmRepoCondition*/RpmRepoReason* and metav1.ConditionTrue/ConditionFalse constants. Valid combinations follow the model. Success reasons are RepositoryCreated and ReleaseActivated; dynamic error details belong only in logs. repository.updatedAt/release.updatedAt change only with effective writes to their respective state.
+Reuse api/ebs/v1/status.go RpmRepoCondition*/RpmRepoReason* and metav1.ConditionTrue/ConditionFalse constants. Valid combinations follow the model. Success reasons are RepositoryCreated and ReleaseActivated. Failure details stay in logs. The PackageConflict condition summarizes file conflicts. repository.updatedAt/release.updatedAt change only with effective writes to their respective state.
 
 Abort stops controller progression, not already-accepted Artifact Manager work or completed activation. Build keeps Aborted; RpmRepo records Failed/BuildAborted, without a publication-failure counter increment.
 
@@ -193,7 +194,7 @@ For Unknown, GET the current object. Success requires the original UID and every
 | Write | Required business-field match, in addition to changed time fields |
 | --- | --- |
 | Batch checkpoint | Complete repository.transition: repositoryUID/baseRepositoryUID/inputs |
-| Materialization success | repositoryUID/contentURL/sourceJobNames, nil transition, RepositoryReady |
+| Materialization success | repositoryUID/contentURL/sourceJobNames, nil transition, RepositoryReady and any existing or new PackageConflict condition including its message |
 | Materialization failure | Complete retained transition, RepositoryReady, and all release-failure target fields |
 | Release checkpoint | Pending and complete sourceRepositoryUID/excludeSpecs transition |
 | Release completion | Changed release fields including phase/version/address/cleared transition, plus PublishSucceed |
@@ -234,16 +235,18 @@ Validate the sole project/buildName key; invalid format is PermanentError. Read 
 | --- | --- |
 | 202 or 200 Creating | Keep checkpoint, wait pollAfterSeconds via RequeueAfter, no status write. 202 covers first attempt=1, unchanged already-queued/running requests, and atomic retryable-Failed→Creating with incremented attempt |
 | 404 | Replay exactly the checkpoint request, then classify the response. This recovers persisted-checkpoint/before-acceptance crashes. A newly recreated record starts attempt=1 |
-| 200 Ready | Promote at step 4. Artifact Manager skips conflicting RPMs individually. A successful batch still includes those Jobs in `sourceJobNames`. The `PackageConflict` failure rule below applies only to batches reported as failed |
+| 200 Ready | Promote at step 4. Artifact Manager skips conflicting RPMs individually. A successful batch still includes those Jobs in `sourceJobNames`. Record current-batch `PackageConflict` warnings during promotion and leave `skippedJobNames` unchanged |
 | 200 Failed, retryable=true | Retry only below limit+1 and after the updatedAt-anchored backoff; otherwise wait or close failure |
 | 429/503, network/timeout/unparseable response without a recorded new execution | Preserve checkpoint; wait Retry-After/backoff and recover the same request. No new accepted attempt means no budget consumption or status write |
-| Nonretryable input failure with a valid current-batch failure.jobName | For ManifestNotReady, ManifestInvalid, ManifestContainsNoPackages, MaterializationInputExpired, PackageMetadataInvalid, PackageArchitectureMismatch, or PackageConflict: CAS sorted/deduplicated skippedJobNames, clear transition, update repository.updatedAt, and Requeue=true. Preserve current version, conditions, and release. Unknown requires every intended field. Rebatch next round |
+| Nonretryable input failure with a valid current-batch failure.jobName | For ManifestNotReady, ManifestInvalid, ManifestContainsNoPackages, MaterializationInputExpired, PackageMetadataInvalid, or PackageArchitectureMismatch: CAS sorted/deduplicated skippedJobNames, clear transition, update repository.updatedAt, and Requeue=true. Preserve current version, conditions, and release. Unknown requires every intended field. Rebatch next round |
 | Other nonretryable failure, 409 RepositoryIdentityConflict/RepositoryDeleting, or 422 BaseRepositoryNotReady/InvalidRepositoryRequest/RepositoryUIDMismatch/InvalidManifestReference | Close failure; an input error lacking a valid current-batch name also takes this branch |
 | 200 Deleting | Close failure immediately rather than waiting for deletion; log RepositoryCreationFailed |
 
 4. **Completion/retry:**
    - Success atomically unions sorted/deduplicated batch names into sourceJobNames, writes the logical artifact://{instance}/ contentURL and checkpoint repositoryUID, clears transition, updates repository.updatedAt, and merges RepositoryReady=True/RepositoryCreated. Requeue if eligible Jobs remain; otherwise proceed to step 5.
    - Retry never writes status. Each actual replay after retryable failure increments rpmrepo_controller_materialize_retries_total. For recorded failure, require attempt < limit+1 and elapsed backoff; unrecorded transport/queue errors do not consume budget. Before the window expires, return remaining RequeueAfter without submission, write, or metric increment.
+   - Merge `PackageConflict=True` in the same CAS as promotion. Append one `jobName: message` line per distinct conflict in batch order. Limit the summary to 4 KiB and mark truncation with `…`. Preserve the condition on clean batches and continue materialization and release.
+
    - Failure atomically preserves the entire repository.transition and old readable version, updates repository.updatedAt, merges RepositoryReady=False/RepositoryCreationFailed, and writes release Failed/nil transition/updatedAt plus PublishSucceed=False with the same reason. Increment repository_failed_total once; never submit a release. Confirmed terminal persistence returns zero + nil.
 5. **Publication trigger:** only after BuildInfo Completed, an empty complete candidate scan, and nil repository.transition. publish=false writes Skipped/updatedAt, retaining repository state and omitting publication conditions/counters even when sourceJobNames is empty. Otherwise nonempty sourceJobNames enters 5.3 in the same round. Empty sourceJobNames atomically writes Failed/nil release.transition/updatedAt and PublishSucceed=False/NoPublishableArtifacts, increments release_failed_total once, and leaves repository untouched without any Artifact Manager call. Unmet gates wait without writes.
 
@@ -366,7 +369,7 @@ Paths/types are in A.3. See [RPM materialization](../../zh/design/artifact-manag
 | 409 RepositoryIdentityConflict | Same UID, different digest; permanent closure and RepositoryCreationFailed warning |
 | 409 RepositoryDeleting | Record deleting; permanent closure, not retry-until-deleted |
 | 410 MaterializationInputExpired | Expired manifest/artifact/base. A persisted failure identifying a current-batch Job permits skipping/rebatching; otherwise close failure |
-| 422 | InvalidRepositoryRequest, RepositoryUIDMismatch, InvalidManifestReference, ManifestNotReady, BaseRepositoryNotReady, ManifestInvalid, ManifestContainsNoPackages, PackageMetadataInvalid, PackageArchitectureMismatch, PackageConflict. Only persisted manifest/RPM input failures identifying a current-batch Job may skip it; others close failure |
+| 422 | InvalidRepositoryRequest, RepositoryUIDMismatch, InvalidManifestReference, ManifestNotReady, BaseRepositoryNotReady, ManifestInvalid, ManifestContainsNoPackages, PackageMetadataInvalid, PackageArchitectureMismatch. Only persisted manifest/RPM input failures identifying a current-batch Job may skip it; others close failure |
 | 429 RepositoryQueueFull | Keep checkpoint and wait Retry-After; no accepted new execution, no budget consumed |
 | 503 RepositoryStorageUnavailable | Keep checkpoint; Retry-After or exponential backoff, without budget consumption |
 
@@ -485,6 +488,7 @@ Test inputs and invariants below refer to complete state/error/queue rules in se
 **Pure functions and Fakes**
 
 - Same inputs produce stable repositoryUID; changed baseline/membership changes it. Request fields and manifest jobName ordering follow A.3/5.2; replay is field-for-field identical.
+- Verify that Ready warnings and version promotion commit together, affected Jobs enter `sourceJobNames`, and duplicate warnings, restarts and subsequent clean batches preserve a single conflict summary.
 - Sync reads Clock once. Backoff doubles from attempt, respects maximum/jitter, and waits relative to response updatedAt. MergeCondition uses supplied now for insertion/status change, preserves transition time on reason/message/generation-only updates, ignores now-only differences, sorts types, uses metadata.generation, and suppresses unchanged writes.
 - Both Fakes support injected outcomes, call counts, last requests, and reset. Artifact Manager Fake supplies attempt/updatedAt/pollAfterSeconds/404 and confirms GET never increments attempt.
 
@@ -652,7 +656,7 @@ Preserve stable codes/retryable and classify HTTP status/Retry-After/code (6.1).
 | --- | --- |
 | RepositoryState | Creating / Ready / Failed / Deleting |
 | CreateRepositoryRequest / ManifestReference | repositoryUID, repositoryName, project, buildName, targetArch, optional baseRepositoryUID, manifests sorted by jobName |
-| RepositoryResponse | repositoryUID, state, authoritative attempt, optional pollAfterSeconds, contentURL, failure, createdAt/updatedAt/completedAt; updatedAt anchors backoff (6.1). RPM metadata/content digests stay server-side |
+| RepositoryResponse | repositoryUID, state, authoritative attempt, optional pollAfterSeconds, contentURL, warnings, failure, createdAt/updatedAt/completedAt; updatedAt anchors backoff (6.1). RPM metadata/content digests stay server-side |
 | FailureInfo | Stable code, diagnostic message, retryable, occurrence time; identified-input handling additionally consumes the reported jobName |
 | ReleaseState | Creating / Ready / Failed / Deleting |
 | CreateReleaseRequest | buildName, project, targetArch, sourceRepositoryUID, excludeSpecs |

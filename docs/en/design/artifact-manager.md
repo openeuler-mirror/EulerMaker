@@ -1218,6 +1218,7 @@ type RepositoryRecord struct {
 	RepositoryDigest   string                       `json:"repositoryDigest,omitempty"`
 	ContentURL         string                       `json:"contentURL,omitempty"`
 	RPMs               map[string]RepositoryRPMMeta `json:"rpms,omitempty"`
+	Warnings           []RepositoryWarning          `json:"warnings,omitempty"`
 	Failure            *FailureInfo                 `json:"failure,omitempty"`
 	CreatedAt          Timestamp                    `json:"createdAt"`
 	UpdatedAt          Timestamp                    `json:"updatedAt"`
@@ -1266,6 +1267,8 @@ GET /internal/v1/projects/{project}/builds/{buildName}/repositories/{repositoryU
 ```
 
 Existing records return 200 RepositoryResponse. Creating includes attempt/pollAfterSeconds; Ready requires immutable contentURL/completedAt, without RPM metadata. Failed includes attempt/Failure with explicit retryability for identical POST; Deleting exposes only identity/state/times, not usable content URL.
+
+A Ready response includes `warnings` only when this batch skipped conflicting files. Each entry has `code=PackageConflict`, the affected `jobName` and a `message` identifying the filename or NEVRA conflict and the retained source. Warning text has a 64 KiB budget per batch. Logs retain every conflict. Store this batch’s warnings in both `.repository.json` and the Ready record. Recovery restores them from the index so repeated POST and GET requests return the same warnings. Base repository warnings do not carry over.
 
 Controller confirms expected repositoryUID+Ready; release confirms Build name+Ready. Content digests remain internal for integrity/recovery, absent from responses and RpmRepo status. Missing records or wrong Project/Build scope return 404 RepositoryNotFound. GET never changes state/attempt or implicitly selects latest/last-Ready.
 
@@ -1968,16 +1971,23 @@ type CreateRepositoryRequest struct {
 	Manifests         []ManifestReference `json:"manifests"`
 }
 
+type RepositoryWarning struct {
+	Code    string `json:"code"`
+	JobName string `json:"jobName"`
+	Message string `json:"message"`
+}
+
 type RepositoryResponse struct {
-	RepositoryUID    string          `json:"repositoryUID"`
-	State            RepositoryState `json:"state"`
-	Attempt          int             `json:"attempt"`
-	PollAfterSeconds int             `json:"pollAfterSeconds,omitempty"`
-	ContentURL       string          `json:"contentURL,omitempty"`
-	Failure          *FailureInfo    `json:"failure,omitempty"`
-	CreatedAt        Timestamp       `json:"createdAt"`
-	UpdatedAt        Timestamp       `json:"updatedAt"`
-	CompletedAt      *Timestamp      `json:"completedAt,omitempty"`
+	RepositoryUID    string              `json:"repositoryUID"`
+	State            RepositoryState     `json:"state"`
+	Attempt          int                 `json:"attempt"`
+	PollAfterSeconds int                 `json:"pollAfterSeconds,omitempty"`
+	ContentURL       string              `json:"contentURL,omitempty"`
+	Failure          *FailureInfo        `json:"failure,omitempty"`
+	Warnings         []RepositoryWarning `json:"warnings,omitempty"`
+	CreatedAt        Timestamp           `json:"createdAt"`
+	UpdatedAt        Timestamp           `json:"updatedAt"`
+	CompletedAt      *Timestamp          `json:"completedAt,omitempty"`
 }
 
 type CreateReleaseRequest struct {

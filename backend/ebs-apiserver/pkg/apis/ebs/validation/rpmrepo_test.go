@@ -193,6 +193,7 @@ func TestRpmRepoCleanupAcknowledgment(t *testing.T) {
 func TestRpmRepoConditionCombinations(t *testing.T) {
 	allowed := map[string]bool{
 		"CleanupReady/True/OperationsDrained":            true,
+		"PackageConflict/True/PackageConflict":           true,
 		"RepositoryReady/True/RepositoryCreated":         true,
 		"RepositoryReady/False/RepositoryCreationFailed": true,
 		"PublishSucceed/True/ReleaseActivated":           true,
@@ -201,9 +202,17 @@ func TestRpmRepoConditionCombinations(t *testing.T) {
 		"PublishSucceed/False/NoPublishableArtifacts":    true,
 		"PublishSucceed/False/BuildAborted":              true,
 	}
-	for _, typ := range []string{ebsv1.RpmRepoConditionRepositoryReady, ebsv1.RpmRepoConditionPublishSucceed, ebsv1.RpmRepoConditionCleanupReady, "Other", ""} {
+	for _, typ := range []string{
+		ebsv1.RpmRepoConditionRepositoryReady, ebsv1.RpmRepoConditionPackageConflict,
+		ebsv1.RpmRepoConditionPublishSucceed, ebsv1.RpmRepoConditionCleanupReady, "Other", "",
+	} {
 		for _, status := range []metav1.ConditionStatus{metav1.ConditionTrue, metav1.ConditionFalse, "Unknown", ""} {
-			for _, reason := range []string{ebsv1.RpmRepoReasonRepositoryCreated, ebsv1.RpmRepoReasonRepositoryCreationFailed, ebsv1.RpmRepoReasonReleaseActivated, ebsv1.RpmRepoReasonReleaseFailed, ebsv1.RpmRepoReasonNoPublishableArtifacts, ebsv1.RpmRepoReasonBuildAborted, ebsv1.RpmRepoReasonOperationsDrained, "RepositoryPublished", "RepositoryPublishFailed", "RepositoryPublishAborted", "RepositoryFailed", "Other", ""} {
+			for _, reason := range []string{
+				ebsv1.RpmRepoReasonRepositoryCreated, ebsv1.RpmRepoReasonRepositoryCreationFailed, ebsv1.RpmRepoReasonPackageConflict,
+				ebsv1.RpmRepoReasonReleaseActivated, ebsv1.RpmRepoReasonReleaseFailed, ebsv1.RpmRepoReasonNoPublishableArtifacts,
+				ebsv1.RpmRepoReasonBuildAborted, ebsv1.RpmRepoReasonOperationsDrained,
+				"RepositoryPublished", "RepositoryPublishFailed", "RepositoryPublishAborted", "RepositoryFailed", "Other", "",
+			} {
 				key := typ + "/" + string(status) + "/" + reason
 				t.Run(key, func(t *testing.T) {
 					obj := &ebsv1.RpmRepo{Status: ebsv1.RpmRepoStatus{Conditions: []metav1.Condition{{Type: typ, Status: status, Reason: reason}}}}

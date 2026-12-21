@@ -1,13 +1,39 @@
 package rpmrepo
 
 import (
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	ebsv1 "ebs-api/ebs/v1"
 )
+
+func TestPackageConflictMessage(t *testing.T) {
+	transition := inFlightRepo().Status.Repository.Transition
+	conditions := []metav1.Condition{{Type: ebsv1.RpmRepoConditionPackageConflict, Message: "job-b: previous conflict"}}
+	warnings := []RepositoryWarning{
+		{Code: "PackageConflict", JobName: "job-b", Message: "foreign warning"},
+		{Code: "Other", JobName: "job-a", Message: "unrelated warning"},
+		{Code: "PackageConflict", JobName: "job-a", Message: "RPM filename conflict: x.rpm"},
+		{Code: "PackageConflict", JobName: "job-a", Message: "RPM NEVRA conflict: y.rpm"},
+	}
+	want := "job-b: previous conflict\njob-a: RPM filename conflict: x.rpm\njob-a: RPM NEVRA conflict: y.rpm"
+	for range 2 {
+		got := packageConflictMessage(conditions, transition, warnings)
+		if got != want {
+			t.Fatalf("conflict message = %q, want %q", got, want)
+		}
+		conditions[0].Message = got
+	}
+	warnings[2].Message = strings.Repeat("冲突", maxConflictMessageBytes)
+	got := packageConflictMessage(conditions, transition, warnings)
+	if len(got) > maxConflictMessageBytes || !utf8.ValidString(got) || !strings.HasPrefix(got, want) || !strings.HasSuffix(got, "…") {
+		t.Fatalf("unexpected truncated message (%d bytes): %q", len(got), got)
+	}
+}
 
 func TestMergeConditionSemantics(t *testing.T) {
 	first := metav1.NewTime(time.Date(2026, 9, 21, 10, 0, 0, 0, time.UTC))

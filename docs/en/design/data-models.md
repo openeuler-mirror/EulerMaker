@@ -602,6 +602,7 @@ Build/BuildInfo do not persist child-creation request registries. Cleanup conver
 | Type | Status | Reason | Scenario |
 |------|--------|--------|----------|
 | CleanupReady | True | OperationsDrained | New operations stopped and all registered external operations finished; irreversible |
+| PackageConflict | True | PackageConflict | RPM filename or NEVRA conflict in this Build. Skip only the file, include the Job in `sourceJobNames`, and keep the warning across batches |
 | RepositoryReady | True | RepositoryCreated | Latest batch promoted |
 | RepositoryReady | False | RepositoryCreationFailed | Nonretryable materialization failure or retries exhausted |
 | PublishSucceed | True | ReleaseActivated | Publication activated |

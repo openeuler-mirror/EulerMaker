@@ -1389,6 +1389,7 @@ type RepositoryRecord struct {
 	RepositoryDigest   string                       `json:"repositoryDigest,omitempty"`
 	ContentURL         string                       `json:"contentURL,omitempty"`
 	RPMs               map[string]RepositoryRPMMeta `json:"rpms,omitempty"`
+	Warnings           []RepositoryWarning          `json:"warnings,omitempty"`
 	Failure            *FailureInfo                 `json:"failure,omitempty"`
 	CreatedAt          Timestamp                    `json:"createdAt"`
 	UpdatedAt          Timestamp                    `json:"updatedAt"`
@@ -1443,10 +1444,12 @@ GET /internal/v1/projects/{project}/builds/{buildName}/repositories/{repositoryU
 存在记录时统一返回 `200 OK` 和 `RepositoryResponse`：
 
 - `Creating` 包含 attempt 和 `pollAfterSeconds`；
-- `Ready` 必须包含不可变的 `contentURL` 和 `completedAt`；仓库响应不返回 RPM 元数据，完整元数据保留在内部 RepositoryRecord 和 .repository.json 中；
+- `Ready` 必须包含不可变的 `contentURL` 和 `completedAt`；本批次跳过冲突文件时附带 `warnings`，无告警则省略。完整 RPM 索引仅保留在内部 `.repository.json` 中；
 - Controller 按预期的 `repositoryUID` 与 `Ready` 确认过程仓；正式发布按预期的 `buildName` 与 `Ready` 确认。内容摘要仅保留在 Artifact Manager 内部记录和索引文件中，用于完整性校验与重启恢复，不写入 RpmRepo 状态，也不在仓库或发布响应中返回。
 - `Failed` 必须包含 attempt 和 Failure，且 `Failure.retryable` 明确能否用完全相同的 POST 请求重试；
 - `Deleting` 只返回身份、状态和时间字段，不再返回可用内容地址。
+
+每条冲突告警的 `code` 为 `PackageConflict`，`jobName` 指向被跳过文件所属的 Job，`message` 说明文件名或 NEVRA 冲突及保留的来源。每批告警文本预算为 64 KiB，完整详情逐文件写入日志。只记录本批告警，不继承基础仓告警。告警随 `.repository.json` 和 Ready 记录持久化，重启补写 Ready 时从索引恢复。相同请求的重复 POST 和 GET 返回相同告警。
 
 记录不存在或不属于路径指定的 Project、Build 时返回 `404 Not Found / RepositoryNotFound`。GET 从不改变状态或 attempt；始终查询明确 UID，不隐式选择最近提交或最近 Ready 的过程仓。
 
@@ -2197,16 +2200,23 @@ type CreateRepositoryRequest struct {
 	Manifests         []ManifestReference `json:"manifests"`
 }
 
+type RepositoryWarning struct {
+	Code    string `json:"code"`
+	JobName string `json:"jobName"`
+	Message string `json:"message"`
+}
+
 type RepositoryResponse struct {
-	RepositoryUID    string          `json:"repositoryUID"`
-	State            RepositoryState `json:"state"`
-	Attempt          int             `json:"attempt"`
-	PollAfterSeconds int             `json:"pollAfterSeconds,omitempty"`
-	ContentURL       string          `json:"contentURL,omitempty"`
-	Failure          *FailureInfo    `json:"failure,omitempty"`
-	CreatedAt        Timestamp       `json:"createdAt"`
-	UpdatedAt        Timestamp       `json:"updatedAt"`
-	CompletedAt      *Timestamp      `json:"completedAt,omitempty"`
+	RepositoryUID    string              `json:"repositoryUID"`
+	State            RepositoryState     `json:"state"`
+	Attempt          int                 `json:"attempt"`
+	PollAfterSeconds int                 `json:"pollAfterSeconds,omitempty"`
+	ContentURL       string              `json:"contentURL,omitempty"`
+	Failure          *FailureInfo        `json:"failure,omitempty"`
+	Warnings         []RepositoryWarning `json:"warnings,omitempty"`
+	CreatedAt        Timestamp           `json:"createdAt"`
+	UpdatedAt        Timestamp           `json:"updatedAt"`
+	CompletedAt      *Timestamp          `json:"completedAt,omitempty"`
 }
 
 type CreateReleaseRequest struct {

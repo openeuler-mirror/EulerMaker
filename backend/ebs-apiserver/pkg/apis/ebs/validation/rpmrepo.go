@@ -81,6 +81,10 @@ func ValidateRpmRepoStatusUpdate(newObj, oldObj *ebsv1.RpmRepo) field.ErrorList 
 			allErrs = append(allErrs, field.Required(path.Child("contentURL"), "content URL is required for Ready releases"))
 		}
 	}
+	conditionTypes := []string{
+		ebsv1.RpmRepoConditionRepositoryReady, ebsv1.RpmRepoConditionPackageConflict,
+		ebsv1.RpmRepoConditionPublishSucceed, ebsv1.RpmRepoConditionCleanupReady,
+	}
 	seenConditions := make(map[string]bool, len(newObj.Status.Conditions))
 	for i, condition := range newObj.Status.Conditions {
 		path := field.NewPath("status", "conditions").Index(i)
@@ -88,21 +92,22 @@ func ValidateRpmRepoStatusUpdate(newObj, oldObj *ebsv1.RpmRepo) field.ErrorList 
 			allErrs = append(allErrs, field.Duplicate(path.Child("type"), condition.Type))
 		}
 		seenConditions[condition.Type] = true
-		if condition.Type != ebsv1.RpmRepoConditionRepositoryReady && condition.Type != ebsv1.RpmRepoConditionPublishSucceed &&
-			condition.Type != ebsv1.RpmRepoConditionCleanupReady {
-			allErrs = append(allErrs, field.NotSupported(path.Child("type"), condition.Type,
-				[]string{ebsv1.RpmRepoConditionRepositoryReady, ebsv1.RpmRepoConditionPublishSucceed, ebsv1.RpmRepoConditionCleanupReady}))
+		if !slices.Contains(conditionTypes, condition.Type) {
+			allErrs = append(allErrs, field.NotSupported(path.Child("type"), condition.Type, conditionTypes))
 		}
-		if condition.Type == ebsv1.RpmRepoConditionCleanupReady && condition.Status != metav1.ConditionTrue {
-			allErrs = append(allErrs, field.NotSupported(path.Child("status"), condition.Status, []string{string(metav1.ConditionTrue)}))
+		statuses := []string{string(metav1.ConditionTrue), string(metav1.ConditionFalse)}
+		if condition.Type == ebsv1.RpmRepoConditionCleanupReady || condition.Type == ebsv1.RpmRepoConditionPackageConflict {
+			statuses = statuses[:1]
 		}
-		if condition.Status != metav1.ConditionTrue && condition.Status != metav1.ConditionFalse {
-			allErrs = append(allErrs, field.NotSupported(path.Child("status"), condition.Status, []string{string(metav1.ConditionTrue), string(metav1.ConditionFalse)}))
+		if !slices.Contains(statuses, string(condition.Status)) {
+			allErrs = append(allErrs, field.NotSupported(path.Child("status"), condition.Status, statuses))
 		}
 		var reasons []string
 		switch {
 		case condition.Type == ebsv1.RpmRepoConditionCleanupReady && condition.Status == metav1.ConditionTrue:
 			reasons = []string{ebsv1.RpmRepoReasonOperationsDrained}
+		case condition.Type == ebsv1.RpmRepoConditionPackageConflict && condition.Status == metav1.ConditionTrue:
+			reasons = []string{ebsv1.RpmRepoReasonPackageConflict}
 		case condition.Type == ebsv1.RpmRepoConditionRepositoryReady && condition.Status == metav1.ConditionTrue:
 			reasons = []string{ebsv1.RpmRepoReasonRepositoryCreated}
 		case condition.Type == ebsv1.RpmRepoConditionRepositoryReady && condition.Status == metav1.ConditionFalse:

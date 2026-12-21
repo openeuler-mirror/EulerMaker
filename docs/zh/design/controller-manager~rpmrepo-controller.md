@@ -154,6 +154,7 @@ flowchart TD
 | type | 含义 | True 时机 | False 时机 |
 | --- | --- | --- | --- |
 | `CleanupReady` | 停止新增操作且所有登记的外部操作已结束，确认不可撤销 | 两类 transition 均已排空，reason=`OperationsDrained` | 不写 False/Unknown 占位；未确认时无此条件 |
+| `PackageConflict` | 本构建已成功物化的批次中发生过 RPM 文件名或 NEVRA 冲突 | 首次收到本批 `PackageConflict` 告警，reason 同名 | 不写 False，后续批次保留告警 |
 | `RepositoryReady` | **最近一次批次的结果**：`True` = 最近一次批次成功提升；`False/reason=RepositoryCreationFailed` = 最近一次批次失败收口；未设置 = 尚无批次结果（含仅继承基线、从未物化的对象） | 每次成功提升当前版本 | 过程仓失败收口（重试耗尽或不可重试失败） |
 | `PublishSucceed` | 正式发布是否成功 | 发布 `Ready` 后写入 | 发布不可重试失败（`409` / `422` / `Failed{retryable=false}`）、过程仓失败收口（重试耗尽 / 不可重试失败）时的终局登记（由 §5.2 失败收口同次写入），"无可用版本"的发布失败终局（§5.2 第 5 步），已放弃批次被外部清空后的重新收口（§5.2 第 1 步），同名 Build 被中止（reason `BuildAborted`），或 BuildInfo 进入 `Failed`（reason `BuildInfoFailed`） |
 
@@ -166,7 +167,7 @@ func MergeCondition(conditions []metav1.Condition, condType string, status metav
 - `now` 由调用方传入本轮 `Sync` 唯一一次 `clock.Now()` 的结果；helper 内部不读取系统时间或时钟。首次插入条件或 `status` 变化时，将 `lastTransitionTime` 设置为 `metav1.NewTime(now.UTC())`；仅 reason / message / observedGeneration 变化时保留原转换时间；
 - `observedGeneration` 取 `RpmRepo.metadata.generation`；结果按 `type` 排序；所有字段无变化时返回 `changed=false` 并跳过 `/status` 写入，不能仅因传入的 `now` 不同而更新条件；
 - Type / Reason 常量复用 `api/ebs/v1/status.go` 中的 `RpmRepoCondition*` / `RpmRepoReason*`；Status 复用 `metav1.ConditionTrue` / `ConditionFalse`，控制器不重复定义。
-- Type、Status、Reason 的合法组合统一见 [RpmRepoStatus](data-models.md#rpmrepostatus) 条件表；过程仓成功使用 `RepositoryCreated`，正式发布成功使用 `ReleaseActivated`。动态错误详情只进日志。
+- Type、Status、Reason 的合法组合统一见 [RpmRepoStatus](data-models.md#rpmrepostatus) 条件表；过程仓成功使用 `RepositoryCreated`，正式发布成功使用 `ReleaseActivated`。失败详情只进日志。文件冲突告警同时写入 `PackageConflict` 条件的 `message`。
 - 时间来源：每次 `Sync` 只调用一次 `clock.Now()`，写入统一为 `metav1.NewTime(now.UTC())`；`status.repository.updatedAt` 与 `status.release.updatedAt` 仅在对应字段有效写入时更新。
 
 中止只表示控制器停止推进，不能取消 Artifact Manager 已接受的操作，也不会回滚已经发生的激活；Build 保留 `Aborted` 作为用户中止记录，RpmRepo 以 `Failed + BuildAborted` 表达原因，中止不计入发布失败指标。
@@ -229,7 +230,7 @@ Manager context 已取消时返回零值 + `ctx.Err()`，停止后续请求，�
 | 写入类别 | 达成判据 |
 | --- | --- |
 | 提交批次（写 `repository.transition`） | 完整 `repository.transition`（`repositoryUID` / `baseRepositoryUID` / `inputs`）与目标一致 |
-| 过程仓成功收口 | `repository.repositoryUID` / `contentURL` / `sourceJobNames` 与目标一致、`repository.transition=nil`，且 `RepositoryReady` 条件与目标一致 |
+| 过程仓成功收口 | `repository.repositoryUID` / `contentURL` / `sourceJobNames` 与目标一致、`repository.transition=nil`，且 `RepositoryReady` 和已有或新增的 `PackageConflict` 条件与目标一致，包括冲突摘要 |
 | 过程仓失败收口 | 完整 `repository.transition` 与目标一致、`RepositoryReady` 条件与目标一致，且发布失败终局的全部目标字段一致 |
 | 发布检查点（写 `release.phase=Pending` 与 `release.transition`） | `release.phase=Pending`，完整 `release.transition`（`sourceRepositoryUID` / `excludeSpecs`）与目标一致 |
 | 发布收口 | 本次变更的 `release` 字段（含相位、版本标识、地址和清空的 transition）及 `PublishSucceed` 条件与目标一致 |
@@ -291,16 +292,18 @@ Manager context 已取消时返回零值 + `ctx.Err()`，停止后续请求，�
 | --- | --- |
 | `202` / `200 Creating` | 保留 `repository.transition`，按 `ReconcileResult{RequeueAfter: pollAfterSeconds}` + `nil` 延迟重入（不叠加框架退避），本轮不写 status；`202` 覆盖三种子情形：首次接受（`Creating, attempt=1`）；相同请求正在执行或排队（返回原 `Creating`，不重复入队、不增加 attempt）；相同请求处于可重试 `Failed`（服务端原子增加 attempt、清空旧 Failure、写为 `Creating` 后重新入队） |
 | `404`（Artifact Manager 无该 `repositoryUID` 记录） | 用完全相同的 `repositoryUID` / `Manifests` / `baseRepositoryUID` 重放 `SubmitRepository`，再按本表分流；这是"`repository.transition` 已写、`SubmitRepository` 尚未被接受"崩溃窗口的恢复路径，不得直接失败收口。注意重放会新建记录并把 `attempt` 重置为 `1`（重试预算随之从零开始，见 §6.1） |
-| `200 Ready` | 执行「成功收口」（第 4 步）。Artifact Manager 在组仓时逐文件跳过冲突 RPM，批次成功后相关 Job 仍计入 `sourceJobNames`。下方的 `PackageConflict` 分支只处理已返回失败的批次 |
+| `200 Ready` | 执行「成功收口」（第 4 步）。Artifact Manager 在组仓时逐文件跳过冲突 RPM，批次成功后相关 Job 仍计入 `sourceJobNames`。将 `warnings` 中属于本批 Job 的 `PackageConflict` 告警与版本一起写入，冲突不计入 `skippedJobNames` |
 | 可重试失败（已落到记录）：`200 Failed{retryable=true}` | 按第 4 步的「重试」处理：响应 `attempt < limit + 1` 且在退避窗口（锚点为响应 `updatedAt`）之后则重放同一请求（不写 status）；窗口未过只返回剩余等待；`attempt >= limit + 1` 则按第 4 步的「失败收口」处理 |
 | 可重试失败（未落到记录）：`429`、`503`、网络错误 / 超时 / 响应无法解析 | 服务端未接受新的执行尝试、`attempt` 不变，因此**不消耗重试预算**；保留 `repository.transition`，按 `Retry-After`（或退避）重放同一请求，不写 status；同一退避窗口内的重复入队不触发重放 |
-| `200 Failed{retryable=false}` 且 `failure.code` 为清单、产物或 RPM 输入错误（`ManifestNotReady` / `ManifestInvalid` / `ManifestContainsNoPackages` / `MaterializationInputExpired` / `PackageMetadataInvalid` / `PackageArchitectureMismatch` / `PackageConflict`），`failure.jobName` 属于当前冻结批次 | 一次 CAS 将该 Job 名称加入 `repository.skippedJobNames`（去重排序）、清空 `repository.transition`、更新 `repository.updatedAt`；不修改当前可用版本、条件或发布状态，返回 `Requeue: true`。下轮用剩余候选生成新 `repositoryUID`；WriteUnknown 仅在全部目标字段一致时确认，不重放旧决策 |
+| `200 Failed{retryable=false}` 且 `failure.code` 为清单、产物或 RPM 输入错误（`ManifestNotReady` / `ManifestInvalid` / `ManifestContainsNoPackages` / `MaterializationInputExpired` / `PackageMetadataInvalid` / `PackageArchitectureMismatch`），`failure.jobName` 属于当前冻结批次 | 一次 CAS 将该 Job 名称加入 `repository.skippedJobNames`（去重排序）、清空 `repository.transition`、更新 `repository.updatedAt`；不修改当前可用版本、条件或发布状态，返回 `Requeue: true`。下轮用剩余候选生成新 `repositoryUID`；WriteUnknown 仅在全部目标字段一致时确认，不重放旧决策 |
 | 其它不可重试失败：`200 Failed{retryable=false}`、`409 RepositoryIdentityConflict`、`409 RepositoryDeleting`、`422 BaseRepositoryNotReady` / `InvalidRepositoryRequest` / `RepositoryUIDMismatch` / `InvalidManifestReference` 等 | 直接进入「失败收口」（不重试、不消耗预算；上述输入错误缺少有效 `jobName` 时同样如此） |
 | `200 Deleting`（该 `repositoryUID` 的记录正在删除） | 直接进入「失败收口」（不等待删除收尾，与 `409 RepositoryDeleting` 同口径），并记录 `reason=RepositoryCreationFailed` 告警 |
 
 4. **收口**（写入字段清单见附录 B 字段来源表，本节只列特有判定）：
    - **成功收口**：把本批 Job 名称并入 `repository.sourceJobNames`（去重排序），一次 CAS 提交目标 status——`repository.contentURL` 将 Artifact Manager 的 Ready 响应相对路径转为 `artifact://{instance}/` 逻辑地址、`repository.repositoryUID` 取本批 `repository.transition.repositoryUID`、`repository.transition=nil`、`repository.updatedAt` 与 `RepositoryReady=True/reason=RepositoryCreated` 条件；随后若仍有可入选 Job 则重新入队本键组下一批，否则进入第 5 步；
    - **重试**（`200 Failed{retryable=true}` 且响应 `attempt < --rpmrepo-materialize-retry-limit + 1` 且已过退避窗口，或 `429` / `503` / 网络 / 超时 / 未解析）：**不写 status**（`transition` 与版本字段原样保留），计一次 `rpmrepo_controller_materialize_retries_total`，按退避 `RequeueAfter` 用同一请求重放 `SubmitRepository`（`429`/`503` 优先按其 `Retry-After`；未落到记录的错误不影响预算）。退避窗口未过（锚点为响应 `updatedAt`）时本轮只返回剩余等待（`RequeueAfter`）+ `nil`：不调用 `SubmitRepository`、不写 status、不计 `rpmrepo_controller_materialize_retries_total`；
+   - **冲突告警**：在成功收口的同一次 CAS 中合并 `PackageConflict=True`。按批次顺序追加 `jobName: message`，每条占一行，重复行只保留一次。摘要最多 4 KiB，截断时以 `…` 结尾。无新冲突时保留已有告警，不影响后续组仓或发布。
+
    - **失败收口**（可重试失败且响应 `attempt >= --rpmrepo-materialize-retry-limit + 1`，或遭遇不可重试失败）：一次 CAS 提交目标 status——`repository.transition` **原样保留**（`inputs` / `baseRepositoryUID` / `repositoryUID` 均为失败时刻取值）、`repository.updatedAt`、`RepositoryReady=False` 条件（reason `RepositoryCreationFailed`），并同次写发布失败终局 `release.phase=Failed`、`release.transition=nil`、`release.updatedAt` 与 `PublishSucceed=False` 条件（reason `RepositoryCreationFailed`）；计一次 `rpmrepo_controller_repository_failed_total`；不清空 `repository.repositoryUID` / `contentURL` 等版本字段；不调用 `SubmitRelease`、不再推进发布；本轮返回零值 + `nil`。
 5. **发布触发**：`BuildInfo.status.phase=Completed`、本轮候选扫描为空且 `repository.transition=nil` 后，若 `Build.spec.publish=false`，一次 CAS 写 `release.phase=Skipped` 与 `release.updatedAt`，保留 `repository.*`，不写发布条件、不计发布成功或失败指标；`sourceJobNames` 为空也按此处理。若允许发布，则 `repository.sourceJobNames` 非空时在同一轮进入 5.3 发布流程；否则一次 CAS 写 `release.phase=Failed`、`release.transition=nil`（此前未登记发布）、`release.updatedAt` 与 `PublishSucceed=False` 条件（reason `NoPublishableArtifacts`），计一次 `rpmrepo_controller_release_failed_total`，不写 `repository.*`、不调用 Artifact Manager。前置条件未满足时等待，不写 status。
 
@@ -447,7 +450,7 @@ Manager context 已取消时返回零值 + `ctx.Err()`，停止后续请求，�
 | `409 RepositoryIdentityConflict` | 同 `repositoryUID` 不同请求摘要 | 不可重试失败收口，并记录 `reason=RepositoryCreationFailed` 告警（程序错误或需人工介入） |
 | `409 RepositoryDeleting` | 该 `repositoryUID` 的记录正在删除（`Deleting`） | 不可重试失败收口（`FailureInfo.retryable=false`）；删除完成后重放会新建记录，但本设计不用重放等待删除收尾 |
 | `410 MaterializationInputExpired` | Manifest、Artifact 或基础仓已过期 | 物化记录带本批 `failure.jobName` 时跳过对应 Job 并重新组批；否则失败收口 |
-| `422` | `InvalidRepositoryRequest` / `RepositoryUIDMismatch` / `InvalidManifestReference`（请求字段非法、UID 计算不一致、Manifest 引用重复）、`ManifestNotReady`、`BaseRepositoryNotReady`、`ManifestInvalid`、`ManifestContainsNoPackages`、`PackageMetadataInvalid`、`PackageArchitectureMismatch`、`PackageConflict` | 已落盘的物化记录带本批 `failure.jobName` 且错误码属于清单或 RPM 输入错误时跳过对应 Job；其它情况失败收口 |
+| `422` | `InvalidRepositoryRequest` / `RepositoryUIDMismatch` / `InvalidManifestReference`（请求字段非法、UID 计算不一致、Manifest 引用重复）、`ManifestNotReady`、`BaseRepositoryNotReady`、`ManifestInvalid`、`ManifestContainsNoPackages`、`PackageMetadataInvalid`、`PackageArchitectureMismatch` | 已落盘的物化记录带本批 `failure.jobName` 且错误码属于清单或 RPM 输入错误时跳过对应 Job；其它情况失败收口 |
 | `429 RepositoryQueueFull` | 服务端队列已满 | 保留 `repository.transition`，按 `Retry-After` 重入；服务端未接受新执行尝试，因此**不消耗**重试预算 |
 | `503 RepositoryStorageUnavailable` | 服务不可用或停机中 | 保留 `repository.transition`，按 `Retry-After` 或指数退避重入；服务端未接受新执行尝试，因此**不消耗**重试预算 |
 
@@ -595,7 +598,8 @@ rpmrepo_controller_status_update_unknown_total
 - 批次选择：`ebs.io/spec-name` 缺失或编码无效、`ebs.io/target-arch` 缺失或取值与 `Build.spec.arch` 不一致、Job 名称已在 `repository.sourceJobNames` 或 `skippedJobNames` 中的过滤；稳定排序；同 `specName` 去重；按 Job 数量限制批次。选批阶段不读取上传清单，由 Artifact Manager 校验本批输入；Fake 预置 phase 为 `Pending` / `Running` / `Failed` 的 Job 时断言它们被列出但不进入候选；label 校验失败断言输出 `InputLabelMismatch` 且不阻塞发布触发。
 - 提交批次：验证先 CAS 持久化完整检查点，再调用 SubmitRepository；无候选不写 status，不产生多余中间状态写入。
 - 批次数量：候选超过 `--rpmrepo-max-jobs-per-batch` 时，断言仅选择稳定排序后的前 N 个不同 `specName`，余下候选留待下一批。
-- 异常输入定位：Artifact Manager 逐个校验清单、产物和 RPM；`ManifestNotReady` / `ManifestInvalid` / `ManifestContainsNoPackages` / `MaterializationInputExpired` / `PackageMetadataInvalid` / `PackageArchitectureMismatch` / `PackageConflict` 的失败记录携带本批 `jobName` 时断言只将该 Job 名称加入 `skippedJobNames`，清空检查点并重新组批，不写失败条件或发布终态。无 Job 名称或名称不属本批时保守地走原失败收口。
+- RPM 冲突：断言 Ready 响应中的冲突与版本在同一次写入中确认，受影响的 Job 进入 `sourceJobNames`。重复告警、重启和后续正常批次不得重复或丢失已有摘要。
+- 异常输入定位：Artifact Manager 逐个校验清单、产物和 RPM；`ManifestNotReady` / `ManifestInvalid` / `ManifestContainsNoPackages` / `MaterializationInputExpired` / `PackageMetadataInvalid` / `PackageArchitectureMismatch` 的失败记录携带本批 `jobName` 时断言只将该 Job 名称加入 `skippedJobNames`，清空检查点并重新组批，不写失败条件或发布终态。无 Job 名称或名称不属本批时保守地走原失败收口。
 
 **过程仓：在途结果、重试预算与收口**
 
@@ -757,7 +761,7 @@ type ArtifactManagerClient interface {
 | --- | --- |
 | `RepositoryState` | 过程仓状态：`Creating` / `Ready` / `Failed` / `Deleting` |
 | `CreateRepositoryRequest` / `ManifestReference` | 物化请求：`repositoryUID`、`repositoryName`、`project`、`buildName`、`targetArch`、可选的 `baseRepositoryUID`，以及按 `jobName` 排序的 `manifests` |
-| `RepositoryResponse` | 物化响应：`repositoryUID`、`state`、`attempt`（重试预算的权威计数）、可选的 `pollAfterSeconds`、`contentURL`、`failure` 与 `createdAt` / `updatedAt`（退避窗口锚点，见 §6.1）/ `completedAt`；RPM 元数据和内容摘要只保留在 Artifact Manager 内部，不在响应中返回 |
+| `RepositoryResponse` | 物化响应：`repositoryUID`、`state`、`attempt`（重试预算的权威计数）、可选的 `pollAfterSeconds`、`contentURL`、`warnings`、`failure` 与 `createdAt` / `updatedAt`（退避窗口锚点，见 §6.1）/ `completedAt`；RPM 元数据和内容摘要只保留在 Artifact Manager 内部，不在响应中返回 |
 | `FailureInfo` | 失败详情：稳定错误码 `code`、诊断信息 `message`、是否可重试 `retryable` 与发生时间 |
 | `ReleaseState` | 发布状态：`Creating` / `Ready` / `Failed` / `Deleting` |
 | `CreateReleaseRequest` | 发布请求：`buildName`、`project`、`targetArch`、`sourceRepositoryUID`、`excludeSpecs` |

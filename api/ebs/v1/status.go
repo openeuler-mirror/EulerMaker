@@ -377,9 +377,10 @@ func (p BuildPhase) IsTerminal() bool {
 	}
 }
 
-// RpmRepo condition types distinguish repository batches from formal releases.
+// RpmRepo conditions track repository batches, file conflicts, releases and cleanup.
 const (
 	RpmRepoConditionRepositoryReady = "RepositoryReady"
+	RpmRepoConditionPackageConflict = "PackageConflict"
 	RpmRepoConditionPublishSucceed  = "PublishSucceed"
 	RpmRepoConditionCleanupReady    = "CleanupReady"
 )
@@ -387,6 +388,7 @@ const (
 // RpmRepo condition reasons describe repository, release and cleanup outcomes.
 const (
 	RpmRepoReasonRepositoryCreated        = "RepositoryCreated"
+	RpmRepoReasonPackageConflict          = "PackageConflict"
 	RpmRepoReasonRepositoryCreationFailed = "RepositoryCreationFailed"
 	RpmRepoReasonReleaseActivated         = "ReleaseActivated"
 	RpmRepoReasonReleaseFailed            = "ReleaseFailed"

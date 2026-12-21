@@ -9,6 +9,7 @@ import (
 	"sort"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 
@@ -206,6 +207,11 @@ func (r *reconciler) collectRepositorySuccess(repo *ebsv1.RpmRepo, transition *e
 	target.Status.Repository.Transition = nil
 	target.Status.Repository.UpdatedAt = r.nowPtr()
 	conditions, _ := MergeCondition(target.Status.Conditions, ebsv1.RpmRepoConditionRepositoryReady, metav1.ConditionTrue, ebsv1.RpmRepoReasonRepositoryCreated, "", target.Generation, r.now)
+	conflicts := packageConflictMessage(conditions, transition, response.Warnings)
+	if conflicts != "" {
+		conditions, _ = MergeCondition(conditions, ebsv1.RpmRepoConditionPackageConflict, metav1.ConditionTrue,
+			ebsv1.RpmRepoReasonPackageConflict, conflicts, target.Generation, r.now)
+	}
 	target.Status.Conditions = conditions
 	confirmed, err := r.commitStatus(target, func(value *ebsv1.RpmRepo) bool {
 		current := value.Status.Repository
@@ -216,6 +222,12 @@ func (r *reconciler) collectRepositorySuccess(repo *ebsv1.RpmRepo, transition *e
 		if current.RepositoryUID != wanted.RepositoryUID || current.ContentURL != wanted.ContentURL ||
 			!reflect.DeepEqual(current.SourceJobNames, wanted.SourceJobNames) {
 			return false
+		}
+		if conflicts != "" {
+			got := meta.FindStatusCondition(value.Status.Conditions, ebsv1.RpmRepoConditionPackageConflict)
+			if got == nil || got.Status != metav1.ConditionTrue || got.Reason != ebsv1.RpmRepoReasonPackageConflict || got.Message != conflicts {
+				return false
+			}
 		}
 		return conditionMatches(value.Status.Conditions, ebsv1.RpmRepoConditionRepositoryReady, metav1.ConditionTrue, ebsv1.RpmRepoReasonRepositoryCreated)
 	}, "RepositoryPromotion")
@@ -265,7 +277,7 @@ func (r *reconciler) collectRepositoryFailure(repo *ebsv1.RpmRepo, transition *e
 
 func skippableInputFailure(code string) bool {
 	switch code {
-	case "ManifestNotReady", "ManifestInvalid", "ManifestContainsNoPackages", "MaterializationInputExpired", "PackageMetadataInvalid", "PackageArchitectureMismatch", "PackageConflict":
+	case "ManifestNotReady", "ManifestInvalid", "ManifestContainsNoPackages", "MaterializationInputExpired", "PackageMetadataInvalid", "PackageArchitectureMismatch":
 		return true
 	}
 	return false
