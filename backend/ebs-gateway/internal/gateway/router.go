@@ -605,6 +605,13 @@ func registerOtherRoutes(router *gin.Engine, rules map[middleware.RouteKey]middl
 	routes := []routeDefinition{
 		{
 			Method:         http.MethodGet,
+			Path:           "/apis/ebs/v1/projects/:project/buildresults/:name",
+			Authentication: middleware.AuthenticationOptional,
+			Authorization:  policy.Rule{Identities: policy.AllowAnonymous | policy.AllowUsers},
+			Handler:        api.readBuildResult,
+		},
+		{
+			Method:         http.MethodGet,
 			Path:           "/openapi.json",
 			Authentication: middleware.AuthenticationNone,
 			Handler:        openapi.Serve,

@@ -121,7 +121,7 @@ apiVersion: ebs/v1
 | Config | Elasticsearch | - | `/apis/ebs/v1/configs` | 否 | - |
 | Script | Elasticsearch | - | `/apis/ebs/v1/scripts` | 否 | - |
 
-[BuildResult](data-models.md#build-result) 仅支持集合 POST、按 Build 名称 GET 和条件 DELETE。GET 支持 `includeFields=metadata`。结果不存在时返回 404，响应标明资源和名称。ES 索引不可用时返回 503，调用方不能据此判定基线缺失。Build Controller 在确认结果后写入发布成功状态。Gateway 查询尚未接入。
+[BuildResult](data-models.md#build-result) 仅支持集合 POST、按 Build 名称 GET 和条件 DELETE。GET 支持 `includeFields=metadata`。结果不存在时返回 404，响应标明资源和名称。ES 索引不可用时返回 503，调用方不能据此判定基线缺失。Build Controller 在确认结果后写入发布成功状态。[Gateway](ebs-gateway.md#build-result) 只开放已发布且未删除的 Build 的具名结果查询。
 
 历史 Job 提供 `oldjobs` 读删入口，Gateway 仅开放读取。Job `/archive` 及 finalizers 子资源供内部生命周期处理使用；接口与存储契约见 [历史 Job 归档](#历史-job-归档ebs-oldjobs)。Job 的主存储仍为 etcd。
 

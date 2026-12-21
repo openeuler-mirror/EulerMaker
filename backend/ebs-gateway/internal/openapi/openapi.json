@@ -1965,6 +1965,72 @@
         ],
         "type": "object"
       },
+      "ebs-api.ebs.v1.BuildResult": {
+        "description": "BuildResult is the immutable cumulative result of a same-name release Build.",
+        "properties": {
+          "apiVersion": {
+            "description": "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+            "type": "string"
+          },
+          "kind": {
+            "description": "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+            "type": "string"
+          },
+          "metadata": {
+            "$ref": "#/components/schemas/k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMeta",
+            "default": {}
+          },
+          "status": {
+            "$ref": "#/components/schemas/ebs-api.ebs.v1.BuildResultStatus",
+            "default": {}
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "type": "object"
+      },
+      "ebs-api.ebs.v1.BuildResultList": {
+        "properties": {
+          "apiVersion": {
+            "description": "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ebs-api.ebs.v1.BuildResult"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "description": "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+            "type": "string"
+          },
+          "metadata": {
+            "$ref": "#/components/schemas/k8s.io.apimachinery.pkg.apis.meta.v1.ListMeta",
+            "default": {}
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "ebs-api.ebs.v1.BuildResultStatus": {
+        "properties": {
+          "specResults": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Keys follow BuildInfo's SpecResults. An empty map is a valid release result.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "specResults"
+        ],
+        "type": "object"
+      },
       "ebs-api.ebs.v1.BuildSpec": {
         "properties": {
           "arch": {
@@ -5653,6 +5719,110 @@
         "summary": "get buildinfos status",
         "tags": [
           "BuildInfo"
+        ]
+      }
+    },
+    "/apis/ebs/v1/projects/{project}/buildresults/{name}": {
+      "get": {
+        "description": "Anonymous callers and authenticated users may read a release by Build name. Runner and Service tokens are denied. Returns 404 if the Build has not completed publication, is being deleted or has no saved result. An inconsistent Build owner returns 502. An empty specResults object is a valid release result.",
+        "operationId": "getBuildResult",
+        "parameters": [
+          {
+            "description": "Comma-separated JSON paths, e.g. metadata,status.phase. GET/List only, not watch. Type metadata is preserved.",
+            "in": "query",
+            "name": "includeFields",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated paths excluded after includeFields, e.g. spec. Missing paths are ignored.",
+            "in": "query",
+            "name": "excludeFields",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ebs-api.ebs.v1.BuildResult"
+                }
+              }
+            },
+            "description": "Successful response."
+          },
+          "400": {
+            "$ref": "#/components/responses/400"
+          },
+          "401": {
+            "$ref": "#/components/responses/401"
+          },
+          "403": {
+            "$ref": "#/components/responses/403"
+          },
+          "404": {
+            "$ref": "#/components/responses/404"
+          },
+          "409": {
+            "$ref": "#/components/responses/409"
+          },
+          "410": {
+            "$ref": "#/components/responses/410"
+          },
+          "413": {
+            "$ref": "#/components/responses/413"
+          },
+          "415": {
+            "$ref": "#/components/responses/415"
+          },
+          "422": {
+            "$ref": "#/components/responses/422"
+          },
+          "429": {
+            "$ref": "#/components/responses/429"
+          },
+          "500": {
+            "$ref": "#/components/responses/500"
+          },
+          "502": {
+            "$ref": "#/components/responses/502"
+          },
+          "503": {
+            "$ref": "#/components/responses/503"
+          },
+          "504": {
+            "$ref": "#/components/responses/504"
+          }
+        },
+        "security": [
+          {},
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Read cumulative spec results for a published Build",
+        "tags": [
+          "BuildResult"
         ]
       }
     },

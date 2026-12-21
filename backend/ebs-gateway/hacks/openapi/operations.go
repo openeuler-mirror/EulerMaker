@@ -170,6 +170,14 @@ func operations() object {
 			}
 		}
 	}
+	result := operation("getBuildResult", "BuildResult", "Read cumulative spec results for a published Build",
+		"Anonymous callers and authenticated users may read a release by Build name. Runner and Service tokens are denied. "+
+			"Returns 404 if the Build has not completed publication, is being deleted or has no saved result. "+
+			"An inconsistent Build owner returns 502. An empty specResults object is a valid release result.",
+		optionalBearer, resourceRef("BuildResult"), "200")
+	result["parameters"] = queryParameters(false, false, false)
+	add(paths, "/apis/ebs/v1/projects/{project}/buildresults/{name}", "get", result)
+
 	op := operation("getRunnerJobs", "Runner", "List or watch assigned Jobs",
 		"Runner tokens only; the path Runner name must match the token subject. User tokens (including Ops/Admin) and Service tokens are forbidden. Server fixes the Runner filter. "+
 			"Watch requires authentication and uses newline-delimited Kubernetes WatchEvent JSON (ADDED/MODIFIED/DELETED/BOOKMARK/ERROR). "+
