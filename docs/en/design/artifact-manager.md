@@ -181,6 +181,8 @@ Startup failure `cause` preserves the initialization stage and explicitly safe, 
 
 File-signing audit includes requestID, Project, Job UID, Runner, type, keyName, input/output digests, duration and stable error codes. At `--v=2`, emit `File signing request started` on handler entry, before authorization/body receipt/completion. Detailed completion audit follows successful authorization, metadata validation and admission. Default verbosity omits frequent successes. Unified request logging emits one `File signing request failed` for every failed request, including pre-admission failures, timeout, cancellation and response transmission failures. On disconnect, recorded HTTP status may remain 200; inspect the error code.
 
+For `403 SigningDenied`, the log's `cause` identifies a Runner mismatch, a deleting Project, a missing type label, a noncommunity Project, or a Gateway denial when reading the Job or Project. The response omits the reason.
+
 Metrics are `ebs_file_signing_active`, `ebs_file_signing_busy_total`, `ebs_file_signing_failures_total`, `ebs_file_signing_cleanup_failures_total`, and `ebs_file_signing_duration_seconds` grouped by type. Do not label metrics with high-cardinality Job/file names. Disabled signing does not affect readyz; invalid enabled configuration prevents startup. Temporary remote outages surface through task errors and metrics without disabling RPM, log or download APIs.
 
 ```text
@@ -968,7 +970,7 @@ Pre-header failures use Appendix B APIError with code/message/retryable and no T
 |---|---|
 | 400 InvalidMultipartRequest | Invalid structure; no retry |
 | 401 Unauthorized | Invalid Token; retryable=false; restore credentials before explicit original-input resubmission |
-| 403 SigningDenied | Deleting/noncommunity Project or disallowed ownership; no retry |
+| 403 SigningDenied | Runner mismatch, deleting Project, missing or noncommunity Project type, or Gateway denial when reading the Job or Project. Do not retry |
 | 404 JobNotFound / ProjectNotFound | Missing identity; do not create a replacement task |
 | 409 JobNotSignable | Wrong phase, deletion or UID mismatch; no retry |
 | 413 SigningFileTooLarge | Over file limit; no retry |
