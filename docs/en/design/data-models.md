@@ -234,7 +234,7 @@ type SnapshotStatus struct {
 
 metadata.name must be a canonical lowercase hyphenated UUID (8-4-4-4-12, not restricted to v4), validated on creation/main update. Callers must not reuse names.
 
-Creation adds ebs.io/build-cleanup. DELETE sets deletionTimestamp without changing phase/stage. Build Controller deletes only direct children: wait for BuildInfo deletion, then clean Snapshot/RpmRepo. BuildInfo has ebs.io/buildinfo-cleanup; its controller cleans Job/OldJob and BuildGraph before releasing it. Missing BuildInfo does not trigger cross-level cleanup. Job/OldJob finalizers remain until archival/data cleanup; RpmRepo finalizer waits for both repository kinds. Parents wait rather than directly deleting files. No deletion phase is introduced. See [Build Controller](controller-manager~build-controller.md) section 7.7 and [API Server](ebs-apiserver.md) for admission: only terminal Builds without successful publication can enter deletion cleanup.
+The [API Server](ebs-apiserver.md#build-deletion-finalizers) permits deletion of a published Build only if it is the latest release for its Project and architecture and passes dependency and concurrency checks. DELETE sets `deletionTimestamp` without changing phase/stage. Build Controller holds `ebs.io/build-cleanup` until its direct children disappear. Never delete the baseline. See [Build Controller, Section 5.7](controller-manager~build-controller.md#57-build-deletion-and-derived-api-resource-cleanup).
 
 **API:** `/apis/ebs/v1/projects/{project}/builds`
 **Global API:** `/apis/ebs/v1/builds`
@@ -503,7 +503,7 @@ type BuildGraphNode struct {
 
 ## BuildResult (cumulative results per release) <a id="build-result"></a>
 
-[API Server storage and admission](ebs-apiserver.md#build-result) are implemented. The publication workflow below still requires Build Controller integration.
+The [Build Controller](controller-manager~build-controller.md#build-result) creates the cumulative result once the release is ready. The [API Server](ebs-apiserver.md#build-result) validates and stores it.
 
 BuildInfo covers one build set. BuildResult captures cumulative results at publication. The parent Build's `Success/publish` commits visibility; neither repository activation nor persistence alone is sufficient. Each version is an immutable same-name object in the Build's Project. The parent supplies the architecture. No mutable latest pointer or new Build or BuildInfo fields are needed.
 
@@ -527,7 +527,7 @@ status:
 
 `status.specResults` is a required `map[string]SpecResultPhase` and may be empty (`{}`). Use BuildInfo's `repository/root-file.spec` keys, keeping sibling files independent. A failure before file discovery uses `repository/` and permits only `PrepareFailed` or `BuildFailed`.
 
-Each value is the latest effective terminal state: `Succeeded`, `InstallFailed`, `PrepareFailed`, `BuildFailed`, `RpmDependsMissing` or `ArchUnsupported`. Do not store intermediate states, `Skipped`, provenance or diagnostics. The result does not necessarily describe the RPM retained in the repository. Build Controller support for creation, inheritance and deletion is planned.
+Each value is the latest effective terminal state: `Succeeded`, `InstallFailed`, `PrepareFailed`, `BuildFailed`, `RpmDependsMissing` or `ArchUnsupported`. Do not store intermediate states, `Skipped`, provenance or diagnostics. The result does not necessarily describe the RPM retained in the repository.
 
 ## 5. RpmRepo
 
@@ -625,7 +625,7 @@ Release phases are Pending, Creating, Ready, Failed, Skipped. Successful activat
 
 /status validation requires a valid nonempty release phase; transition only in Pending/Creating/Failed; Ready requires contentURL. Repository UID/URL must pair, and nonempty sourceJobNames requires the version pointer. skippedJobNames forbids empty/duplicate/overlapping names. Repository transition requires nonempty repositoryUID/inputs. Empty status, inherited baselines, and retained failed batches are allowed. Conditions require exact Type/Status/Reason combinations below; empty/old reasons and duplicate types are rejected. CleanupReady appears only as True/OperationsDrained after both transitions clear. It cannot then be removed, made non-True, or followed by new transitions. Protected metadata is preserved.
 
-Creation adds ebs.io/rpmrepo-cleanup. DELETE marks deletion without changing business state. On parent Build/BuildInfo deletion, RpmRepo Controller DELETEs formal publication in Artifact Manager, persistently stops both production kinds, waits for drainage, and cleans releases. After 204 it clears checkpoints and writes CleanupReady. Process repositories remain until BuildInfo finishes Job cleanup and RpmRepo itself is deleted. Both kinds must be confirmed deleted before main-resource PUT removes the finalizer. CleanupReady does not mean process-repository deletion. Validation forbids premature finalizer removal before deletion, confirmation, or checkpoint drainage. See [RpmRepo Controller](controller-manager~rpmrepo-controller.md) section 1 for instance choice/current protection/recovery.
+Creation adds `ebs.io/rpmrepo-cleanup`; DELETE only marks deletion. `CleanupReady=True` confirms release cleanup and two empty checkpoints, not staging repository deletion. Remove the finalizer via PUT only while RpmRepo is deleting, after CleanupReady and confirmed cleanup of both repository kinds. For aborts, rollback and admission release see [RpmRepo Controller Section 7](controller-manager~rpmrepo-controller.md#删除收敛与父资源协作).
 
 Build/BuildInfo do not persist child-creation request registries. Cleanup converges on visible objects, accepting rare late-created orphans for operator ownership verification and cleanup. Finalizers are not cross-store creation barriers.
 

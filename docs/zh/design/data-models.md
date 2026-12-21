@@ -256,9 +256,7 @@ type SnapshotStatus struct {
 
 `metadata.name` 必须为标准小写、带连字符的 UUID（`8-4-4-4-12`，不限定 v4），由 apiserver 在创建和普通更新时校验；调用方保证名称不复用。
 
-删除契约：apiserver 创建时加入 `metadata.finalizers` 中的 `ebs.io/build-cleanup`；DELETE 设置 `deletionTimestamp`，不改变构建 phase/stage。Build Controller 只清理直接创建的资源：删除并等待 BuildInfo，再清理 Snapshot/RpmRepo。BuildInfo 创建时加入 `ebs.io/buildinfo-cleanup`，由 BuildInfo Controller 清理 Job/OldJob 和 BuildGraph 后移除；BuildInfo 缺失时 Build Controller 继续处理其余直接子资源，不跨级清理。Job/OldJob 各自 finalizer 保留至归档或数据清理完成；RpmRepo finalizer 等待本 Build 的过程仓和发布仓清理，上层只等待，不直接清理文件。不新增删除状态枚举。完整协议见 [Build Controller 7.7](controller-manager~build-controller.md#77-build-删除与派生-api-资源清理)。
-
-删除资格由 [apiserver 删除入口](ebs-apiserver.md#build-删除-finalizer) 定义；仅允许非发布成功的终态 Build，受理后再进入 finalizer 清理流程。
+删除资格由 [apiserver 删除入口](ebs-apiserver.md#build-删除-finalizer) 校验。已成功发布的 Build 仅允许删除同工程、同架构的最新版本，仍须通过依赖和并发检查。DELETE 设置 `deletionTimestamp`，不改变 phase/stage。Build Controller 通过 `ebs.io/build-cleanup` 等待直属资源消失；不删除基线版本。详见 [Build Controller 5.7](controller-manager~build-controller.md#77-build-删除与派生-api-资源清理)。
 
 **API**: `/apis/ebs/v1/projects/{project}/builds`  
 **全局 API**: `/apis/ebs/v1/builds`  
@@ -557,7 +555,7 @@ type BuildGraphNode struct {
 
 ## BuildResult（发布版本累计构建结果） <a id="build-result"></a>
 
-[API Server 存储与准入](ebs-apiserver.md#build-result) 已实现。以下发布流程待 Build Controller 接入。
+[Build Controller](controller-manager~build-controller.md#build-result) 在发布仓就绪后创建累计结果，由 [API Server](ebs-apiserver.md#build-result) 校验并存储。
 
 BuildInfo 记录本轮构建集，BuildResult 保存截至该次发布的完整累计结果。以父 Build 的 `Success/publish` 为对外可见的提交点，仓库激活或结果写入本身不代表提交。每个版本对应同一 Project 下与 Build 同名的不可变对象，架构取自父 Build，不另设最新指针。不新增 Build、BuildInfo 字段。
 
@@ -581,7 +579,7 @@ status:
 
 `status.specResults` 必填，类型为 `map[string]SpecResultPhase`，允许空表 `{}`。键沿用 BuildInfo 的 `仓库名/根目录文件名.spec`，同仓不同文件独立记录。发现文件前失败使用 `仓库名/`，仅允许 `PrepareFailed` 或 `BuildFailed`。
 
-值只保存最近一次有效终态：`Succeeded`、`InstallFailed`、`PrepareFailed`、`BuildFailed`、`RpmDependsMissing` 或 `ArchUnsupported`。不保存中间态或 `Skipped`，也不记录来源构建和诊断。结果不等价于发布仓内实际保留的 RPM。创建、继承和删除流程待 Build Controller 接入。
+值只保存最近一次有效终态：`Succeeded`、`InstallFailed`、`PrepareFailed`、`BuildFailed`、`RpmDependsMissing` 或 `ArchUnsupported`。不保存中间态或 `Skipped`，也不记录来源构建和诊断。结果不等价于发布仓内实际保留的 RPM。
 
 ## 五、RpmRepo（过程仓与正式发布状态）
 
@@ -684,7 +682,7 @@ RpmRepo 的 `repository.contentURL` 和 `release.contentURL` 保存 `artifact://
 
 RpmRepo 的 `/status` 校验：release 非空时 phase 必须为上述枚举；release.transition 仅允许处于 Pending / Creating / Failed，Ready 必须有 contentURL。repository 的 UID 与 URL 必须成对，sourceJobNames 非空要求版本指针非空；skippedJobNames 不允许空值、重复值或与 sourceJobNames 重叠；repository.transition 非空要求 repositoryUID 和 inputs 非空。允许空 status、继承基线以及失败时保留的批次。conditions 按下表校验 Type + Status + Reason 的合法组合，不能任意交叉搭配；空 reason 和旧 reason 不接受。`CleanupReady` 仅在确认时写入 `True/reason=OperationsDrained`，此前不写占位条件；确认时 repository/release transition 必须均为空，之后不得删除该条件、改为非 True 或登记新 transition。Condition type 不允许重复。`/status` 保留受保护 metadata。
 
-删除契约：apiserver 创建时加入 `ebs.io/rpmrepo-cleanup` finalizer；DELETE 设置 `deletionTimestamp`，不改变业务状态。RpmRepo Controller 观察到父 Build/BuildInfo 删除时调用 Artifact Manager 的发布仓 DELETE，持久停止两类仓库生产，等待排空并清理发布版本；204 后清空检查点并写 CleanupReady。过程仓仍保留，待 BuildInfo 清理 Job 完成、RpmRepo 自身删除后再清理；两类仓库均确认删除才通过主资源 PUT 移除 finalizer。CleanupReady 不表示过程仓已删除。主资源校验禁止在删除前、未确认或检查点尚未排空时移除此 finalizer。实例选择、current 保护与恢复协议详见 RpmRepo Controller 第一章。
+删除契约：apiserver 创建时加入 `ebs.io/rpmrepo-cleanup` finalizer；DELETE 只标记删除。`CleanupReady=True` 表示发布仓清理已确认，两个检查点均为空，不代表过程仓已删除。仅当 RpmRepo 删除中、已确认 CleanupReady 且两类仓库均已清理后，才通过主资源 PUT 移除 finalizer。发布中止、回滚和释放准入顺序见 [RpmRepo Controller 第 7 节](controller-manager~rpmrepo-controller.md#删除收敛与父资源协作)。
 
 Build/BuildInfo 不持久化子资源创建请求登记。删除按当前可见对象收敛，接受极端故障下迟到创建导致子资源残留，由运维核对归属后清理；finalizer 不构成跨存储创建屏障。
 

@@ -104,6 +104,7 @@ GET /apis/ebs/v1/builds?fieldSelector=metadata.deletionTimestamp!=null&includeFi
 | Build.spec.packages | 仅 incremental 的 Pending 阶段固化仓库和 spec 种子 |
 | Build.metadata.finalizers | 删除完成后仅移除自身 build-cleanup |
 | Snapshot、BuildInfo、RpmRepo | 确定性名称创建、读取和条件删除；不改已有子资源 spec/status |
+| BuildResult | 按发布版本一次创建、读取与条件删除；不更新历史对象 |
 | Job、OldJob、BuildGraph | 不直接清理，由 BuildInfo 与 Job Controller 负责 |
 
 <a id="五状态机"></a>
@@ -115,6 +116,7 @@ GET /apis/ebs/v1/builds?fieldSelector=metadata.deletionTimestamp!=null&includeFi
 | 当前 phase / stage | 动作与分支 | 下一 phase / stage |
 | --- | --- | --- |
 | `Pending` / 空 | 非 single 且 `Build.status.baseBuildRef` 为 nil：定位上一个发布成功的 Build 并写 `baseBuildRef`（结果为空写 `{}`），本轮即返回 | 仍 `Pending` / 空（下一轮继续） |
+| `Pending` / 空 | 发布型增量或指定增量未通过[基线检查](#build-result-baseline) | 确认基线缺失或无效：`Failed` / 空；读取异常不推进 |
 | `Pending` / 空 | ensure Snapshot 并等待 Active，incremental 确认 packages；仅非 single 再 ensure RpmRepo | 所需步骤成功后：`Prepared` / 空 |
 | `Prepared` / 空 | ensure BuildInfo | `Processing` / `build` |
 | `Processing` / `build` | BuildInfo GET 返回 NotFound | `Failed` / `build` |
@@ -125,7 +127,7 @@ GET /apis/ebs/v1/builds?fieldSelector=metadata.deletionTimestamp!=null&includeFi
 |  | 其余情况（非 single 且 `Build.spec.publish=true`） | `Processing` / `publish` |
 | `Processing` / `publish` | RpmRepo GET 返回 NotFound | `Failed` / `publish` |
 | `Processing` / `publish` | 等待 RpmRepo 发布收口：`RpmRepo.status.release` 缺失或 `release.phase` 不是 `Ready` / `Failed`；未收口时等待 | — |
-|  | `release.phase=Ready` | `Success` / `publish`（`repo` 复制自 `RpmRepo.status.release.contentURL`） |
+|  | `release.phase=Ready` | `Success` / `publish`；先[确认 BuildResult](#build-result) |
 |  | `release.phase=Failed` | `Failed` / `publish` |
 
 规则：
@@ -134,7 +136,7 @@ GET /apis/ebs/v1/builds?fieldSelector=metadata.deletionTimestamp!=null&includeFi
   - Pending/Prepared 阶段为空；
   - 进入 Processing 时首次写 `build`；
   - 只允许从 `build` 推进到 `publish`；
-- Build 不校验 `release.contentURL` 是否非空，发布成功时按原值复制。
+- 发布收口见 5.5，不以仓库地址或单个 Spec 的成败判断。
 
 <a id="六子资源-ensure"></a>
 
@@ -158,16 +160,16 @@ GET /apis/ebs/v1/builds?fieldSelector=metadata.deletionTimestamp!=null&includeFi
 
 ensure 不推进子资源状态、不等待子资源就绪、不覆盖已存在 spec、不删除其他 Build 的对象。
 
-**按阶段创建与读取**：仅在 Pending 创建 Snapshot及 RpmRepo（非 single），在 Prepared 创建 BuildInfo；Processing 阶段只读直接依赖，不自动重建，也不恢复前序依赖链。
+**按阶段创建与读取**：Pending 创建 Snapshot 及 RpmRepo（非 single），Prepared 创建 BuildInfo。Processing 不重建前序资源；BuildResult 仅在发布就绪后创建。
 
 | 阶段 | 操作 | NotFound 处理 |
 | --- | --- | --- |
-| Pending | 非 single：固化 baseBuildRef → ensure Snapshot → 等待 Active → incremental 固化 packages → ensure RpmRepo；single：ensure Snapshot 并等待 Active → 进入 Prepared | 在本阶段按顺序创建 |
+| Pending | 非 single：固化 baseBuildRef → 按 5.2 检查基线 → ensure Snapshot → 等待 Active → incremental 固化 packages → ensure RpmRepo；single：ensure Snapshot 并等待 Active → 进入 Prepared | 在本阶段按顺序创建 |
 | Prepared | ensure BuildInfo，存在且未删除后进入 Processing/build；不重新查询 Snapshot/RpmRepo | 从 Project 复制 bootstrapRepos、buildPayload，并按 Config/build-target 固化 image |
 | Processing/build | GET BuildInfo，等待 Completed 或 Failed；Failed 时直接写 Failed/build，不查询 Snapshot/RpmRepo | 记录异常，不创建任何子资源，写入 Failed/build |
-| Processing/publish（仅非 single） | GET RpmRepo，判断 release.phase；不查询 Snapshot/BuildInfo | 记录异常，不创建任何子资源，写入 Failed/publish |
+| Processing/publish（仅非 single） | GET RpmRepo 判断 release.phase，Ready 后的新增读取见 [BuildResult](#build-result) | RpmRepo 缺失时写 Failed/publish |
 
-Processing 阶段 GET 直接依赖返回 NotFound 时，输出结构化日志 `reason=ChildResourceMissing`，包含 controller、Build key/UID、phase/stage、子资源 kind/name；不重建，按第 7 节写入前校验与并发协议，通过一次 `/status` 写入 `phase=Failed`、保留当前 `stage`、填写 `endTime`。build 阶段写 `BuildSucceed=False/ChildResourceMissing`，publish 阶段写 `PublishSucceed=False/ChildResourceMissing`；保留其他状态字段与条件。终态写入成功（含 Unknown 确认成功）后返回业务 PermanentError，写入失败按 5.6 / 7.3 分类处理，不覆盖外部 Aborted。仅明确的 NotFound 触发此规则，读取超时、权限错误等不视为缺失。对象正在删除但仍存在时继续等待，不创建、不推进；正常终态 Build 结束业务推进；删除中的 Build 优先进入 5.7 清理分支。
+Processing/build GET BuildInfo 或 Processing/publish GET RpmRepo 返回 NotFound 时，输出结构化日志 `reason=ChildResourceMissing`，包含 controller、Build key/UID、phase/stage、子资源 kind/name；不重建，按第 7 节写入前校验与并发协议，通过一次 `/status` 写入 `phase=Failed`、保留当前 `stage`、填写 `endTime`。build 阶段写 `BuildSucceed=False/ChildResourceMissing`，publish 阶段写 `PublishSucceed=False/ChildResourceMissing`；保留其他状态字段与条件。终态写入成功（含 Unknown 确认成功）后返回业务 PermanentError，写入失败按 5.6 / 7.3 分类处理，不覆盖外部 Aborted。仅明确的 NotFound 触发此规则，读取超时、权限错误等不视为缺失。对象正在删除但仍存在时继续等待，不创建、不推进；正常终态 Build 结束业务推进；删除中的 Build 优先进入 5.7 清理分支。
 
 创建阶段的幂等边界：仅凭 Pending/Prepared 无法区分“从未创建”与“创建成功但在阶段推进前被删除”，此时 ensure 允许 NotFound 后创建；新对象使用创建时的 Project 配置。已推进到后续阶段后不自动重建。AlreadyExists/Unknown 的确认 GET 若为 NotFound，结束本轮，下轮重新读取父对象及子对象，允许按相同确定性名称重试；观察到删除标记后不得再创建。
 
@@ -210,14 +212,18 @@ Snapshot 的创建需要先读 Project：仅当 Snapshot NotFound 时才 `GetPro
 
 ### 5.2 Pending
 
-- 仅非 single 且 `Build.status.baseBuildRef` 为 nil：
-  - 调用 `GetLastPublishedBuild(project, arch)`：
-    - 若结果为空，写 `Build.status.baseBuildRef={}`；
-    - 否则写：
-      - `Build.status.baseBuildRef.name`（上一个发布成功 Build 的 `Build.metadata.name`）
-  - 写入后立即返回零值 + `nil`，`ensure Snapshot` / `ensure RpmRepo` 与后续等待从下一轮继续；`{}` 与实际值同样视为已处理。
+非 single 在 `status.baseBuildRef=nil` 时调用 `GetLastPublishedBuild(project, arch)`，固化最近一次未删除的 `Success/publish` Build 名称。查询成功但无记录时写 `{}`。写入后本轮返回零值 + `nil`，后续不重新选基线。
+
+**发布基线检查** <a id="build-result-baseline"></a>
+
+- 仅对开启发布的 `incremental` 和 `specified`，在固化引用后、ensure Snapshot 前检查。API Server 创建准入仍要求同目标有已发布的全量构建；此处检查的是**直接基线**，不要求它本身是全量。按引用读取同工程同架构、未删除的 `Success/publish` Build 及同名 BuildResult，核对 controller owner UID。预检只需元数据，不因结果表为 `{}` 报缺失。
+- 已解析但无基线名称、具名基线 Build 或结果明确不存在时，一次 `/status` 写入 `phase=Failed`、`endTime` 和 `BuildSucceed=False/BuildResultMissing`；基线状态、架构或归属不符用 `BuildResultInvalid`。保留空 stage 和 startTime，不写 PublishSucceed，不创建子资源。按第 7 节确认终态后结束；运维修复归属异常，旧版本缺结果则重新全量发布，无需先中止本轮。
+- 仅具名对象的明确 NotFound 表示缺失。路由不可用、鉴权失败、超时、响应类型错误或解码失败按 5.6 分类，不得推断对象不存在。`full` 不依赖旧结果；`single` 和 `publish=false` 全程不访问 BuildResult。
+
+**构建输入准备**
+
 - 按第 4 节 Pending 行先 ensure Snapshot 并等待 Active。`incremental` 在 ensure RpmRepo 前计算并固化增量种子；其他类型不执行此步骤。
-- `incremental` 以已固化的 `Build.status.baseBuildRef.name` 为直接基准，即同 Project + Arch 最近一次 `Success` 且 `stage=publish` 的 Build。**不查询最新 `Success/Failed` 非 single Build**；未成功发布的 Failed 轮次不作为比较基准。基准名为空时按无历史输入处理；非空时读取直接基准 Snapshot，以及下述基线链中的 Build/BuildInfo。历史记录缺失、BuildInfo 未 Completed、specified 的 baseBuildRef 未解析或基线链成环，均不得当作空基准静默跳过；读取失败沿用错误分类重试，缺失或协议异常报告永久错误，本轮不写种子、不创建 RpmRepo、不进入 Prepared。
+- `incremental` 以已固化的 `Build.status.baseBuildRef.name` 为直接基准，即同 Project + Arch 最近一次 `Success` 且 `stage=publish` 的 Build。**不查询最新 `Success/Failed` 非 single Build**；未成功发布的 Failed 轮次不作为比较基准。读取直接基准 Snapshot，以及下述基线链中的 Build/BuildInfo。历史记录缺失、BuildInfo 未 Completed、specified 的 baseBuildRef 未解析或基线链成环，均不得当作空基准静默跳过；读取失败沿用错误分类重试，缺失或协议异常报告永久错误，本轮不写种子、不创建 RpmRepo、不进入 Prepared。
 - 当前 Snapshot 为 Active 后读取其 `packageRepoStatuses`；与直接基准 Snapshot 按仓库名比较，当前新增或完整源码输入变化的仓库入种子。失败种子按下述基线链规则计算，两者合并后仅保留当前 Snapshot 中仍存在的仓库，去重并按名称字典序排序。完整源码比较规则见下节。
 - **源码变更按仓库，历史失败按 spec**：新增、源码变化或仍有 `仓库/` 级失败时只写仓库名。否则直接使用未解决的 `仓库/文件名.spec` 结果 key，不使用解析后的 RPM 名。例如 `kernel/haoc-kernel.spec` 和 `kernel/kernel-rt.spec` 可同时入选；若 kernel 源码变化，则仅写 `kernel`。
 - 回查时忽略 `Skipped`。跳过的扩散包没有执行构建，不新增失败种子，也不能覆盖较早的同一 spec 失败或仓库解析失败。
@@ -285,21 +291,39 @@ single 与非 single 的 `publish=false` 分支均不写 `PublishSucceed`，不�
 
 ### 5.5 Processing/publish
 
-- 按第 4 节 Processing/publish 行读取 RpmRepo，缺失时按第 4 节写 Failed/publish 并结束；存在时判定发布收口；正常轮次不再读取 BuildInfo 或等待其 Completed。
-- 等待 RpmRepo 发布收口：`RpmRepo.status.release` 缺失，或 `release.phase` 不是 `Ready` / `Failed` 时，返回零值 + `nil`，下一轮由周期 resync 复查。
-- 收口后（`release.phase` ∈ `{Ready, Failed}`）一次 `/status` 写：
-  - `release.phase=Ready`：
-    - `Build.status.phase=Success`
-    - `Build.status.stage=publish`
-    - `Build.status.endTime`
-    - `PublishSucceed=True/PublishSucceeded`（reason 与 message 由本控制器固定，不从 RpmRepo 复制）
-  - `release.phase=Failed`：
-    - `Build.status.phase=Failed`
-    - `Build.status.stage=publish`
-    - `Build.status.endTime`
-    - `PublishSucceed=False/PublishFailed`
-- 本轮返回值：`release.phase=Ready` 返回零值 + `nil`；`release.phase=Failed` 返回零值 + `controller.NewPermanentError`。
+按第 4 节读取 RpmRepo。每次终态写入用同一次 `/status` 提交 phase、`stage=publish`、endTime 和 PublishSucceed，遵循第 7 节的并发确认规则。
 
+| 发布状态 | 动作 |
+| --- | --- |
+| RpmRepo 不存在 | 按第 4 节写 Failed，原因 ChildResourceMissing。 |
+| release 缺失或尚未 Ready / Failed | 等待周期调谐，不读取合并输入。 |
+| Failed | 写 Failed、`PublishSucceed=False/PublishFailed`，不创建结果。 |
+| Ready | 先确认累计结果，再写 Success、`PublishSucceed=True/PublishSucceeded`。即使 `BuildSucceed=False`，也要保留已发布版本的失败条目。 |
+
+#### 发布版本累计结果 <a id="build-result"></a>
+
+Build Controller 复用 Build 队列和 finalizer 创建、删除同名 [BuildResult](data-models.md#build-result)。正常终态 Build 不再入队，因此不能先写成功再补结果。
+
+**合并规则。** 读取同名 Completed BuildInfo 的 `status.specResults`。按完整 key 合并，结果与遍历顺序无关：
+
+1. `full` 从空表开始。`incremental` 和 `specified` 按 [5.2](#build-result-baseline) 复核并复制直接基线的完整结果，不改基线、不回查历史 BuildInfo。此规则仅用于累计展示，不替代增量选种。
+2. 部分构建按本轮 Snapshot 的 `spec.packageRepos` 移除已退出工程的仓库，不读实时 Project。仅当 `Build.spec.packages` 包含整仓种子、本轮有该仓的文件条目且无 `仓库名/` 失败时，删除该仓在本轮完整文件集合中已不存在的旧键。仅选中部分文件或仅因依赖扩散入选时，未出现不代表删除，保留其余条目，直至整仓或全量重新确认。
+3. 将 `BuildInfo.status.specResults[key].status` 的非 `Skipped` 终态直接写入 `BuildResult.status.specResults[key]`。未参与或 `Skipped` 的条目保留原状态；无旧值则不新增。空增量仍创建独立的完整结果。中间态不是有效输入。
+4. `仓库名/` 表示仓库级失败，不能据此推断文件已删除。单独保留该状态，不把它复制给各文件；同仓出现新的有效文件判定时清除继承的仓库级失败，再合入本轮全部失败。仓库级失败与文件结果分开统计。
+
+例如 A 全量构建时 `kernel/kernel.spec` 成功、`kernel/haoc-kernel.spec` 失败，B 仅重试后者并成功，C 跳过前者且未构建后者。C 中两个键的值均为 `Succeeded`，读取时不需要遍历 B、A。
+
+**持久化与确认。** 每轮（包括重启后）先按名称 GET 本轮结果。仅明确不存在时，复查同 UID 的父 Build 仍在 `Processing/publish` 且未删除，再按 [API Server 契约](ebs-apiserver.md#build-result) 一次 POST 完整对象。以下规则优先于第 4 节的“存在即沿用”。
+
+| 情况 | 处理 |
+| --- | --- |
+| POST 成功 | 核对返回对象；响应不完整按结果未知处理。 |
+| 409 AlreadyExists 或写入结果未知 | 再 GET 一次确认；明确不存在则延迟 1 秒重入，不在本轮重放。确认读取失败按读取错误处理。 |
+| 对象存在 | 校验工程、名称、controller owner 的类型、名称及 UID，且对象未删除。逐键比较完整 `status.specResults`，不比较顺序、服务端生成的 UID、resourceVersion 或时间戳。完全一致才可提交成功终态；不一致不得覆盖或删除。 |
+
+Ready 后缺失输入、结果冲突或写入失败均保持 `Processing/publish`，不重复发布、不写 PublishSucceed。429、5xx、超时按 5.6 退避；归属或内容冲突、请求超限等确定性错误记录工程、构建、基线及原因并告警，修复后由周期调谐重试。同目标后续非单包构建须等待。若中止先提交，停止业务推进，已写结果不对外可见，删除时按 5.7 清理。
+
+**升级。** 排空在途发布，依次部署 API Server 及索引、Controller Manager、查询入口。旧版本不自动回填；升级或回滚后直接基线缺结果时，先对该工程和架构完成一次全量发布。
 
 <a id="76-错误分类与队列结果映射"></a>
 
@@ -313,18 +337,18 @@ single 与非 single 的 `publish=false` 分支均不写 `PublishSucceed`，不�
 | --- | --- |
 | Build 不存在、已终态、状态无变化 | 零值 + `nil` |
 | 写入 `baseBuildRef` 后本轮返回、等待 `Snapshot.status.phase=Active`、`BuildInfo.status.phase=Completed`、RpmRepo 发布收口（`RpmRepo.status.release.phase` 为 `Ready` / `Failed`） | 零值 + `nil`（依赖 PollingSource 周期 resync 复查） |
-| 子资源 POST 返回 409 AlreadyExists（优先匹配） | 按第 4 节 GET 后沿用；返回后续阶段结果，不直接套用通用 Conflict 重入；GET NotFound 时延迟 1s 重新 ensure |
+| 子资源 POST 返回 409 AlreadyExists | BuildResult 按 [5.5](#build-result) 核对完整结果，其他子资源按第 4 节确认；不套用通用 Conflict 规则 |
 | `/status` 或其他写入返回 409 Conflict（不含上述 AlreadyExists） | `ReconcileResult{RequeueAfter: 1s}` + `nil`（下轮重新 GET 并按第 5 节重算目标 status，不使用立即重入，避免持续冲突形成热循环） |
 | API 临时错误（404、408、429、5xx、网络错误或超时；写入 Unknown 先执行确认流程） | 零值 + 原始错误（BaseController 走 `AddRateLimited`；超过 `--controller-max-retries` 后转慢速指数退避并持续重入） |
 | 429 / 503 且响应带 `Retry-After` | 零值 + 携带 RetryAfter 的 `client.WriteError`（框架按该延时重入） |
 | API/配置永久错误、非法 `(phase, stage)`、输入或客户端错误 | 不写业务终态或失败条件；记录错误并返回零值 + `controller.NewPermanentError(err)`（框架 Forget 仅清除本次队列退避；后续仍会被 PollingSource 周期 resync 重新入队） |
-| 构建或发布确定性失败，或 Processing 直接依赖确认缺失，且终态与条件已通过一次 `/status` 写入 | 零值 + `controller.NewPermanentError(err)`（终态即该 key 的终点） |
+| 5.2 基线检查失败、构建或发布确定性失败，或 Processing 直接依赖确认缺失，且终态与条件已通过一次 `/status` 写入 | 零值 + `controller.NewPermanentError(err)`（终态即该 key 的终点） |
 | 写入结果未知 | 先按 7.3「写入结果未知确认」确认，再按确认结果落到上述对应行返回 |
 
 约定：
 
 - NotFound 按资源与操作语义处理；AlreadyExists 优先于通用 Conflict。API 永久拒绝（400/401/403/422）、配置、输入及客户端错误不得写业务终态或失败条件；静态配置在 2.1 的 initializer 阶段校验失败即停止启动。
-- 5.4 / 5.5 已确认的构建或发布失败，以及第 4 节 Processing 直接依赖确认缺失时写 Failed；终态及条件写入成功（包括 Unknown 确认成功）后返回业务 PermanentError，写入失败则返回写错误分类结果。
+- 业务失败只有在终态及条件写入成功（含 Unknown 确认成功）后才返回 PermanentError；否则按写错误分类返回。
 - `err != nil` 时不返回非零 `ReconcileResult`，避免框架记录 `invalid-result-with-error`；
 - "等待"类分支统一用零值 + `nil`，不用 error 表达正常等待，避免污染错误指标并叠加额外退避；
 - 只有需要比轮询周期更快复查时才使用 `RequeueAfter`。
@@ -343,7 +367,7 @@ single 与非 single 的 `publish=false` 分支均不写 `PublishSucceed`，不�
 - 删除资格在 [apiserver 删除入口](ebs-apiserver.md#build-删除-finalizer) 校验：非终态先中止，发布成功构建仅允许删除同目标最新一版，并保留依赖与并发校验。Controller 只处理已受理的删除标记，不在清理过程中重新判定删除资格。
 - apiserver 在 Build 创建时写入 `metadata.finalizers: [ebs.io/build-cleanup]`；dry-run 只返回默认值，不落库。Controller 开始正常编排前必须确认该 finalizer 存在。
 - DELETE 只标记 `metadata.deletionTimestamp`；不把 Build 改为 Aborted/Failed，不改原 phase/stage，不清空 finalizers。重复 DELETE 幂等。清理优先于业务终态守卫。
-- Build Controller 只清理自己创建的 BuildInfo、Snapshot、RpmRepo，顺序见下文。BuildInfo 缺失按该直接子资源已完成处理，不跨级扫描或清理 Job、OldJob、BuildGraph。single 未创建的 RpmRepo 按 NotFound 处理。Project、Config、Script、Runner、基准 Build 及其子资源不在清理范围。
+- Build Controller 只清理自己创建的直属资源，顺序见下文。BuildInfo 缺失按该直接子资源已完成处理，不跨级扫描或清理 Job、OldJob、BuildGraph。single 未创建的 RpmRepo 按 NotFound 处理。Project、Config、Script、Runner、基准 Build 及其子资源不在清理范围。
 - Build/BuildInfo Controller 不直接调用 Artifact Manager 或移除子对象 finalizer。Job Controller 负责 archive 和 OldJob 数据清理，见 [Job Controller 6.4](controller-manager~job-controller.md#64-oldjob-数据清理)。RpmRepo Controller 按构建作用域清理过程仓和发布仓；Artifact Manager 的普通 DELETE 仍保护 current；RpmRepo Controller 先显式回滚或撤销发布，再清理发布仓。
 - 服务端先通过 `metadata.deletionTimestamp=null` 排除删除中的 Build，再选取最新发布基线。RpmRepo Controller 确认 `current` 不再指向待删除构建后即可请求释放准入占用，随后继续清理旧构建的子资源和 finalizer。
 
@@ -354,19 +378,23 @@ single 与非 single 的 `publish=false` 分支均不写 `PublishSucceed`，不�
 
 **执行顺序**
 
-已发布 Build 在任何子资源删除之前等待 RpmRepo CleanupReady=True。RpmRepo Controller 通过删除中的 Build 轮询源获得调谐机会，先完成回滚/撤销及发布仓清理，再确认 CleanupReady。
+**发布删除门禁。** 开启发布的非单包 Build 删除时，只要同名 RpmRepo 仍存在，均须等到 `CleanupReady=True` 才能删除任何直接子资源，包括成功终态写入前被中止的情况。由 RpmRepo Controller 按[删除协议](controller-manager~rpmrepo-controller.md#删除收敛与父资源协作)确认发布入口已脱离；RpmRepo 明确不存在时不等待。
 
 1. 同一 Build 的业务与删除调谐使用同一个队列 key。GET 最新 Build，确认 UID、deletionTimestamp 和 cleanup finalizer。NotFound 或 UID 改变结束旧周期；没有自身 finalizer 时不接管其他 finalizer。
-2. 停止派生资源生产，按最新对象状态清理直接子资源；读取错误保留 finalizer，NotFound 视为该子资源已不存在，删除分支不补发 CREATE。RpmRepo Controller 同时收敛已登记的 Artifact Manager 操作；其检查点阻塞 Job/OldJob 清理；已发布 Build 还须在删除任何子资源前等待回滚确认，不阻塞 BuildInfo 删除标记和 BuildGraph 清理。
+2. 停止生产子资源，先检查上述门禁。等待时延迟重入；读取错误保留 finalizer，NotFound 视为对应子资源已不存在。删除分支不补发 CREATE。
 3. GET 同名 BuildInfo，尚未删除时确认 `ebs.io/buildinfo-cleanup` 后条件 DELETE，不跨级编排其子资源删除。随后读取并条件 DELETE Snapshot，无需等待 BuildInfo 消失；BuildInfo 已删除中时仍继续处理 Snapshot。BuildInfo finalizer 独立推进 BuildGraph 与 Job/OldJob 两条清理分支，清理不依赖 Snapshot，详见 [BuildInfo 删除协议](controller-manager~buildinfo-controller.md#buildinfo-删除与-build-删除协作)。DELETE 受理不等于清理完成。
-4. BuildInfo GET 或 DELETE 返回 NotFound 后，才读取并条件 DELETE RpmRepo，确保其仓库不再被下级任务使用；RpmRepo 的 `ebs.io/rpmrepo-cleanup` finalizer 由其 Controller 排空在途操作、确认 CleanupReady 并完成本构建的仓库清理后移除。三个独立清理方法遵循相同的确认语义：GET/DELETE 返回 NotFound 表示已消失，删除中或 DELETE 受理后等待后续读取确认。Build Controller 不移除子资源 finalizer。
-5. 每轮 GET 最新的直接子资源，确认 BuildInfo、Snapshot、RpmRepo 均不存在后，再 GET Build，以最新 resourceVersion 移除自身 finalizer，保留其他 finalizers 和所有 spec/status 字段。最后一个 finalizer 移除后由 apiserver 物理删除 Build。
+4. BuildInfo GET 或 DELETE 返回 NotFound 后，才读取并条件 DELETE RpmRepo，确保其仓库不再被下级任务使用；RpmRepo 的 `ebs.io/rpmrepo-cleanup` finalizer 由其 Controller 排空在途操作、确认 CleanupReady 并完成本构建的仓库清理后移除。各子资源清理方法遵循相同的确认语义：GET/DELETE 返回 NotFound 表示已消失，删除中或 DELETE 受理后等待后续读取确认。Build Controller 不移除子资源 finalizer。
+5. 每轮 GET 最新的直接子资源，确认其均不存在后，再 GET Build，以最新 resourceVersion 移除自身 finalizer，保留其他 finalizers 和所有 spec/status 字段。最后一个 finalizer 移除后由 apiserver 物理删除 Build。
+
+**BuildResult 清理。** 通过门禁后，与 BuildInfo、Snapshot 并行清理本轮同名结果，包括终态写入前遗留的对象。核对 controller owner UID 后按结果自身 UID/resourceVersion 条件删除；冲突或响应丢失重新读取，归属不符保留 finalizer 并告警。确认不存在后才视为完成。单包和关闭发布的构建跳过。
+
+仅删除本轮结果。回滚后直接读取上一有效发布的结果，不重算历史、不修改其他版本。
 
 **停止派发与并发边界**
 
 - 不使用跨 Controller 的进程内锁。各 Controller 由 workqueue 串行处理自身同一 key 的业务与删除调谐；不同 Controller 通过 deletionTimestamp、RpmRepo 排空确认和 finalizer 协作。发布扫描只将其他候选入队，不能在当前 key 内推进另一个 RpmRepo。
 - Controller 根据父对象状态控制生产。Build Controller 每轮读取直接子资源；BuildInfo Controller 重新完整扫描 Job/OldJob，不复用上轮分页快照。apiserver 保留 BuildGraph 的 owner UID 校验，不在通用创建路径重复读取父对象。
-- Artifact Manager 操作必须先确认 RpmRepo 检查点写入，再提交请求。删除时，发布仓 DELETE 内置持久停止新提交和激活、等待已受理任务排空及发布版本清理；204 后清空检查点并写 CleanupReady，允许 BuildInfo 清理 Job。过程仓保持到 BuildInfo 清理完成、RpmRepo 自身删除后再清理。完整协议见 [RpmRepo 删除协议](controller-manager~rpmrepo-controller.md#删除收敛与父资源协作)。失败/中止业务终态保留检查点，删除源负责继续调谐。
+- Artifact Manager 操作须先持久化 RpmRepo 检查点。失败或中止保留检查点，由删除调谐继续排空。
 - 子资源创建不持久化请求登记，正常调谐依靠确定性名称、AlreadyExists 身份核验及完整扫描恢复。删除时以当前可见对象为准；请求超时、取消或进程重启不证明服务端已停止处理。接受极端故障下 CREATE 在最终扫描之后落库、导致父对象删除后残留子资源的风险，由运维核对归属后清理。重复扫描可降低风险，但不是跨存储创建屏障，也不承诺零残留。
 - 首版要求单 active Controller Manager；apiserver 可多实例，但不负责分布式生产者互斥。外部业务不得绕过 Controller 创建派生资源或直接提交 Artifact Manager 任务。
 - Job 归档使用已有的源 archive finalizer、冻结快照和 OldJob 删除标记接力。新 retain 检查父 Build；已登记迁移继续，删除将 retain 升级为 delete。源 Job 消失前归档必须已持久化并对 Search 可见，因此按 Jobs 后 OldJobs 扫描，不形成两边同时不可见的窗口。
@@ -390,15 +418,13 @@ single 与非 single 的 `publish=false` 分支均不写 `PublishSucceed`，不�
 
 | type             | 含义           | `status="True"` 的写入时机                                     | `status="False"` 的写入时机                                    |
 | ---------------- | -------------- | ----------------------------------------------------------- | ------------------------------------------------------------ |
-| `BuildSucceed` | 构建与安装依赖是否全部成功 | BuildInfo Completed 后，按 5.4 汇总成功（reason/message 为 BuildSucceeded） | BuildInfo Completed 后，按 5.4 汇总失败（reason/message 为 BuildFailed）；BuildInfo Failed 时为 BuildPayloadParseFailed；Processing/build 的 BuildInfo NotFound 时为 ChildResourceMissing |
-| `PublishSucceed` | 发布是否成功   | `RpmRepo.status.release.phase=Ready`（本控制器写 `reason/message=PublishSucceeded`） | `RpmRepo.status.release.phase=Failed`（本控制器写 `reason/message=PublishFailed`）；Processing/publish 的 RpmRepo NotFound 时为 ChildResourceMissing；对象存在且 `release.phase` 未到终态时不写 |
+| `BuildSucceed` | 构建与安装依赖是否全部成功 | BuildInfo Completed 后，按 5.4 汇总成功（reason/message 为 BuildSucceeded） | 基线检查失败见 5.2；BuildInfo Completed 后，按 5.4 汇总失败（reason/message 为 BuildFailed）；BuildInfo Failed 时为 BuildPayloadParseFailed；Processing/build 的 BuildInfo NotFound 时为 ChildResourceMissing |
+| `PublishSucceed` | 发布是否成功   | 5.5 成功收口，含累计结果确认（本控制器写 `reason/message=PublishSucceeded`） | `RpmRepo.status.release.phase=Failed`（本控制器写 `reason/message=PublishFailed`）；Processing/publish 的 RpmRepo NotFound 时为 ChildResourceMissing；对象存在且 `release.phase` 未到终态时不写 |
 
 各阶段写入规则：
 
-- Pending/Prepared、Processing/build 与 Processing/publish 的等待/运行阶段：不写任何条件。
-- 构建和发布阶段按上表记录结果；PublishSucceed 直接依据 release.phase，不从 RpmRepo.status.conditions 复制。
-- 跳过发布时不产生发布结果条件，具体写入清单见 5.4。
-- 条件一旦写入即保留到终态，不因后续阶段变化删除或改写；`reason` 固定为 `BuildSucceeded`、`BuildFailed`、`BuildPayloadParseFailed`、`PublishSucceeded`、`PublishFailed` 或 `ChildResourceMissing`，不再细分其他中间原因。
+- 等待期间不写条件。基线检查直接进入 Failed 时仅写 BuildSucceed；跳过发布不写 PublishSucceed。
+- 条件写入后保留到终态，不复制 RpmRepo.status.conditions。
 
 condition merge helper：
 
@@ -415,7 +441,7 @@ func MergeCondition(
 
 - 按 `type` 定位并更新 `status`、`reason`、`message`、`observedGeneration`；
 - `observedGeneration` 取 `Build.metadata.generation`（apiserver 仅在 spec 变化时递增该值）；
-- `message` 写与 `reason` 同族的固定短语：`BuildSucceeded` / `BuildFailed` / `BuildPayloadParseFailed` / `PublishSucceeded` / `PublishFailed` / `ChildResourceMissing`；动态错误详情留在 BuildInfo condition 或日志，不写入 Build condition；
+- `message` 使用与 `reason` 相同的固定短语；动态错误详情留在 BuildInfo condition 或日志；
 - `now` 由调用方传入，取本轮 Sync 唯一一次 `clock.Now()` 的 UTC 值（见 6.2）；helper 是纯函数，不持有 Clock，也不调用 `time.Now()`；
 - 首次插入该 type 时设置 `lastTransitionTime=now`，返回 `changed=true`；
 - 已有该 type 且 `status` 变化时设置 `lastTransitionTime=now`；`status` 不变时保留原时间，即使 reason、message 或 observedGeneration 变化也不更新时间；
@@ -474,7 +500,7 @@ Build、子控制器与外部中止流程都可能更新同一对象。本控制
 
 - **NotSent**（请求未发出）：按错误原因决定是否重试，不执行 Unknown 确认。本地输入、对象类型、目标路径或 metadata 等客户端校验错误返回零值 + `controller.NewPermanentError(err)`；临时网络错误或请求超时返回零值 + 原始错误，由框架退避重入。Manager context 已取消时直接返回零值 + `ctx.Err()`，不继续请求或启动后台确认任务。Outcome 只决定写入结果的处理路径，不代表错误一定可重试。
 - **Rejected**（收到明确响应）：按 5.6 的 HTTP 状态码规则分类处理，包括明确的 408、429 与 5xx 响应；不执行 Unknown 确认。创建时的 AlreadyExists 沿用规则仍优先于通用 Conflict 重入。
-- **Unknown**（客户端无法确认写入结果，例如请求发出后连接中断或响应无法解析）：不得重放原 PUT，也不得用下一阶段重新计算的目标确认上一笔写入；按下述规则确认原写入意图。子资源创建则按第 4 节确认存在性。
+- **Unknown**（客户端无法确认写入结果，例如请求发出后连接中断或响应无法解析）：不得重放原 PUT，也不得用下一阶段重新计算的目标确认上一笔写入；按下述规则确认原写入意图。
 
 **原写入意图与比较范围**
 
@@ -497,7 +523,7 @@ Unknown 后使用仍有效的 reconcile context GET 最新 Build，只执行一�
 
 写入意图仅是本轮内存态，不跨周期缓存、不持久化。进程重启后无法确认崩溃前的原意图，也不需要恢复原请求：由 PollingSource 重新入队，GET 持久化对象后按第 5 节正常调和，已终态则结束。
 
-子资源创建沿用相同的写错误分类，但按第 4 节的 create-only ensure 规则确认存在性并沿用对象，不使用上述 Build status 字段比较。
+子资源创建沿用相同的写错误分类。Snapshot、RpmRepo、BuildInfo 按第 4 节确认存在性，BuildResult 按 [5.5](#build-result) 确认归属和完整结果。
 
 ## 8. 运行边界与恢复
 
@@ -518,7 +544,7 @@ Unknown 后使用仍有效的 reconcile context GET 最新 Build，只执行一�
 | 崩在 ensure 之间（子资源已创建但未记录） | 首轮 reconcile GET 到已存在对象并沿用，不重复创建（见第 4 节） |
 | 崩在 `/status` 写入之前 | 状态未变化，按当前 `Build.status` 重算并写入同一目标状态 |
 | 崩在 `/status` 结果未知之后 | 原写入意图随进程丢失；重启后 GET 持久化 Build，按当前 phase/stage 正常调和，已终态则结束；不恢复旧请求、不比较重新生成的目标来确认旧写入 |
-| 崩在读 RpmRepo 发布收口结果前后 | 重启后按 5.5 直接读取 RpmRepo，缺失时按第 4 节写 Failed/publish；`release.phase` 未到 `Ready` / `Failed` 则继续等待，已收口则按 5.5 写入 Build 终态；观察到 Build 终态后不再更新 |
+| 崩在读取发布结果或创建 BuildResult 前后 | 重新进入 5.5，按持久化状态确认结果；已终态则停止推进 |
 | 崩在终态写入之前 | 按当前 phase/stage 重算，写入与未崩溃时相同的终态；观察到终态后不再更新 |
 
 可用性：本轮仅运行单个 active controller-manager 实例，未实现 leader election。普通状态写入使用 resourceVersion 防止覆盖，但删除协调不支持多个活跃控制器；启用删除清理后不得把多副本视为受支持部署，需完成 5.7 的跨实例协调后再扩展。
@@ -540,7 +566,7 @@ Unknown 后使用仍有效的 reconcile context GET 最新 Build，只执行一�
 ### 8.3 前置条件
 
 - Build 校验：apiserver 创建 `single` 或 `specified` Build 时，要求 `Build.spec.packages` 非空且每项（仓库名或 `仓库名/文件名.spec`）的仓库部分均存在于所属 `Project.spec.packageRepos`，允许多个包；`full`、`incremental` 创建时清空 packages。增量 Build 的主资源 Update 仅在 Pending 时允许修改 `spec.packages`，其他 spec 字段保持不变；Build Controller 保证更新值来自本轮 Snapshot，允许空数组。普通用户不能修改该字段；Prepared 后不可再改。`single` 的仓库选择仍按 B.2 的去重名称集执行，`specified` 仍复制全部仓库。
-- RpmRepo Controller：负责 repo 解析、发布与 `RpmRepo.status` 推进。Build 依赖其提供 `RpmRepo.status.release.phase` 与 `RpmRepo.status.release.contentURL`；`RpmRepoStatus` 的 `repository` / `release` / `conditions` 结构已在公共 API 落地（见 `api/ebs/v1/types.go` 与 `docs/zh/design/data-models.md`）。在该 Controller 就绪前 Build 会停在 `Processing/publish` 等待。
+- RpmRepo Controller 负责过程仓和发布。Build Controller 在 5.5 消费 `status.release.phase`，不依赖 `release.contentURL`。
 
 - 配套消费契约：RpmRepo Controller 的轮询与发布候选过滤、入口终态判断排除 Skipped、Ready、Failed；single 不创建 RpmRepo，不生成新过程仓版本或执行正式发布。
 
@@ -570,10 +596,11 @@ projects:       get
 snapshots:      get, create, delete
 rpmrepos:       get, create, delete
 buildinfos:     get, create, delete
+buildresults:   get, create, delete
 configs:        get
 ```
 
-控制器只读 Project；正常流程允许更新 Build.status，并仅在 incremental 的 Pending 阶段更新 Build.spec.packages。删除流程允许移除自身 Build finalizer、按 5.7 删除并确认 Snapshot、BuildInfo、RpmRepo；不直接写子资源 status，不访问 Runner，不发送 Build DELETE。
+控制器只读 Project；正常流程允许更新 Build.status，并仅在 incremental 的 Pending 阶段更新 Build.spec.packages。删除流程允许移除自身 Build finalizer、按 5.7 删除并确认直属资源；不直接写子资源 status，不访问 Runner，不发送 Build DELETE。
 
 身份侧：复用 Controller Manager 的 mTLS 客户端身份，组件级接口授权尚未实现，认证及部署边界见 [apiserver 设计](ebs-apiserver.md#内部-mtls-认证与授权)；Build Controller 不调用发布后端、不持有发布凭据，发布后端的调用身份由 RpmRepo Controller 负责。
 
@@ -607,7 +634,7 @@ build_controller_ensure_terminating_total
 - 直接子资源清理：覆盖 single/full、BuildInfo 缺失、Snapshot/RpmRepo 缺失、归属冲突、UID/resourceVersion 变化、其他 finalizer 阻塞及删除失败恢复；BuildInfo 缺失时不调用下级资源接口。
 - 删除顺序：按 5.7 验证首次请求删除 BuildInfo 的同轮即可删除 Snapshot；BuildInfo 已删除中或被其他 finalizer 阻塞时，Snapshot 删除失败可独立重试。BuildInfo 消失前不读取或删除 RpmRepo，直接子资源全部消失前保留 Build finalizer。
 - 恢复与竞态：重启后重新 GET 直接子资源；DELETE Unknown 分别模拟已落库/未落库，下轮重新 GET；移除 finalizer 的 Unknown 确认原意图；最终 GET 的 resourceVersion 改变时放弃旧决策。在途服务端写入和重启恢复另按 10.3 验收。
-- 边界：Build 只清理直接创建的 BuildInfo、Snapshot、RpmRepo；Job/OldJob 数据清理由下级 Controller 负责，通过 BuildInfo finalizer 体现进度；仓库清理通过 RpmRepo finalizer 体现进度。Build 不直接操作文件，不删除基准构建资源。
+- 边界：Build 只清理自己直接创建的资源（含BuildResult）；Job/OldJob 数据清理由下级 Controller 负责，通过 BuildInfo finalizer 体现进度；仓库清理通过 RpmRepo finalizer 体现进度。Build 不直接操作文件，不删除基准构建资源。
 
 - 状态机：Pending → Prepared → Processing/build → Processing/publish → 终态，覆盖各终态分支与等待态；
 - 状态机守卫：非法 `(phase, stage)` 组合（如 `Processing` + 空 stage、`Pending` + `publish`）断言不调用 `UpdateBuildStatus`、对象保持原 phase/stage，并返回零值 + `controller.NewPermanentError`；
@@ -621,7 +648,10 @@ build_controller_ensure_terminating_total
 - 确认比较与异常：目标字段缺失或不一致时返回 `RequeueAfter: 1s`，下一轮重新 GET 调和；resourceVersion、无关 status 字段或条件顺序变化不影响确认；GET 返回 NotFound、不同 UID、外部 Aborted、删除中对象时不写入；GET 失败或 context 取消时不重放 PUT、不创建后台确认任务；
 - 队列结果映射（见 5.6）：逐分支断言返回值形态——Build 不存在、已终态、状态无变化与全部等待类分支（等待 Snapshot Active / BuildInfo Completed / RpmRepo 发布收口）返回零值 + `nil`；409 Conflict 返回 `ReconcileResult{RequeueAfter: 1s}` + `nil`；临时错误（含子资源 POST 返回 404）返回零值 + 原始错误；永久错误返回零值 + `controller.NewPermanentError`；并断言任何 `err != nil` 的分支都不带非零 `ReconcileResult`；
 - ensure 幂等：GET 命中直接沿用、创建返回 409 沿用现有对象、创建结果未知先 GET 确认；创建返回 404 断言按临时错误退避（零值 + 原始 `WriteError`）、不写 `Build.status`、不触发确认读取，且输出含 `kind`、`status=404`、`retryable=true` 的 `reason=CreateRejected` 日志；创建返回 400/401/403/422 断言返回 `PermanentError` 且日志 `retryable=false`；
-- 阶段读取范围：Prepared 与 Processing/build 的 BuildInfo 存在时，断言不 GET Snapshot/RpmRepo；Processing/publish 的 RpmRepo 存在时，断言不 GET Snapshot/BuildInfo，直接使用发布结果。前序对象单独被删除不触发全链路巡检或重建；
+- 阶段读取范围：Prepared 与 Processing/build 的 BuildInfo 存在时不 GET Snapshot/RpmRepo；等待发布或发布失败时不读取结果合并输入。
+- BuildResult：覆盖全量重置、兄弟 Spec 独立继承、空增量、跳过、仓库移除及发现失败；单包与关闭发布零访问。
+- 区分未解析引用、空引用、具名结果缺失、合法空表、归属异常和读取错误。验证基线失败一次写终态且无子资源；409、响应丢失及重启仅复用完全匹配的结果，超限不写成功。
+- 分别在激活后、结果写入后中止，验证不覆盖 Aborted、不公开结果；删除等待 CleanupReady，覆盖回滚响应丢失、连续回滚、撤销首次发布及新版本已激活。
 - Snapshot 就绪门禁：非 single 的 Pending 中 Snapshot 未 Active 时不 GET/Create RpmRepo；Active 后才 ensure RpmRepo；single 等待 Snapshot Active 后直接进入 Prepared。Prepared 只 ensure BuildInfo，不再检查前序对象；RpmRepo 没有可用过程仓版本不阻止正常阶段推进；
 - RpmRepo 基线种入：非 single 构建在 `baseBuildRef.Name` 非空时断言只读取一次同名历史 RpmRepo、`CreateRpmRepo` 的对象不包含 `spec` 字段，且 `status.repository.repositoryUID` 与 `status.repository.contentURL` 都等于历史值、release 为空，conditions 为空；非 single 的 `baseBuildRef={}` 断言零次历史读取、repository 为 nil；历史对象 NotFound 或存在但 `status.repository` 缺失 / `repositoryUID` 为空 / `contentURL` 为空时断言仍创建 RpmRepo、两个字段都为空，并输出 `reason=BaseRepositoryUnavailable` 日志，且不写 Build 终态、不延迟重入；历史对象读取失败（网络错误、超时、408/429/5xx）断言返回可重试错误、`CreateRpmRepo` 与 `UpdateBuildStatus` 均为 0、Build 保持 Pending 并输出 `reason=BaseRepositoryReadFailed retryable=true`；`401/403/400/422` 与响应身份契约错误断言返回 `PermanentError`、同样不创建且日志 `retryable=false`；已有 RpmRepo（含 `metadata.deletionTimestamp` 非空）断言不读取历史、不覆盖基线字段；创建后重入与进程重启断言不重复查询、不改写这些字段；
 - RpmRepo 目标标签：断言 `CreateRpmRepo` 请求的 `metadata.labels` **恰好**为 `{ebs.io/target-arch: <Build.spec.arch>}`（无多余标签），有/无继承基线两条创建路径都一致；非 single 覆盖标签断言，single 不创建该对象；已有 RpmRepo 命中时断言沿用对象且**不补写、不改写**其 labels；
@@ -645,7 +675,7 @@ build_controller_ensure_terminating_total
 
 ### 10.2 集成测试
 
-- 发布收口映射（成功）：`RpmRepo.status.release.phase=Ready` 时，断言同一次 `/status` 写入 `Build.status.phase=Success`、`stage=publish`、`endTime` 非空与 `PublishSucceed=True/PublishSucceeded`；
+- 发布收口映射（成功）：5.5 成功条件全部满足时，断言同一次 `/status` 写入 `Build.status.phase=Success`、`stage=publish`、`endTime` 非空与 `PublishSucceed=True/PublishSucceeded`；
 - 发布收口映射（失败）：`release.phase=Failed` 时，断言同一次 `/status` 写入 `phase=Failed`、`stage=publish`、`endTime` 非空与 `PublishSucceed=False/PublishFailed`，不覆盖已写入的 `BuildSucceed`；
 - 等待语义：`RpmRepo.status.release` 缺失或 `release.phase` 为 `Pending` / `Creating` 时断言不写 `Build.status`、返回零值 + `nil`；收口完成后下一轮收敛到同一终态；
 - 跳过发布：非 single 的 `spec.publish=false` 断言按构建结果写 `Success` 或 `Failed` / `build` + `endTime` + `BuildSucceed`、不写 `PublishSucceed`、不消费或等待发布结果；BuildInfo 已存在时不 GET RpmRepo；
@@ -712,11 +742,19 @@ type Client interface {
     GetSnapshot(ctx context.Context, project, name string) (*v1.Snapshot, error)
     GetRpmRepo(ctx context.Context, project, name string) (*v1.RpmRepo, error)
     GetBuildInfo(ctx context.Context, project, name string) (*v1.BuildInfo, error)
+    GetResultSnapshot(ctx context.Context, project, name string) (*v1.Snapshot, error)
+    GetBuildResult(ctx context.Context, project, name string, metadataOnly bool) (*v1.BuildResult, error)
 
     // 子资源创建（create-only）
     CreateSnapshot(ctx context.Context, project string, obj *v1.Snapshot) (*v1.Snapshot, error)
     CreateRpmRepo(ctx context.Context, project string, obj *v1.RpmRepo) (*v1.RpmRepo, error)
     CreateBuildInfo(ctx context.Context, project string, obj *v1.BuildInfo) (*v1.BuildInfo, error)
+    CreateBuildResult(ctx context.Context, project string, obj *v1.BuildResult) (*v1.BuildResult, error)
+
+    DeleteSnapshot(ctx context.Context, obj *v1.Snapshot) error
+    DeleteRpmRepo(ctx context.Context, obj *v1.RpmRepo) error
+    DeleteBuildInfo(ctx context.Context, obj *v1.BuildInfo) error
+    DeleteBuildResult(ctx context.Context, obj *v1.BuildResult) error
 
     // UpdateBuild 同时承担 metadata.finalizers 的乐观锁更新，保留 spec/status；不使用 DeleteCollection。
     // Build 写操作
@@ -729,7 +767,7 @@ type Client interface {
 
 ### A.2 路径约定
 
-删除分支复用已有的 `GetBuildInfo`、`GetSnapshot`、`GetRpmRepo`，仅增加条件删除直接子资源的方法；DELETE 携带所观察的 UID/resourceVersion。Build Controller 不提供 Job、OldJob、BuildGraph 的清理接口。
+删除分支复用已有的 `GetBuildInfo`、`GetSnapshot`、`GetRpmRepo` 和 `GetBuildResult`，仅增加条件删除直接子资源的方法；DELETE 携带所观察的 UID/resourceVersion。Build Controller 不提供 Job、OldJob、BuildGraph 的清理接口。
 
 - Project：`GET /apis/ebs/v1/projects/{project}`（Project 为集群级资源，namespace 段为空；共享 client 的 `Get` 对 `projects` 要求空 namespace）；
 - 最后一个发布成功的 Build：`GET /apis/ebs/v1/projects/{project}/builds?labelSelector=ebs.io/target-arch={arch}&fieldSelector=status.phase=Success,status.stage=publish,metadata.deletionTimestamp=null&limit=1`（apiserver 默认降序，路径即项目作用域）；
@@ -789,9 +827,9 @@ Build 的 `spec.arch` 指定本次构建架构，发行版统一从所属 Projec
 | `Build.spec.packages` | 用户提交（single/specified）或 Build Controller（incremental） | full 为空；incremental 创建时为空，当前 Snapshot Active 后由本控制器写入仓库名或 `仓库名/文件名.spec`，作为 BuildInfo 依赖扩散的种子；不是最终构建集 |
 | `Build.spec.arch` | 用户提交 | 创建后不可修改 |
 | `Build.spec.publish` | 用户提交，apiserver 默认填充 | 仅非 single，省略时默认 `true`，创建后不可修改；发布输入规则见数据模型 BuildSpec |
-| `Build.status.phase` / `Build.status.stage` | Build Controller | Pending → Prepared → Processing 由本控制器状态机推进；publish 终态由本控制器依据 `RpmRepo.status.release.phase` 判定，`stage` 由本控制器写 `publish` |
+| `Build.status.phase` / `Build.status.stage` | Build Controller | 状态迁移见第 3 节，发布确认见 5.5 |
 | `Build.status.startTime` / `Build.status.endTime` / `Build.status.baseBuildRef` | Build Controller | 进入 Processing 时写 `startTime`，进入终态时写 `endTime`；`baseBuildRef` 仅非 single 在 Pending 阶段写入，`nil` 表示未解析，`{}` 表示无上一个发布成功的 Build |
-| `BuildSucceed` / `PublishSucceed`（`Build.status.conditions`） | Build Controller | `BuildInfo.status.phase=Failed` 时 `BuildSucceed=False/BuildPayloadParseFailed`；`Completed` 时由 `specResults` 计算；`PublishSucceed` 由 `RpmRepo.status.release.phase` 推导（`Ready`→`True`、`Failed`→`False`）；直接依赖 NotFound 的失败条件见第 4 节 |
+| `BuildSucceed` / `PublishSucceed`（`Build.status.conditions`） | Build Controller | 条件与原因见 6.1 |
 
 <a id="42-snapshot"></a>
 
@@ -867,16 +905,6 @@ status:
 - 历史对象读取失败（网络错误、超时、408/429/5xx）不降级：本轮不创建 RpmRepo、不写 `Build.status`，把 `classifyReadError` 的分类结果返回给框架——临时错误走退避重试（依赖 10s 轮询复查，下一次读取成功后正常创建与推进），并输出结构化日志 `controller=build key=<ns/name> kind=RpmRepo name=<name> reason=BaseRepositoryReadFailed base_build=<name> retryable=<bool> error=<error>`；`401/403/400/422` 与响应身份契约错误按 `controller.NewPermanentError` 返回（同一日志 `retryable=false`）；Manager context 取消返回 `ctx.Err()`，同样不创建、不写 status。
 - 创建请求携带成对的 `repositoryUID` / `contentURL`；不初始化 release、transition、sourceJobNames 或 conditions；无可继承基线时 repository 保持 nil。已有对象不补写或覆盖初始状态。
 - 创建时同时写入目标标签 `ebs.io/target-arch`（值取 `Build.spec.arch`），使 RpmRepo 可按构建目标查询与归组；标签只在创建请求中携带一次，已存在的同名 RpmRepo 不补写、不修改其 metadata。
-
-
-发布后仅消费以下状态字段，完整结构见 data-models.md：
-
-```yaml
-status:
-  release:
-    phase: Ready
-    contentURL: <稳定入口地址>
-```
 
 字段来源：
 

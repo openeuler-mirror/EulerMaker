@@ -9,7 +9,7 @@
 | 整体边界与对象关系 | [架构](architecture.md)、[数据模型](data-models.md)、[标签](labels.md) |
 | 接收请求与权限校验 | [Gateway](ebs-gateway.md)、[API Server](ebs-apiserver.md) |
 | 固定源码输入 | [Snapshot Controller](controller-manager~snapshot-controller.md)、[Git Server](git-server.md) |
-| 编排构建与依赖 | [Build Controller](controller-manager~build-controller.md)、[BuildInfo Controller](controller-manager~buildinfo-controller.md) |
+| 编排构建与依赖 | [Build Controller](controller-manager~build-controller.md)、[BuildInfo Controller](controller-manager~buildinfo-controller.md)、[BuildResult](data-models.md#build-result) |
 | 分配和执行任务 | [Scheduler](scheduler.md)、[Runner 核心设计](runner.md)、[构建脚本](data-models~script.md) |
 | 汇集产物与发布 | [RpmRepo Controller 核心设计](controller-manager~rpmrepo-controller.md)、[Artifact Manager](artifact-manager.md) |
 | 生命周期维护 | [Job Controller](controller-manager~job-controller.md)、[Runner Controller](controller-manager~runner-controller.md) |
