@@ -93,6 +93,13 @@ export interface Build {
   };
 }
 
+export type BuildResultPhase = "PrepareFailed" | "BuildFailed" | "RpmDependsMissing" | "InstallFailed" | "Succeeded" | "ArchUnsupported";
+
+export interface BuildResult {
+  metadata?: ObjectMeta;
+  status: { specResults: Record<string, BuildResultPhase> };
+}
+
 export interface BuildInfo {
   metadata?: ObjectMeta;
   spec?: {
@@ -104,7 +111,7 @@ export interface BuildInfo {
     phase?: string;
     specResults?: Record<string, {
       specName?: string;
-      status: "Pending" | "Prepared" | "PrepareFailed" | "Running" | "BuildFailed" | "RpmDependsMissing" | "InstallFailed" | "Succeeded" | "ArchUnsupported" | "Skipped";
+      status: "Pending" | "Prepared" | "Running" | "Skipped" | BuildResultPhase;
       message?: string;
       missingDeps?: Record<string, unknown>;
       dispatchCount?: number;

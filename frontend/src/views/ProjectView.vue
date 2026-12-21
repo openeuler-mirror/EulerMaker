@@ -44,7 +44,7 @@
     </nav>
 
     <section v-if="activeTab === 'overview'" id="project-panel-overview" class="project-tab-panel" role="tabpanel" aria-labelledby="project-tab-overview">
-      <div :class="['project-packages-layout', { 'has-selection': selectedPackageName }]">
+      <div class="project-packages-layout">
       <article class="content-panel project-packages-panel">
         <div class="section-heading">
           <div><h2>{{ t("project.packageRepositories") }}</h2></div>
@@ -100,8 +100,14 @@
           </div>
         </div>
       </article>
-      <article v-if="selectedPackageName" class="content-panel package-detail-panel">
-        <div class="section-heading"><div><h2>{{ selectedPackageName }}</h2></div><button class="package-detail-close" type="button" :aria-label="t('project.closePackageDetails')" @click="closePackageDetails"><Close /></button></div>
+      <BuildResultPanel v-show="!selectedPackageName" :key="name" :project="name" :arches="project.spec?.buildArches || []"
+        :refresh-key="completedBuildDeletions.length" />
+      <article v-if="selectedPackageName" ref="packageDetailPanel" class="content-panel package-detail-panel">
+        <div class="section-heading">
+          <h2>{{ selectedPackageName }}</h2>
+          <button class="package-detail-close" type="button" :aria-label="t('project.closePackageDetails')"
+            :title="t('project.closePackageDetails')" @click="closePackageDetails"><Close /></button>
+        </div>
         <section class="package-detail-section">
           <div class="section-heading">
             <h3>{{ t("project.packageJobHistory") }}<small v-if="project.spec?.distro">{{ project.spec.distro }}</small></h3>
@@ -250,7 +256,15 @@
         </article>
 
         <div class="build-history-detail-column">
-          <BuildInfoPanel v-if="selectedBuild" :project="name" :build-name="selectedBuildName" :build="selectedBuild" :can-abort-jobs="canAbortJobs" />
+          <div v-if="canViewBuildResult" class="build-result-switch">
+            <button class="secondary-button compact-button" type="button" :aria-pressed="showBuildResult"
+              @click="showBuildResult = !showBuildResult">
+              {{ t(showBuildResult ? 'project.showBuildDetails' : 'project.showBuildResult') }}
+            </button>
+          </div>
+          <BuildResultPanel v-if="canViewBuildResult && showBuildResult" :key="selectedBuildName" :project="name"
+            :build-name="selectedBuildName" :arches="selectedBuild?.spec?.arch ? [selectedBuild.spec.arch] : []" />
+          <BuildInfoPanel v-else-if="selectedBuild" :project="name" :build-name="selectedBuildName" :build="selectedBuild" :can-abort-jobs="canAbortJobs" />
           <article v-else class="content-panel build-detail-panel">
             <EmptyState :title="t('project.selectBuild')" :description="t('project.selectBuildHint')" />
           </article>
@@ -507,7 +521,7 @@
 </template>
 
 <script setup lang="ts">
-import { ArrowLeft, ArrowRight, CaretBottom, CaretTop, Check, CircleCheckFilled, Delete, DocumentCopy, Download, Edit, Operation, Plus, Search, Tickets, WarningFilled } from "@element-plus/icons-vue";
+import { ArrowLeft, ArrowRight, CaretBottom, CaretTop, Check, CircleCheckFilled, Close, Delete, DocumentCopy, Download, Edit, Operation, Plus, Search, Tickets, WarningFilled } from "@element-plus/icons-vue";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import { useI18n } from "vue-i18n";
@@ -527,6 +541,8 @@ import BuildTargetFields from "@/components/BuildTargetFields.vue";
 import { useBuildTargetConfig } from "@/composables/useBuildTargetConfig";
 import StatusBadge from "@/components/StatusBadge.vue";
 import { useSessionStore } from "@/stores/session";
+import BuildResultPanel from "@/components/BuildResultPanel.vue";
+import { isPublishedBuild } from "@/utils/buildResult";
 import BuildInfoPanel from "@/components/BuildInfoPanel.vue";
 import BuildGraphPanel from "@/components/BuildGraphPanel.vue";
 import { jobArtifactPath, projectRepoPath } from "@/components/artifactPaths";
@@ -693,6 +709,7 @@ const memberErrorKey = ref("");
 const memberSaveSuccess = ref(false);
 const packageSearch = ref("");
 const selectedPackageName = ref("");
+const packageDetailPanel = ref<HTMLElement | null>(null);
 const packageHistoryJobs = ref<Job[]>([]);
 const packageHistoryPageSize = ref(20);
 const packageHistoryPage = ref(1);
@@ -809,6 +826,12 @@ const projectMembers = computed(() => {
   return members.sort((a, b) => a.role === b.role ? a.username.localeCompare(b.username) : a.role === "owner" ? -1 : 1);
 });
 const selectedBuild = computed(() => builds.value.find((build) => build.metadata?.name === selectedBuildName.value) || null);
+
+const showBuildResult = ref(false);
+const canViewBuildResult = computed(() => selectedBuild.value && isPublishedBuild(selectedBuild.value)
+  && !pendingBuildDeletions.value[selectedBuildName.value]);
+
+watch([name, selectedBuildName, activeTab], () => { showBuildResult.value = false; });
 
 function buildTypeLabel(type?: string): string {
   switch (type) {
@@ -1004,6 +1027,13 @@ watch(name, async () => {
   await loadProject();
   if (project.value) await loadResources();
 });
+
+watch(selectedPackageName, () => {
+  const panel = packageDetailPanel.value;
+  if (!panel) return;
+  const top = panel.getBoundingClientRect().top;
+  if (top < 64 || top > window.innerHeight - 160) panel.scrollIntoView({ block: "start" });
+}, { flush: "post" });
 
 watch(packageSearch, () => {
   packageCurrentPage.value = 1;
