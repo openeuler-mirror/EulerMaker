@@ -276,3 +276,47 @@ func TestForwardResponseHeaderTimeout(t *testing.T) {
 		})
 	}
 }
+
+func TestForwardCheckedIsRequestScoped(t *testing.T) {
+	client, err := New("https://api.example", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"X-Upstream": {"value"}},
+			Body:       io.NopCloser(strings.NewReader(r.URL.Path)),
+		}, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checking, release := make(chan struct{}), make(chan struct{})
+	router := gin.New()
+	router.GET("/checked", func(c *gin.Context) {
+		client.ForwardChecked(c, func() {
+			close(checking)
+			<-release
+			c.AbortWithStatus(http.StatusNotFound)
+		})
+	})
+	router.GET("/ordinary", client.Forward)
+	denied := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		router.ServeHTTP(denied, httptest.NewRequest("GET", "/checked", nil))
+	}()
+	select {
+	case <-checking:
+	case <-done:
+		t.Fatal("forwarded response without running the check")
+	}
+	ordinary := httptest.NewRecorder()
+	router.ServeHTTP(ordinary, httptest.NewRequest("GET", "/ordinary", nil))
+	close(release)
+	<-done
+	if ordinary.Code != 200 || ordinary.Header().Get("X-Upstream") != "value" || ordinary.Body.String() != "/ordinary" {
+		t.Fatalf("ordinary response affected by concurrent check: %v", ordinary)
+	}
+	if denied.Code != 404 || denied.Header().Get("X-Upstream") != "" || denied.Body.Len() != 0 {
+		t.Fatalf("denied upstream response leaked: %v", denied)
+	}
+}

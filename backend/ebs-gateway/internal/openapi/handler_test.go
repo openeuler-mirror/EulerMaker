@@ -310,3 +310,28 @@ func TestProjectDeleteNotExposed(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildResultContract(t *testing.T) {
+	var doc map[string]any
+	if err := json.Unmarshal(document, &doc); err != nil {
+		t.Fatal(err)
+	}
+	paths := doc["paths"].(map[string]any)
+	const base = "/apis/ebs/v1/projects/{project}/buildresults"
+	for path := range paths {
+		if strings.Contains(path, "buildresults") && path != base+"/{name}" {
+			t.Fatalf("unexpected BuildResult operation %s", path)
+		}
+	}
+	methods := paths[base+"/{name}"].(map[string]any)
+	op := methods["get"].(map[string]any)
+	security := op["security"].([]any)
+	if len(methods) != 1 || len(security) != 2 || len(security[0].(map[string]any)) != 0 || security[1].(map[string]any)["BearerAuth"] == nil {
+		t.Fatalf("expected public, GET-only BuildResult with optional Bearer authentication")
+	}
+	success := op["responses"].(map[string]any)["200"].(map[string]any)
+	jsonType := success["content"].(map[string]any)["application/json"].(map[string]any)
+	if jsonType["schema"].(map[string]any)["$ref"] != "#/components/schemas/ebs-api.ebs.v1.BuildResult" {
+		t.Fatal("unexpected BuildResult response schema")
+	}
+}

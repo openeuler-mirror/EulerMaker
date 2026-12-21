@@ -217,12 +217,14 @@ Compare complete candidates for PUT, Merge Patch, and JSON Patch, including pare
 | Project | Cluster-scoped, name is identity, labels define access |
 | Snapshot, Build, BuildInfo, RpmRepo, Job | Project-scoped through metadata.namespace; inherit Project access |
 | BuildGraph | Project dependency graph, publicly read-only; internal BuildInfo Controller creates/updates |
+| BuildResult | Cumulative release result owned by the same-name Build in the Project |
 | Runner | Cluster-scoped, no Project ownership |
 
 ```text
 /apis/ebs/v1/projects/{project}/snapshots
 /apis/ebs/v1/projects/{project}/builds
 /apis/ebs/v1/projects/{project}/buildinfos
+/apis/ebs/v1/projects/{project}/buildresults/{name}
 /apis/ebs/v1/projects/{project}/buildgraphs
 /apis/ebs/v1/projects/{project}/rpmrepos
 /apis/ebs/v1/projects/{project}/jobs
@@ -256,6 +258,7 @@ Only GET without Authorization may directly enter anonymous reads. Supplied toke
 | Snapshot | `/apis/ebs/v1/projects/{project}/snapshots[/{name}]`, named object `/status` |
 | Build | `/apis/ebs/v1/projects/{project}/builds[/{name}]`, named object `/status` |
 | BuildInfo | `/apis/ebs/v1/projects/{project}/buildinfos[/{name}]`, named object `/status` |
+| BuildResult | `/apis/ebs/v1/projects/{project}/buildresults/{name}` for a [published Build](#build-result), named GET only |
 | BuildGraph | `/apis/ebs/v1/projects/{project}/buildgraphs[/{name}]`, named object `/status` |
 | RpmRepo | `/apis/ebs/v1/projects/{project}/rpmrepos[/{name}]`, named object `/status` |
 | Job | `/apis/ebs/v1/projects/{project}/jobs[/{name}]`, named object `/status` |
@@ -270,6 +273,14 @@ Forward complete objects/Lists without decoding, filtering, or rewriting fields.
 Management APIs register no HEAD. Public/authenticated responses use the same proxy without special public-response markers/header allowlists. Preserve Retry-After, Warning, Audit-ID, and compression headers; standard proxy handles hop-by-hop headers. Strip caller credentials/untrusted proxy headers and never inject end-user identity upstream.
 
 Anonymous requests share configured limits but use anonymous/clientIP buckets. Supported collections enforce list caps, not unbounded reads. Gateway uses its own internal identity upstream and forwards original objects. Anonymous audit uses fixed identity anonymous and records resource, verb, client address, response count, and requestID.
+
+#### Named BuildResult reads <a id="build-result"></a>
+
+Anonymous callers and users may read [cumulative results](data-models.md#build-result) by Build name. Supplied credentials must validate. Runner and Service identities are denied. Gateway exposes no collection, Watch, `/status` or write operations.
+
+Gateway first reads `metadata`, `status.phase` and `status.stage` of the same-name Build in the Project. It requires `Success/publish` and no deletion timestamp. It reads BuildResult metadata separately to check the Project, name and controller owner reference, including the Build UID. Caller-supplied `includeFields` and `excludeFields` apply only to the proxied response. Results are immutable and Build names cannot be reused.
+
+After receiving a successful upstream response, Gateway checks the Build UID, publication status and deletion timestamp again before forwarding headers or data. Unpublished or deleting Builds, missing results and a missing or replaced Build at recheck return 404. An ownership mismatch logs an error and returns 502. Upstream failures remain errors. A valid empty result map `{}` returns 200.
 
 ### 4.2 Audit
 
@@ -863,6 +874,7 @@ The following matrix applies to users/Runner. Service follows only 4.3.1. Regist
 | --- | --- | --- | --- | --- | --- |
 | Project | get/list/create/update/patch; purpose labels additionally require Ops/Admin; no delete | get/list | Ordinary owner/member rules; owner can manage type/purpose labels | Denied | get/list/create; same role rules; only owners manage metadata and members; no delete |
 | Project Snapshot, BuildInfo, BuildGraph, RpmRepo | GET only | GET only | GET only | Denied | GET only |
+| Project BuildResult | Named GET | Named GET | Named GET | Denied | Named GET |
 | Project historical Job (oldjobs) | GET only | GET only | GET only | Denied | GET only |
 | Project Build | Read/create/delete/abort; no PUT/PATCH | Read/create/abort; no delete/PUT/PATCH | Owner/member rules | Denied | Read; create/abort only as owner/member, delete only as owner; no PUT/PATCH |
 | Cluster Config | Denied | Denied | get/list/create/update/patch/delete; no built-in deletion | Denied | Same as Ops |
@@ -1041,7 +1053,7 @@ Identities are anonymous, ordinary user, Ops, Admin, Runner, and Service; User r
 | Authentication mode | Routes | Behavior |
 | --- | --- | --- |
 | No Bearer authentication | GET /openapi.json, /auth/providers, /auth/oauth/:provider/login; POST /auth/register, /auth/login, /auth/machine-token, /auth/oauth/:provider/callback, /auth/oauth/register | Do not parse Bearer; Handlers still check credentials/context |
-| Optional | Project collection/object GET; Project-scoped Build/Job/Snapshot/BuildInfo/BuildGraph/RpmRepo collection/object/status GET; OldJob collection/object GET | Absent Authorization is anonymous; supplied Token must validate without anonymous fallback; allowed Watch requires authentication |
+| Optional | Project collection/object GET; Project-scoped Build/Job/Snapshot/BuildInfo/BuildGraph/RpmRepo collection/object/status GET; OldJob collection/object GET and named BuildResult GET | Absent Authorization is anonymous; supplied Token must validate without anonymous fallback; allowed Watch requires authentication |
 | Required | Other routes, including Config, Script, Runner, IAM, projections, writes, /auth/check, and password changes | Resolve verified identity before limiting/authorization |
 
 Unmatched paths also require authentication: absent limiting, anonymous receives 401 and authenticated NoRoute returns 404. Registered routes without admission rules, or callers outside their allowlist, return 403; Service denial is audited. Neither GET nor Admin bypasses policy. No-Bearer routes admit anonymous without being blocked by expired Bearer; machine exchange Basic remains Handler-owned.
@@ -1085,6 +1097,7 @@ Service resource permissions follow only 4.3.1, never public/user permissions in
 | `/auth/users/{name}/password`, `/auth/machineaccounts` | None | Own password with login JWT; Admin-only machine creation |
 | `/apis/ebs/v1/projects[/{name}]` | Anonymous/authenticated users | Users create; owner modifies; Service scoped projects:update; no delete/status |
 | `/apis/ebs/v1/projects/{project}/{resource}[/{name}][/status]`, resource=snapshots/buildinfos/buildgraphs/rpmrepos | Anonymous/authenticated users | None; GET only |
+| `/apis/ebs/v1/projects/{project}/buildresults/{name}` | Anonymous and authenticated users | Verify publication and ownership before returning the result |
 | `/apis/ebs/v1/projects/{project}/builds[/{name}][/status]`, `/apis/ebs/v1/projects/{project}/builds/{name}/abort` | Anonymous/authenticated users; no Watch | Create/abort per matrix, delete owner-only; no Build/status PUT/PATCH for any identity |
 | `/apis/ebs/v1/projects/{project}/jobs[/{name}][/status]` | Anonymous/authenticated users; Runner assigned named Job only; Watch needs authorization | No create/delete/main update; Runner assigned-Job /status PATCH only |
 | `/apis/ebs/v1/projects/{project}/jobs/{name}/abort` | None | Project owner/member POST only |

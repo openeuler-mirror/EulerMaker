@@ -66,6 +66,32 @@ func (c *Client) Do(ctx context.Context, method, path string, body io.Reader, he
 }
 
 func (c *Client) Forward(ctx *gin.Context) {
+	c.forward(ctx, c.proxy)
+}
+
+// ForwardChecked runs the final access check after the upstream returns and
+// before the proxy copies response headers or streams the body. The check
+// must abort the request with an error response on denial.
+func (c *Client) ForwardChecked(ctx *gin.Context, check func()) {
+	proxy := *c.proxy
+	proxy.ModifyResponse = func(response *http.Response) error {
+		if response.StatusCode < 400 {
+			check()
+			if ctx.IsAborted() {
+				return fmt.Errorf("response access denied")
+			}
+		}
+		return nil
+	}
+	proxy.ErrorHandler = func(w http.ResponseWriter, request *http.Request, err error) {
+		if !ctx.IsAborted() {
+			c.proxy.ErrorHandler(w, request, err)
+		}
+	}
+	c.forward(ctx, &proxy)
+}
+
+func (c *Client) forward(ctx *gin.Context, proxy *httputil.ReverseProxy) {
 	request := ctx.Request
 	request.Header.Del("Authorization")
 	request.Header.Del("Proxy-Authorization")
@@ -74,7 +100,7 @@ func (c *Client) Forward(ctx *gin.Context) {
 	request.Header.Del("X-Forwarded-Host")
 	request.Header.Del("X-Forwarded-Proto")
 	request.Host = c.endpoint.Host
-	c.proxy.ServeHTTP(responseWriter{ctx.Writer}, request)
+	proxy.ServeHTTP(responseWriter{ctx.Writer}, request)
 }
 
 // ReverseProxy probes optional net/http writer interfaces. Wrapping Gin's

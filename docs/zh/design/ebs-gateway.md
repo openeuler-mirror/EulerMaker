@@ -249,6 +249,7 @@ Gateway 不重复校验配额数值，apiserver 的 409/422 错误原样透传�
 | Build | Project 级资源，归属来自 `metadata.namespace`，访问权限继承自 Project |
 | BuildInfo | Project 级资源，归属来自 `metadata.namespace`，访问权限继承自 Project |
 | BuildGraph | Project 级依赖图，公开只读；由 BuildInfo Controller 通过内部 API 创建和更新 |
+| BuildResult | Project 级发布版本累计结果，归属由同名 Build 的 controller owner 引用确认 |
 | RpmRepo | Project 级资源，归属来自 `metadata.namespace`，访问权限继承自 Project |
 | Job | Project 级资源，归属来自 `metadata.namespace`，访问权限继承自 Project |
 | Runner | 集群级资源，不归属于 Project |
@@ -259,6 +260,7 @@ Project 级资源通过 Project API 创建：
 /apis/ebs/v1/projects/{project}/snapshots
 /apis/ebs/v1/projects/{project}/builds
 /apis/ebs/v1/projects/{project}/buildinfos
+/apis/ebs/v1/projects/{project}/buildresults/{name}
 /apis/ebs/v1/projects/{project}/buildgraphs
 /apis/ebs/v1/projects/{project}/rpmrepos
 /apis/ebs/v1/projects/{project}/jobs
@@ -308,6 +310,7 @@ Gateway 在要求 Bearer Token 前先识别匿名公开读取。只有不携带 
 | Snapshot | `/apis/ebs/v1/projects/{project}/snapshots[/{name}]`、`/projects/{project}/snapshots/{name}/status` |
 | Build | `/apis/ebs/v1/projects/{project}/builds[/{name}]`、`/projects/{project}/builds/{name}/status` |
 | BuildInfo | `/apis/ebs/v1/projects/{project}/buildinfos[/{name}]`、`/projects/{project}/buildinfos/{name}/status` |
+| BuildResult | `/apis/ebs/v1/projects/{project}/buildresults/{name}`，仅限[已发布构建](#build-result)的具名 GET |
 | BuildGraph | `/apis/ebs/v1/projects/{project}/buildgraphs[/{name}]`、`/projects/{project}/buildgraphs/{name}/status` |
 | RpmRepo | `/apis/ebs/v1/projects/{project}/rpmrepos[/{name}]`、`/projects/{project}/rpmrepos/{name}/status` |
 | Job | `/apis/ebs/v1/projects/{project}/jobs[/{name}]`、`/projects/{project}/jobs/{name}/status` |
@@ -319,11 +322,19 @@ Runner 通过专用服务地址投影接口读取 Artifact Manager 和 Git Serve
 
 匿名请求不开放 Runner、Runner 子资源、User、MachineAccount、非白名单资源的 `/status` 或其他未列入白名单的新资源。公开对象的 `/status` 仅允许单对象读取并返回完整对象；collection 不存在 `/status`。写操作必须通过认证，因此匿名调用方不能借公开 `/status` 修改状态。查询参数中出现非 `false` 的 `watch` 值即按 Watch 请求处理；不支持 Watch 的已匹配路由直接返回 403，支持 Watch 的列表路由仍要求认证，匿名请求返回 401。`watch=1`、空值或重复参数不能绕过检查。Project、Snapshot、Build、BuildInfo、BuildGraph 和 RpmRepo 本身不支持 watch，也不能由 Gateway 模拟轮询。
 
-公开读取直接透传 apiserver 返回的完整单对象或 List，不解码、删除或重写对象字段。公开范围内的 `metadata`、`spec` 和 `status` 均可被匿名或已认证调用方读取，包括对象后续新增的字段。因此 Project、Snapshot、Build、BuildInfo、BuildGraph、RpmRepo 和 Job 的 API 数据结构不得保存密码、Token、私钥或其他不应公开的信息；需要保密的数据必须存放在非公开资源或独立的受控存储中。
+公开读取直接透传 apiserver 返回的完整单对象或 List，不解码、删除或重写对象字段。公开范围内的 `metadata`、`spec` 和 `status` 均可被匿名或已认证调用方读取，包括对象后续新增的字段。因此 Project、Snapshot、Build、BuildInfo、BuildGraph、BuildResult、RpmRepo 和 Job 的 API 数据结构不得保存密码、Token、私钥或其他不应公开的信息；需要保密的数据必须存放在非公开资源或独立的受控存储中。
 
 Gateway 管理 API 不注册 HEAD。代理不区分公开或已认证响应，不使用公开响应标记或响应头白名单；保留上游的 `Retry-After`、`Warning`、`Audit-ID` 和压缩相关响应头，逐跳头由标准反向代理处理。请求侧继续移除调用方凭据和不可信代理头，不向上游注入最终用户身份。
 
 匿名请求与已认证请求共用限流器和额度配置，按 `anonymous/{clientIP}` 隔离计数；collection 必须设置服务端允许的 `limit` 上限，禁止匿名调用方请求无界列表。Gateway 不注入最终用户身份，使用自身内部身份读取 apiserver 并原样转发对象响应。审计日志使用固定身份 `anonymous`，记录资源、verb、客户端地址、响应数量和 requestID。
+
+#### BuildResult 具名读取 <a id="build-result"></a>
+
+匿名调用方和用户可按 Build 名称读取[累计结果](data-models.md#build-result)。携带凭据时必须通过认证。Runner 和 Service 不可读取。Gateway 不开放集合、Watch、`/status` 或写接口。
+
+Gateway 先读取同工程同名 Build 的 `metadata`、`status.phase` 和 `status.stage`，只接受未删除的 `Success/publish`。再单独读取 BuildResult 的元数据，核对工程、名称和指向该 Build 的 controller owner 引用（含 UID）。调用方的 `includeFields` 和 `excludeFields` 只作用于代理转发的结果。结果不可变，Build 名称不可复用。
+
+收到上游成功响应后，Gateway 在转发响应头和正文前复查 Build 的 UID、发布状态和删除标记。未发布、正在删除、复查时 Build 消失或被替换、未保存结果均返回 404。结果归属不符时记录错误并返回 502。上游故障返回错误，合法的空结果表 `{}` 仍返回 200。
 
 ### 4.2 Audit
 
@@ -1087,6 +1098,7 @@ apiserver 不限制 `arch` 的枚举值。对象已存在由 apiserver 返回 40
 |----------|------------|-------------|-----|--------|-------|
 | Project | `get/list/create/update/patch`，用途标签另需 Ops/Admin；禁止删除 | `get/list` | 按 owner/member 关系同普通用户；owner 可管理类型和用途标签 | 禁止 | `get/list/create`；按相同角色规则更新，管理成员和元数据仍需 owner，禁止删除 |
 | Project 子资源：Snapshot、BuildInfo、BuildGraph、RpmRepo | 仅 GET | 仅 GET | 仅 GET | 禁止 | 仅 GET |
+| Project 子资源：BuildResult | 具名 GET | 具名 GET | 具名 GET | 禁止 | 具名 GET |
 | Project 子资源：历史 Job（oldjobs） | 仅 GET | 仅 GET | 仅 GET | 禁止 | 仅 GET |
 | Project 子资源：Build | 可读取、创建、删除和中止；禁止 PUT/PATCH | 可读取、创建和中止；禁止删除、PUT/PATCH | 按 owner/member 关系同普通用户 | 禁止 | 可读取；仅 owner/member 可创建和中止，仅 owner 可删除；禁止 PUT/PATCH |
 | 集群级 Config | 禁止 | 同 Owner | `get/list/create/update/patch/delete`，内置对象禁止删除 | 禁止 | 同 Ops |
@@ -1290,7 +1302,7 @@ Gateway 的业务请求链为“路径路由 → 审计 → Recovery → Watch �
 | 认证模式 | 路由范围 | 行为 |
 |----------|----------|------|
 | 无需 Bearer 认证 | `GET /openapi.json`、`GET /auth/providers`、`GET /auth/oauth/:provider/login`；`POST /auth/register`、`POST /auth/login`、`POST /auth/machine-token`、`POST /auth/oauth/:provider/callback`、`POST /auth/oauth/register` | 不解析 Bearer Token；登录、注册、机器换 Token 和 OAuth Handler 仍校验自身凭据或流程上下文 |
-| 可选认证 | Project 的 GET 集合和对象；Project 范围 Build、Job、Snapshot、BuildInfo、BuildGraph、RpmRepo 的 GET 集合、对象和 `/status`；OldJob 的 GET 集合和对象 | 无 Authorization 时匿名；携带 Token 必须验证，失败不得降级匿名；允许的 Watch 请求升级为必须认证 |
+| 可选认证 | Project 的 GET 集合和对象；Project 范围 Build、Job、Snapshot、BuildInfo、BuildGraph、RpmRepo 的 GET 集合、对象和 `/status`；OldJob 的 GET 集合和对象；BuildResult 的具名 GET | 无 Authorization 时匿名；携带 Token 必须验证，失败不得降级匿名；允许的 Watch 请求升级为必须认证 |
 | 必须认证 | 其余路由，包括 Config、Script、Runner、IAM、配置投影、业务写操作、`/auth/check` 和密码修改 | 校验 Token 并解析身份后才进入限流和授权 |
 
 未匹配路由也执行必须认证规则：未触发限流时，匿名返回 401，认证成功后由 `NoRoute` 返回 404。已注册路由没有配置准入规则，或调用方身份不在允许集合时，`Authorize` 返回 403，Service 拒绝记录审计结果；不能因 GET 或管理员身份而绕过规则。无需 Bearer 认证的接口按匿名身份准入，不受过期 Bearer Token 阻断，机器换 Token 的 Basic 凭据仍由 Handler 处理。
@@ -1336,6 +1348,7 @@ Service Token 的资源权限仅按 4.3.1，不继承下表中的公开读取或
 | `/auth/users/{name}/password`、`/auth/machineaccounts` | 无 | 登录用户仅修改本人密码；仅 Admin 可创建 MachineAccount |
 | `/apis/ebs/v1/projects[/{name}]` | 匿名及已认证用户可读取 | 登录用户可创建；owner 可修改，Service 按工程范围及 `projects:update` 权限更新；不开放 Project 删除和 `/status`；`builder` 不可写 Project |
 | `/apis/ebs/v1/projects/{project}/{资源}[/{name}][/status]`；资源为 `snapshots`、`buildinfos`、`buildgraphs`、`rpmrepos` | 匿名及已认证用户仅可 GET | 无；只注册 GET |
+| `/apis/ebs/v1/projects/{project}/buildresults/{name}` | 匿名及已认证用户仅可 GET | 核对发布状态和结果归属 |
 | `/apis/ebs/v1/projects/{project}/builds[/{name}][/status]`、`/apis/ebs/v1/projects/{project}/builds/{name}/abort` | 匿名及已认证用户可读取；watch 不开放 | 按上表权限创建或中止；仅 Project owner 可删除；Gateway 不允许任何身份 PUT/PATCH Build 及其 `/status` |
 | `/apis/ebs/v1/projects/{project}/jobs[/{name}][/status]` | 匿名及已认证用户可读取；Runner 仅可读取已分配的具名 Job；watch 需认证并授权 | 不开放 Job 创建、删除和本体更新；Runner 仅可 PATCH 已分配 Job 的 `/status` |
 | `/apis/ebs/v1/projects/{project}/jobs/{name}/abort` | 无 | 仅本 Project 的 owner/member 用户可 POST |

@@ -110,7 +110,7 @@ Config contents and service addresses are defined in [Config design](data-models
 | Config | ES | — | `/apis/ebs/v1/configs` | No | — |
 | Script | ES | — | `/apis/ebs/v1/scripts` | No | — |
 
-[BuildResult](data-models.md#build-result) supports only collection POST, GET by Build name and conditional DELETE. GET accepts `includeFields=metadata`. A missing result returns 404 with the resource and name. An unavailable ES index returns 503 and leaves baseline existence undetermined. The Build Controller confirms the result before recording publication success. Gateway reads are pending.
+[BuildResult](data-models.md#build-result) supports only collection POST, GET by Build name and conditional DELETE. GET accepts `includeFields=metadata`. A missing result returns 404 with the resource and name. An unavailable ES index returns 503 and leaves baseline existence undetermined. The Build Controller confirms the result before recording publication success. The [Gateway](ebs-gateway.md#build-result) exposes named reads only for published Builds that are not being deleted.
 
 OldJob supports read/delete internally; Gateway exposes reads only. Job `/archive` and the finalizers subresources are internal lifecycle endpoints. See [Job archival and deletion](#job-archival-and-deletion-ebs-oldjobs). The primary Job remains in etcd.
 
