@@ -6,8 +6,6 @@ import (
 	"sort"
 	"time"
 
-	"k8s.io/klog/v2"
-
 	"artifact-manager/pkg/diagnostics"
 )
 
@@ -46,8 +44,8 @@ func (m *Manager) cleanupHistory(now time.Time) {
 		if m.ctx.Err() != nil {
 			return
 		}
-		klog.ErrorS(nil, "release scan-history failed",
-			"component", "release", "operation", "scan-history", "cause", diagnostics.Cause(err))
+		diagnostics.LogError(err, "release scan-history failed",
+			"component", "release", "operation", "scan-history")
 		return
 	}
 	for key, records := range groups {

@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"time"
 
@@ -44,7 +43,7 @@ func failureLogger() gin.HandlerFunc {
 				abort = recovered == http.ErrAbortHandler
 				// Preserve a classified stream failure; arbitrary panic values may contain request data.
 				if !abort || failure.code == "" {
-					failure.code, failure.cause = "Panic", fmt.Sprintf("panic type %T", recovered)
+					failure.code, failure.cause = "Panic", ""
 				}
 				if !abort && !c.Writer.Written() {
 					writeErr(c.Writer, c.Request, http.StatusInternalServerError, "InternalError", "internal error", true, nil)
@@ -74,7 +73,10 @@ func failureLogger() gin.HandlerFunc {
 				"component", "artifact-manager", "method", c.Request.Method, "path", path,
 				"status", c.Writer.Status(), "code", code, "duration", time.Since(start),
 				"project", resource("project"), "job", resource("job"),
-				"build", resource("build"), "repository", resource("uid"), "cause", failure.cause,
+				"build", resource("build"), "repository", resource("uid"),
+			}
+			if failure.cause != "" {
+				fields = append(fields, "cause", failure.cause)
 			}
 			message := "HTTP request rejected"
 			if c.Writer.Status() >= 500 || panicked {

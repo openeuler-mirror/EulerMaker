@@ -15,8 +15,6 @@ import (
 	"sync"
 	"time"
 
-	"k8s.io/klog/v2"
-
 	"artifact-manager/pkg/diagnostics"
 	"artifact-manager/pkg/signing"
 )
@@ -183,8 +181,8 @@ func (s *Sealer) rpmIdentity(ctx context.Context, path string) (string, error) {
 		cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"}
 		out, err := cmd.Output()
 		if err != nil {
-			klog.ErrorS(nil, "upload query-rpm failed",
-				"component", "upload", "operation", "query-rpm", "cause", diagnostics.Cause(err))
+			diagnostics.LogError(err, "upload query-rpm failed",
+				"component", "upload", "operation", "query-rpm")
 			if ctx.Err() != nil {
 				return "", &SealError{"SigningBackendUnavailable", 503, true}
 			}
@@ -208,9 +206,9 @@ func (s *Sealer) rpmIdentity(ctx context.Context, path string) (string, error) {
 
 func (s *Sealer) prepareRPM(ctx context.Context, root, project, job string, source Artifact, f ManifestFile) (ManifestFile, error) {
 	storageFailure := func(err error) error {
-		klog.ErrorS(nil, "upload seal-storage failed",
+		diagnostics.LogError(err, "upload seal-storage failed",
 			"component", "upload", "operation", "seal-storage", "project", project, "job", job,
-			"artifact", f.ArtifactID, "cause", diagnostics.Cause(err))
+			"artifact", f.ArtifactID)
 		return &SealError{"StorageError", 503, true}
 	}
 	raw := filepath.Join(root, source.StorageKey)
@@ -251,9 +249,8 @@ func (s *Sealer) prepareRPM(ctx context.Context, root, project, job string, sour
 		return f, storageFailure(errors.Join(copyErr, closeErr))
 	}
 	if err := s.signer.Sign(ctx, tmp.Name()); err != nil {
-		klog.ErrorS(nil, "upload sign failed",
-			"component", "upload", "operation", "sign", "project", project, "job", job, "artifact", f.ArtifactID,
-			"cause", diagnostics.Cause(err))
+		diagnostics.LogError(err, "upload sign failed",
+			"component", "upload", "operation", "sign", "project", project, "job", job, "artifact", f.ArtifactID)
 		if errors.Is(err, signing.ErrVerification) {
 			return f, &SealError{"SignedPackageVerificationFailed", 422, false}
 		}
@@ -293,8 +290,8 @@ func (s *Sealer) prepareRPM(ctx context.Context, root, project, job string, sour
 
 func (s *Sealer) inspectSigned(ctx context.Context, path, identity string, f ManifestFile) (ManifestFile, error) {
 	if err := s.signer.Verify(ctx, path); err != nil {
-		klog.ErrorS(nil, "upload verify failed",
-			"component", "upload", "operation", "verify", "artifact", f.ArtifactID, "cause", diagnostics.Cause(err))
+		diagnostics.LogError(err, "upload verify failed",
+			"component", "upload", "operation", "verify", "artifact", f.ArtifactID)
 		if ctx.Err() != nil {
 			return f, &SealError{"SigningBackendUnavailable", 503, true}
 		}

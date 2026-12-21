@@ -58,6 +58,9 @@ func TestFailureLoggerRequest(t *testing.T) {
 			t.Fatalf("log exposed %s", secret)
 		}
 	}
+	if strings.Contains(got, "cause=") {
+		t.Fatalf("unexpected cause for a classified request error: %s", got)
+	}
 	if strings.Count(got, `component="artifact-manager"`) != 1 {
 		t.Fatalf("expected one failure summary: %s", got)
 	}

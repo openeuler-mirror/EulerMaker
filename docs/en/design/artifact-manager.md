@@ -173,11 +173,11 @@ Benchmark idle operation, concurrent uploads/logs, overlapping materialization/p
 
 Use `klog/v2` structured key/value logs to stderr. Failed HTTP requests record method, route template, status, error code, duration and available Project, Job, Build and repositoryUID identifiers. Use InfoS for 4xx and ErrorS for 5xx/panics. Do not log high-frequency successful upload/finalization requests. Background materialization, release, activation, persistence, deletion and signing failures use ErrorS with resource identity; correlate with APIs and durable records.
 
-Never log Tokens, headers, query strings, request bodies, raw command output or panic values. Extract safe filesystem operations, system errors, timeouts and exit codes; unknown errors log their type rather than potentially sensitive text. `/metrics` exposes file-signing metrics; upload, log, queue and capacity metrics remain pending.
+Never log Tokens, headers, query strings, request bodies, raw command output or panic values. Extract safe filesystem operations, system errors, timeouts and exit codes. Omit `cause` when there is no safe additional detail. Never substitute a Go type name or raw error text. `/metrics` exposes file-signing metrics; upload, log, queue and capacity metrics remain pending.
 
 Support `--v`, `--vmodule` and `--logtostderr`. Startup/normal shutdown use InfoS, failures ErrorS; flush klog before exit. klog does not redact automatically: do not pass unfiltered raw errors.
 
-Startup failure `cause` preserves the initialization stage and explicitly safe, code-controlled diagnostics for option validation, Gateway authentication, upload storage, RPM signing, Manifest sealing, repository/release recovery and file signing. Safe messages contain only fixed text or program-defined flag names/constraints, never actual configuration values, paths or external error text. Preserve underlying errors for classification, but log only system causes, JSON error categories or command exit codes. Example: `initialize file signing client: file signing requires --signatrust-config`. Unknown unmarked errors remain type-only; increasing verbosity does not expose their raw text.
+Startup failure `cause` preserves the initialization stage and explicitly safe, code-controlled diagnostics for option validation, Gateway authentication, upload storage, RPM signing, Manifest sealing, repository/release recovery and file signing. Safe messages contain only fixed text or program-defined flag names/constraints, never actual configuration values, paths or external error text. Preserve underlying errors for classification, but log only system causes, JSON error categories or command exit codes. Example: `initialize file signing client: file signing requires --signatrust-config`. For unrecognized underlying errors, preserve only the safe outer description. Higher verbosity does not expose raw error text.
 
 File-signing audit includes requestID, Project, Job UID, Runner, type, keyName, input/output digests, duration and stable error codes. At `--v=2`, emit `File signing request started` on handler entry, before authorization/body receipt/completion. Detailed completion audit follows successful authorization, metadata validation and admission. Default verbosity omits frequent successes. Unified request logging emits one `File signing request failed` for every failed request, including pre-admission failures, timeout, cancellation and response transmission failures. On disconnect, recorded HTTP status may remain 200; inspect the error code.
 
@@ -1289,7 +1289,7 @@ Internal management has no Token verification; expose only to trusted components
 
 ##### 8.6.5 Error classes and shutdown
 
-Same-UID automatic retry is disallowed for request/identity conflicts, invalid Manifest/RPM/spec, package conflicts, architecture incompatibility, expired inputs or incompatible hard-link layout. Attribute per-Job input errors to failure.jobName, otherwise leave empty. Command timeouts, temporary createrepo_c/I/O failure and disk shortage are retryable with backoff, not unbounded rapid retries. Never expose absolute local paths, Tokens or command environment.
+Same-UID automatic retry is disallowed for request/identity conflicts, invalid Manifest/RPM/spec, architecture incompatibility, expired inputs or incompatible hard-link layout. Attribute per-Job input errors to failure.jobName, otherwise leave empty. Command timeouts, temporary createrepo_c/I/O failure and disk shortage are retryable with backoff, not unbounded rapid retries. Never expose absolute local paths, Tokens or command environment.
 
 Shutdown waits for active HTTP requests up to shutdown-timeout, closes service and cancels Manager contexts. It neither waits for every background worker nor guarantees an interrupted terminal record before exit. Restart recovers durable work; see health boundaries.
 
@@ -1302,10 +1302,10 @@ A crash may leave Creating. Valid complete final directories repair Ready; other
 3. Read each Job's unique Completed Manifest and recompute its digest.
 4. Each Job must contain at least one packages/ `.rpm`, binary or source; binary output is not mandatory. No RPM returns 422 ManifestContainsNoPackages even after successful build execution. Read Manifest-selected final content and validate its final digest, not the original upload digest. Attribute missing/corrupt/expired inputs to the Job.
 5. Parse RPM headers for specName. Derive binary source name from SOURCERPM's trailing version/release separators, without requiring subpackage versions to match. Source RPM uses its own name and src architecture regardless of target architecture in its header. Unidentifiable ownership fails with Job attribution.
-6. Multiple RPMs per spec are allowed, but each filename maps to one digest. Different content under one filename/NEVRA or incompatible architecture returns 422 PackageConflict. Source and same-name/version binary RPMs have distinct NEVRA identities.
+6. Require the target architecture, `noarch` or `src` for every RPM. Other architectures return `PackageArchitectureMismatch`. Source and same-name/version binary RPMs have distinct NEVRA identities.
 7. Create history/{buildName}/.work/{repositoryUID}-{random} on the same filesystem as final steps/{repositoryUID}.
 8. Read the base's immutable RPM index; hard-link only RPMs outside this batch's specs and copy repodata for --update reuse. Validate directory entries against metadata without re-parsing/rehashing old RPMs. Never fall back from failed hard links to full copies.
-9. Check fingerprints under 8.7.1 and hard-link final inputs on the same filesystem. Do not sign or mutate originals, final files or base hard links.
+9. Check fingerprints under 8.7.1. Give files retained in step 8 priority, then process RPMs in ascending Job name and Manifest path order. Deduplicate identical files. If a filename has a different digest or a NEVRA already has another filename, keep the first file, log `PackageConflict` and continue with the remaining files from that Job. The `cause` field distinguishes filename and NEVRA conflicts, identifies the RPM filenames and both specs, and states which file was kept. Only hard-link and index accepted files. Do not sign or mutate originals, final files or base hard links.
 10. Run createrepo_c --update using argument arrays, fixed locale, restricted environment and timeout. Return stable errors, not raw output.
 11. Require regular repodata/repomd.xml.
 12. Compute repositoryDigest from sorted relative paths, sizes and SHA-256. Reuse verified base/Manifest RPM digests; hash other files. Retries use the same sealed version, never regenerate signature bytes.
@@ -1776,7 +1776,7 @@ These are required checks, not evidence that every scenario has automated covera
 | Scenario | Required coverage |
 |---|---|
 | Initial/iterative build | No-base and multi-Job DNF-usable output; replace all RPMs of input specs, retain others; explicitly inherit confirmed versions |
-| Identity/input | Same UID/input executes once; changed input conflicts; Manifest/RPM/name/NEVRA/arch/fingerprint/filesystem errors never publish partial content |
+| Identity/input | Same UID/input executes once; changed input conflicts; Filename and NEVRA conflicts within or across batches skip only conflicting files. Directory, index and digest agree. Manifest, RPM parsing, architecture, fingerprint and filesystem errors never publish partial content |
 | Commit/recovery | Interrupt after Creating before enqueue, during commands, after directory commit and during result persistence; recover same UID; status-write failure does not regenerate |
 | Input lifecycle | Source deletion preserves existing links; unopened deleted input fails MaterializationInputExpired without partial publication |
 | Content access | No reads before Ready; validate paths/final file types, no listing; validate parent-race limitation as documented |

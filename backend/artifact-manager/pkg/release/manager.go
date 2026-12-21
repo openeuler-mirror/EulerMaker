@@ -14,8 +14,6 @@ import (
 	"sync"
 	"time"
 
-	"k8s.io/klog/v2"
-
 	"artifact-manager/pkg/diagnostics"
 	"artifact-manager/pkg/fileutil"
 	"artifact-manager/pkg/repository"
@@ -255,9 +253,9 @@ func (m *Manager) finish(completed *ReleaseRecord, result Result, createErr erro
 		if !errors.As(createErr, &typed) {
 			typed = &Error{Code: "ReleaseCreationFailed", Retryable: true}
 		}
-		klog.ErrorS(nil, "release create failed",
+		diagnostics.LogError(createErr, "release create failed",
 			"component", "release", "operation", "create", "project", record.Project, "build", record.BuildName,
-			"code", diagnostics.Code(typed.Code), "cause", diagnostics.Cause(createErr))
+			"code", diagnostics.Code(typed.Code))
 		record.State = ReleaseFailed
 		record.Failure = &FailureInfo{Code: typed.Code, Message: typed.Code, Retryable: typed.Retryable, Time: now}
 		_ = m.persist(record)
@@ -276,8 +274,8 @@ func (m *Manager) finish(completed *ReleaseRecord, result Result, createErr erro
 
 func (m *Manager) finishActivation(name string) {
 	if err := m.activate(name); err != nil {
-		klog.ErrorS(nil, "release activate failed",
-			"component", "release", "operation", "activate", "build", name, "cause", diagnostics.Cause(err))
+		diagnostics.LogError(err, "release activate failed",
+			"component", "release", "operation", "activate", "build", name)
 	}
 	m.mu.Lock()
 	delete(m.running, name)
@@ -417,32 +415,32 @@ func (m *Manager) remove(name string) {
 	source := m.Path(record)
 	trashDir := filepath.Join(m.releaseTargetDir(record), "releases", ".trash")
 	if err := os.MkdirAll(trashDir, 0750); err != nil {
-		klog.ErrorS(nil, "release delete failed",
+		diagnostics.LogError(err, "release delete failed",
 			"component", "release", "operation", "delete", "project", record.Project, "build", record.BuildName,
-			"record", record.BuildName, "cause", diagnostics.Cause(err))
+			"record", record.BuildName)
 		return
 	}
 	// Reuse the same destination after a failed removal or restart.
 	trash := filepath.Join(trashDir, name+"-deleting")
 	if err := os.Rename(source, trash); err != nil && !os.IsNotExist(err) {
-		klog.ErrorS(nil, "release delete failed",
+		diagnostics.LogError(err, "release delete failed",
 			"component", "release", "operation", "delete", "project", record.Project, "build", record.BuildName,
-			"record", record.BuildName, "cause", diagnostics.Cause(err))
+			"record", record.BuildName)
 		return
 	}
 	if err := os.RemoveAll(trash); err != nil {
-		klog.ErrorS(nil, "release delete failed",
+		diagnostics.LogError(err, "release delete failed",
 			"component", "release", "operation", "delete", "project", record.Project, "build", record.BuildName,
-			"record", record.BuildName, "cause", diagnostics.Cause(err))
+			"record", record.BuildName)
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if current := m.records[name]; current != nil && current.State == ReleaseDeleting {
 		if err := os.Remove(m.metaPath(name)); err != nil && !os.IsNotExist(err) {
-			klog.ErrorS(nil, "release delete failed",
+			diagnostics.LogError(err, "release delete failed",
 				"component", "release", "operation", "delete", "project", record.Project, "build", record.BuildName,
-				"record", record.BuildName, "cause", diagnostics.Cause(err))
+				"record", record.BuildName)
 			return
 		}
 		delete(m.records, name)
@@ -500,9 +498,9 @@ func (m *Manager) Stop() {
 func (m *Manager) persist(record *ReleaseRecord) (err error) {
 	defer func() {
 		if err != nil {
-			klog.ErrorS(nil, "release persist failed",
+			diagnostics.LogError(err, "release persist failed",
 				"component", "release", "operation", "persist", "project", record.Project, "build", record.BuildName,
-				"record", record.BuildName, "cause", diagnostics.Cause(err))
+				"record", record.BuildName)
 		}
 	}()
 	path := m.recordMetaPath(record)

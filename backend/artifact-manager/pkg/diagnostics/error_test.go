@@ -20,10 +20,11 @@ func TestCause(t *testing.T) {
 		want string
 	}{
 		{"disk full", &os.PathError{Op: "write", Path: "secret-body", Err: syscall.ENOSPC}, "filesystem write: no space left on device"},
+		{"unknown filesystem cause", &os.PathError{Op: "open", Path: "private", Err: errors.New("secret-token")}, "filesystem open"},
 		{"permission", fmt.Errorf("secret-body: %w", syscall.EACCES), "permission denied"},
 		{"timeout", &url.Error{Op: "Get", URL: "https://secret-token@example", Err: context.DeadlineExceeded}, "context deadline exceeded"},
 		{"missing executable", &exec.Error{Name: "secret-body", Err: exec.ErrNotFound}, "executable not found"},
-		{"unknown", errors.New("secret-token secret-body"), "error type *errors.errorString"},
+		{"unknown", errors.New("secret-token secret-body"), ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if got := Cause(test.err); got != test.want {
@@ -46,7 +47,7 @@ func TestSafeErrorContextAndRedaction(t *testing.T) {
 		{"configuration", NewError("file signing requires --signatrust-config"), "file signing requires --signatrust-config"},
 		{"nested", Wrap("initialize file signing", NewError("invalid Signatrust TOML")), "initialize file signing: invalid Signatrust TOML"},
 		{"untrusted wrapper", fmt.Errorf("secret-token: %w", NewError("invalid metadata")), "invalid metadata"},
-		{"unknown cause", Wrap("load configuration", errors.New("secret-token")), "load configuration: error type *errors.errorString"},
+		{"unknown cause", Wrap("load configuration", errors.New("secret-token")), "load configuration"},
 		{"path", Wrap("read --gateway-ca", &os.PathError{Op: "open", Path: "secret-token", Err: syscall.EACCES}), "read --gateway-ca: filesystem open: permission denied"},
 		{"timeout", Wrap("initialize service", &url.Error{URL: "https://secret-token@example", Err: context.DeadlineExceeded}), "initialize service: context deadline exceeded"},
 		{"JSON field", Wrap("load metadata", &json.UnmarshalTypeError{Value: "secret-token", Field: "secret-token"}), "load metadata: invalid JSON field type"},

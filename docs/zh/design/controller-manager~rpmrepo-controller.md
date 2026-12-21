@@ -291,7 +291,7 @@ Manager context 已取消时返回零值 + `ctx.Err()`，停止后续请求，�
 | --- | --- |
 | `202` / `200 Creating` | 保留 `repository.transition`，按 `ReconcileResult{RequeueAfter: pollAfterSeconds}` + `nil` 延迟重入（不叠加框架退避），本轮不写 status；`202` 覆盖三种子情形：首次接受（`Creating, attempt=1`）；相同请求正在执行或排队（返回原 `Creating`，不重复入队、不增加 attempt）；相同请求处于可重试 `Failed`（服务端原子增加 attempt、清空旧 Failure、写为 `Creating` 后重新入队） |
 | `404`（Artifact Manager 无该 `repositoryUID` 记录） | 用完全相同的 `repositoryUID` / `Manifests` / `baseRepositoryUID` 重放 `SubmitRepository`，再按本表分流；这是"`repository.transition` 已写、`SubmitRepository` 尚未被接受"崩溃窗口的恢复路径，不得直接失败收口。注意重放会新建记录并把 `attempt` 重置为 `1`（重试预算随之从零开始，见 §6.1） |
-| `200 Ready` | 执行「成功收口」（第 4 步） |
+| `200 Ready` | 执行「成功收口」（第 4 步）。Artifact Manager 在组仓时逐文件跳过冲突 RPM，批次成功后相关 Job 仍计入 `sourceJobNames`。下方的 `PackageConflict` 分支只处理已返回失败的批次 |
 | 可重试失败（已落到记录）：`200 Failed{retryable=true}` | 按第 4 步的「重试」处理：响应 `attempt < limit + 1` 且在退避窗口（锚点为响应 `updatedAt`）之后则重放同一请求（不写 status）；窗口未过只返回剩余等待；`attempt >= limit + 1` 则按第 4 步的「失败收口」处理 |
 | 可重试失败（未落到记录）：`429`、`503`、网络错误 / 超时 / 响应无法解析 | 服务端未接受新的执行尝试、`attempt` 不变，因此**不消耗重试预算**；保留 `repository.transition`，按 `Retry-After`（或退避）重放同一请求，不写 status；同一退避窗口内的重复入队不触发重放 |
 | `200 Failed{retryable=false}` 且 `failure.code` 为清单、产物或 RPM 输入错误（`ManifestNotReady` / `ManifestInvalid` / `ManifestContainsNoPackages` / `MaterializationInputExpired` / `PackageMetadataInvalid` / `PackageArchitectureMismatch` / `PackageConflict`），`failure.jobName` 属于当前冻结批次 | 一次 CAS 将该 Job 名称加入 `repository.skippedJobNames`（去重排序）、清空 `repository.transition`、更新 `repository.updatedAt`；不修改当前可用版本、条件或发布状态，返回 `Requeue: true`。下轮用剩余候选生成新 `repositoryUID`；WriteUnknown 仅在全部目标字段一致时确认，不重放旧决策 |

@@ -186,7 +186,7 @@ func run(opts options) error {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), opts.shutdownTimeout)
 		defer cancel()
 		if err := server.Shutdown(shutdownCtx); err != nil {
-			klog.ErrorS(nil, "Artifact Manager shutdown failed", "cause", diagnostics.Cause(err))
+			diagnostics.LogError(err, "Artifact Manager shutdown failed")
 			_ = server.Close()
 		}
 		if err := <-serverError; err != nil && !errors.Is(err, http.ErrServerClosed) {

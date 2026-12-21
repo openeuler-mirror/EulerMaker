@@ -534,7 +534,8 @@ func TestRepositoryRejectsUnsafeTargetArch(t *testing.T) {
 	}
 }
 
-func TestManagerFailureLogs(t *testing.T) {
+func captureRepositoryLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
 	var output bytes.Buffer
 	state := klog.CaptureState()
 	t.Cleanup(func() { klog.Flush(); state.Restore() })
@@ -546,6 +547,11 @@ func TestManagerFailureLogs(t *testing.T) {
 		}
 	}
 	klog.SetOutput(&output)
+	return &output
+}
+
+func TestManagerFailureLogs(t *testing.T) {
+	output := captureRepositoryLogs(t)
 	record := &RepositoryRecord{RepositoryUID: "record", Project: "project", TargetArch: "arch", BuildName: "build", State: RepositoryCreating}
 	m := &Manager{root: t.TempDir(), records: map[string]*RepositoryRecord{"record": record}, running: map[string]bool{}}
 	m.finish(record, Result{}, &os.PathError{Op: "write", Path: "private-body", Err: syscall.ENOSPC})
@@ -555,6 +561,13 @@ func TestManagerFailureLogs(t *testing.T) {
 	persisted, err := m.readRecord("record")
 	if err != nil || persisted.State != RepositoryFailed {
 		t.Fatalf("failure state = %+v, %v", persisted, err)
+	}
+	output.Reset()
+	m.records["record"] = record
+	m.finish(record, Result{}, &Error{Code: "ManifestInvalid", JobName: "job"})
+	if got := output.String(); !strings.Contains(got, `code="ManifestInvalid"`) || !strings.Contains(got, `job="job"`) ||
+		strings.Contains(got, "cause=") || !strings.Contains(got, "manager.go:") {
+		t.Fatalf("unexpected business error log: %s", got)
 	}
 	output.Reset()
 	record.State = RepositoryDeleting
