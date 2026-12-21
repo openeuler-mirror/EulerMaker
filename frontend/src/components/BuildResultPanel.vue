@@ -3,7 +3,7 @@
     <div class="section-heading">
       <h2>{{ t("project.buildResultTitle") }}</h2>
       <div class="result-actions">
-        <button v-if="detail && !buildName" type="button" class="text-button" @click="chosenArch = ''">
+        <button v-if="detail" type="button" class="text-button" @click="chosenArch = ''">
           {{ t("project.buildResultBack") }}
         </button>
         <strong v-if="detail?.arch">{{ detail.arch }}</strong>
@@ -51,7 +51,7 @@
       <button type="button" @click="load(detail)">{{ t("common.reload") }}</button>
     </div>
     <template v-else>
-      <p v-if="detail.name" class="result-version">{{ t(buildName ? "project.buildResultVersion" : "project.buildResultLatest") }}
+      <p v-if="detail.name" class="result-version">{{ t("project.buildResultLatest") }}
         <code>{{ detail.name }}</code>
       </p>
       <p v-if="!detail.summary" class="config-empty">{{ t(detail.message) }}</p>
@@ -109,7 +109,7 @@ import AppSelect from "@/components/AppSelect.vue";
 import StatusBadge from "@/components/StatusBadge.vue";
 import { loadBuildResult, summarizeBuildResult } from "@/utils/buildResult";
 
-const props = defineProps<{ project: string; arches: string[]; buildName?: string; refreshKey?: number }>();
+const props = defineProps<{ project: string; arches: string[]; refreshKey?: number }>();
 const { t } = useI18n();
 const metrics = [
   { key: "succeeded", phase: "Succeeded" },
@@ -128,7 +128,7 @@ interface ArchitectureResult {
 
 const chosenArch = ref("");
 const results = shallowRef<ArchitectureResult[]>([]);
-const detail = computed(() => props.buildName ? results.value[0] : results.value.find(item => item.arch === chosenArch.value));
+const detail = computed(() => results.value.find(item => item.arch === chosenArch.value));
 const refreshing = computed(() => detail.value?.loading ?? results.value.some(item => item.loading));
 const specs = computed(() => detail.value?.summary?.specs || []);
 const search = ref("");
@@ -167,7 +167,7 @@ async function load(item: ArchitectureResult) {
   item.summary = undefined;
   item.name = undefined;
   try {
-    const data = await loadBuildResult(props.project, item.arch, item.signal, props.buildName);
+    const data = await loadBuildResult(props.project, item.arch, item.signal);
     if (item.signal.aborted) return;
     item.name = data?.name;
     if (!data) item.message = "project.buildResultUnpublished";
@@ -191,13 +191,12 @@ function refresh() {
   else results.value.forEach(load);
 }
 
-watch([() => props.project, () => props.arches.join(","), () => props.buildName, () => props.refreshKey],
+watch([() => props.project, () => props.arches.join(","), () => props.refreshKey],
   (_, __, onCleanup) => {
     const controller = new AbortController();
     onCleanup(() => controller.abort());
-    const arches = props.buildName ? [props.arches[0] || ""] : props.arches;
-    if (!arches.includes(chosenArch.value)) chosenArch.value = "";
-    results.value = arches.map(arch => shallowReactive({
+    if (!props.arches.includes(chosenArch.value)) chosenArch.value = "";
+    results.value = props.arches.map(arch => shallowReactive({
       arch, signal: controller.signal, message: "", loading: false,
     }));
     results.value.forEach(load);

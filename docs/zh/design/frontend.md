@@ -237,9 +237,9 @@ RpmDependsMissing 展示“依赖不满足”并参与状态过滤，ArchUnsuppo
 条目的 key 去重推导，ArchUnsupported 不加入失败列表，但仍保留独立计数、Spec 状态展示和筛选。
 Snapshot、BuildInfo 和 RpmRepo 为控制器维护的只读资源，前端不提供创建入口。
 
-**工程累计构建结果。** 按工程配置的架构顺序展示总览，每个架构独立查询最近一次未删除的发布 Build（`ebs.io/target-arch=<arch>`、`status.phase=Success,status.stage=publish,metadata.deletionTimestamp=null`、`limit=1`），再按名称[读取 BuildResult](ebs-gateway.md#build-result)。点击“查看详情”展示对应架构的 Spec 列表，返回总览复用已加载的数据。从构建历史查看指定发布版本时直接读取同名结果并打开详情。删除构建完成后刷新总览，不在浏览器回放历史 BuildInfo。各架构分别提示尚无发布、该版本未保存结果、暂无 Spec 和查询失败，失败时可单独重试。
+**工程累计构建结果。** 按工程配置的架构顺序展示总览，每个架构独立查询最近一次未删除的发布 Build（`ebs.io/target-arch=<arch>`、`status.phase=Success,status.stage=publish,metadata.deletionTimestamp=null`、`limit=1`），再按名称[读取 BuildResult](ebs-gateway.md#build-result)。点击“查看详情”展示对应架构的 Spec 列表，返回总览复用已加载的数据。删除构建完成后刷新总览，不在浏览器回放历史 BuildInfo。各架构分别提示尚无发布、该版本未保存结果、暂无 Spec 和查询失败，失败时可单独重试。
 
-累计结果按完整 Spec 键和状态展示、筛选和分页。成功、失败、架构不支持分别计数，保留 `InstallFailed` 原始状态并计入失败。`仓库名/` 表示发现 Spec 前的仓库级失败，前端忽略这些条目。不从文件名推断包名，不提供来源构建跳转或 Job 展开。构建详情继续通过本轮 BuildInfo 展示诊断和 Job；单包构建不提供累计结果入口。
+累计结果按完整 Spec 键和状态展示、筛选和分页。成功、失败、架构不支持分别计数，保留 `InstallFailed` 原始状态并计入失败。`仓库名/` 表示发现 Spec 前的仓库级失败，前端忽略这些条目。不从文件名推断包名，不提供来源构建跳转或 Job 展开。累计结果仅在工程详情页展示。构建历史通过所选构建的 BuildInfo 展示本轮 Spec 状态、诊断和 Job。
 
 Project 普通配置使用结构化表单。复杂且可能丢失未知字段的对象不能通过“读取—局部表单—整体 PUT”更新，应发送 Merge Patch，并携带当前 `resourceVersion`。发生 409 时保留用户草稿，重新加载服务端对象并提示用户比较后重试。
 

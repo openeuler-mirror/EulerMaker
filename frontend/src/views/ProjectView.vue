@@ -256,15 +256,7 @@
         </article>
 
         <div class="build-history-detail-column">
-          <div v-if="canViewBuildResult" class="build-result-switch">
-            <button class="secondary-button compact-button" type="button" :aria-pressed="showBuildResult"
-              @click="showBuildResult = !showBuildResult">
-              {{ t(showBuildResult ? 'project.showBuildDetails' : 'project.showBuildResult') }}
-            </button>
-          </div>
-          <BuildResultPanel v-if="canViewBuildResult && showBuildResult" :key="selectedBuildName" :project="name"
-            :build-name="selectedBuildName" :arches="selectedBuild?.spec?.arch ? [selectedBuild.spec.arch] : []" />
-          <BuildInfoPanel v-else-if="selectedBuild" :project="name" :build-name="selectedBuildName" :build="selectedBuild" :can-abort-jobs="canAbortJobs" />
+          <BuildInfoPanel v-if="selectedBuild" :project="name" :build-name="selectedBuildName" :build="selectedBuild" :can-abort-jobs="canAbortJobs" />
           <article v-else class="content-panel build-detail-panel">
             <EmptyState :title="t('project.selectBuild')" :description="t('project.selectBuildHint')" />
           </article>
@@ -542,7 +534,6 @@ import { useBuildTargetConfig } from "@/composables/useBuildTargetConfig";
 import StatusBadge from "@/components/StatusBadge.vue";
 import { useSessionStore } from "@/stores/session";
 import BuildResultPanel from "@/components/BuildResultPanel.vue";
-import { isPublishedBuild } from "@/utils/buildResult";
 import BuildInfoPanel from "@/components/BuildInfoPanel.vue";
 import BuildGraphPanel from "@/components/BuildGraphPanel.vue";
 import { jobArtifactPath, projectRepoPath } from "@/components/artifactPaths";
@@ -826,12 +817,6 @@ const projectMembers = computed(() => {
   return members.sort((a, b) => a.role === b.role ? a.username.localeCompare(b.username) : a.role === "owner" ? -1 : 1);
 });
 const selectedBuild = computed(() => builds.value.find((build) => build.metadata?.name === selectedBuildName.value) || null);
-
-const showBuildResult = ref(false);
-const canViewBuildResult = computed(() => selectedBuild.value && isPublishedBuild(selectedBuild.value)
-  && !pendingBuildDeletions.value[selectedBuildName.value]);
-
-watch([name, selectedBuildName, activeTab], () => { showBuildResult.value = false; });
 
 function buildTypeLabel(type?: string): string {
   switch (type) {

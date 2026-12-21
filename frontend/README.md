@@ -4,7 +4,7 @@ EulerMaker 的基础 Web 控制台，使用 Vue 3、TypeScript、Vite、Vue Rout
 
 当前包含：工程列表、工程详情、账号登录，以及中文和 English 国际化。资源与认证请求统一通过 `ebs-gateway`。
 
-工程详情左侧展示软件包，右侧默认汇总各架构最新发布版本的 Spec 构建结果。点击对应架构的“查看详情”可搜索和筛选 Spec。点击软件包名称可查看该包的构建历史，关闭后恢复累计结果。要查看指定发布版本的累计结果，请在“构建历史”中选择对应构建。累计结果依赖 Gateway 提供的 `GET /apis/ebs/v1/projects/{project}/buildresults/{name}` 接口。
+工程详情左侧展示软件包，右侧默认汇总各架构最新发布版本的 Spec 构建结果。点击对应架构的“查看详情”可搜索和筛选 Spec。点击软件包名称可查看该包的构建历史，关闭后恢复累计结果。“构建历史”展示所选构建的本轮结果和任务详情。累计结果依赖 Gateway 提供的 `GET /apis/ebs/v1/projects/{project}/buildresults/{name}` 接口。
 
 运维页面提供“脚本管理”，Ops/Admin 可查看和搜索全局脚本、创建脚本、编辑正文并删除非默认脚本；默认 `rpmbuild` 不显示删除入口。编辑保存携带原 resourceVersion，删除请求携带 UID 和 resourceVersion 前置条件，冲突时提示刷新。脚本通过 `/apis/ebs/v1/scripts` 管理，不在浏览器中执行；BuildInfo Controller 创建 Job 时记录脚本引用，由 Runner 拉取并执行。
 

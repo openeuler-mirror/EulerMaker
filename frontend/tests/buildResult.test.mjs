@@ -17,7 +17,7 @@ function loadModule(source, imports = {}) {
 const read = path => readFileSync(new URL("../src/" + path, import.meta.url), "utf8");
 const api = loadModule(read("api.ts"));
 const source = read("utils/buildResult.ts");
-const { isPublishedBuild, summarizeBuildResult } = loadModule(source);
+const { summarizeBuildResult } = loadModule(source);
 const panel = compileScript(parse(read("components/BuildResultPanel.vue")).descriptor, { id: "build-result" });
 
 function setup(...responses) {
@@ -31,7 +31,7 @@ function setup(...responses) {
     return response;
   };
   const { loadBuildResult } = loadModule(source, { "@/api": { ...api, request } });
-  return { calls, load: name => loadBuildResult("project", "aarch64", signal, name) };
+  return { calls, load: () => loadBuildResult("project", "aarch64", signal) };
 }
 
 const release = name => ({ items: [{ metadata: { name } }] });
@@ -52,12 +52,6 @@ test("latest release is selected by architecture without reading historical Buil
   assert.equal(calls[1].searchParams.get("includeFields"), "status.specResults");
 });
 
-test("a pinned release never falls back to the latest release", async () => {
-  const { calls, load } = setup(missing);
-  assert.deepEqual(await load("old"), { name: "old", entries: null });
-  assert.deepEqual(calls.map(call => call.pathname), ["/apis/ebs/v1/projects/project/buildresults/old"]);
-});
-
 test("deletion during lookup follows rollback or unpublish, and legacy releases remain distinct", async () => {
   assert.equal(await setup({ items: [] }).load(), null);
   assert.equal(await setup(release("last"), missing, { items: [] }).load(), null);
@@ -71,16 +65,6 @@ test("query failures and malformed results are not reported as missing or empty"
     await assert.rejects(setup(release("latest"), new api.ApiError(status)).load(), { status });
   }
   await assert.rejects(setup(release("latest"), { status: {} }).load(), /Invalid BuildResult/);
-});
-
-test("only published builds offer cumulative results in history", () => {
-  const build = { metadata: { name: "a" }, status: { phase: "Success", stage: "publish" } };
-  assert.equal(isPublishedBuild(build), true);
-  for (const change of [
-    { metadata: { name: "a", deletionTimestamp: "now" } }, { spec: { buildType: "single" } },
-    { spec: { publish: false } }, { status: { phase: "Success", stage: "build" } },
-    { status: { phase: "Failed", stage: "publish" } },
-  ]) assert.equal(isPublishedBuild({ ...build, ...change }), false);
 });
 
 test("summary preserves sibling Spec keys and ignores repository failures", () => {
@@ -98,8 +82,8 @@ test("summary preserves sibling Spec keys and ignores repository failures", () =
 
 function setupPanel(t, options = {}) {
   const calls = [];
-  const loadBuildResult = (project, arch, signal, buildName) => new Promise((resolve, reject) => {
-    calls.push({ arch, buildName, signal, resolve, reject });
+  const loadBuildResult = (project, arch, signal) => new Promise((resolve, reject) => {
+    calls.push({ arch, signal, resolve, reject });
   });
   const component = loadModule(panel.content, {
     vue: Vue, "vue-i18n": { useI18n: () => ({ t: key => key }) },
@@ -186,14 +170,4 @@ test("deletion refresh cancels stale responses and removal of the selected archi
   await Vue.nextTick();
   assert.equal(view.results.length, 0);
   assert.equal(calls.length, 5);
-});
-
-test("a pinned release opens its own details directly", async t => {
-  const { view, calls } = setupPanel(t, { buildName: "pinned", arches: ["aarch64"] });
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].buildName, "pinned");
-  calls[0].resolve({ name: "pinned", entries: { "rpm/rpm.spec": "Succeeded" } });
-  await Vue.nextTick();
-  assert.equal(view.detail.name, "pinned");
-  assert.equal(view.visibleRows[0].key, "rpm/rpm.spec");
 });
