@@ -383,6 +383,33 @@ function packageHistorySetup(list) {
   `)(...Object.values(state));
 }
 
+test("package selection hides the mounted cumulative result until history is closed", async () => {
+  const fragment = descriptor.template.content.match(/<BuildResultPanel v-show[\s\S]*?<\/article>/)[0];
+  const render = new Function("Vue", compile(`<div>${fragment}</div>`, { mode: "function", prefixIdentifiers: true }).code)(Vue);
+  const view = packageHistorySetup(async () => ({ items: [] }));
+  const renderPanel = () => {
+    const app = Vue.createSSRApp({
+      setup: () => ({
+        ...view, t: key => key, name: "demo", project: { spec: { buildArches: ["aarch64"] } }, completedBuildDeletions: [],
+      }),
+      render,
+    });
+    app.component("BuildResultPanel", { props: ["project", "arches"], render() { return Vue.h("article", this.arches[0]); } });
+    for (const name of ["Close", "WarningFilled", "AppSelect", "ArrowLeft", "ArrowRight", "StatusBadge",
+      "PackageJobArtifacts", "JobLogInline"]) app.component(name, () => null);
+    return renderToString(app);
+  };
+  const overview = await renderPanel();
+  assert.match(overview, /aarch64/);
+  assert.doesNotMatch(overview, /display:none|package-detail-panel/);
+  view.selectPackage("gcc");
+  const history = await renderPanel();
+  assert.match(history, /display:none;.*aarch64/);
+  assert.match(history, /package-detail-panel[\s\S]*<h2>gcc<\/h2>/);
+  view.closePackageDetails();
+  assert.equal(await renderPanel(), overview);
+});
+
 test("package history requests one sorted page and resets the cursor when the size or package changes", async () => {
   const calls = [];
   const view = packageHistorySetup(async path => {

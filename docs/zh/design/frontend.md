@@ -179,7 +179,7 @@ ebs.io/member-user.carol: owner
 
 ### 5.5 工程详情
 
-工程页面依次使用四个一级 Tab：“工程详情”展示软件包仓库及其 Job 历史；“构建历史”展示 Build、运行中任务统计和构建详情；“依赖图谱”展示构建的 BuildGraph；“工程配置”维护基础配置、Build targets、Bootstrap repositories、成员及 buildPayload。默认 ref 和创建时间显示在顶部工程容器。页签状态写入 `tab` 查询参数，可刷新和分享。
+工程页面依次使用四个一级 Tab：“工程详情”展示软件包仓库、累计 Spec 结果和软件包的 Job 历史；“构建历史”展示 Build、运行中任务统计和构建详情；“依赖图谱”展示构建的 BuildGraph；“工程配置”维护基础配置、Build targets、Bootstrap repositories、成员及 buildPayload。默认 ref 和创建时间显示在顶部工程容器。页签状态写入 `tab` 查询参数，可刷新和分享。
 
 工程摘要及软件包列表的字段投影均包含 `spec.packageURLTemplate`。同一 resourceVersion 的分段响应合并时保留已读取的字段；版本不一致时重新读取完整 Project。删除软件包仅移除对应的 `packageRepos` 条目，提交时保留模板和 UID/resourceVersion，避免省略 URL 的其他软件包失去仓库地址来源。
 
@@ -203,7 +203,9 @@ ebs.io/member-user.carol: owner
 
 Spec 状态列表展示包的 Commit ID：从 `BuildInfo.status.specResults` 条目 key 的第一段提取仓库名，再从同工程、同构建名称的 `Snapshot.status.packageRepoStatuses[repoName].commitID` 读取。列表显示前 12 位，悬停显示完整值。Snapshot 与 BuildInfo 并行读取，使用 `includeFields=status.packageRepoStatuses` 避免获取 Snapshot spec；刷新按钮仅显示图标，并重新加载两者。Snapshot 读取失败时单独提示，构建状态仍正常显示；切换构建时清空旧数据并取消旧请求。
 
-软件包仓库列表中的名称可选中，选中后列表收窄到左侧，右侧表格按开始时间从新到旧展示任务名称、Git ref、Commit ID、架构、状态和开始时间，未开始的任务使用创建时间。Git ref 列展示 Job 的 `ebs.io/git-ref` 注解。Commit ID 列展示 Job 的 `ebs.io/git-commit` 注解前 12 位，悬停显示完整哈希。缺少对应注解时该列显示“—”。发行版在表格上方统一显示。点击任务名称可在该行下方查看 RPM 下载列表和展开日志。历史查询仅使用 `ebs.io/package-name` label selector：客户端使用[标签约定](labels.md#7-job-构建归属标签)中的规则从 `PackageRepo.name` 计算查询值，请求所属工程的 Job 列表；界面显示 Project 中的完整名称，不显示截断或编码后的 label 值。没有该标签的存量 Job 不出现在包级历史中。
+工程详情默认采用等宽双栏布局，左侧展示软件包仓库列表，右侧默认展示所有构建架构的累计 Spec 结果总览，窄屏改为上下排列。点击软件包名称后，右侧切换为该包的构建历史。关闭历史后恢复之前的总览或架构详情，保留筛选条件和页码。
+
+软件包构建历史按开始时间从新到旧展示任务名称、Git ref、Commit ID、架构、状态和开始时间，未开始的任务使用创建时间。Git ref 列展示 Job 的 `ebs.io/git-ref` 注解。Commit ID 列展示 Job 的 `ebs.io/git-commit` 注解前 12 位，悬停显示完整哈希。缺少对应注解时该列显示“—”。发行版在表格上方统一显示。点击任务名称可在该行下方查看 RPM 下载列表和展开日志。历史查询仅使用 `ebs.io/package-name` label selector：客户端使用[标签约定](labels.md#7-job-构建归属标签)中的规则从 `PackageRepo.name` 计算查询值，请求所属工程的 Job 列表；界面显示 Project 中的完整名称，不显示截断或编码后的 label 值。没有该标签的存量 Job 不出现在包级历史中。
 
 软件包构建历史使用服务端分页，每次请求一页，传入 `sortBy=-status.startTime` 和 `limit`，默认每页 20 条，可切换为 50 或 100 条。前端保留已访问页的 `continue`，通过 `metadata.remainingItemCount` 计算总数和总页数。翻页时收起已展开的任务和日志，切换软件包或每页条数时从第一页重新查询。分页令牌无效或过期时重新加载第一页。部署时先更新 API Server，再更新前端。
 
@@ -234,6 +236,10 @@ RpmDependsMissing 展示“依赖不满足”并参与状态过滤，ArchUnsuppo
 只有存在 specName 的条目可以展开 Job 列表。失败仓库列表仅从 PrepareFailed、BuildFailed、RpmDependsMissing
 条目的 key 去重推导，ArchUnsupported 不加入失败列表，但仍保留独立计数、Spec 状态展示和筛选。
 Snapshot、BuildInfo 和 RpmRepo 为控制器维护的只读资源，前端不提供创建入口。
+
+**工程累计构建结果。** 按工程配置的架构顺序展示总览，每个架构独立查询最近一次未删除的发布 Build（`ebs.io/target-arch=<arch>`、`status.phase=Success,status.stage=publish,metadata.deletionTimestamp=null`、`limit=1`），再按名称[读取 BuildResult](ebs-gateway.md#build-result)。点击“查看详情”展示对应架构的 Spec 列表，返回总览复用已加载的数据。从构建历史查看指定发布版本时直接读取同名结果并打开详情。删除构建完成后刷新总览，不在浏览器回放历史 BuildInfo。各架构分别提示尚无发布、该版本未保存结果、暂无 Spec 和查询失败，失败时可单独重试。
+
+累计结果按完整 Spec 键和状态展示、筛选和分页。成功、失败、架构不支持分别计数，保留 `InstallFailed` 原始状态并计入失败。`仓库名/` 表示发现 Spec 前的仓库级失败，前端忽略这些条目。不从文件名推断包名，不提供来源构建跳转或 Job 展开。构建详情继续通过本轮 BuildInfo 展示诊断和 Job；单包构建不提供累计结果入口。
 
 Project 普通配置使用结构化表单。复杂且可能丢失未知字段的对象不能通过“读取—局部表单—整体 PUT”更新，应发送 Merge Patch，并携带当前 `resourceVersion`。发生 409 时保留用户草稿，重新加载服务端对象并提示用户比较后重试。
 
