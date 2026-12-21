@@ -186,6 +186,7 @@ RpmRepo Controller 根据 Job phase 与 labels 选批，不预查 Manifest；Art
 通过鉴权、元数据校验及并发准入后，沿用请求结束时的详细审计。默认级别不记录高频成功请求。
 所有失败请求由统一请求日志记录一次 `File signing request failed`，包含 HTTP 状态、稳定错误码、工程、Job、总耗时及脱敏原因，
 覆盖准入前拒绝、签名失败、超时、取消和响应传输失败；客户端断连时 HTTP 状态可能仍为 200，须结合错误码判断。
+文件签名返回 `403 SigningDenied` 时，日志的 `cause` 区分 Runner 归属不符、工程正在删除、工程类型标签缺失、非社区工程，以及 Gateway 拒绝读取 Job 或 Project。响应中不包含这些原因。
 `GET /metrics` 暴露 `ebs_file_signing_active`、`ebs_file_signing_busy_total`、`ebs_file_signing_failures_total`、
 `ebs_file_signing_cleanup_failures_total` 和按 type 汇总的 `ebs_file_signing_duration_seconds`，
 不将 Job、文件名等高基数字段作为指标标签。文件签名关闭时不影响现有 readyz；启用后的配置错误阻止启动，
@@ -1063,7 +1064,7 @@ Cache-Control: private, no-store
 |---|---|
 | 400 / InvalidMultipartRequest | 请求结构错误，不重试 |
 | 401 / Unauthorized | Token 无效；返回 retryable=false，调用方须先恢复有效凭据，再显式重新提交原始文件 |
-| 403 / SigningDenied | 工程正在删除、非社区类型或 Runner 归属不允许，不重试 |
+| 403 / SigningDenied | Runner 归属不符、工程正在删除、缺少社区工程类型标记或 Gateway 拒绝读取 Job 或 Project，不重试 |
 | 404 / JobNotFound、ProjectNotFound | Job 或工程不存在，不自动创建替代任务 |
 | 409 / JobNotSignable | Job 不处于可签名阶段、正在删除或 UID 不匹配，不重试 |
 | 413 / SigningFileTooLarge | 单文件超过限制，不重试 |

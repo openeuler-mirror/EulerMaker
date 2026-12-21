@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"artifact-manager/pkg/diagnostics"
 	ebsv1 "ebs-api/ebs/v1"
 )
 
@@ -25,6 +26,10 @@ type SigningAccessError struct {
 
 func (e *SigningAccessError) Error() string { return e.Code }
 
+func signingDenied(reason string) error {
+	return diagnostics.Wrap(reason, &SigningAccessError{http.StatusForbidden, "SigningDenied"})
+}
+
 func (a *GatewayAuthorizer) CheckSigningJob(ctx context.Context, token string, identity Identity, project, job, uid string) (string, error) {
 	if identity.Name == "" || !time.Now().Before(identity.ExpiresAt) {
 		return "", &SigningAccessError{http.StatusUnauthorized, "Unauthorized"}
@@ -39,7 +44,7 @@ func (a *GatewayAuthorizer) CheckSigningJob(ctx context.Context, token string, i
 		return "", &SigningAccessError{http.StatusServiceUnavailable, "SigningDependencyUnavailable"}
 	}
 	if obj.Status.Runner != identity.Name {
-		return "", &SigningAccessError{http.StatusForbidden, "SigningDenied"}
+		return "", signingDenied("job runner does not match authenticated runner")
 	}
 	if obj.DeletionTimestamp != nil || obj.Status.Phase != ebsv1.JobRunning || obj.Status.Stage != ebsv1.JobStageRunning || (uid != "" && string(obj.UID) != uid) {
 		return "", &SigningAccessError{http.StatusConflict, "JobNotSignable"}
@@ -54,8 +59,15 @@ func (a *GatewayAuthorizer) CheckSigningJob(ctx context.Context, token string, i
 	if owner.Kind != "Project" || owner.APIVersion != ebsv1.SchemeGroupVersion.String() || owner.Name != project {
 		return "", &SigningAccessError{http.StatusServiceUnavailable, "SigningDependencyUnavailable"}
 	}
-	if owner.DeletionTimestamp != nil || owner.Labels[ebsv1.ProjectTypeLabel] != ebsv1.ProjectTypeCommunity {
-		return "", &SigningAccessError{http.StatusForbidden, "SigningDenied"}
+	if owner.DeletionTimestamp != nil {
+		return "", signingDenied("project is being deleted")
+	}
+	projectType := owner.Labels[ebsv1.ProjectTypeLabel]
+	if projectType == "" {
+		return "", signingDenied("project type label is missing")
+	}
+	if projectType != ebsv1.ProjectTypeCommunity {
+		return "", signingDenied("file signing requires a community project")
 	}
 	if !time.Now().Before(identity.ExpiresAt) {
 		return "", &SigningAccessError{http.StatusUnauthorized, "Unauthorized"}
@@ -88,7 +100,7 @@ func (a *GatewayAuthorizer) readSigningResource(ctx context.Context, path, token
 	case http.StatusUnauthorized:
 		return &SigningAccessError{http.StatusUnauthorized, "Unauthorized"}
 	case http.StatusForbidden:
-		return &SigningAccessError{http.StatusForbidden, "SigningDenied"}
+		return signingDenied("gateway denied access to " + strings.ToLower(kind))
 	}
 	return &SigningAccessError{http.StatusServiceUnavailable, "SigningDependencyUnavailable"}
 }

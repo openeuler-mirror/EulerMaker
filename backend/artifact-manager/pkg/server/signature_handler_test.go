@@ -22,6 +22,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"artifact-manager/pkg/auth"
+	"artifact-manager/pkg/diagnostics"
 )
 
 type signatureAuthorizer struct {
@@ -33,7 +34,8 @@ type signatureAuthorizer struct {
 func (a *signatureAuthorizer) CheckSigningJob(ctx context.Context, token string, who auth.Identity, project, job, uid string) (string, error) {
 	n := a.checks.Add(1)
 	if a.denyAt == n {
-		return "", &auth.SigningAccessError{Status: 403, Code: "SigningDenied"}
+		return "", diagnostics.Wrap("file signing requires a community project",
+			&auth.SigningAccessError{Status: http.StatusForbidden, Code: "SigningDenied"})
 	}
 	if uid != "" && uid != "uid" {
 		return "", fmt.Errorf("UID was not retained")
@@ -88,6 +90,9 @@ func TestSignatureRequestLogging(t *testing.T) {
 				}
 			} else if strings.Contains(got, "File signing request failed") {
 				t.Fatalf("successful request logged as failure: %s", got)
+			}
+			if tc.code == "SigningDenied" && !strings.Contains(got, `cause="file signing requires a community project"`) {
+				t.Fatalf("missing denial reason: %s", got)
 			}
 			for _, secret := range []string{"runner-token", "secret-cookie", "secret-backend-output", "unsigned-input"} {
 				if strings.Contains(got, secret) {
@@ -188,7 +193,10 @@ func TestSignatureResponseAndReauthorization(t *testing.T) {
 				t.Fatal(err)
 			}
 			if denyAt != 0 {
-				if res.StatusCode != 403 || strings.Contains(string(data), "unsigned-input") {
+				var result APIError
+				if res.StatusCode != http.StatusForbidden || json.Unmarshal(data, &result) != nil ||
+					result.Code != "SigningDenied" || result.Message != "SigningDenied" || result.Retryable ||
+					result.Details != nil || bytes.Contains(data, []byte("community project")) || bytes.Contains(data, []byte("unsigned-input")) {
 					t.Fatalf("unauthorized output: %d %s", res.StatusCode, data)
 				}
 			} else {

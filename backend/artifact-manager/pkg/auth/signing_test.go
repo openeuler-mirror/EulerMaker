@@ -10,29 +10,50 @@ import (
 	"testing"
 	"time"
 
-	ebsv1 "ebs-api/ebs/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"artifact-manager/pkg/diagnostics"
+	ebsv1 "ebs-api/ebs/v1"
 )
 
 func TestCheckSigningJob(t *testing.T) {
 	for _, test := range []struct {
-		name   string
-		change func(*ebsv1.Job, *ebsv1.Project)
-		uid    string
-		code   string
+		name      string
+		change    func(*ebsv1.Job, *ebsv1.Project)
+		uid       string
+		code      string
+		cause     string
+		forbidden string
 	}{
 		{name: "allowed"},
-		{name: "runner changed", change: func(j *ebsv1.Job, _ *ebsv1.Project) { j.Status.Runner = "another" }, code: "SigningDenied"},
+		{
+			name: "runner changed", change: func(j *ebsv1.Job, _ *ebsv1.Project) { j.Status.Runner = "another" },
+			code: "SigningDenied", cause: "job runner does not match authenticated runner",
+		},
 		{name: "post run", change: func(j *ebsv1.Job, _ *ebsv1.Project) { j.Status.Stage = ebsv1.JobStagePostRun }, code: "JobNotSignable"},
 		{name: "aborted", change: func(j *ebsv1.Job, _ *ebsv1.Project) { j.Status.Phase = ebsv1.JobAborted }, code: "JobNotSignable"},
 		{name: "deleted", change: func(j *ebsv1.Job, _ *ebsv1.Project) { now := metav1.Now(); j.DeletionTimestamp = &now }, code: "JobNotSignable"},
 		{name: "uid changed", uid: "old", code: "JobNotSignable"},
 		{name: "missing uid", change: func(j *ebsv1.Job, _ *ebsv1.Project) { j.UID = "" }, code: "SigningDependencyUnavailable"},
 		{name: "wrong namespace", change: func(j *ebsv1.Job, _ *ebsv1.Project) { j.Namespace = "other" }, code: "SigningDependencyUnavailable"},
-		{name: "personal", change: func(_ *ebsv1.Job, p *ebsv1.Project) { p.Labels[ebsv1.ProjectTypeLabel] = "personal" }, code: "SigningDenied"},
-		{name: "missing type", change: func(_ *ebsv1.Job, p *ebsv1.Project) { p.Labels = nil }, code: "SigningDenied"},
-		{name: "unknown type", change: func(_ *ebsv1.Job, p *ebsv1.Project) { p.Labels[ebsv1.ProjectTypeLabel] = "unknown" }, code: "SigningDenied"},
-		{name: "project deleting", change: func(_ *ebsv1.Job, p *ebsv1.Project) { now := metav1.Now(); p.DeletionTimestamp = &now }, code: "SigningDenied"},
+		{
+			name: "personal", change: func(_ *ebsv1.Job, p *ebsv1.Project) { p.Labels[ebsv1.ProjectTypeLabel] = ebsv1.ProjectTypePersonal },
+			code: "SigningDenied", cause: "file signing requires a community project",
+		},
+		{
+			name: "missing type", change: func(_ *ebsv1.Job, p *ebsv1.Project) { p.Labels = nil },
+			code: "SigningDenied", cause: "project type label is missing",
+		},
+		{
+			name: "unknown type", change: func(_ *ebsv1.Job, p *ebsv1.Project) { p.Labels[ebsv1.ProjectTypeLabel] = "unknown" },
+			code: "SigningDenied", cause: "file signing requires a community project",
+		},
+		{
+			name: "project deleting", change: func(_ *ebsv1.Job, p *ebsv1.Project) { now := metav1.Now(); p.DeletionTimestamp = &now },
+			code: "SigningDenied", cause: "project is being deleted",
+		},
+		{name: "job forbidden", forbidden: "Job", code: "SigningDenied", cause: "gateway denied access to job"},
+		{name: "project forbidden", forbidden: "Project", code: "SigningDenied", cause: "gateway denied access to project"},
 		{name: "wrong project", change: func(_ *ebsv1.Job, p *ebsv1.Project) { p.Name = "other" }, code: "SigningDependencyUnavailable"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -56,10 +77,18 @@ func TestCheckSigningJob(t *testing.T) {
 					if r.Header.Get("Authorization") != "Bearer secret" {
 						t.Error("missing Runner token")
 					}
+					if test.forbidden == "Job" {
+						http.Error(w, "private gateway response", http.StatusForbidden)
+						return
+					}
 					json.NewEncoder(w).Encode(job)
 				} else {
 					if r.Header.Get("Authorization") != "" {
 						t.Error("Project must be read anonymously")
+					}
+					if test.forbidden == "Project" {
+						http.Error(w, "private gateway response", http.StatusForbidden)
+						return
 					}
 					json.NewEncoder(w).Encode(project)
 				}
@@ -79,6 +108,9 @@ func TestCheckSigningJob(t *testing.T) {
 				var failure *SigningAccessError
 				if !errors.As(err, &failure) || failure.Code != test.code {
 					t.Fatalf("error=%v want %s", err, test.code)
+				}
+				if test.code == "SigningDenied" && (failure.Status != http.StatusForbidden || diagnostics.Cause(err) != test.cause) {
+					t.Fatalf("status=%d cause=%q, want 403 %q", failure.Status, diagnostics.Cause(err), test.cause)
 				}
 			}
 		})
