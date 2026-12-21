@@ -100,6 +100,7 @@ Paginate each query independently until `metadata.continue` is empty; workers th
 | Build.spec.packages | Persist the repository and spec seeds only during incremental Pending |
 | Build.metadata.finalizers | Remove only its own build-cleanup finalizer after cleanup |
 | Snapshot, BuildInfo, RpmRepo | Create by deterministic name, read, and conditionally delete; do not change existing spec/status |
+| BuildResult | Create once per release, read and conditionally delete; never update earlier versions |
 | Job, OldJob, BuildGraph | No direct cleanup; owned by BuildInfo and Job Controllers |
 
 ## 3. State machine
@@ -109,6 +110,7 @@ A nonterminal Build has a `Build.status.phase` outside `{Success, Failed, Aborte
 | Current phase / stage | Action and branch | Next phase / stage |
 | --- | --- | --- |
 | `Pending` / empty | Non-single with nil `Build.status.baseBuildRef`: find the last successfully published Build and write `baseBuildRef` (`{}` if none); end this round | `Pending` / empty (continue next round) |
+| `Pending` / empty | [Baseline check](#build-result-baseline) for publication-enabled incremental and specified Builds | Confirmed missing or invalid baseline: `Failed` / empty. Read errors do not advance the Build. |
 | `Pending` / empty | Ensure Snapshot and wait for Active; confirm packages for incremental; then ensure RpmRepo only for non-single | `Prepared` / empty once required steps succeed |
 | `Prepared` / empty | Ensure BuildInfo | `Processing` / `build` |
 | `Processing` / `build` | BuildInfo GET returns NotFound | `Failed` / `build` |
@@ -119,13 +121,13 @@ A nonterminal Build has a `Build.status.phase` outside `{Success, Failed, Aborte
 | | Otherwise (non-single with `Build.spec.publish=true`) | `Processing` / `publish` |
 | `Processing` / `publish` | RpmRepo GET returns NotFound | `Failed` / `publish` |
 | `Processing` / `publish` | Wait while `RpmRepo.status.release` is absent or `release.phase` is neither `Ready` nor `Failed` | — |
-| | `release.phase=Ready` | `Success` / `publish` (`repo` copied from `RpmRepo.status.release.contentURL`) |
+| | `release.phase=Ready` | `Success` / `publish`; first [confirm BuildResult](#build-result) |
 | | `release.phase=Failed` | `Failed` / `publish` |
 
 Rules:
 
 - `Build.status.stage` is empty in Pending/Prepared, first becomes `build` on entering Processing, and may advance only from `build` to `publish`.
-- Build does not validate that `release.contentURL` is nonempty; it copies the value unchanged on publication success.
+- See 5.5 for publication outcomes. Neither the URL nor individual spec verdicts determine publication success.
 
 ## 4. Ensuring child resources
 
@@ -145,16 +147,16 @@ Rules:
 
 Ensure does not advance child status, wait for readiness, overwrite an existing spec, or delete another Build's objects.
 
-**Phase-specific creation and reads:** create Snapshot and (non-single) RpmRepo only in Pending, and BuildInfo only in Prepared. Processing reads only its direct dependency; it neither recreates it nor restores the earlier dependency chain.
+**Phase-specific creation and reads:** create Snapshot and (non-single) RpmRepo in Pending, and BuildInfo in Prepared. Processing does not recreate earlier resources. BuildResult is created only after release readiness.
 
 | Phase | Operation | NotFound handling |
 | --- | --- | --- |
-| Pending | Non-single: persist baseBuildRef → ensure Snapshot → wait for Active → persist incremental packages → ensure RpmRepo. Single: ensure Snapshot → wait for Active → Prepared | Create sequentially within this phase |
+| Pending | Non-single: persist baseBuildRef → check the baseline under 5.2 → ensure Snapshot → wait for Active → persist incremental packages → ensure RpmRepo. Single: ensure Snapshot → wait for Active → Prepared | Create sequentially within this phase |
 | Prepared | Ensure BuildInfo; enter Processing/build once it exists and is not deleting. Do not requery Snapshot/RpmRepo | Copy bootstrapRepos and buildPayload from Project; resolve and persist image using Config/build-target |
 | Processing/build | GET BuildInfo and wait for Completed or Failed; on Failed write Failed/build without querying Snapshot/RpmRepo | Log an anomaly, create no children, write Failed/build |
-| Processing/publish (non-single only) | GET RpmRepo and inspect release.phase; do not query Snapshot/BuildInfo | Log an anomaly, create no children, write Failed/publish |
+| Processing/publish (non-single only) | GET RpmRepo and inspect release.phase. For additional reads after Ready see [BuildResult](#build-result) | Missing RpmRepo: write Failed/publish |
 
-When a direct dependency GET returns NotFound in Processing, log `reason=ChildResourceMissing` with controller, Build key/UID, phase/stage, and child kind/name. Do not recreate it. Apply Section 7's pre-write checks and concurrency protocol, then use one `/status` write to set `phase=Failed`, preserve `stage`, and set `endTime`. Set `BuildSucceed=False/ChildResourceMissing` in build, or `PublishSucceed=False/ChildResourceMissing` in publish; preserve other status fields and conditions. After a successful terminal write (including successful Unknown confirmation), return a business PermanentError. Classify write failures under Sections 5.6 / 7.3 without overwriting an external Aborted. Only explicit NotFound triggers this rule; read timeouts and authorization errors do not mean absence. A child that still exists but is deleting causes a wait, with no creation or progression. Normal terminal Builds stop business progression; deleting Builds enter Section 5.7 first.
+When GET BuildInfo in Processing/build or GET RpmRepo in Processing/publish returns NotFound, log `reason=ChildResourceMissing` with controller, Build key/UID, phase/stage, and child kind/name. Do not recreate it. Apply Section 7's pre-write checks and concurrency protocol, then use one `/status` write to set `phase=Failed`, preserve `stage`, and set `endTime`. Set `BuildSucceed=False/ChildResourceMissing` in build, or `PublishSucceed=False/ChildResourceMissing` in publish; preserve other status fields and conditions. After a successful terminal write (including successful Unknown confirmation), return a business PermanentError. Classify write failures under Sections 5.6 / 7.3 without overwriting an external Aborted. Only explicit NotFound triggers this rule; read timeouts and authorization errors do not mean absence. A child that still exists but is deleting causes a wait, with no creation or progression. Normal terminal Builds stop business progression; deleting Builds enter Section 5.7 first.
 
 Idempotency in creation phases cannot distinguish “never created” from “created successfully but deleted before the phase advanced.” Pending/Prepared therefore allow creation after NotFound, using Project configuration at creation time. Later phases do not recreate children. If the confirmation GET for AlreadyExists/Unknown returns NotFound, end this round and reread parent and child next round; retrying the same deterministic name is allowed. Do not create after observing a deletion marker.
 
@@ -191,9 +193,18 @@ The following subsections describe phase logic only; Section 4 governs child rea
 
 ### 5.2 Pending
 
-- Only for non-single with nil `Build.status.baseBuildRef`, call `GetLastPublishedBuild(project, arch)`. Write `{}` if none exists; otherwise write `Build.status.baseBuildRef.name` from the last successfully published Build's `metadata.name`. Immediately return zero result + `nil`. Ensure Snapshot/RpmRepo and subsequent waits resume next round; both `{}` and an actual reference count as resolved.
+For a non-single Build with nil `status.baseBuildRef`, call `GetLastPublishedBuild(project, arch)` and freeze the latest non-deleting `Success/publish` Build name. Write `{}` only for a successful empty query. Return zero result + `nil` after the write; never reselect the baseline.
+
+**Publication baseline check** <a id="build-result-baseline"></a>
+
+- Only for publication-enabled `incremental` and `specified`, check the frozen reference before ensuring Snapshot. API Server admission still requires a published full Build for the target. The **direct baseline** need not itself be full. Verify a non-deleting `Success/publish` Build in the same Project and architecture and its same-name BuildResult with a matching controller owner UID. Only result metadata is needed here. An empty result map is valid.
+- For a resolved empty reference or confirmed missing baseline Build or result, write `phase=Failed`, `endTime` and `BuildSucceed=False/BuildResultMissing` in one `/status` update. Use `BuildResultInvalid` for incorrect state, architecture or ownership. Leave stage and startTime empty. Do not write PublishSucceed or create children. Confirm the terminal write under Section 7. Repair ownership errors or publish a new full Build for a legacy baseline without a result; no manual abort is needed.
+- Only a named object's definitive NotFound indicates absence. Classify unavailable routes, authorization failures, timeouts, unexpected response types and decoding failures under 5.6. A full Build needs no old result. Neither `single` nor `publish=false` ever accesses BuildResult.
+
+**Build inputs**
+
 - Ensure Snapshot and wait for Active as in Section 4. For `incremental`, calculate and persist incremental seeds before ensuring RpmRepo; other types skip this step.
-- Incremental uses the persisted `Build.status.baseBuildRef.name` as its direct baseline: the latest Build in the same Project + Arch with `Success` and `stage=publish`. **Do not query the latest Success/Failed non-single Build.** A Failed round that did not publish successfully is not a comparison baseline. An empty baseline name means no historical input. Otherwise read the direct baseline Snapshot and the Builds/BuildInfos in the chain below. Missing history, non-Completed BuildInfos, unresolved specified baseline references and cycles must not silently become empty history. Preserve read-error classification; missing records and contract violations are permanent errors. Do not persist seeds, create RpmRepo or enter Prepared on incomplete history.
+- Incremental uses the persisted `Build.status.baseBuildRef.name` as its direct baseline: the latest Build in the same Project + Arch with `Success` and `stage=publish`. **Do not query the latest Success/Failed non-single Build.** A Failed round that did not publish successfully is not a comparison baseline. Read the direct baseline Snapshot and the Builds/BuildInfos in the chain below. Missing history, non-Completed BuildInfos, unresolved specified baseline references and cycles must not silently become empty history. Preserve read-error classification; missing records and contract violations are permanent errors. Do not persist seeds, create RpmRepo or enter Prepared on incomplete history.
 - Once the current Snapshot is Active, compare `packageRepoStatuses` with the direct baseline Snapshot by repository name. Seed new repositories and those whose complete source input changed. Merge with unresolved historical failures calculated below, keep only repositories present in the current Snapshot, deduplicate, and sort lexicographically. Complete source comparison is described below.
 - Seed the whole repository for new or changed sources or an unresolved `repository/` failure. Otherwise retain each failed `repository/file.spec` key, not the parsed RPM name. For example, `kernel/haoc-kernel.spec` and `kernel/kernel-rt.spec` may coexist; if kernel sources change, emit only `kernel`.
 - Ignore `Skipped` during history traversal. A skipped dependent adds no retry seed and cannot clear an earlier failure for the same spec or repository discovery.
@@ -235,12 +246,39 @@ Neither single nor non-single with `publish=false` writes `PublishSucceed` or wa
 
 ### 5.5 Processing/publish
 
-- Read RpmRepo as in Section 4; if missing, write Failed/publish and stop. Otherwise inspect its release outcome without rereading BuildInfo or waiting for Completed.
-- If `RpmRepo.status.release` is absent or `release.phase` is neither `Ready` nor `Failed`, return zero result + `nil`; periodic resync checks again.
-- Once `release.phase` is in `{Ready, Failed}`, use one `/status` write:
-  - Ready: `Build.status.phase=Success`, `stage=publish`, `endTime`, and `PublishSucceed=True/PublishSucceeded`. This controller supplies fixed reason/message rather than copying them from RpmRepo.
-  - Failed: `Build.status.phase=Failed`, `stage=publish`, `endTime`, and `PublishSucceed=False/PublishFailed`.
-- Return zero result + `nil` for Ready, or zero result + `controller.NewPermanentError` for Failed.
+Read RpmRepo as in Section 4. Commit phase, `stage=publish`, endTime and PublishSucceed together in one `/status` write under Section 7.
+
+| Release state | Action |
+| --- | --- |
+| Missing RpmRepo | Write Failed with ChildResourceMissing under Section 4. |
+| Missing release or neither Ready nor Failed | Wait for periodic reconciliation without reading merge inputs. |
+| Failed | Write Failed and `PublishSucceed=False/PublishFailed`. Do not create a result. |
+| Ready | Confirm the cumulative result before writing Success and `PublishSucceed=True/PublishSucceeded`. Retain published failures even when `BuildSucceed=False`. |
+
+#### Cumulative results per release <a id="build-result"></a>
+
+Build Controller uses the Build queue and finalizer to create and delete the same-name [BuildResult](data-models.md#build-result). Normal terminal Builds leave the polling set, so persistence must precede success.
+
+**Merge.** Read `status.specResults` from the same-name Completed BuildInfo. Merge by full key, independently of iteration order:
+
+1. Start `full` from an empty map. For `incremental` and `specified`, recheck and copy the complete direct baseline result under [5.2](#build-result-baseline). Never mutate it or traverse historical BuildInfos for this merge. This display logic does not replace incremental seed selection.
+2. For partial builds, prune repositories absent from the current Snapshot's `spec.packageRepos`, not the live Project. Only when `Build.spec.packages` selects the entire repository and this round has file entries for it but no `repository/` failure, prune old files absent from its complete file set. A partial file selection or downstream expansion does not prove removal; keep unmentioned files until a whole-repository or full build confirms removal.
+3. Copy each non-`Skipped` terminal state from `BuildInfo.status.specResults[key].status` directly to `BuildResult.status.specResults[key]`. Unselected and skipped keys retain their previous state, if any. Even an empty increment creates a separate complete result. Reject nonterminal input.
+4. A `repository/` discovery failure does not prove file removal. Keep its state separately, never duplicate it across files. A new effective file verdict clears an inherited repository-wide failure before merging all current failures. Count repository failures separately from file verdicts.
+
+Suppose A succeeds for `kernel/kernel.spec` but fails for `kernel/haoc-kernel.spec`. B retries only the latter and succeeds. C skips the former without rebuilding the latter. Both keys in C map to `Succeeded`, with no history traversal on read.
+
+**Persistence and confirmation.** GET this round's result by name on every pass, including after restart. Only on confirmed absence, recheck the same parent UID, `Processing/publish` and no deletion marker, then POST the complete object once under the [API Server contract](ebs-apiserver.md#build-result). These checks override Section 4's reuse by existence.
+
+| Outcome | Action |
+| --- | --- |
+| Successful POST | Verify the response object; treat an incomplete response as unknown. |
+| 409 AlreadyExists or unknown outcome | GET once more to confirm. On confirmed absence requeue after 1s, never replay in the same round. Classify failed confirmation reads as read errors. |
+| Existing object | Verify Project, name, controller owner kind, name and UID, and no deletion marker. Compare every key and value in `status.specResults`, ignoring order, server-generated UID, resourceVersion and timestamps. Only a full match permits success. Never overwrite or delete a mismatch. |
+
+After Ready, missing inputs, conflicting results and failed writes leave the Build in `Processing/publish`. Neither republish nor set PublishSucceed. Back off 429, 5xx and timeouts under 5.6. For deterministic errors such as ownership or content mismatches and oversized requests, log the Project, Build, baseline and reason, alert and retry on periodic reconciliation after repair. The next non-single Build on this target waits. If abort commits first, stop business progression. Any persisted result stays hidden until cleanup under 5.7.
+
+**Rollout.** Drain in-flight publications. Deploy API Server and its index, then Controller Manager, then enable reads. Do not backfill automatically. After an upgrade or rollback to a baseline without a result, first publish a full Build for that Project and architecture.
 
 ### 5.6 Error classification and queue results
 
@@ -252,18 +290,18 @@ Route write errors by `WriteError.Outcome` first (Section 7.3). Only `Rejected` 
 | --- | --- |
 | Build absent, terminal, or unchanged | Zero result + `nil` |
 | Return after writing `baseBuildRef`; wait for Snapshot Active, BuildInfo Completed, or RpmRepo release Ready/Failed | Zero result + `nil`; periodic PollingSource resync checks again |
-| Child POST returns 409 AlreadyExists (priority rule) | GET and reuse under Section 4, then return the phase result; no generic Conflict reentry. On GET NotFound, ensure again after 1s |
+| Child POST returns 409 AlreadyExists | Verify complete BuildResult under [5.5](#build-result); for other children use Section 4 instead of generic Conflict handling |
 | `/status` or another write returns 409 Conflict, excluding AlreadyExists above | `ReconcileResult{RequeueAfter: 1s}` + `nil`; GET and recompute next round. Avoid immediate reentry and conflict hot loops |
 | Transient API error (404, 408, 429, 5xx, network failure, timeout; confirm Unknown writes first) | Zero result + original error; BaseController uses `AddRateLimited`, then ongoing slow exponential backoff after `--controller-max-retries` |
 | 429 / 503 with `Retry-After` | Zero result + `client.WriteError` carrying RetryAfter; framework reenters after that delay |
 | Permanent API/configuration error, invalid `(phase, stage)`, input or client error | Do not write a business terminal state or failure condition. Log and return zero result + `controller.NewPermanentError(err)`. Forget clears this queue backoff only; periodic resync can reenqueue |
-| Deterministic build/publication failure or confirmed missing Processing dependency, after terminal state and condition are written together | Zero result + `controller.NewPermanentError(err)`; terminal state ends this key's business progression |
+| Baseline rejection under 5.2, deterministic build/publication failure or confirmed missing Processing dependency, after terminal state and condition are written together | Zero result + `controller.NewPermanentError(err)`; terminal state ends this key's business progression |
 | Unknown write outcome | Confirm under Section 7.3, then return according to the applicable row |
 
 Conventions:
 
 - Interpret NotFound by resource and operation; AlreadyExists precedes generic Conflict. Permanent API rejection (400/401/403/422), configuration, input, and client errors must not write business terminal states or failure conditions. Invalid static configuration stops initialization under Section 2.1.
-- Confirmed failures under Sections 5.4 / 5.5 and missing Processing dependencies under Section 4 write Failed. Return a business PermanentError only after the terminal state and conditions are successfully written or confirmed. Otherwise return the classified write error.
+- Return a business PermanentError only after the terminal state and conditions are written or confirmed. Otherwise return the classified write error.
 - If `err != nil`, return a zero `ReconcileResult`, avoiding the framework's `invalid-result-with-error` log.
 - Normal waits return zero result + `nil`, not errors that inflate error metrics and add backoff.
 - Use `RequeueAfter` only when a check must occur sooner than periodic polling.
@@ -281,7 +319,7 @@ Deletion is a separate reconciliation branch within Build Controller, using Sect
 - The [apiserver deletion entry](ebs-apiserver.md#build-deletion-finalizers) validates eligibility: abort nonterminal Builds first; only the latest published Build of a target can be deleted, subject to dependency and concurrency checks. The Controller handles accepted deletion markers without reevaluating eligibility during cleanup.
 - At Build creation, apiserver sets `metadata.finalizers: [ebs.io/build-cleanup]`; dry-run returns defaults without persistence. The Controller must confirm this finalizer before normal orchestration.
 - DELETE only marks `metadata.deletionTimestamp`; it does not change phase/stage to Aborted/Failed or clear finalizers. Repeated DELETE is idempotent. Cleanup precedes the business terminal guard.
-- Build Controller cleans only its own BuildInfo, Snapshot, and RpmRepo in the order below. Missing BuildInfo means that direct child is finished; do not scan or clean Job, OldJob, or BuildGraph across ownership levels. Treat a single Build's uncreated RpmRepo as NotFound. Project, Config, Script, Runner, the baseline Build, and its children are outside scope.
+- Build Controller cleans only its direct children in the order below. Missing BuildInfo means that direct child is finished; do not scan or clean Job, OldJob, or BuildGraph across ownership levels. Treat a single Build's uncreated RpmRepo as NotFound. Project, Config, Script, Runner, the baseline Build, and its children are outside scope.
 - Build/BuildInfo Controllers never call Artifact Manager directly or remove child finalizers. Job Controller owns archive and OldJob data cleanup; see [Job Controller 6.4](../../zh/design/controller-manager~job-controller.md#64-oldjob-数据清理). RpmRepo Controller cleans build-scoped staging and release repositories. Artifact Manager ordinary DELETE still protects current. RpmRepo Controller explicitly rolls back or withdraws publication first.
 - The server filters out deleting Builds with `metadata.deletionTimestamp=null` before selecting the latest published baseline. Once `current` no longer points to the deleting Build, RpmRepo Controller can request admission release while child and finalizer cleanup continues.
 
@@ -292,20 +330,23 @@ Deletion is a separate reconciliation branch within Build Controller, using Sect
 
 **Execution order**
 
-Published Builds wait for RpmRepo CleanupReady=True before deleting any child. The deleting-Build polling source
-enqueues RpmRepo reconciliation, which confirms rollback/withdrawal and release cleanup before acknowledging CleanupReady.
+**Deletion gate.** For publication-enabled non-single Builds, wait for `CleanupReady=True` on an existing same-name RpmRepo before deleting any direct child, including after an abort before terminal success. RpmRepo Controller confirms detachment under its [deletion protocol](controller-manager~rpmrepo-controller.md#删除收敛与父资源协作). A confirmed absent RpmRepo does not block cleanup.
 
 1. Use the same queue key for business and deletion reconciliation of a Build. GET the latest Build and confirm UID, deletionTimestamp, and cleanup finalizer. NotFound or changed UID ends the old cycle; without its own finalizer, do not take over another finalizer.
-2. Stop producing derived resources and clean direct children from current state. Retain the finalizer on read errors; NotFound means absence. Never CREATE in deletion. RpmRepo Controller concurrently converges registered Artifact Manager operations; its checkpoints block Job/OldJob cleanup and, for published Builds, all child deletion, not BuildInfo's deletion marker or BuildGraph cleanup.
+2. Stop producing children and check the gate above. Requeue with delay while waiting. Preserve the finalizer on read errors. NotFound means the corresponding child is absent. Never CREATE during deletion.
 3. GET same-name BuildInfo. If not deleting, confirm `ebs.io/buildinfo-cleanup` and issue conditional DELETE without orchestrating its children. Then read and conditionally DELETE Snapshot, without waiting for BuildInfo to disappear; continue Snapshot handling even when BuildInfo is already deleting. BuildInfo's finalizer independently advances BuildGraph and Job/OldJob cleanup; neither depends on Snapshot. See the [BuildInfo deletion protocol](../../zh/design/controller-manager~buildinfo-controller.md#buildinfo-删除与-build-删除协作). Accepted DELETE is not completed cleanup.
-4. Read and conditionally DELETE RpmRepo only after BuildInfo GET or DELETE returns NotFound, ensuring lower-level tasks no longer use its repositories. RpmRepo Controller drains in-flight operations, confirms CleanupReady, cleans this Build's repositories, and removes `ebs.io/rpmrepo-cleanup`. All three cleanup methods use the same confirmation rules: GET/DELETE NotFound means gone; deleting objects or accepted DELETE require subsequent reads. Build Controller never removes child finalizers.
-5. GET the latest direct children each round. Once BuildInfo, Snapshot, and RpmRepo are all absent, GET Build again and remove only its own finalizer using the latest resourceVersion, preserving other finalizers and all spec/status fields. Apiserver physically deletes Build when the last finalizer is removed.
+4. Read and conditionally DELETE RpmRepo only after BuildInfo GET or DELETE returns NotFound, ensuring lower-level tasks no longer use its repositories. RpmRepo Controller drains in-flight operations, confirms CleanupReady, cleans this Build's repositories, and removes `ebs.io/rpmrepo-cleanup`. All cleanup methods use the same confirmation rules: GET/DELETE NotFound means gone; deleting objects or accepted DELETE require subsequent reads. Build Controller never removes child finalizers.
+5. GET the latest direct children each round. Once all applicable direct children are absent, GET Build again and remove only its own finalizer using the latest resourceVersion, preserving other finalizers and all spec/status fields. Apiserver physically deletes Build when the last finalizer is removed.
+
+**BuildResult cleanup.** Once the gate clears, delete this Build's same-name result alongside BuildInfo and Snapshot, including any result left before the terminal write. Verify controller owner UID and condition DELETE on the result's own UID/resourceVersion. Reread on conflict or lost response; preserve the finalizer and alert on ownership mismatch. Confirm absence before declaring completion. Skip single and publication-disabled Builds.
+
+Delete only this version's result. After rollback, read the previous effective release's result without replaying history or modifying other versions.
 
 **Stopping dispatch and concurrency boundaries**
 
 - Do not use cross-Controller in-process locks. Each Controller's workqueue serializes business and deletion reconciliation for its own key. Controllers cooperate through deletionTimestamp, RpmRepo drain confirmation, and finalizers. Publication scans only enqueue other candidates; they must not advance another RpmRepo inside the current key.
 - Controllers gate production on parent state. Build Controller rereads direct children each round; BuildInfo Controller fully rescans Job/OldJob without reusing previous pagination snapshots. Apiserver retains BuildGraph owner-UID validation but does not reread parents in generic creation paths.
-- Confirm a persisted RpmRepo checkpoint before submitting an Artifact Manager operation. During deletion, release-repository DELETE persistently stops new submissions and activation, waits for accepted tasks to drain, and cleans release versions. After 204, clear the checkpoint and set CleanupReady, permitting BuildInfo to clean Jobs. Keep the staging repository until BuildInfo cleanup completes and RpmRepo itself enters deletion. See [RpmRepo deletion](../../zh/design/controller-manager~rpmrepo-controller.md#删除收敛与父资源协作). Failed/aborted business states retain checkpoints; deletion sources continue reconciliation.
+- Persist the RpmRepo checkpoint before submitting an Artifact Manager operation. Failure or abort retains checkpoints for deletion reconciliation to drain.
 - Child creation does not persist a request registration. Normal recovery relies on deterministic names, AlreadyExists identity checks, and complete scans. Deletion uses currently visible objects; timeout, cancellation, or process restart does not prove the server stopped processing. Under extreme failures, CREATE may persist after the final scan and leave children after parent deletion. Operations staff must verify ownership and clean such remnants. Repeated scans reduce this risk but are not a cross-storage creation barrier or a zero-remnant guarantee.
 - The initial version requires one active Controller Manager. Apiserver may run multiple instances but does not provide distributed producer exclusion. External business flows must not bypass Controllers to create derived resources or submit Artifact Manager tasks directly.
 - Job archival uses the existing source archive finalizer, frozen snapshot, and OldJob deletion-marker handoff. New retain checks the parent Build; registered migrations continue, and deletion upgrades retain to delete. Before the source Job disappears, the archive must be persisted and Search-visible. Scan Jobs before OldJobs to avoid a window where both are invisible.
@@ -325,15 +366,13 @@ enqueues RpmRepo reconciliation, which confirms rollback/withdrawal and release 
 
 | Type | Meaning | When to write `status="True"` | When to write `status="False"` |
 | --- | --- | --- | --- |
-| `BuildSucceed` | All build and install dependencies succeeded | Successful aggregation after BuildInfo Completed under 5.4; reason/message BuildSucceeded | Failed aggregation after Completed: BuildFailed; BuildInfo Failed: BuildPayloadParseFailed; BuildInfo NotFound in Processing/build: ChildResourceMissing |
-| `PublishSucceed` | Publication succeeded | `RpmRepo.status.release.phase=Ready`; fixed reason/message PublishSucceeded | `release.phase=Failed`: PublishFailed; RpmRepo NotFound in Processing/publish: ChildResourceMissing. No condition while an existing release is nonterminal |
+| `BuildSucceed` | All build and install dependencies succeeded | Successful aggregation after BuildInfo Completed under 5.4; reason/message BuildSucceeded | Baseline rejection under 5.2; failed aggregation after Completed: BuildFailed; BuildInfo Failed: BuildPayloadParseFailed; BuildInfo NotFound in Processing/build: ChildResourceMissing |
+| `PublishSucceed` | Publication succeeded | Successful completion under 5.5 including result confirmation; fixed reason/message PublishSucceeded | `release.phase=Failed`: PublishFailed; RpmRepo NotFound in Processing/publish: ChildResourceMissing. No condition while an existing release is nonterminal |
 
 Phase rules:
 
-- Pending/Prepared and waiting/running portions of Processing/build and Processing/publish write no conditions.
-- Record build and publication outcomes as above. Derive PublishSucceed directly from release.phase, not RpmRepo.status.conditions.
-- Skipping publication produces no publication-result condition; see Section 5.4 for the write set.
-- Preserve written conditions through terminal state; do not delete or rewrite them merely because the phase changes. Fixed reasons are `BuildSucceeded`, `BuildFailed`, `BuildPayloadParseFailed`, `PublishSucceeded`, `PublishFailed`, and `ChildResourceMissing`; do not add intermediate reasons.
+- Write no conditions while waiting. Terminal baseline rejection sets only BuildSucceed. Skipping publication sets no PublishSucceed.
+- Preserve written conditions through terminal state. Do not copy RpmRepo.status.conditions.
 
 Condition merge helper:
 
@@ -350,7 +389,7 @@ func MergeCondition(
 
 - Match by `type` and update `status`, `reason`, `message`, and `observedGeneration`.
 - Set `observedGeneration` to `Build.metadata.generation`; apiserver increments it only on spec changes.
-- Use the same fixed phrase as reason for message: `BuildSucceeded` / `BuildFailed` / `BuildPayloadParseFailed` / `PublishSucceeded` / `PublishFailed` / `ChildResourceMissing`. Keep dynamic details in BuildInfo conditions or logs, not Build conditions.
+- Use the same fixed phrase for message and reason. Keep dynamic details in BuildInfo conditions or logs.
 - The caller supplies `now`, the UTC value of this Sync round's single `clock.Now()` call (Section 6.2). The helper is pure: no Clock and no `time.Now()`.
 - On first insertion, set `lastTransitionTime=now` and return `changed=true`.
 - For an existing type, update `lastTransitionTime` only when `status` changes. Preserve it when only reason, message, or observedGeneration changes.
@@ -397,7 +436,7 @@ Use the typed client's `WriteError.Outcome` for all failed creations and status 
 
 - **NotSent:** the request was not sent. Retryability depends on the cause; do not confirm. Local input, object-type, target-path, or metadata validation errors return zero result + `controller.NewPermanentError(err)`. Transient network errors/timeouts return zero result + the original error for framework backoff. If the Manager context is canceled, return zero result + `ctx.Err()` without further requests or background confirmation. Outcome selects handling, not retryability.
 - **Rejected:** an explicit response was received, including explicit 408, 429, and 5xx. Apply Section 5.6 without confirmation. Creation AlreadyExists reuse still precedes generic Conflict reentry.
-- **Unknown:** the client cannot establish the write outcome, for example after a connection break or unparseable response. Do not replay the original PUT or confirm a previous write against a target calculated for the next phase. Confirm the original intent below; confirm child existence under Section 4 for creation.
+- **Unknown:** the client cannot establish the write outcome, for example after a connection break or unparseable response. Do not replay the original PUT or confirm a previous write against a target calculated for the next phase. Confirm the original intent below.
 
 **Original write intent and comparison scope**
 
@@ -420,7 +459,7 @@ For example, if Pending → Prepared persisted but its response was lost, a GET 
 
 Write intent is in-memory state for this round only; it is neither cached across rounds nor persisted. After restart, there is no need to reconstruct or confirm the pre-crash request: PollingSource requeues, GET reads persisted state, and Section 5 reconciles normally or stops if terminal.
 
-Child creation uses the same outcome classification but confirms existence and reuses objects under Section 4's create-only ensure rules, not the Build status comparison above.
+Child creation uses the same write-error classification. Confirm Snapshot, RpmRepo and BuildInfo existence under Section 4; confirm BuildResult ownership and full contents under [5.5](#build-result).
 
 ## 8. Operational boundaries and recovery
 
@@ -437,7 +476,7 @@ Recover business progress from `Build.status`, incremental `Build.spec.packages`
 | Between ensure operations, after a child was created | GET and reuse it on the first reconciliation; no duplicate creation (Section 4) |
 | Before `/status` write | Recalculate from unchanged persisted status and write the same target |
 | After an unknown `/status` outcome | Original intent is lost; GET persisted Build and reconcile its current phase/stage, or stop if terminal. Do not restore the old request or compare a newly generated target to confirm it |
-| Before/after reading RpmRepo release outcome | Read RpmRepo under 5.5; absence writes Failed/publish under Section 4. Wait if release is not Ready/Failed; otherwise write the corresponding terminal state. Stop updating once Build is terminal |
+| Before/after reading the release or creating BuildResult | Resume under 5.5 and verify persisted state; stop if Build is terminal |
 | Before a terminal write | Recalculate from current phase/stage and write the same terminal state as without the crash; stop after observing terminal state |
 
 Availability: only one active controller-manager instance is supported; leader election is not implemented. resourceVersion protects ordinary writes, but deletion coordination does not support multiple active Controllers. Do not treat multiple replicas as supported with cleanup enabled; complete cross-instance coordination for Section 5.7 before scaling out.
@@ -453,7 +492,7 @@ The `build` initializer is registered and enabled by default with `--controllers
 ### 8.3 Preconditions
 
 - Build validation: apiserver requires nonempty `Build.spec.packages` for single/specified, with the repository portion of every selector present in `Project.spec.packageRepos`; multiple names are allowed. It clears packages when creating full/incremental. Main-resource Update permits incremental `spec.packages` changes only in Pending, with all other spec fields unchanged. Build Controller derives values from this round's Snapshot; an empty array is allowed. Ordinary users cannot modify this field, and it becomes immutable after Prepared. Single selects by the deduplicated name set in B.2; specified still copies all repositories.
-- RpmRepo Controller resolves repositories, publishes, and advances `RpmRepo.status`. Build consumes `RpmRepo.status.release.phase` and `.contentURL`. The public API already defines `RpmRepoStatus.repository` / `release` / `conditions` (see `api/ebs/v1/types.go` and [data models](data-models.md)). Build waits in Processing/publish until that Controller is ready.
+- RpmRepo Controller manages staging and publication. Build Controller consumes `status.release.phase` under 5.5 and does not depend on `release.contentURL`.
 - Companion consumption contract: RpmRepo Controller's polling/publication candidate filters and entry terminal checks exclude Skipped, Ready, and Failed. Single creates no RpmRepo, new staging-repository version, or formal publication.
 
 ### 8.4 Assumptions and limitations
@@ -477,10 +516,11 @@ projects:       get
 snapshots:      get, create, delete
 rpmrepos:       get, create, delete
 buildinfos:     get, create, delete
+buildresults:   get, create, delete
 configs:        get
 ```
 
-Project is read-only. Normal operation updates Build.status and, only during incremental Pending, Build.spec.packages. Deletion removes the Controller's own Build finalizer and deletes/confirms Snapshot, BuildInfo, and RpmRepo under Section 5.7. It never writes child status directly, accesses Runner, or sends Build DELETE.
+Project is read-only. Normal operation updates Build.status and, only during incremental Pending, Build.spec.packages. Deletion removes the Controller's own Build finalizer and deletes and confirms the absence of direct children under Section 5.7. It never writes child status directly, accesses Runner, or sends Build DELETE.
 
 Reuse Controller Manager's mTLS client identity. Component-level API authorization is not implemented; see [apiserver authentication and deployment boundaries](ebs-apiserver.md#internal-mtls-authentication-and-authorization). Build Controller neither calls the publication backend nor holds publication credentials; RpmRepo Controller owns that caller identity.
 
@@ -507,7 +547,7 @@ build_controller_ensure_terminating_total
 - Direct-child cleanup: single/full, missing BuildInfo/Snapshot/RpmRepo, ownership conflicts, UID/resourceVersion changes, other blocking finalizers, and recovery from deletion failures. Missing BuildInfo must not trigger lower-level resource APIs.
 - Deletion order: under 5.7, the first BuildInfo DELETE and Snapshot DELETE may occur in the same round. Snapshot deletion retries independently while BuildInfo is deleting or blocked. Do not read/delete RpmRepo before BuildInfo disappears; retain Build's finalizer until all direct children are gone.
 - Recovery and races: reread direct children after restart; simulate DELETE Unknown both with and without persistence; GET again next round. Confirm original intent for Unknown finalizer removal. Discard stale decisions when the final GET's resourceVersion changes. Validate in-flight server writes and restart recovery separately under 10.3.
-- Ownership boundaries: Build cleans only its directly created BuildInfo, Snapshot, and RpmRepo. Lower-level Controllers clean Job/OldJob data, reflected by the BuildInfo finalizer; RpmRepo's finalizer reflects repository cleanup. Build performs no file operations and deletes no baseline Build resources.
+- Ownership boundaries: Build cleans only its direct children, including BuildResult. Lower-level Controllers clean Job/OldJob data, reflected by the BuildInfo finalizer; RpmRepo's finalizer reflects repository cleanup. Build performs no file operations and deletes no baseline Build resources.
 - State machine: Pending → Prepared → Processing/build → Processing/publish → terminal, including every terminal branch and waiting state.
 - State guards: invalid `(phase, stage)` (such as Processing with empty stage or Pending with publish) must leave phase/stage unchanged, never call `UpdateBuildStatus`, and return zero result + `controller.NewPermanentError`.
 - Pure functions: test `MergeCondition` insertion/status transitions with supplied now; identical values with changed now still return `changed=false`; reason/message/observedGeneration-only changes return `changed=true` but preserve transition time. observedGeneration comes from metadata.generation. Cover buildType branches.
@@ -520,7 +560,10 @@ build_controller_ensure_terminating_total
 - Confirmation comparisons and failures: missing/mismatched target fields return `RequeueAfter: 1s` and force a fresh reconciliation. Changed resourceVersion, unrelated status, or condition ordering must not invalidate confirmation. NotFound, different UID, external Aborted, or deletion must not cause a write. Failed GET or canceled context must not replay PUT or launch background confirmation.
 - Queue mapping under 5.6: absent/terminal/unchanged Builds and all waits (Snapshot Active, BuildInfo Completed, RpmRepo release) return zero + `nil`; 409 returns `ReconcileResult{RequeueAfter: 1s}` + `nil`; transient errors including child POST 404 return zero + original error; permanent errors return zero + PermanentError. Every non-nil error must accompany a zero result.
 - Ensure idempotency: reuse GET hits and creation 409, and GET-confirm Unknown. Creation 404 returns zero + original WriteError with backoff, no Build.status write or confirmation GET, and a `reason=CreateRejected` log containing kind, `status=404`, `retryable=true`. Creation 400/401/403/422 returns PermanentError and logs `retryable=false`.
-- Phase read scope: existing BuildInfo in Prepared/Processing/build must not cause Snapshot/RpmRepo GET; existing RpmRepo in Processing/publish must not cause Snapshot/BuildInfo GET. Consume release results directly. Loss of an earlier child alone must not trigger full-chain scans or recreation.
+- Phase read scope: existing BuildInfo in Prepared/Processing/build must not cause Snapshot/RpmRepo GET. Do not read merge inputs while waiting for a release or on release failure.
+- BuildResult: cover full reset, independent sibling specs, empty increments, skipped entries, removed repositories and discovery failures. Verify zero access for single and publication-disabled Builds.
+- Distinguish unresolved and empty references, missing named results, valid empty maps, ownership mismatches and read errors. Verify terminal baseline rejection without children, exact-match reuse after 409, lost responses or restart, and no success on oversized writes.
+- Abort after activation and after result creation. Verify Aborted is preserved and results stay hidden. Deletion waits for CleanupReady; test lost rollback responses, consecutive rollbacks, first-release withdrawal and newer activation.
 - Snapshot readiness gate: non-single Pending does not GET/Create RpmRepo until Snapshot is Active. Single enters Prepared after Active. Prepared only ensures BuildInfo, without rechecking earlier children. An unavailable staging-repository version must not block normal phase progression.
 - RpmRepo baseline seeding: for non-single with nonempty baseBuildRef.Name, read the historical same-name RpmRepo exactly once. CreateRpmRepo has no spec, copies both status.repository.repositoryUID and contentURL, and leaves release/conditions empty. With `{}`, perform no historical read and keep repository nil. Historical NotFound or missing repository/UID/URL still creates without either field, logs `BaseRepositoryUnavailable`, and neither terminates Build nor delays reentry. Network/timeout/408/429/5xx read failures are retryable, make zero CreateRpmRepo/UpdateBuildStatus calls, retain Pending, and log `BaseRepositoryReadFailed retryable=true`. 401/403/400/422 and response identity errors return PermanentError with no creation and `retryable=false`. Existing RpmRepo, including deleting objects, never causes baseline rereads or overwrite; reentry/restart after creation does not repeat them.
 - RpmRepo target labels: CreateRpmRepo metadata.labels is **exactly** `{ebs.io/target-arch: <Build.spec.arch>}`, with or without inherited baseline. Non-single covers both; single creates no RpmRepo. Existing RpmRepo is reused **without adding or changing** labels.
@@ -542,7 +585,7 @@ build_controller_ensure_terminating_total
 
 ### 10.2 Integration tests
 
-- Successful publication: release Ready causes one `/status` write with Build Success, stage publish, nonempty endTime, and `PublishSucceed=True/PublishSucceeded`.
+- Successful publication: meeting all success criteria in 5.5 causes one `/status` write with Build Success, stage publish, nonempty endTime, and `PublishSucceed=True/PublishSucceeded`.
 - Failed publication: release Failed writes Failed/publish, nonempty endTime, and `PublishSucceed=False/PublishFailed` together, preserving BuildSucceed.
 - Waiting: absent release or Pending/Creating writes no Build.status and returns zero + `nil`; after publication settles, the next round reaches the same terminal state.
 - Skipped publication: non-single publish=false writes Success or Failed/build according to build result, with endTime and BuildSucceed; no PublishSucceed and no consumption/wait for release. Existing BuildInfo causes no RpmRepo GET.
@@ -605,11 +648,19 @@ type Client interface {
     GetSnapshot(ctx context.Context, project, name string) (*v1.Snapshot, error)
     GetRpmRepo(ctx context.Context, project, name string) (*v1.RpmRepo, error)
     GetBuildInfo(ctx context.Context, project, name string) (*v1.BuildInfo, error)
+    GetResultSnapshot(ctx context.Context, project, name string) (*v1.Snapshot, error)
+    GetBuildResult(ctx context.Context, project, name string, metadataOnly bool) (*v1.BuildResult, error)
 
     // Child creation (create-only).
     CreateSnapshot(ctx context.Context, project string, obj *v1.Snapshot) (*v1.Snapshot, error)
     CreateRpmRepo(ctx context.Context, project string, obj *v1.RpmRepo) (*v1.RpmRepo, error)
     CreateBuildInfo(ctx context.Context, project string, obj *v1.BuildInfo) (*v1.BuildInfo, error)
+    CreateBuildResult(ctx context.Context, project string, obj *v1.BuildResult) (*v1.BuildResult, error)
+
+    DeleteSnapshot(ctx context.Context, obj *v1.Snapshot) error
+    DeleteRpmRepo(ctx context.Context, obj *v1.RpmRepo) error
+    DeleteBuildInfo(ctx context.Context, obj *v1.BuildInfo) error
+    DeleteBuildResult(ctx context.Context, obj *v1.BuildResult) error
 
     // UpdateBuild also updates metadata.finalizers with optimistic locking, preserving spec/status; no DeleteCollection.
     // Build writes.
@@ -620,7 +671,7 @@ type Client interface {
 
 ### A.2 Path conventions
 
-Deletion reuses GetBuildInfo, GetSnapshot, and GetRpmRepo, adding only conditional deletion methods for direct children. DELETE carries observed UID/resourceVersion. Build Controller exposes no Job, OldJob, or BuildGraph cleanup interfaces.
+Deletion reuses GetBuildInfo, GetSnapshot, GetRpmRepo and GetBuildResult, adding only conditional deletion methods for direct children. DELETE carries observed UID/resourceVersion. Build Controller exposes no Job, OldJob, or BuildGraph cleanup interfaces.
 
 - Project: `GET /apis/ebs/v1/projects/{project}`. Project is cluster-scoped; the shared client's Get requires an empty namespace for projects.
 - Last successfully published Build: `GET /apis/ebs/v1/projects/{project}/builds?labelSelector=ebs.io/target-arch={arch}&fieldSelector=status.phase=Success,status.stage=publish,metadata.deletionTimestamp=null&limit=1`. Apiserver defaults to descending order; the path defines project scope.
@@ -672,9 +723,9 @@ Build.spec.arch specifies the build architecture. Read the distribution from the
 | `Build.spec.packages` | User (single/specified) or Build Controller (incremental) | Empty for full. Incremental starts empty; after Snapshot Active, this Controller writes repository names or `repository/file.spec` keys as dependency-expansion seeds, not the final build set |
 | `Build.spec.arch` | User submission | Immutable after creation |
 | `Build.spec.publish` | User submission, defaulted by apiserver | Non-single only; defaults to true when omitted and is immutable after creation. See data-model BuildSpec for publication inputs |
-| `Build.status.phase` / `Build.status.stage` | Build Controller | Advances Pending → Prepared → Processing; determines publish terminal state from RpmRepo.status.release.phase and writes stage publish |
+| `Build.status.phase` / `Build.status.stage` | Build Controller | See Section 3 for transitions and 5.5 for publication confirmation |
 | `Build.status.startTime` / `Build.status.endTime` / `Build.status.baseBuildRef` | Build Controller | startTime on entering Processing; endTime on terminal entry. baseBuildRef only during non-single Pending: nil means unresolved, `{}` means no previously published Build |
-| `BuildSucceed` / `PublishSucceed` (`Build.status.conditions`) | Build Controller | BuildInfo Failed gives False/BuildPayloadParseFailed; Completed aggregates specResults. PublishSucceed derives from release.phase (Ready → True, Failed → False). See Section 4 for missing direct dependencies |
+| `BuildSucceed` / `PublishSucceed` (`Build.status.conditions`) | Build Controller | See 6.1 for conditions and reasons |
 
 ### B.2 Snapshot
 
@@ -746,14 +797,7 @@ status:
 - Send repositoryUID/contentURL as a pair. Do not initialize release, transition, sourceJobNames, or conditions; without a usable baseline keep repository nil. Never fill or overwrite initial status on existing objects.
 - Include `ebs.io/target-arch: <Build.spec.arch>` at creation so RpmRepo can be queried/grouped by target. Include it once in the create request; never add/change metadata on an existing same-name RpmRepo.
 
-After publication, consume only the following release fields; see data models for the complete structure:
-
-```yaml
-status:
-  release:
-    phase: Ready
-    contentURL: <stable-endpoint-url>
-```
+Field sources:
 
 | Field | Source / writer | Notes |
 | --- | --- | --- |

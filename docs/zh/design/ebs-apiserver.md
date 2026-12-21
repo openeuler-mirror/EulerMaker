@@ -121,7 +121,7 @@ apiVersion: ebs/v1
 | Config | Elasticsearch | - | `/apis/ebs/v1/configs` | 否 | - |
 | Script | Elasticsearch | - | `/apis/ebs/v1/scripts` | 否 | - |
 
-[BuildResult](data-models.md#build-result) 仅支持集合 POST、按 Build 名称 GET 和条件 DELETE。GET 支持 `includeFields=metadata`。结果不存在时返回 404，响应标明资源和名称。ES 索引不可用时返回 503，调用方不能据此判定基线缺失。Build Controller 写入和 Gateway 查询尚未接入。
+[BuildResult](data-models.md#build-result) 仅支持集合 POST、按 Build 名称 GET 和条件 DELETE。GET 支持 `includeFields=metadata`。结果不存在时返回 404，响应标明资源和名称。ES 索引不可用时返回 503，调用方不能据此判定基线缺失。Build Controller 在确认结果后写入发布成功状态。Gateway 查询尚未接入。
 
 历史 Job 提供 `oldjobs` 读删入口，Gateway 仅开放读取。Job `/archive` 及 finalizers 子资源供内部生命周期处理使用；接口与存储契约见 [历史 Job 归档](#历史-job-归档ebs-oldjobs)。Job 的主存储仍为 etcd。
 
@@ -651,7 +651,7 @@ Build 创建时由服务端加入 `ebs.io/build-cleanup` finalizer，保留调�
 
 Controller Manager 通过带 resourceVersion 的 Build 主资源更新移除自身 finalizer，保留 spec/status 与其它 metadata；普通更新仍禁止修改 status。删除中禁止更改 spec、清除 deletionTimestamp 或新增 finalizer。最后一个 finalizer 被移除时走实际删除及占用释放回调；仅标记删除不能释放非终态 Build 的目标占用。已终态 Build 的运行占用此前按终态规则释放；非 single 删除另持有持久化准入占用，发布入口脱离确认后提前释放；物理删除仍兜底释放自己的占用。Gateway 不开放 Build PUT/PATCH，所以用户不能借该入口绕过清理。
 
-完整清理流程由 [Build Controller 7.7](controller-manager~build-controller.md#77-build-删除与派生-api-资源清理) 定义：服务端不在 DELETE 请求中同步遍历子对象，也不调用 Artifact Manager。没有通用 ownerReferences 垃圾回收能力，不把 propagationPolicy 解释为已实现的级联承诺。
+完整清理流程由 [Build Controller 5.7](controller-manager~build-controller.md#77-build-删除与派生-api-资源清理) 定义：服务端不在 DELETE 请求中同步遍历子对象，也不调用 Artifact Manager。没有通用 ownerReferences 垃圾回收能力，不把 propagationPolicy 解释为已实现的级联承诺。
 
 BuildInfo 创建时同样加入 `ebs.io/buildinfo-cleanup`。BuildInfo Controller 持有该 finalizer，清理所属 Job、OldJob、BuildGraph 后通过主资源 Update 移除；DELETE 不改变业务终态。单独删除 BuildInfo 不删除父 Build；删除期间由 Controller 停止该对象的派发与图生产。
 

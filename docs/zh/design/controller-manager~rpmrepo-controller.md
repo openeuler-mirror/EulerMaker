@@ -475,17 +475,17 @@ Manager context 已取消时返回零值 + `ctx.Err()`，停止后续请求，�
 
 ## 7. 删除收敛与父资源协作
 
-删除已发布 Build 时，先调用 Artifact Manager 按 `Build.status.baseBuildRef` 回滚，引用为空则撤销发布。返回 202 或回滚失败时保留准入占用、子资源和 finalizer。返回 204 表示旧构建已停止发布，且已持久化确认 `current` 不再指向它。此时携带 Build 的 UID 和 resourceVersion 调用 API Server 的 `POST builds/{name}/release-admission`，成功后再清理发布仓。
+**发布入口脱离。** 业务中止只停止调谐，不撤销已受理的激活。Artifact Manager 可能已经切换 `current`，而 Build 在确认结果或写成功终态前被中止。删除时不能用 `Success/publish`、release.phase 或 BuildResult 是否存在判断是否需要回滚。
 
-如果释放请求的响应丢失，下一轮可以重试回滚和释放。`current` 指向其他版本或不存在时，回滚保留现状。重复释放不会影响新构建的准入占用。
-
-未发布 Build 在发布操作排空、发布仓删除确认后请求释放准入占用。两种路径都必须完成发布仓清理才能确认 `CleanupReady`，之后继续清理 Job 和过程仓。轮询源包括删除中的 Build、BuildInfo 和 RpmRepo，以覆盖已进入终态的 RpmRepo。
+1. 父 Build 删除中且开启发布时，即使是 Failed 或 Aborted，也先对本 Build 调用 [Artifact Manager 回滚接口](artifact-manager.md#104-按-build-删除过程仓和发布仓)。使用固化的 `status.baseBuildRef.name`，已解析的 `{}` 表示撤销首次发布；RpmRepo 已存在但引用仍为 nil 属于异常，保留检查点并告警，不能当作撤销。接口先停止接收并排空，再仅当 `current` 指向本 Build 时切换；已指向其他版本或不存在则不改动。
+2. 202 等待重试；回滚目标不可用、请求失败或结果未知时保留准入占用与 finalizer，重试同一目标，不改选历史版本。只有回滚 204 才携带 Build UID 和 resourceVersion 调用 `POST builds/{name}/release-admission`，确认释放后再删除发布仓。响应丢失可重试，不覆盖新发布或释放新构建的占用。
+3. `publish=false` 不调用回滚，发布仓 DELETE 确认后再释放删除占用。两条路径均须完成发布仓删除和准入释放才能写 `CleanupReady=True`；单独的回滚 204 不代表仓库已清理。仅 BuildInfo 删除或父 Build 已不存在时，不推断回滚目标或代为释放占用。
 
 apiserver 创建 RpmRepo 时加入 `ebs.io/rpmrepo-cleanup` finalizer。上层 DELETE 只设置 `deletionTimestamp`；RpmRepo Controller 排空在途操作，调用 Artifact Manager 清理本 Build 的过程仓和发布仓，确认完成后移除自身 finalizer，其他 finalizer 保持不变。直接删除 RpmRepo 同样适用，不依赖父 Build/BuildInfo 是否存在或删除中。
 
 对象自身未删除且未确认 CleanupReady 时，读取父 Build；NotFound、Build 或同名 BuildInfo 删除中均转入检查点排空，先于业务终态、BuildInfo 失败及普通恢复分支，不创建替代 RpmRepo。
 
-Controller 在自身队列 key 内检查 Build/BuildInfo 删除状态，停止新增仓库操作，调用 `DELETE /internal/v1/projects/{project}/builds/{buildName}/releases`。Artifact Manager 在 DELETE 内持久化停止标记、拒绝两类仓库的迟到提交及自动激活，并等待已受理任务结束，再删除发布版本。202 保留检查点并延迟 5 秒重入；只有 204 才在一次 CAS 中清空两个 transition 并写入 `CleanupReady=True`。此时过程仓仍保留供 Job 使用，BuildInfo 可以继续清理 Job/OldJob，不需要等待 RpmRepo 自身删除。无检查点或发布记录从未存在也必须执行 DELETE，以阻止迟到提交；404、冲突、网络或存储失败均不能确认完成。持久化、重启与错误契约见 [Artifact Manager Build 仓库清理](artifact-manager.md#104-按-build-删除过程仓和发布仓)。
+按上述顺序在自身队列 key 内调用 `DELETE /internal/v1/projects/{project}/builds/{buildName}/releases`。Artifact Manager 在 DELETE 内持久化停止标记、拒绝两类仓库的迟到提交及自动激活，并等待已受理任务结束，再删除发布版本。202 保留检查点并延迟 5 秒重入；DELETE 返回 204 且满足上述准入释放要求后，在一次 CAS 中清空两个 transition 并写入 `CleanupReady=True`。此时过程仓仍保留供 Job 使用，BuildInfo 可以继续清理 Job/OldJob，不需要等待 RpmRepo 自身删除。无检查点或发布记录从未存在也必须执行 DELETE，以阻止迟到提交；404、冲突、网络或存储失败均不能确认完成。持久化、重启与错误契约见 [Artifact Manager Build 仓库清理](artifact-manager.md#104-按-build-删除过程仓和发布仓)。
 
 CleanupReady 确认不可撤销，该 RpmRepo 后续不再提交新操作。apiserver 保证该条件为 True 时两个 transition 均为空，消费方只检查 Condition，不重复校验检查点。BuildInfo Controller 观察到确认后才可清理 Job/OldJob 输入；BuildGraph 不是物化输入，本地生产停止后即可独立清理。父资源删除阶段清理发布仓、保留过程仓；RpmRepo 删除阶段再清理过程仓。
 
@@ -653,7 +653,8 @@ rpmrepo_controller_status_update_unknown_total
 - 列表完整分页：分别覆盖 `ListJobs` / `ListRpmRepos` 的多页聚合、空页带 Continue、短页带 Continue、首页即空、Limit 默认值与自定义值、调用方 Continue 被清空且原参数未变；断言每页选择器与项目作用域不变。第二页失败、410、解码失败或 context 取消时返回 nil 集合与错误，下一次调用从首页开始；重复游标终止扫描。后续页含未消费 Job 或在途发布时不得遗漏，第一页成功但后续页失败不得触发任何物化、发布或 status 写入；
 - 首次发布完整复核：发布候选即使满足粗筛条件，只要还有未消费且未跳过的成功 Job（含后续分页中的 Job），就不得写发布检查点或提交发布；任意页读取失败不得按空候选处理。有未消费候选时断言重新入队同一对象 key；扫描期间过程仓版本变化时断言发布 CAS 冲突并重新调谐，不刷新 resourceVersion 重放。已有发布检查点时断言恢复原检查点、不重新选版本或调用发布策略；
 - finalizer 收敛：覆盖创建时注入且不重复、清理未确认时拒绝移除、在途操作等待、重启恢复、其他 finalizer 保留、主资源写入 Conflict/Unknown 确认；确认失败保留 finalizer，下一轮使用最新对象重算。
-- 仓库清理：父 Build/BuildInfo 删除时先通过发布仓 DELETE 停止生产、排空并清理发布版本，204 后写 CleanupReady，保留过程仓供 Job 清理；RpmRepo 自身删除时再清理过程仓。202/404/409/失败或未知结果保留检查点或 finalizer；两个接口均返回 204 后移除 finalizer。不按继承 repositoryUID 删除其它 Build 的仓库，重复请求可恢复。
+- 发布中止竞态：覆盖已受理但未激活、已激活但未写 BuildResult、已写结果但未写成功终态。验证回滚 202、目标不可用、204 响应丢失时的重入；确认不覆盖后来版本，不提前写 CleanupReady。
+- 仓库清理：父 Build/BuildInfo 删除时按第 7 节确认发布仓清理与适用的准入释放后写 CleanupReady，保留过程仓供 Job 清理；RpmRepo 自身删除时再清理过程仓。202/404/409/失败或未知结果保留检查点或 finalizer；两个接口均返回 204 后移除 finalizer。不按继承 repositoryUID 删除其它 Build 的仓库，重复请求可恢复。
 - 停止确认：未提交成功和可重试 Failed 的检查点可在发布仓 DELETE 204 后清空；202 延迟重入，404、传输/存储错误保留检查点。覆盖确认响应丢失、Controller 重启后重试，以及原本没有检查点时仍建立停止标记。
 - 候选跳过不阻塞：按时间排序构造多个无检查点候选，首个分别为 Build 缺失、标签不匹配、BuildInfo 未就绪或有未消费 Job，后一个已就绪；断言同轮跳过前者并推进后者。全部跳过时返回零值 + nil；临时读取错误或 PermanentError 不继续扫描；首个为异常在途对象时保留检查点并阻塞新发布。
 - 幂等：相同 UID 相同请求并发提交只产生一个版本；相同 UID 不同摘要按 `409` 收口；
@@ -689,6 +690,8 @@ type Client interface {
     GetProject(ctx context.Context, project string) (*v1.Project, error)
     GetBuild(ctx context.Context, project, name string) (*v1.Build, error)
     GetBuildInfo(ctx context.Context, project, name string) (*v1.BuildInfo, error)
+    GetResultSnapshot(ctx context.Context, project, name string) (*v1.Snapshot, error)
+    GetBuildResult(ctx context.Context, project, name string, metadataOnly bool) (*v1.BuildResult, error)
     GetRpmRepo(ctx context.Context, project, name string) (*v1.RpmRepo, error)
     // ListJobs 按项目作用域读取全部分页；成功返回完整集合，失败返回 nil、error。
     // 调用方以 labelSelector=ebs.io/build-name=<RpmRepo 名> 做服务端归属过滤，相位、spec-name 与 target-arch 在控制器侧校验。
