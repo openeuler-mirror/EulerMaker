@@ -32,6 +32,12 @@ func TestBuildPayloadValidation(t *testing.T) {
 		{"timeout_seconds: null", "timeout_seconds"},
 		{"timeout_seconds: true", "timeout_seconds"},
 		{"timeout_seconds: {kernel: 600}", "timeout_seconds"},
+		{"skip_check: true", ""},
+		{"skip_check: false", ""},
+		{"skip_check: 'true'", "skip_check"},
+		{"skip_check: null", "skip_check"},
+		{"skip_check: 1", "skip_check"},
+		{"skip_check: [kernel]", "skip_check"},
 	} {
 		t.Run(tc.payload, func(t *testing.T) {
 			project := validProject()

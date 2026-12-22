@@ -1101,6 +1101,7 @@ func TestDefaultRpmbuildBuildUID(t *testing.T) {
 			cmd.Stdin = strings.NewReader(localScript + `
 topdir=$PWD/rpmbuild
 spec=demo.spec
+skip_check=false
 use_root=false
 if [[ "$TEST_CASE" == root ]]; then use_root=true; fi
 if [[ "$TEST_CASE" == symlink ]]; then ln -s "$PWD" "$topdir"; fi
@@ -1136,7 +1137,7 @@ build_rpm
 	}
 }
 
-func TestDefaultRpmbuildScriptLoadsMacros(t *testing.T) {
+func TestDefaultRpmbuildScriptBuildOptions(t *testing.T) {
 	storage := &bootstrapScriptStorage{}
 	if err := ensureDefaultScript(context.Background(), storage); err != nil {
 		t.Fatal(err)
@@ -1148,7 +1149,7 @@ func TestDefaultRpmbuildScriptLoadsMacros(t *testing.T) {
 	const defaults = "%image_macro preserved"
 	macros := []string{"%_vendor openEuler", "%dist .oe2403sp3", "", "%literal $(touch must-not-exist)", "%multiline first\\\nsecond"}
 	for _, useRoot := range []bool{true, false} {
-		for _, mode := range []string{"configured", "missing", "null", "empty"} {
+		for _, mode := range []string{"configured", "missing", "null", "empty", "skip-check", "run-check"} {
 			t.Run(fmt.Sprintf("root=%t/%s", useRoot, mode), func(t *testing.T) {
 				dir := t.TempDir()
 				fields := map[string]any{
@@ -1165,6 +1166,8 @@ func TestDefaultRpmbuildScriptLoadsMacros(t *testing.T) {
 					fields["macros"] = nil
 				case "empty":
 					fields["macros"] = []string{}
+				case "skip-check", "run-check":
+					fields["skip_check"] = mode == "skip-check"
 				}
 				data, err := json.Marshal(fields)
 				if err != nil {
@@ -1196,13 +1199,18 @@ configure_repositories() { dnf_args=(); }
 configure_maven() { :; }
 archive_source_directories() { :; }
 collect_artifacts() { :; }
-check_installation() { :; }
+check_installation() { echo install-check >> "$TEST_DIR/calls"; }
 id() { echo 1000; }
 chown() { :; }
 verify_macros() { cmp "$TEST_DIR/expected" "$macro_home/.rpmmacros"; }
 dnf() { verify_macros; echo dnf >> "$TEST_DIR/calls"; }
 rpmspec() { verify_macros; echo rpmspec >> "$TEST_DIR/calls"; }
-rpmbuild() { verify_macros; echo rpmbuild >> "$TEST_DIR/calls"; }
+rpmbuild() {
+  verify_macros
+  [[ "$1" == --define && "$2" == "_topdir $topdir" ]]
+  shift 2
+  echo "rpmbuild $*" >> "$TEST_DIR/calls"
+}
 runuser() { test "$1 $2 $3" = '-u eulermaker --'; shift 3; (macro_home=$TEST_DIR/home/eulermaker; "$@"); }
 main
 `
@@ -1216,11 +1224,16 @@ main
 				cmd.Env = append(os.Environ(), "TEST_DIR="+dir)
 				cmd.Stdin = strings.NewReader(localScript + setup)
 				if output, err := cmd.CombinedOutput(); err != nil {
-					t.Fatalf("load RPM macros: %v\n%s", err, output)
+					t.Fatalf("run rpmbuild script: %v\n%s", err, output)
 				}
 				calls, err := os.ReadFile(filepath.Join(dir, "calls"))
-				if err != nil || string(calls) != "dnf\ndnf\nrpmspec\nrpmbuild\n" {
-					t.Fatalf("build calls = %q: %v", calls, err)
+				wantCalls := "dnf\ndnf\nrpmspec\nrpmbuild "
+				if mode == "skip-check" {
+					wantCalls += "--nocheck "
+				}
+				wantCalls += "-ba " + filepath.Join(dir, "example.spec") + "\ninstall-check\n"
+				if err != nil || string(calls) != wantCalls {
+					t.Fatalf("build calls = %q, want %q: %v", calls, wantCalls, err)
 				}
 				if _, err := os.Stat(filepath.Join(dir, "must-not-exist")); !os.IsNotExist(err) {
 					t.Fatalf("macro was evaluated by the shell: %v", err)

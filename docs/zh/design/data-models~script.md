@@ -52,6 +52,8 @@ PR 引用在 Snapshot 阶段解析，完整引用保留在 Job payload 的 `orig
 
 默认 `rpmbuild` 脚本读取 Job payload 中的 `preinstall` 字符串数组（来自已固化的 `BuildInfo.spec.buildPayload`），使用 Job 配置的 RPM 仓库先执行 `dnf install`，再执行 `dnf builddep`。未配置、值为 null 或数组为空时跳过预装；其他非数组值或包含空包名时构建失败。此能力只处理工程级预装列表，不解释旧架构的 `exclude_*` 条件规则。
 
+Job payload 中的 `skip_check: true` 仅给最终执行的 `rpmbuild -ba` 增加 `--nocheck`，root 和普通用户行为一致。不改变 `rpmspec` 解析、`dnf builddep` 或构建后的安装检查，也不会跳过写在 `%build` 等其他阶段的测试。已有集群须更新 `Script/rpmbuild`，启动初始化不会覆盖同名脚本。
+
 `BuildInfo.spec.buildPayload.use_root` 是包仓库名列表。命中时 Job 携带 `use_root: true`，默认脚本直接以 root 运行 `rpmbuild -ba`；未命中时，在安装构建依赖和准备源码后，将 `/workspace/rpmbuild` 交给 `eulermaker` 用户，并以该用户运行 `rpmbuild -ba`。执行 `rpmbuild` 前，脚本为实际构建用户写入 Maven `settings.xml`：root 使用 `/root/.m2`，普通构建使用 `/home/eulermaker/.m2`；默认将全部 Maven 仓库请求转向华为云镜像，本地仓库位于对应的 `.m2/repository`，目录归构建用户所有。其他准备、产物拷贝和安装检查步骤仍以 root 运行。构建镜像需提供 `useradd` 和 `runuser`。
 
 `BuildInfo.spec.buildPayload.use_xz` 也是包仓库名列表。命中时 Job 携带 `use_xz: true`；默认脚本在执行 `rpmbuild` 前，将 `SOURCES` 下每个非隐藏目录另打包为同名 `.tar.xz`，未命中时打包为 `.tar.gz`，原目录不删除。构建镜像需提供 `tar`，使用 `use_xz` 时还需提供 `xz`。

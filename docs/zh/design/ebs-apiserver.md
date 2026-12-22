@@ -498,6 +498,7 @@ Project 和 BuildInfo 创建、普通更新时，apiserver 对 `spec.buildPayloa
 
 - 禁止声明 `source_plan`，包括 null 和大小写变体。
 - `timeout_seconds` 可省略；显式配置时必须为正整数，单位为秒。非法值返回 `422 Invalid`，错误字段为 `spec.buildPayload.timeout_seconds`。
+- `skip_check` 可省略；显式配置时必须为布尔值。字符串、数字、列表和 null 等非布尔值返回 `422 Invalid`，错误字段为 `spec.buildPayload.skip_check`。
 
 YAML 解析失败或顶层不是 map 时，仍由 BuildInfo Controller 处理。
 

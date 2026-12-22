@@ -424,6 +424,7 @@ On Project and BuildInfo creation and ordinary updates, the API Server checks th
 
 - Reject `source_plan`, including null and case variants.
 - If present, `timeout_seconds` must be a positive integer in seconds. Invalid values return `422 Invalid` at `spec.buildPayload.timeout_seconds`.
+- If present, `skip_check` must be a boolean. Non-boolean values, including strings, numbers, lists and null, return `422 Invalid` at `spec.buildPayload.skip_check`.
 
 The BuildInfo Controller still handles malformed YAML and non-map roots.
 
