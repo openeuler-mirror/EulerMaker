@@ -109,6 +109,7 @@ spec:
       if [[ -n "$preinstall_lines" ]]; then
         mapfile -t preinstall_packages <<< "$preinstall_lines"
       fi
+      skip_check=$(boolean_field skip_check)
       use_root=$(boolean_field use_root)
       use_xz=$(boolean_field use_xz)
       unuse_gcc_secure=$(boolean_field unuse_gcc_secure)
@@ -1066,10 +1067,15 @@ spec:
 
     build_rpm() {
       local build_user
+      local -a args=(--define "_topdir $topdir")
+      if [[ "$skip_check" == true ]]; then
+        args+=(--nocheck)
+      fi
+      args+=(-ba "$spec")
       export TERM=xterm-256color
       if [[ "$use_root" == true ]]; then
         configure_maven root
-        rpmbuild --define "_topdir $topdir" -ba "$spec"
+        rpmbuild "${args[@]}"
       else
         build_user=eulermaker
         prepare_build_user "$build_user"
@@ -1080,7 +1086,7 @@ spec:
         if [[ -f "/home/$build_user/.rpmmacros" ]]; then
           chown "$build_user" "/home/$build_user/.rpmmacros"
         fi
-        runuser -u "$build_user" -- rpmbuild --define "_topdir $topdir" -ba "$spec"
+        runuser -u "$build_user" -- rpmbuild "${args[@]}"
       fi
     }
     collect_artifacts() {

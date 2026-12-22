@@ -42,6 +42,11 @@ func validateBuildPayload(raw string) field.ErrorList {
 			errs = append(errs, field.Invalid(path.Child("timeout_seconds"), field.OmitValueType{}, "must be a positive integer"))
 		}
 	}
+	if value, exists := payload["skip_check"]; exists {
+		if _, ok := value.(bool); !ok {
+			errs = append(errs, field.Invalid(path.Child("skip_check"), field.OmitValueType{}, "must be a boolean"))
+		}
+	}
 	return errs
 }
 

@@ -532,6 +532,9 @@ func (c *Controller) jobPayload(
 	if macros, exists := configured["macros"]; exists {
 		payload["macros"] = macros
 	}
+	if configured["skip_check"] == true {
+		payload["skip_check"] = true
+	}
 	configuredPrefer := payloadPrefer(configured)
 	if matched := jobPrefer(depend, sources, configuredPrefer); len(matched) > 0 {
 		payload["prefer"] = strings.Join(matched, " ")

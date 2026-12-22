@@ -662,6 +662,36 @@ func TestJobRepositoryReferenceNormalizesArtifactPath(t *testing.T) {
 	}
 }
 
+func TestJobPayloadSkipCheck(t *testing.T) {
+	c, _, _, _ := newTestController(t)
+	depend := dependEntry("a")
+	for _, buildType := range ebsv1.BuildTypeValues() {
+		round := &reconcileRound{
+			current: testBuildInfoObj(ebsv1.BuildInfoProcessing),
+			build:   testBuildObj(buildType),
+			project: &ebsv1.Project{Spec: ebsv1.ProjectSpec{BuildPayload: "skip_check: true"}},
+		}
+		for _, tc := range []struct {
+			payload string
+			enabled bool
+		}{
+			{"", false},
+			{"skip_check: false", false},
+			{"skip_check: true", true},
+		} {
+			round.current.Spec.BuildPayload = tc.payload
+			for _, generation := range []int64{1, 2} {
+				job := c.jobForSpec(round, "a", &depend, readyJobSnapshot(), testImage, testRepoURL,
+					testBuildResourceContent(), testScriptRef(), "job-check", generation, nil)
+				value, present := payloadFields(t, job.Spec.Payload)["skip_check"]
+				if present != tc.enabled || present && value != true {
+					t.Errorf("type=%s generation=%d payload=%q: skip_check=%v, present=%t", buildType, generation, tc.payload, value, present)
+				}
+			}
+		}
+	}
+}
+
 func TestJobPayloadPackageFlagsMatchRepository(t *testing.T) {
 	for _, flag := range []string{
 		"use_root",
