@@ -267,7 +267,9 @@ status:
 
 ### 5.2 历史 Job 清理 <a id="62-历史-job-清理"></a>
 
-历史到期筛选使用独立串行循环：启动时扫描一次，每轮结束后等待 24 小时；不使用非终态 Watch 缓存。依次分页 List Succeeded、Failed、Aborted，每页 500 个，仅取 metadata/status.phase/status.endTime，完整透传 continue，逐页释放。List 失败结束本轮，单个候选失败不阻塞其它候选。
+历史到期筛选使用独立串行循环，启动时扫描一次，每轮结束后等待 24 小时。依次扫描 Succeeded、Failed、Aborted Job 和带保留期标签的 OldJob。各阶段独立分页，每页最多 500 个对象，仅取 `metadata,status.phase,status.endTime`，逐页释放，不使用非终态 Watch 缓存。
+
+分页令牌过期（HTTP 410）时，使用错误响应中新的 `metadata.continue` 从原位置续读一次。成功读取一页后，后续分页仍可单独恢复。续读可能切换到新的数据版本，因此每个候选都要在写前重新核验，遗漏的对象由下轮扫描补查。缺少替代令牌、阶段内令牌重复、连续过期或其他 List 错误只终止当前阶段。其余阶段继续执行，轮末汇总错误。取消扫描时立即退出。
 
 1. 按[工程与全局策略](#job-retention)筛选到期对象。缺少 endTime 记录异常，不以创建时间代替。
 2. 已删除中的对象交给生命周期调谐，不重复发起新意图。所有 Job 默认带 archive finalizer，不能用它是否存在判断已开始归档。

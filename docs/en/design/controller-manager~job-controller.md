@@ -258,7 +258,9 @@ message is a stable user-facing summary. Do not append low-level HTTP errors or 
 
 ### 5.2 Historical Job cleanup
 
-Use a separate serial loop: scan once at startup, then wait 24 hours after each round. Do not use the nonterminal Watch cache. Page through Succeeded, Failed, and Aborted in order, 500 objects per page, projecting only metadata/status.phase/status.endTime. Pass continue unchanged and release each page. List failure ends the round; individual candidate failures do not block others.
+A separate serial loop scans at startup and waits 24 hours after each round. It scans Succeeded, Failed, and Aborted Jobs in order, then OldJobs with a retention label. Each stage reads its own pages of up to 500 objects, projects only `metadata,status.phase,status.endTime`, and releases each page without using the nonterminal Watch cache.
+
+When a continuation token expires (HTTP 410), retry that page once from the same position using the new `metadata.continue` in the error response. Each successful page allows another recovery on a later page. Resuming can change the snapshot, so the controller rechecks each candidate before writing. The next scan picks up missed objects. A missing replacement token, a repeated token within a stage, consecutive expirations, or another List error ends only that stage. The controller runs the remaining stages and reports errors together at the end of the round. Cancellation stops the scan immediately.
 
 1. Select expired objects using [Project and global retention rules](#job-retention). Log missing endTime; never substitute creation time.
 2. Deleting objects belong to lifecycle reconciliation. Do not register new intent. Every Job has an archive finalizer by default; its presence does not mean archival has started.

@@ -217,6 +217,7 @@ func (c *Controller) scanHistory(ctx context.Context) error {
 	}
 	historyGCScans.Inc()
 	now := c.clock.Now()
+	var failures []error
 	for _, query := range []struct {
 		phase  ebsv1.JobPhase
 		oldJob bool
@@ -226,43 +227,72 @@ func (c *Controller) scanHistory(ctx context.Context) error {
 		{phase: ebsv1.JobAborted},
 		{oldJob: true},
 	} {
-		token := ""
-		for {
+		err := c.scanHistoryPhase(ctx, now, query.phase, query.oldJob)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			failures = append(failures, fmt.Errorf("list history oldJob=%t phase=%s: %w", query.oldJob, query.phase, err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func (c *Controller) scanHistoryPhase(ctx context.Context, now time.Time, phase ebsv1.JobPhase, oldJob bool) error {
+	token := ""
+	seen := make(map[string]bool)
+	resuming := false
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if token != "" {
+			seen[token] = true
+		}
+		var page source.ListPage
+		var err error
+		if oldJob {
+			page, err = c.client.ListOldJobHistoryPage(ctx, token, historyPageSize)
+		} else {
+			page, err = c.client.ListHistoryPage(ctx, phase, token, historyPageSize)
+		}
+		if err != nil {
+			// A new snapshot is safe here because reconcileHistory rechecks each candidate before writing.
+			if token == "" || resuming {
+				return err
+			}
+			var status apierrors.APIStatus
+			if !errors.As(err, &status) || (!apierrors.IsResourceExpired(err) && !apierrors.IsGone(err)) {
+				return err
+			}
+			next := status.Status().Continue
+			if next == "" || seen[next] {
+				return err
+			}
+			token, resuming = next, true
+			continue
+		}
+		resuming = false
+		if seen[page.Continue] {
+			return errors.New("historical Job list returned a repeated continue token")
+		}
+		for _, obj := range page.Items {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			var page source.ListPage
-			var err error
-			if query.oldJob {
-				page, err = c.client.ListOldJobHistoryPage(ctx, token, historyPageSize)
-			} else {
-				page, err = c.client.ListHistoryPage(ctx, query.phase, token, historyPageSize)
+			job, ok := obj.(*ebsv1.Job)
+			if !ok || job == nil || job.Namespace == "" || job.Name == "" || job.UID == "" || job.ResourceVersion == "" {
+				return fmt.Errorf("unexpected historical Job response: %T", obj)
 			}
-			if err != nil {
-				return fmt.Errorf("list history oldJob=%t phase=%s: %w", query.oldJob, query.phase, err)
+			if err := c.reconcileHistory(ctx, job, now, oldJob); err != nil {
+				// The next daily scan rechecks current state; never retain or replay a stale delete request.
+				log.Printf("controller=%s key=%s/%s oldJob=%t uid=%s reason=HistoryJobDeferred error=%v",
+					Name, job.Namespace, job.Name, oldJob, job.UID, err)
 			}
-			for _, obj := range page.Items {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				job, ok := obj.(*ebsv1.Job)
-				if !ok || job == nil || job.Namespace == "" || job.Name == "" || job.UID == "" || job.ResourceVersion == "" {
-					return fmt.Errorf("unexpected historical Job response: %T", obj)
-				}
-				if err := c.reconcileHistory(ctx, job, now, query.oldJob); err != nil {
-					// The next daily scan rechecks current state; never retain or replay a stale delete request.
-					log.Printf("controller=%s key=%s/%s oldJob=%t uid=%s reason=HistoryJobDeferred error=%v",
-						Name, job.Namespace, job.Name, query.oldJob, job.UID, err)
-				}
-			}
-			if page.Continue == "" {
-				break
-			}
-			if page.Continue == token {
-				return fmt.Errorf("historical Job list returned a repeated continue token")
-			}
-			token = page.Continue
 		}
+		if page.Continue == "" {
+			return nil
+		}
+		token = page.Continue
 	}
-	return nil
 }
