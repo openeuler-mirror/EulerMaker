@@ -118,6 +118,8 @@ Build service addresses are managed by `Config/services`, editable by Ops/Admin 
 
 Same-host networking defaults to Gateway at `http://127.0.0.1:8080`, Artifact Manager at `http://127.0.0.1:8081`, and Git Server at `http://127.0.0.1:8084`. For remote Runners, set a reachable `RUNNER_GATEWAY_URL` and a unique `RUNNER_NAME`, and ensure the selected service and source addresses are reachable from Runner and Job containers. Missing endpoints do not fall back to the other access mode. For containerd, see the [Runner guide](backend/runner/README.md) and [Kubernetes manifest](deploy/kubernetes/runner-containerd.yaml).
 
+The default build configuration sets only CPU and memory requests. To cap CPU or memory usage per build container, set `limits` in `Config/build-resource`. See the [Runner design](docs/en/design/runner.md) for details.
+
 ## Local development and checks
 
 The backend consists of independent Go modules. Some reference the root `api` module through relative `replace` directives. Preserve the repository layout and run commands inside the relevant module, not `go test ./...` from the repository root.
@@ -159,13 +161,3 @@ When opening an issue, choose the [bug report](.atomgit/ISSUE_TEMPLATE/bug_repor
 2. Keep changes focused and update related tests and documentation.
 3. Run tests for affected modules; run type checks and builds for frontend changes.
 4. Open a Pull Request describing the purpose, verification results, and any API or existing-data implications.
-
-Projects support `spec.packageURLTemplate`, for example `https://atomgit.com/src-openeuler/{name}.git`. Build Controller expands omitted repository URLs when creating a Snapshot. Explicit URLs take precedence, and template changes do not affect existing Snapshots.
-
-The built-in build configuration sets CPU and memory requests only. To cap either resource per container, specify its limit in `Config/build-resource`. See the [Runner design](docs/en/design/runner.md) for units and upgrade requirements.
-
-Runner collects Job memory summaries through Docker/containerd APIs, identifies kernel and sampled peaks, leaves unknown OOM counts absent, and persists observations before container cleanup. See the [Runner design](docs/en/design/runner.md).
-
-Evicting a Runner stops new assignments. Existing Jobs continue while heartbeats are fresh. After a heartbeat timeout, Job Controller waits for the grace period and checks the Runner again through the API before marking a Job as failed.
-
-Once Artifact Manager stops the old publisher and durably switches or removes `current`, new builds can start while cleanup continues. Baseline selection skips deleting builds. Upgrade Artifact Manager first, then all API Servers, then Controller Manager.

@@ -115,6 +115,8 @@ DOCKER_GID="$(stat -c %g /var/run/docker.sock)" \
 
 同机宿主机网络模式默认使用 Gateway `http://127.0.0.1:8080`、Artifact Manager `http://127.0.0.1:8081` 和 Git Server `http://127.0.0.1:8084`。跨主机部署时，设置可达的 `RUNNER_GATEWAY_URL`、唯一的 `RUNNER_NAME`，并确保所选服务地址及源码地址可由 Runner 和 Job 容器访问；缺失地址不会自动回退到另一模式。containerd 接入方式见 [Runner 文档](backend/runner/README.md)与 [Kubernetes 模板](deploy/kubernetes/runner-containerd.yaml)。
 
+默认构建配置仅设置 CPU 和内存请求。如需限制单个构建容器的 CPU 或内存用量，请在 `Config/build-resource` 中配置 `limits`。详见 [Runner 设计](docs/zh/design/runner.md)。
+
 ## 本地开发与验证
 
 后端为多个独立 Go module，部分通过相对 `replace` 引用根目录 `api`；请保持仓库目录结构，在目标 module 内执行命令，而不是在根目录直接运行 `go test ./...`。
@@ -156,13 +158,3 @@ npm run dev
 2. 保持改动聚焦，同步更新相关测试与文档。
 3. 运行受影响模块的测试；前端修改执行类型检查和构建。
 4. 提交 Pull Request，说明改动目的、验证结果以及 API 或存量数据影响。
-
-Project 支持 `spec.packageURLTemplate`（例如 `https://atomgit.com/src-openeuler/{name}.git`）。包条目省略 `url` 时，Build Controller 在创建 Snapshot 时补全并固定地址；显式 URL 优先，模板变更不影响已有 Snapshot。
-
-内置构建配置只设置 CPU 和内存请求，默认不限制单个容器的 CPU 和内存用量。如需硬上限，请在 `Config/build-resource` 中显式配置 `limits`。资源单位和升级要求见 [Runner 设计](docs/zh/design/runner.md)。
-
-Runner 支持通过 Docker/containerd API 采集 Job 内存摘要，区分内核峰值与采样峰值，未知 OOM 次数留空，并在容器清理前持久化。详见 [Runner 设计](docs/zh/design/runner.md)。
-
-驱逐 Runner 后，调度器停止分配新任务，心跳正常时已有 Job 继续执行。心跳超时后，Job Controller 等待宽限期结束，再向 API Server 确认 Runner 仍不可用，才将 Job 标记为失败。
-
-删除已发布构建时，停止旧发布并持久化切换或移除 `current` 后即可释放准入占用。新构建跳过删除中的基线，旧产物继续后台清理。先升级 Artifact Manager，再升级全部 API Server，最后升级 Controller Manager。
