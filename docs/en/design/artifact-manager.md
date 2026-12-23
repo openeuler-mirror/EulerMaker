@@ -173,7 +173,7 @@ Benchmark idle operation, concurrent uploads/logs, overlapping materialization/p
 
 Use `klog/v2` structured key/value logs to stderr. Failed HTTP requests record method, route template, status, error code, duration and available Project, Job, Build and repositoryUID identifiers. Use InfoS for 4xx and ErrorS for 5xx/panics. Do not log high-frequency successful upload/finalization requests. Background materialization, release, activation, persistence, deletion and signing failures use ErrorS with resource identity; correlate with APIs and durable records.
 
-Never log Tokens, headers, query strings, request bodies, raw command output or panic values. Extract safe filesystem operations, system errors, timeouts and exit codes. Omit `cause` when there is no safe additional detail. Never substitute a Go type name or raw error text. `/metrics` exposes file-signing metrics; upload, log, queue and capacity metrics remain pending.
+Never log Tokens, headers, query strings, request bodies, raw command output or panic values. Extract safe filesystem operations, system errors, timeouts and exit codes. Omit `cause` when there is no safe additional detail. Never substitute a Go type name or raw error text.
 
 Support `--v`, `--vmodule` and `--logtostderr`. Startup/normal shutdown use InfoS, failures ErrorS; flush klog before exit. klog does not redact automatically: do not pass unfiltered raw errors.
 
@@ -183,7 +183,19 @@ File-signing audit includes requestID, Project, Job UID, Runner, type, keyName, 
 
 For `403 SigningDenied`, the log's `cause` identifies a Runner mismatch, a deleting Project, a missing type label, a noncommunity Project, or a Gateway denial when reading the Job or Project. The response omits the reason.
 
-Metrics are `ebs_file_signing_active`, `ebs_file_signing_busy_total`, `ebs_file_signing_failures_total`, `ebs_file_signing_cleanup_failures_total`, and `ebs_file_signing_duration_seconds` grouped by type. Do not label metrics with high-cardinality Job/file names. Disabled signing does not affect readyz; invalid enabled configuration prevents startup. Temporary remote outages surface through task errors and metrics without disabling RPM, log or download APIs.
+`GET /metrics` exposes `ebs_file_signing_active`, `ebs_file_signing_busy_total`, `ebs_file_signing_failures_total`, `ebs_file_signing_cleanup_failures_total`, and `ebs_file_signing_duration_seconds` grouped by type. Do not label metrics with high-cardinality Job/file names. Disabled signing does not affect readyz; invalid enabled configuration prevents startup. Temporary remote outages surface through task errors and metrics without disabling RPM, log or download APIs.
+
+Each scrape calls `statfs` once on `--data-dir` without walking directories or caching results. The following unlabeled gauges describe the entire filesystem, not the space used exclusively by artifacts. Use Prometheus target labels to distinguish instances and avoid double-counting shared filesystems.
+
+| Metric | Meaning |
+| --- | --- |
+| `ebs_artifact_storage_capacity_bytes` | Total capacity in bytes, `Blocks × Bsize` |
+| `ebs_artifact_storage_available_bytes` | Bytes available to unprivileged users, `Bavail × Bsize`, excluding reserved blocks |
+| `ebs_artifact_storage_inodes` | Total inodes, `Files` |
+| `ebs_artifact_storage_inodes_free` | Free inodes, `Ffree` |
+| `ebs_artifact_storage_collect_success` | 1 on successful storage collection, 0 on failure |
+
+If `statfs` fails, the endpoint still returns HTTP 200 and file-signing metrics. It reports collection failure and omits the four storage measurements instead of reporting zeros. The next scrape retries. Collection does not affect health checks or upload admission. Calculate remaining fractions only for positive totals.
 
 ```text
 GET /healthz   # always 200 after HTTP starts listening
@@ -1815,7 +1827,7 @@ Also validate [Job Controller deletion/archival acceptance](../../zh/design/cont
 - Further primary-versus-RPM consistency validation, preactivation content revalidation and audit as needed.
 - Project capacity, files/Job, ordinary-upload concurrency, log-rate and total SSE limits. Existing file-signing concurrency/space limits are already implemented.
 - Artifact/Manifest/log retention, periodic upload-temporary cleanup, orphan scans and Project-deletion coordination. Startup temporary cleanup, release retention and Job deletion already exist (10).
-- Upload/log/repository/capacity metrics; file-signing metrics already exist. Rate-limiting/aggregation for repeated failure logs remains pending.
+- Upload, log and repository queue metrics, plus rate limiting and aggregation of repeated failure logs.
 - Reject/isolate unsupported durable schemaVersion values.
 - Content scanning, Project-specific retention, cross-instance replication and external mirror publication.
 
@@ -1835,7 +1847,7 @@ Paths below are received by Artifact Manager or Gateway. Frontend may use Nginx;
 | Runner → Artifact Manager | `POST /artifacts/v1/projects/{project}/jobs/{job}/signatures` | Synchronous EFI/KO/IMA signing | Runner, current Job ownership, community eligibility |
 | Artifact Manager → Gateway | `GET /apis/ebs/v1/projects/{project}/jobs/{job}` | Live signing ownership/state | Runner Bearer, minimal fields |
 | Artifact Manager → Gateway | `GET /apis/ebs/v1/projects/{project}` | Live community eligibility | Anonymous, minimal fields |
-| Monitoring → Artifact Manager | `GET /metrics` | Low-cardinality file-signing counters/durations | No Token; monitoring network only |
+| Monitoring → Artifact Manager | `GET /metrics` | File signing, storage capacity, inodes and collection status | No Token; monitoring network only |
 | Runner → Artifact Manager | `POST /artifacts/v1/projects/{project}/jobs/{job}/manifest/complete` | Validate, sign under deployment policy, seal | Runner Bearer checked through Gateway |
 | Runner → Artifact Manager | `POST /artifacts/v1/projects/{project}/jobs/{job}/logs/chunks` | Append | Runner Bearer checked through Gateway |
 | Runner → Artifact Manager | `POST /artifacts/v1/projects/{project}/jobs/{job}/logs/complete` | Finalize | Runner Bearer checked through Gateway |

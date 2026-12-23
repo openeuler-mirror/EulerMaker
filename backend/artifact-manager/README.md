@@ -43,12 +43,15 @@ RPM 签名默认关闭。启用本地 GPG 签名时，配置 `--rpm-signing-mode
 构建过程仓保存在 `${dataDir}/repositories/{project}/{arch}/history/{buildName}/steps/{repositoryUID}`，正式版本保存在 `${dataDir}/repositories/{project}/{arch}/releases/{buildName}`。Artifact Manager 通过原子替换 架构目录中的 `current` 链接切换稳定入口。`--release-public-key` 可以指定复制到每个正式版本的只读公钥；历史版本由 `--release-history-count` 和 `--release-history-ttl` 控制。
 
 
-服务启动后可以检查健康状态：
+服务启动后可以检查健康状态和监控指标：
 
 ```bash
 curl http://localhost:8081/healthz
 curl http://localhost:8081/readyz
+curl http://localhost:8081/metrics
 ```
+
+`GET /metrics` 无需 Token，仅应向监控网络开放。除文件签名指标外，`ebs_artifact_storage_available_bytes` 和 `ebs_artifact_storage_inodes_free` 分别表示 `--data-dir` 所在文件系统的可用字节数和空闲 inode 数。请单独监控 `ebs_artifact_storage_collect_success == 0`：采集失败时接口仍返回 HTTP 200，但省略容量和 inode 数据。完整指标见[可观测性与健康检查](../../docs/zh/design/artifact-manager.md#可观测性与健康检查)。
 
 完整参数请执行：
 
@@ -66,7 +69,7 @@ go run ./cmd --help
 
 默认 `--file-signing-workers=8`、`--file-signing-timeout=2m`，单文件上限 512 MiB，单请求最长 10 分钟；外层代理超时应留有余量。临时正文空间默认并发预算约 8 GiB，另留文件系统和异常输出余量。未启用时返回不可重试的 503，不允许将其当作无需签名。
 
-`GET /metrics` 提供低基数签名指标，仅应向监控网络开放。默认记录失败日志，`--v=2` 增加请求开始和完成审计；不打印 Token、请求正文或签名工具原始输出。Runner 提供 Job 专属的 Socket 代理。升级 Runner 前，先更新已有的 `Script/rpmbuild` 和自定义签名调用。默认构建脚本可临时兼容旧版 `openEuler-rpm-config`。
+默认记录失败日志，`--v=2` 增加请求开始和完成审计；不打印 Token、请求正文或签名工具原始输出。Runner 提供 Job 专属的 Socket 代理。升级 Runner 前，先更新已有的 `Script/rpmbuild` 和自定义签名调用。默认构建脚本可临时兼容旧版 `openEuler-rpm-config`。
 
 `pkg/auth` 提供文件签名的实时授权检查：携带 Runner Token 最小字段读取 Job，确认分配关系、Running 阶段、未删除及 UID 一致；匿名读取 Project，确认未删除且为社区工程。Job 和 Project 状态不使用 Token 缓存，不新增到 API Server 或数据库的直连。Gateway 查询失败、响应无效或身份字段缺失时拒绝放行；客户端不跟随重定向。
 
