@@ -175,7 +175,7 @@ RpmRepo Controller 根据 Job phase 与 labels 选批，不预查 Manifest；Art
 
 统一使用 `klog/v2` 的结构化键值日志，默认输出到 stderr。失败 HTTP 请求记录方法、路由模板、状态码、错误码、耗时和可用的 Project、Job、Build、repositoryUID 标识；4xx 使用 `InfoS`，5xx 和 panic 使用 `ErrorS`。上传、日志封账等高频成功请求不打印访问日志。后台物化、发布、激活、状态落盘、删除和签名失败使用 `ErrorS`，记录对应操作及资源标识，结合查询 API 和持久化记录诊断。
 
-日志不记录 Token、请求头、查询参数、请求正文、外部命令输出或原始 panic 值。底层原因只提取文件系统操作、系统错误、超时和命令退出码等安全诊断；没有可安全记录的补充原因时省略 `cause`，不输出 Go 类型名或未经处理的错误文本。已提供 `/metrics` 文件签名指标，上传、日志、仓库队列与容量指标尚待补充。
+日志不记录 Token、请求头、查询参数、请求正文、外部命令输出或原始 panic 值。底层原因只提取文件系统操作、系统错误、超时和命令退出码等安全诊断；没有可安全记录的补充原因时省略 `cause`，不输出 Go 类型名或未经处理的错误文本。
 
 命令行接入 klog 参数，包括 `--v`、`--vmodule`、`--logtostderr`。启动和正常退出使用 `InfoS`，启动或关闭失败使用 `ErrorS`，进程退出前执行 `klog.Flush()`。klog 本身不提供自动脱敏，所有错误日志仍通过上述安全诊断提取，不能直接传入未经处理的原始 error。
 
@@ -187,10 +187,23 @@ RpmRepo Controller 根据 Job phase 与 labels 选批，不预查 Manifest；Art
 所有失败请求由统一请求日志记录一次 `File signing request failed`，包含 HTTP 状态、稳定错误码、工程、Job、总耗时及脱敏原因，
 覆盖准入前拒绝、签名失败、超时、取消和响应传输失败；客户端断连时 HTTP 状态可能仍为 200，须结合错误码判断。
 文件签名返回 `403 SigningDenied` 时，日志的 `cause` 区分 Runner 归属不符、工程正在删除、工程类型标签缺失、非社区工程，以及 Gateway 拒绝读取 Job 或 Project。响应中不包含这些原因。
+
 `GET /metrics` 暴露 `ebs_file_signing_active`、`ebs_file_signing_busy_total`、`ebs_file_signing_failures_total`、
 `ebs_file_signing_cleanup_failures_total` 和按 type 汇总的 `ebs_file_signing_duration_seconds`，
 不将 Job、文件名等高基数字段作为指标标签。文件签名关闭时不影响现有 readyz；启用后的配置错误阻止启动，
 远端短暂故障通过任务错误和指标体现，不让 RPM、日志和下载接口一并停止服务。
+
+每次请求 `GET /metrics` 时，对 `--data-dir` 调用一次 `statfs`，不遍历目录、不缓存结果。以下无标签 Gauge 反映整个文件系统的容量，不是制品目录独占的用量。实例由 Prometheus 采集目标区分，共享同一文件系统时不要重复累加。
+
+| 指标 | 含义 |
+| --- | --- |
+| `ebs_artifact_storage_capacity_bytes` | 总容量（字节），`Blocks × Bsize` |
+| `ebs_artifact_storage_available_bytes` | 普通用户可用容量（字节），`Bavail × Bsize`，不计特权用户保留块 |
+| `ebs_artifact_storage_inodes` | inode 总数，`Files` |
+| `ebs_artifact_storage_inodes_free` | 空闲 inode 数，`Ffree` |
+| `ebs_artifact_storage_collect_success` | 本次存储采集成功为 1，失败为 0 |
+
+`statfs` 失败时仍返回 HTTP 200 和文件签名指标，存储部分仅返回采集结果 0，不以零值替代容量和 inode 数据。下次请求重新采集。采集结果不影响健康检查或上传准入；计算剩余比例时仅使用总量大于 0 的样本。
 
 健康检查：
 
@@ -2038,7 +2051,7 @@ Project 配额、单 Job 文件数、服务端 Runner 上传并发、速率和 S
 - 按需补充 primary 元数据与 RPM 集合的一致性验证、激活前内容复核及审计记录。
 - Project 容量、单 Job 文件数、普通上传并发、日志速率及 SSE 总连接数限制；文件签名已有的并发与空间限额不属于此待办。
 - Artifact/Manifest/日志保留策略、周期性上传临时文件清理、孤儿扫描及 Project 删除联动。启动后的临时上传清理、历史发布保留和按 Job 删除接口已经实现，边界见第十章。
-- 上传、日志、仓库及容量指标；文件签名已有指标见[可观测性与健康检查](#可观测性与健康检查)。持续失败日志的限频与聚合仍待实现。
+- 上传、日志和仓库队列指标，以及持续失败日志的限频与聚合。
 - 不支持的 schemaVersion 的读取拒绝或隔离策略。
 - Artifact 内容扫描、Project 自定义保留策略、跨实例复制及外部镜像发布。
 
@@ -2058,7 +2071,7 @@ Artifact Manager、Runner 签名代理和默认 Script 临时适配均已实现�
 | Runner → Artifact Manager | `POST /artifacts/v1/projects/{project}/jobs/{job}/signatures` | 同步签名 EFI/KO/IMA 文件 | Runner 身份、当前 Job 归属及社区工程资格 |
 | Artifact Manager → Gateway | `GET /apis/ebs/v1/projects/{project}/jobs/{job}` | 文件签名的实时 Job 归属及状态检查 | Runner Bearer Token，最小字段查询 |
 | Artifact Manager → Gateway | `GET /apis/ebs/v1/projects/{project}` | 文件签名的实时社区工程资格检查 | 匿名最小字段查询 |
-| 监控采集方 → Artifact Manager | `GET /metrics` | 文件签名低基数计数与耗时指标 | 无 Token 校验，仅向监控网络开放 |
+| 监控采集方 → Artifact Manager | `GET /metrics` | 文件签名、存储容量、inode 和采集状态指标 | 无 Token 校验，仅向监控网络开放 |
 | Runner → Artifact Manager | `POST /artifacts/v1/projects/{project}/jobs/{job}/manifest/complete` | 校验上传集合、按部署配置签名并封账 | Runner Bearer Token；Artifact Manager 向 Gateway 校验 |
 | Runner → Artifact Manager | `POST /artifacts/v1/projects/{project}/jobs/{job}/logs/chunks` | 追加实时日志 | Runner Bearer Token；Artifact Manager 向 Gateway 校验 |
 | Runner → Artifact Manager | `POST /artifacts/v1/projects/{project}/jobs/{job}/logs/complete` | 封账实时日志 | Runner Bearer Token；Artifact Manager 向 Gateway 校验 |

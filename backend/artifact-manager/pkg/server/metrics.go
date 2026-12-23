@@ -2,7 +2,9 @@ package server
 
 import (
 	"fmt"
+	"io"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -45,4 +47,24 @@ func (s *Server) metrics(c *gin.Context) {
 		fmt.Fprintf(c.Writer, "ebs_file_signing_duration_seconds_count{type=%q} %d\n", kind, m.counts[i].Load())
 		fmt.Fprintf(c.Writer, "ebs_file_signing_duration_seconds_sum{type=%q} %g\n", kind, float64(m.nanoseconds[i].Load())/float64(time.Second))
 	}
+
+	var stat syscall.Statfs_t
+	if err := syscall.Statfs(s.cfg.DataDir, &stat); err != nil {
+		writeGauge(c.Writer, "ebs_artifact_storage_collect_success", 0)
+		return
+	}
+	writeStorageMetrics(c.Writer, stat)
+}
+
+func writeStorageMetrics(w io.Writer, stat syscall.Statfs_t) {
+	blockSize := uint64(stat.Bsize)
+	writeGauge(w, "ebs_artifact_storage_collect_success", 1)
+	writeGauge(w, "ebs_artifact_storage_capacity_bytes", stat.Blocks*blockSize)
+	writeGauge(w, "ebs_artifact_storage_available_bytes", stat.Bavail*blockSize)
+	writeGauge(w, "ebs_artifact_storage_inodes", stat.Files)
+	writeGauge(w, "ebs_artifact_storage_inodes_free", stat.Ffree)
+}
+
+func writeGauge(w io.Writer, name string, value uint64) {
+	fmt.Fprintf(w, "# TYPE %s gauge\n%s %d\n", name, name, value)
 }
