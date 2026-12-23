@@ -321,8 +321,7 @@ type specModel struct {
 	excludeArch   []string
 }
 
-// Tag tables. Single-value tags keep the last occurrence; the five constraint/list tags are the only ones this
-// controller consumes; the recognized-but-unconsumed names still terminate multiline accumulation.
+// Single-value tags keep the last occurrence. List tags accumulate in source order.
 var singleValueTags = map[string]bool{
 	"name": true, "version": true, "release": true, "epoch": true,
 	"url": true, "summary": true, "group": true, "license": true,
@@ -376,7 +375,7 @@ func parseSpec(text, specFileName, repoName string, macros []string) (*SpecDepen
 func parseRawSpec(text, specFileName, repoName string, macros []string) (*SpecDepend, error) {
 	var header []string
 	var continued []string
-headerLines:
+	inDescription := false
 	for _, raw := range strings.Split(text, "\n") {
 		line := strings.TrimSpace(raw)
 		words := strings.Fields(line)
@@ -386,16 +385,22 @@ headerLines:
 			}
 			continue
 		}
+		if isBodySection(words[0]) || words[0] == "%changelog" {
+			break
+		}
 		switch words[0] {
-		case "%package", "%description", "%prep", "%generate_buildrequires", "%build", "%install", "%check", "%files", "%changelog":
+		case "%package", "%description":
 			if len(continued) != 0 {
 				return nil, fmt.Errorf("continued header line crosses section %s", words[0])
 			}
-			break headerLines
+			inDescription = words[0] == "%description"
 		case "%if", "%ifarch", "%ifnarch", "%ifos", "%ifnos", "%elif", "%elifarch", "%elifnarch", "%elifos", "%elifnos", "%else", "%endif":
 			if len(continued) != 0 {
 				return nil, fmt.Errorf("continued header line crosses conditional %s", words[0])
 			}
+			continue
+		}
+		if inDescription {
 			continue
 		}
 		if (len(line)-len(strings.TrimRight(line, "\\")))%2 == 1 {
@@ -459,7 +464,7 @@ func payloadMacroDefinitions(lines []string) map[string]string {
 type lineKind int
 
 const (
-	lineNone lineKind = iota // hits nothing: discarded, or appended in multiline mode
+	lineNone lineKind = iota
 	linePackage
 	lineDefine
 	lineGlobal
@@ -468,7 +473,7 @@ const (
 	lineTagSingle
 	lineTagList
 	lineTagOther
-	lineMacroFallback // any %-macro line: discarded, still terminates multiline
+	lineMacroFallback
 )
 
 func classifyLine(line string) (kind lineKind, tag, value string) {
@@ -516,24 +521,26 @@ func directiveLine(line, directive string) (string, bool) {
 	return strings.TrimSpace(rest), true
 }
 
-// parseLines walks the text applying the line grammar: first-hit pattern table, subpackage context, duplicate merging
-// and multiline accumulation
-// (description/changelog content is not consumed, but the mode must still be
-// terminated correctly or following tags would be lost).
+func isBodySection(directive string) bool {
+	switch directive {
+	case "%prep", "%generate_buildrequires", "%build", "%install", "%check", "%clean", "%files",
+		"%pre", "%post", "%preun", "%postun", "%pretrans", "%posttrans", "%verifyscript",
+		"%trigger", "%triggerin", "%triggerun", "%triggerpostun":
+		return true
+	}
+	return false
+}
+
+// BuildRequires applies to the entire build, even when declared in a subpackage header.
 func parseLines(text string, m *specModel) {
-	var multiline bool
+	inHeader := true
 	inSubpackage := false
 	for _, raw := range strings.Split(text, "\n") {
 		line := strings.TrimRight(raw, "\r")
 		kind, tag, value := classifyLine(line)
-		if multiline {
-			if kind == lineNone {
-				continue
-			}
-			multiline = false
-		}
 		switch kind {
 		case linePackage:
+			inHeader = true
 			inSubpackage = true
 		case lineDefine, lineGlobal:
 			name, macroValue := splitDefine(value)
@@ -542,10 +549,14 @@ func parseLines(text string, m *specModel) {
 				m.props[name] = macroValue
 			}
 		case lineDescription:
-			multiline = true
+			inHeader = false
 		case lineChangelog:
-			multiline = true
+			inHeader = false
 			inSubpackage = false
+		case lineMacroFallback:
+			if isBodySection(firstToken(line)) {
+				inHeader = false
+			}
 		case lineTagSingle:
 			// Tags inside a %package section belong to the subpackage and are never merged into the spec-level result.
 			if inSubpackage {
@@ -553,15 +564,18 @@ func parseLines(text string, m *specModel) {
 			}
 			m.props[tag] = firstToken(value)
 		case lineTagList:
-			// Tags inside a %package section belong to the subpackage and are never merged into the spec-level result.
+			if tag == "buildrequires" {
+				if inHeader {
+					m.buildRequires = append(m.buildRequires, value)
+				}
+				continue
+			}
 			if inSubpackage {
 				continue
 			}
 			switch tag {
 			case "requires":
 				m.requires = append(m.requires, value)
-			case "buildrequires":
-				m.buildRequires = append(m.buildRequires, value)
 			case "provides":
 				m.provides = append(m.provides, value)
 			case "exclusivearch":

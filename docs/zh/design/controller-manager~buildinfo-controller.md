@@ -1571,7 +1571,7 @@ func rpmAvailable(sources []rpmMetaSource, name, constraint) bool {
 **临时原文降级（所有构建类型）**：`full`、`incremental`、`specified`、`single` 共用以下兼容路径，不增加配置开关或 API 字段：
 
 - `rpmspec` 非零退出且不属于补源失败时，丢弃其 stdout，尝试解析同一 commit 的原始 spec；不使用可能不完整的展开输出。命令不可用、启动失败、超时、空输出及补源缺失/超限/重试失败不降级，Git Server 瞬态读取错误保留原有重试分类。
-- 原文解析仅收集主包头部，到首个 `%package`、`%description` 或执行阶段边界即停止，不把描述或 shell 正文当成元数据。头部行尾未转义的反斜杠续行先以空格拼接，再解析标签和简单宏，支持多行说明宏、依赖和架构列表；未完成、接入空行/注释或跨越 section、条件指令的续行仍失败。使用 spec 与 buildPayload 中的简单宏定义，不执行 shell/Lua，也不加载运行环境的完整宏集合。所消费的名称、版本、依赖和架构字段展开后仍有表达式时拒绝降级；缺少 Name/Version 同样失败。未被识别的独立宏行不生成依赖或子包。
+- 原文解析收集主包头及各子包头的构建依赖。跳过 `%description` 正文，遇到下一个 `%package` 继续读取，遇到执行阶段、文件列表或变更记录时停止。头部行尾未转义的反斜杠续行先以空格拼接，再解析标签和简单宏，支持多行说明宏、依赖和架构列表；未完成、接入空行/注释或跨越 section、条件指令的续行仍失败。使用 spec 与 buildPayload 中的简单宏定义，不执行 shell/Lua，也不加载运行环境的完整宏集合。所消费的名称、版本、依赖和架构字段展开后仍有表达式时拒绝降级；缺少 Name/Version 同样失败。未被识别的独立宏行不生成依赖或子包。
 - 宽松降级忽略 `%if`、`%ifarch`、`%ifnarch`、`%ifos`、`%ifnos` 及对应 `%elif*`、`%else`、`%endif` 控制行，不计算条件；嵌套条件同理。各分支可识别字段按原文顺序收集：依赖和架构列表累积，单值字段及同名宏以后出现的值为准。结果可能包含未启用分支、遗漏宏生成的依赖，甚至改变架构判断，不等同于完整 RPM 解析；实际构建仍使用原始 spec。
 - 成功时，`SpecDepend.parseWarning` 随解析缓存保留；构建集条目写入 `SpecResult.message`，内容以 `Spec parsing degraded: using raw spec; dependencies may be incomplete or include inactive branches.` 开头并附原始错误摘要，通过现有前端“原因”列展示。记录 `SpecParseDegraded` 日志，不增加失败状态、不写 BuildInfo Condition，不向 Job payload 传递警告或修改实际构建宏。
 - 等待派发及 Job Pending/Running 时保留提示；Job 成功后清除，构建/安装失败、架构不支持或其他终态裁决用实际原因替换。重入不覆盖已有派发和终态。原文也解析失败时写 `PrepareFailed`，message 同时保留展开失败与降级失败原因，不阻断其他 spec。
@@ -1590,11 +1590,11 @@ func rpmAvailable(sources []rpmMetaSource, name, constraint) bool {
 
 **输入文本行格式语法**（输入为 rpmspec stdout）：
 
-- **行切分与续行**：按行独立解析；**不支持续行**——行尾 `\` 不做拼接，作为普通字符保留在值内；空行与 `#` 注释行不命中任何 tag，直接忽略（仅「多行累积」期间例外）。
-- **tag 命中**：每行按固定顺序尝试固定模式表，**首个命中的 tag 生效**（`%package`/`%define`/`%global`/`%description`/`%changelog` 优先，最后是"任意 `%<小写字母或下划线>` 开头宏行"兜底）；模式锚定行首，**tag 名大小写不敏感**（`Name:`/`name:`/`NAME:` 等价），tag 名与 `:` 之间允许任意空白；**值大小写敏感、原样保留**；既不命中 tag 模式、又不命中兜底宏行的行（如 `%Package devel`、纯文本行）整行丢弃（「多行累积」期间除外，见下）。
+- **行切分与续行**：按行独立解析；**不支持续行**——行尾 `\` 不做拼接，作为普通字符保留在值内；空行与 `#` 注释行不命中任何 tag，直接忽略。
+- **tag 命中**：每行按固定顺序尝试固定模式表，**首个命中的 tag 生效**（`%package`/`%define`/`%global`/`%description`/`%changelog` 优先，最后是"任意 `%<小写字母或下划线>` 开头宏行"兜底）；模式锚定行首，**tag 名大小写不敏感**（`Name:`/`name:`/`NAME:` 等价），tag 名与 `:` 之间允许任意空白；**值大小写敏感、原样保留**；既不命中 tag 模式、又不命中兜底宏行的行（如 `%Package devel`、纯文本行）整行丢弃。
 - **值提取**：单值 tag（`Name`/`Version`/`Epoch`/`Release`/`URL` 等）只取 `:` 后首个非空白连续串，行内其余内容丢弃；约束/列表类 tag（`BuildRequires`/`Requires`/`Provides`/`ExclusiveArch`/`ExcludeArch`）取 `:` 后整行（含内部空白；尾部空白由后续 tokenizer / 字段切分消化）。
-- **分节边界**：`%package <name>` 与 `%package -n <name>`（**区分大小写**）切换"当前子包"上下文——`-n` 形式取该行**最后一个空白分隔字段**为子包名，其余形式为 `<主包名>-<name>`；`%prep`/`%build`/`%install`/`%files`/`%check`/`%setup`/`%ifarch`/`%if`/`%endif` 等宏行**不构成结构、整行忽略**，故 tag 采集**不受 section 与条件块边界限制**；`%changelog` 复位"当前子包"上下文。
-  - **子包归属**：`%package` 之后命中的 `Requires`/`BuildRequires`/`Provides`/`ExclusiveArch`/`ExcludeArch` 记在**子包对象**上、**不并入 spec 级结果**（与老实现只消费 spec 级属性的行为一致，不合并子包属性）；`Source\d*`/`Patch\d*` 为老实现补丁的例外（子包场景回落到 spec 级）——该类字段本控制器不消费。
+- `%package <name>` 和 `%package -n <name>` 开始新的子包头。主包和所有子包的 `BuildRequires` 按出现顺序合并，统一处理版本约束和 `buildRemoves`。依赖建图、缺失依赖检查和 Job 的 `prefer` 选择共用这组构建依赖。
+- 描述、脚本、文件列表和变更记录中的 `BuildRequires` 文本不产生构建依赖。子包的名称、版本、`Requires`、`Provides`、`ExclusiveArch` 和 `ExcludeArch` 不并入主包。
 - **重复 tag 归并**（同一 spec 内同名 tag 多次出现）：
 
   | tag 类别 | 归并语义 |
@@ -1604,7 +1604,6 @@ func rpmAvailable(sources []rpmMetaSource, name, constraint) bool {
   | `Requires`/`BuildRequires`/`Provides` | 逐行**追加**（保序，多行均生效）；行内按「requirement 解析」归并，同名同操作符的版本**后者覆盖** |
   | `Source\d*`/`Patch\d*` | 列表追加 + 按 tag 名（含序号）建字典，同序号后者覆盖（本控制器不消费） |
   | `%define`/`%global` | 写入 spec 宏表，**同名后者覆盖**；宏名不属于既有 tag 名时同时写为 spec 属性 |
-- **多行累积**：`%description`/`%changelog` 行**不产出同名值**，而是开启多行模式；直到下一个命中 tag 的行结束。本控制器不消费这两个字段。
 
 **残留宏展开（`rpmspec -P` 后的包内字段解析）**：
 
@@ -1615,9 +1614,9 @@ func rpmAvailable(sources []rpmMetaSource, name, constraint) bool {
 - 递归展开：替换结果若仍含 `%{...}` 继续展开，直至一轮替换无变化为止；
 - 应用点两处：约束/列表类整行值（在 tokenize **之前**）、各字段取值（`version`/`release`/`epoch`/`provides.name`/`specName`/`exclusiveArch` 逐项/版本约束值）。
 
-**解析产物模型（pyrpm 等价）**：
+**解析产物模型**
 
-`rpmspec -P` 展开后的文本按上述行格式建模，本控制器仅消费下列 tag（**只取 spec 级取值**，子包 section 内的同类 tag 不并入）：
+控制器从主包头提取下列字段，并从各子包头补充 `BuildRequires`。
 
 | tag / 属性 | 产出字段 | 说明 |
 |---|---|---|
@@ -1632,7 +1631,7 @@ func rpmAvailable(sources []rpmMetaSource, name, constraint) bool {
 - 每个 spec 文件产出一条 `specparse.SpecDepend`（类型定义随生产者置于 specparse 包，不属于 API schema），附加 `specFileName`（`git show` 输出路径的 basename，含 `.spec`）与 `repoName`（包仓库名）；
 - 同仓库/跨仓库多 spec 按 `specName` 归并（同名后者覆盖，即 `depends[specName] = depend`）；
 
-**requirement 解析**（requires 与 buildRequires 共用；两阶段，由 `tokenizeRequirements` 与 `parseRequirement` 完成；输入仅为 spec 级集合）：
+**requirement 解析**（requires 与 buildRequires 共用；两阶段，由 `tokenizeRequirements` 与 `parseRequirement` 完成）：
 
 *阶段 A：行值 → token 序列 → `{name, operator, version}`*
 

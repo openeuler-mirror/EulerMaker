@@ -262,33 +262,47 @@ func TestOperatorWithoutPrecedingTokenFails(t *testing.T) {
 	}
 }
 
-func TestSubpackageTagsNotMerged(t *testing.T) {
+func TestSubpackageOnlyMergesBuildRequires(t *testing.T) {
 	depend := parseExpandedText(t, `
 Name: demo
 Version: 1.0
 Requires: maindep
+BuildRequires: common >= 1
+%description
+BuildRequires: not-metadata
 %package devel
 Requires: subdep
-BuildRequires: subbuild
+BuildRequires: subbuild, common < 3
+ExclusiveArch: x86_64
+ExcludeArch: aarch64
 Version: 9.9
 Release: 9%{?dist}
 Epoch: 5
 Name: subname
+%description devel
+BuildRequires: not-a-dependency
 %package -n custom-name
 Provides: subprov
+buildrequires: java-devel, -disabled
+%prep
+BuildRequires: shell-text
 %changelog
+BuildRequires: old-dependency
 Requires: afterlog
 `)
 	if _, ok := depend.Requires["maindep"]; !ok {
 		t.Fatal("maindep missing")
 	}
-	for _, key := range []string{"subdep", "subprov"} {
-		if _, ok := depend.Requires[key]; ok {
-			t.Fatalf("subpackage tag %s must not merge into requires", key)
-		}
+	if _, ok := depend.Requires["subdep"]; ok || len(depend.Provides) != 0 ||
+		!reflect.DeepEqual(depend.ExclusiveArch, defaultExclusiveArch[:]) {
+		t.Fatalf("subpackage metadata leaked into main package: %+v", depend)
 	}
-	if _, ok := depend.BuildRequires["subbuild"]; ok {
-		t.Fatal("subpackage BuildRequires must not merge")
+	common := depend.BuildRequires["common"]
+	_, sub := depend.BuildRequires["subbuild"]
+	_, java := depend.BuildRequires["java-devel"]
+	_, removed := depend.BuildRemoves["disabled"]
+	if len(depend.BuildRequires) != 3 || common.GE != "1" || common.LT != "3" || !sub || !java || !removed {
+		t.Fatalf("build requirements = %v, removals = %v", depend.BuildRequires, depend.BuildRemoves)
 	}
 	if depend.SpecName != "demo" {
 		t.Fatalf("subpackage Name must not override: SpecName = %q", depend.SpecName)
@@ -528,6 +542,7 @@ func TestRawSpecFallback(t *testing.T) {
 		"missing version":          "Name: demo\n",
 		"unresolved name":          "Name: %{unknown}\nVersion: 1\n",
 		"unresolved dependency":    base + "BuildRequires: %{unknown}\n",
+		"unresolved subdep":        base + "%package tools\nBuildRequires: %{unknown}\n",
 		"unresolved architecture":  base + "ExclusiveArch: %arm64\n",
 		"executable version":       "Name: demo\nVersion: %(echo 1)\n",
 		"unfinished continuation":  base + "BuildRequires: gcc \\",
@@ -633,6 +648,14 @@ ExclusiveArch: aarch64 \
     x86_64
 %description
 %{_description}
+BuildRequires: ignored-in-description
+%package tools
+BuildRequires: java-devel, \
+    javapackages-tools
+%description tools
+BuildRequires: ignored-in-subpackage-description
+%package -n custom-name
+BuildRequires: libfoo-devel >= 2
 %check
 %pytest -W error
 BuildRequires: must-not-be-collected
@@ -643,15 +666,16 @@ BuildRequires: must-not-be-collected
 			t.Fatal(err)
 		}
 		if depend.SpecName != "python-pymongo" || !strings.Contains(depend.ParseWarning, "Unknown option W") ||
-			len(depend.BuildRequires) != 3 || len(depend.Requires) != 2 {
+			len(depend.BuildRequires) != 6 || len(depend.Requires) != 2 {
 			t.Fatalf("continued header metadata: %+v", depend)
 		}
-		for _, name := range []string{"gcc", "make", "python3-devel"} {
+		for _, name := range []string{"gcc", "make", "python3-devel", "java-devel", "javapackages-tools", "libfoo-devel"} {
 			if _, ok := depend.BuildRequires[name]; !ok {
 				t.Fatalf("missing continued dependency %s: %+v", name, depend.BuildRequires)
 			}
 		}
-		if depend.BuildRequires["make"].GE != "4" || !reflect.DeepEqual(depend.ExclusiveArch, []string{"aarch64", "x86_64"}) {
+		if depend.BuildRequires["make"].GE != "4" || depend.BuildRequires["libfoo-devel"].GE != "2" ||
+			!reflect.DeepEqual(depend.ExclusiveArch, []string{"aarch64", "x86_64"}) {
 			t.Fatalf("continued constraints lost: %+v", depend)
 		}
 	}

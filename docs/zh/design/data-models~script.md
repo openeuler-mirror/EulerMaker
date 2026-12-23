@@ -50,7 +50,9 @@ PR 引用在 Snapshot 阶段解析，完整引用保留在 Job payload 的 `orig
 
 默认脚本在安装 `gcc_secure`、预装包和 spec 构建依赖之前，使用相同的 Job 仓库配置与优先级执行 `dnf distro-sync -y --allowerasing`，将镜像中已安装的 RPM（包括 `debugedit` 等构建工具）同步到仓库可用版本；该操作可能升级、降级或移除冲突包。同步失败即停止构建。未配置 Job 仓库时使用镜像现有仓库。
 
-默认 `rpmbuild` 脚本读取 Job payload 中的 `preinstall` 字符串数组（来自已固化的 `BuildInfo.spec.buildPayload`），使用 Job 配置的 RPM 仓库先执行 `dnf install`，再执行 `dnf builddep`。未配置、值为 null 或数组为空时跳过预装；其他非数组值或包含空包名时构建失败。此能力只处理工程级预装列表，不解释旧架构的 `exclude_*` 条件规则。
+默认 `rpmbuild` 脚本读取 Job payload 中的 `preinstall` 字符串数组（来自已固化的 `BuildInfo.spec.buildPayload`），使用 Job 配置的 RPM 仓库先执行 `dnf install`，再执行 `dnf builddep`。未配置、值为 null 或数组为空时视为没有工程预装包；其他非数组值或包含空包名时构建失败。此能力只处理工程级预装列表，不解释旧架构的 `exclude_*` 条件规则。
+
+控制器将本次 Job 实际选中的 RPM 包名以空格分隔写入 `payload.prefer`。默认脚本将这些包与 `preinstall` 去重合并，在 `dnf builddep` 前安装，确保优先选中的提供包已就绪。仅配置 `prefer` 也会执行安装。已有集群需同步更新 `Script/rpmbuild`，启动时不会覆盖已有脚本。
 
 Job payload 中的 `skip_check: true` 仅给最终执行的 `rpmbuild -ba` 增加 `--nocheck`，root 和普通用户行为一致。不改变 `rpmspec` 解析、`dnf builddep` 或构建后的安装检查，也不会跳过写在 `%build` 等其他阶段的测试。已有集群须更新 `Script/rpmbuild`，启动初始化不会覆盖同名脚本。
 
