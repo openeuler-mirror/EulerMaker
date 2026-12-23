@@ -7,6 +7,8 @@ import (
 	"os/signal"
 	"syscall"
 
+	"golang.org/x/sync/errgroup"
+
 	"scheduler/pkg/client"
 	"scheduler/pkg/options"
 	"scheduler/pkg/scheduler"
@@ -30,11 +32,25 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	s, err := scheduler.New(ctx, o, apiClient)
+	s, err := scheduler.New(o, apiClient)
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := s.Run(ctx); err != nil {
+	group, ctx := errgroup.WithContext(ctx)
+	group.Go(func() error { return s.RunHealth(ctx) })
+	group.Go(func() error {
+		if !o.LeaderElect {
+			s.SetLeader(true)
+			defer s.SetLeader(false)
+			return s.Run(ctx)
+		}
+		cfg, err := leaderElectionConfig()
+		if err != nil {
+			return err
+		}
+		return runWithLeaderElection(ctx, cfg, s)
+	})
+	if err := group.Wait(); err != nil {
 		log.Fatal(err)
 	}
 }

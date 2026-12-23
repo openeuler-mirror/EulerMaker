@@ -4,12 +4,12 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"net/http"
 	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/errgroup"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/watch"
@@ -50,12 +50,12 @@ type Scheduler struct {
 	runnerRegistration kcache.ResourceEventHandlerRegistration
 	action             *allocate.Action
 	ready              atomic.Bool
-	healthy            atomic.Bool
+	leader             atomic.Bool
 	cycles             atomic.Uint64
 	metrics            *metrics
 }
 
-func New(ctx context.Context, o options.Options, c client.Interface) (*Scheduler, error) {
+func New(o options.Options, c client.Interface) (*Scheduler, error) {
 	if c == nil {
 		return nil, fmt.Errorf("client is required")
 	}
@@ -63,6 +63,11 @@ func New(ctx context.Context, o options.Options, c client.Interface) (*Scheduler
 	q := queue.New(o.BackoffInitial, o.BackoffMax)
 	s := &Scheduler{options: o, client: c, cache: sc, queue: q, metrics: newMetrics()}
 	s.action = allocate.New(sc, c.Jobs())
+	return s, nil
+}
+
+func (s *Scheduler) initInformers(ctx context.Context) error {
+	c, o := s.client, s.options
 	jlw := &listerWatcher{
 		ctx: ctx,
 		list: func(ctx context.Context, o metav1.ListOptions) (runtime.Object, error) {
@@ -94,17 +99,14 @@ func New(ctx context.Context, o options.Options, c client.Interface) (*Scheduler
 		DeleteFunc: s.onJobDelete,
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	s.runnerRegistration, err = s.runnerInformer.AddEventHandler(kcache.ResourceEventHandlerFuncs{
 		AddFunc:    s.onRunnerAdd,
 		UpdateFunc: s.onRunnerUpdate,
 		DeleteFunc: s.onRunnerDelete,
 	})
-	if err != nil {
-		return nil, err
-	}
-	return s, nil
+	return err
 }
 
 func (s *Scheduler) onJobAdd(obj any) {
@@ -185,51 +187,72 @@ func (s *Scheduler) onRunnerDelete(obj any) {
 }
 
 func (s *Scheduler) Run(ctx context.Context) error {
-	s.healthy.Store(true)
-	defer s.healthy.Store(false)
-	server := s.serveHealth()
-	defer func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	group, ctx := errgroup.WithContext(ctx)
+	if err := s.initInformers(ctx); err != nil {
+		return err
+	}
+	for _, informer := range []kcache.SharedIndexInformer{s.jobInformer, s.runnerInformer} {
+		group.Go(func() error {
+			informer.Run(ctx.Done())
+			return nil
+		})
+	}
+	// A leader unable to reconstruct resource usage must not keep renewing forever.
+	syncCtx := ctx
+	if s.options.LeaderElect {
+		var cancel context.CancelFunc
+		syncCtx, cancel = context.WithTimeout(ctx, 2*time.Minute)
 		defer cancel()
-		_ = server.Shutdown(shutdownCtx)
-	}()
-	go s.jobInformer.Run(ctx.Done())
-	go s.runnerInformer.Run(ctx.Done())
-	if !kcache.WaitForCacheSync(
-		ctx.Done(),
+	}
+	synced := kcache.WaitForCacheSync(
+		syncCtx.Done(),
 		s.jobInformer.HasSynced,
 		s.runnerInformer.HasSynced,
 		s.jobRegistration.HasSynced,
 		s.runnerRegistration.HasSynced,
-	) {
-		return fmt.Errorf("informer synchronization failed")
+	)
+	var syncErr error
+	if !synced && ctx.Err() == nil {
+		syncErr = fmt.Errorf("initial scheduler cache sync: %w", syncCtx.Err())
+		stop()
 	}
-	s.ready.Store(true)
-	var wg sync.WaitGroup
-	for i := 0; i < s.options.Workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			s.worker(ctx)
-		}()
+	if synced && ctx.Err() == nil {
+		s.SetReady(true)
+		for i := 0; i < s.options.Workers; i++ {
+			group.Go(func() error { return s.worker(ctx) })
+		}
+		group.Go(func() error {
+			s.confirmAssumed(ctx)
+			return nil
+		})
 	}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		s.confirmAssumed(ctx)
-	}()
 	<-ctx.Done()
-	s.ready.Store(false)
+	s.SetReady(false)
 	s.queue.ShutDown()
-	wg.Wait()
-	return nil
+	done := make(chan error, 1)
+	go func() { done <- group.Wait() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			return err
+		}
+		return syncErr
+	case <-time.After(30 * time.Second):
+		return fmt.Errorf("timed out stopping scheduler")
+	}
 }
 
-func (s *Scheduler) worker(ctx context.Context) {
-	for {
+func (s *Scheduler) worker(ctx context.Context) error {
+	for ctx.Err() == nil {
 		item, ok := s.queue.Pop()
 		if !ok {
-			return
+			return nil
+		}
+		if ctx.Err() != nil {
+			s.queue.Done(item)
+			return nil
 		}
 		started := time.Now()
 		snapshot, err := s.cache.Snapshot(item.Key, item.UID)
@@ -255,27 +278,26 @@ func (s *Scheduler) worker(ctx context.Context) {
 			}
 			result = s.action.Execute(ctx, session)
 		}
+		if result == nil || result.JobUID == "" ||
+			(result.QueueAction != framework.QueueDone && result.QueueAction != framework.QueueAddBackoff) {
+			s.queue.Done(item)
+			return fmt.Errorf("invalid scheduling result for %s", item.Key)
+		}
 		s.metrics.recordCycle(result, time.Since(started))
 		s.finish(item, result)
+		if result.Reason == "terminal-client-error" && ctx.Err() == nil {
+			return fmt.Errorf("terminal scheduler client error for %s: %w", item.Key, result.Err)
+		}
 	}
+	return nil
 }
 
 func (s *Scheduler) finish(item *queue.QueuedJob, result *framework.CycleResult) {
-	if result == nil || result.JobUID == "" ||
-		(result.QueueAction != framework.QueueDone && result.QueueAction != framework.QueueAddBackoff) {
-		s.ready.Store(false)
-		s.queue.Done(item)
-		return
-	}
 	log.Printf("jobKey=%s runner=%s result=%s reason=%s", result.JobKey, result.RunnerName, result.Code, result.Reason)
 	if result.QueueAction == framework.QueueAddBackoff {
 		s.queue.AddBackoff(item, result.Err)
 	} else {
 		s.queue.Done(item)
-	}
-	if result.Reason == "terminal-client-error" {
-		s.ready.Store(false)
-		s.queue.ShutDown()
 	}
 }
 
@@ -345,41 +367,4 @@ func name(key string) string {
 		}
 	}
 	return ""
-}
-
-func (s *Scheduler) serveHealth() *http.Server {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
-		if !s.healthy.Load() {
-			http.Error(w, "unhealthy", http.StatusServiceUnavailable)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-	})
-	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
-		if !s.ready.Load() {
-			http.Error(w, "not ready", http.StatusServiceUnavailable)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-	})
-	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
-		active, backoff, inflight := s.queue.Depths()
-		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-		fmt.Fprintf(w,
-			"scheduler_queue_depth{queue=\"active\"} %d\n"+
-				"scheduler_queue_depth{queue=\"backoff\"} %d\n"+
-				"scheduler_queue_depth{queue=\"inflight\"} %d\n",
-			active, backoff, inflight,
-		)
-		s.metrics.write(w, s.cache.AssumedCount())
-	})
-	server := &http.Server{Addr: s.options.HealthAddress, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-	go func() {
-		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Printf("health server: %v", err)
-			s.healthy.Store(false)
-		}
-	}()
-	return server
 }

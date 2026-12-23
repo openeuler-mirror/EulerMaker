@@ -42,6 +42,7 @@ func (f *fakeCache) ClaimExpiredAssumed(time.Time, time.Duration, int) []*cache.
 }
 
 type fakeJobs struct {
+	afterGet  context.CancelFunc
 	current   *ebsv1.Job
 	response  *ebsv1.Job
 	updateErr error
@@ -57,6 +58,9 @@ func (f *fakeJobs) Watch(context.Context, metav1.ListOptions) (watch.Interface, 
 
 func (f *fakeJobs) Get(context.Context, string, string, metav1.GetOptions) (*ebsv1.Job, error) {
 	f.gets++
+	if f.afterGet != nil {
+		f.afterGet()
+	}
 	return f.current.DeepCopy(), nil
 }
 
@@ -86,6 +90,34 @@ func request() Request {
 		RunnerUID:          "ru",
 		RunnerRevision:     1,
 		JobResourceVersion: "1",
+	}
+}
+
+func TestCanceledCycleDoesNotBind(t *testing.T) {
+	for _, phase := range []string{"before Assume", "after GET"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			fc := &fakeCache{}
+			jobs := &fakeJobs{current: pending()}
+			want := 0
+			if phase == "before Assume" {
+				cancel()
+			} else {
+				jobs.afterGet = cancel
+				want = 1
+			}
+			st, err := New(fc, jobs, request())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Commit(ctx); !errors.Is(err, context.Canceled) || st.State() != StateDiscarded {
+				t.Fatalf("canceled cycle: state=%s err=%v", st.State(), err)
+			}
+			if fc.assumes != want || fc.forgets != want || jobs.gets != want || jobs.updates != 0 {
+				t.Fatalf("unexpected operations: cache=%+v jobs=%+v", fc, jobs)
+			}
+		})
 	}
 }
 
