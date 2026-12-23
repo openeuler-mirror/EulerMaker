@@ -14,13 +14,13 @@ Scheduler 负责监听 `ebs/v1` Job 和 Runner，将尚未绑定的 Pending Job 
 scheduler -> ebs-apiserver -> etcd
 ```
 
-Scheduler 只通过 ebs-apiserver 读写资源，不直接访问 etcd，不执行 Job，也不维护 Runner 的本地执行状态。持久化绑定关系以 `Job.status.runner` 为准。
+Scheduler 只通过 ebs-apiserver 访问 Job 和 Runner，不直接访问 etcd，不执行 Job，也不维护 Runner 的本地执行状态。持久化绑定关系以 `Job.status.runner` 为准。
 
 当前范围与非目标：
 
 - 单个 Job 独立调度，不实现 PodGroup、Gang Scheduling 或 Project Queue。
 - 不实现抢占、资源回收和资源预定。
-- 单副本部署，不启用 leader election。
+- 同一组 Job 只允许一个活动调度实例，支持单实例运行或基于 Kubernetes Lease 的主备选举。
 - 使用事件驱动队列；每次从队列取出一个 Job，创建一次独立调度周期。
 - 使用固定的 Allocate Action 和静态 Plugin 列表，不支持运行时热加载。
 
@@ -96,11 +96,13 @@ flowchart LR
 
 Scheduler 使用独立客户端直连 API Server，依赖 Job/Runner List-Watch 与 Job status 写入。配置和证书入口见[配置](#十一配置)，部署与构建入口见 [Scheduler README](../../../backend/scheduler/README.md)。
 
-- **启动**：加载参数及 TLS 配置，创建 Cache、Queue、Informer 和 handler，等待两个 Informer 及两个 handler registration 同步后启动 worker 和 assumed confirmer。首次同步失败不得开始调度。
+- **选主**：默认关闭，单实例或 Compose 无需 Kubernetes。启用 `--leader-elect` 时，所有副本使用同一 Kubernetes 集群、同一 Pod 命名空间的 `scheduler` Lease，独立于 Controller Manager。身份为主机名加进程 UUID。租期 15 秒，续租期限 10 秒，重试周期 2 秒，单次 Kubernetes 请求超时 5 秒。
+- **权限**：选主使用集群内 ServiceAccount；[部署清单](../../../deploy/kubernetes/scheduler.yaml) 中的 `scheduler` Role 仅允许读取和更新同名 Lease，以及在该命名空间创建 Lease。Job/Runner 仍使用独立的 EBS 客户端。配置加载失败直接退出，竞选读取或写入失败时重试，不降级为单实例。
+- **接管**：备副本不启动业务 List/Watch、调度 worker 或 assumed confirmer。取得 Lease 后暂停就绪，等待 Job、Runner 两个 Informer 及两个 handler registration 同步，再启动调度。选主模式首次同步超过 2 分钟退出。
 - **运行**：没有可用 Runner 时 Job 保持 Pending；结合队列深度、调度结果、Runner 条件和 API 错误定位原因，不通过手改 Job status 强制绑定。
-- **停止**：SIGINT/SIGTERM 取消生命周期 context，撤销 readiness、关闭队列并等待 worker 和 confirmer 退出。当前实现的 Informer 与请求共用取消信号，不能将第十章的逻辑关闭顺序理解为已实现逐阶段等待。健康 HTTP 服务另有 5 秒关闭期限，该期限不是所有 Bind 请求完成的保证。
-- **升级与回滚**：始终只保留一个活动 Scheduler；停止旧实例后再启动新实例，避免普通滚动更新产生双活动窗口。回滚前核对目标版本与现有 API、Job/Runner 字段和启动参数兼容，不通过清空绑定恢复旧版本。
-- **恢复**：重启通过初始 List 和事件交付重建 Running 占用及待调度队列；本地 assumed 和退避状态不会恢复。已提交的 Bind 不回滚，停机前在途写请求仍需考虑结果未知窗口。
+- **停止**：失主或调度返回不可恢复的客户端错误时退出并由 Kubernetes 重启；SIGINT/SIGTERM 正常退出。取消时不主动释放 Lease，接管需等待原租约过期及新主完成同步。
+- **升级与回滚**：使用同一 Lease 的版本可滚动更新。首次启用、关闭选主、变更租约所在集群或命名空间时，先将旧实例缩至零并等待全部退出。
+- **恢复**：接管或重启时通过初始 List 和事件交付重建 Running 占用及待调度队列；本地 assumed 和退避状态不会恢复。已提交的 Bind 不回滚，停机前在途写请求仍需考虑结果未知窗口。Lease 不能阻止旧主已发送的写入晚到。UID 和 resourceVersion 保护同一 Job 的条件绑定，不能避免不同 Job 在这一窗口内短暂超分配。
 - **证书与配置轮换**：更新部署配置或挂载文件后重启加载；当前未实现 CA 文件热加载。对 API 的细粒度身份授权仍需单独完成，不能将证书身份识别视为权限隔离已验收。
 
 ## 当前实现与限制
@@ -111,11 +113,11 @@ Scheduler 使用独立客户端直连 API Server，依赖 Job/Runner List-Watch 
 |------|--------------------|
 | 启动检查 | `pkg/scheduler/scheduler.go` 等待 Informer 和 handler 同步，但未执行第四章要求的独立缓存不变量校验 |
 | assumed 确认错误 | `confirmOne` 将 GET 错误统一计为 error 并保留记录；尚未按第八章区分 NotFound 清理与 401/403 停止确认、撤销 readiness |
-| 探针 | `/healthz` 反映 Run 生命周期及健康服务状态，不逐个检测 worker；`/readyz` 不持续验证 Watch 新鲜度或所有认证错误 |
+| 探针 | `/healthz` 不逐个检测 worker；`/readyz` 不持续验证 Watch 新鲜度、Lease 连通性或所有认证错误 |
 | 指标 | 周期、队列、Bind 和确认有基础计数；插件耗时、过滤拒绝和超卖指标仍为固定零占位；unknown release 计数包含所有确认释放，不能精确量化 BindUnknown 窗口 |
 | 配置校验 | 已校验 worker、batch、QPS、Burst 及部分超时；`assume-retry-interval` 的正值要求尚未在参数解析中落实 |
 | 并发保证 | 单实例正常并发 Assume 和 Watch 延迟通过本地占用保护；BindUnknown 晚到成功、重启及多活动实例不具备同等保证 |
-| 尚未支持 | 多副本选主、Project 配额与公平调度、Gang、抢占、资源预定及动态插件均不属于当前能力 |
+| 尚未支持 | Project 配额与公平调度、Gang、抢占、资源预定及动态插件均不属于当前能力 |
 
 ## 详细契约与验收
 
@@ -330,7 +332,7 @@ Cache 是 apiserver 对象的本地镜像，基于 `client-go/tools/cache` 实�
 
 不自行实现 Reflector、DeltaFIFO 或通用 Indexer。
 
-启动顺序：
+活动实例的启动顺序（启用选主时仅在取得 Lease 后启动 Informer）：
 
 1. 创建空的 SchedulerCache 和 SchedulingQueue。
 2. 创建 Job、Runner informer，在 informer 启动前注册 event handler，并保存两个 `ResourceEventHandlerRegistration`。
@@ -339,7 +341,7 @@ Cache 是 apiserver 对象的本地镜像，基于 `client-go/tools/cache` 实�
 5. 同步完成后校验 SchedulerCache 内部索引和资源占用不变量，启动 assumed confirmer 和调度 worker。
 6. readiness 变为成功。
 
-任一 informer 或 handler registration 尚未同步时不得启动 worker，也不得报告 ready。等待过程必须接受 Scheduler 生命周期 context；context 取消或同步失败时直接退出，不使用未完整初始化的 Cache。
+对活动实例，任一 informer 或 handler registration 尚未同步时不得启动 worker，也不得报告 ready。等待过程必须接受 Scheduler 生命周期 context；context 取消或同步失败时直接退出，不使用未完整初始化的 Cache。
 
 首版不在启动阶段从 Indexer 再构造并整体替换 SchedulerCache，也不执行独立 Reconcile。event handler 是 SchedulerCache 中 Job、Runner 和 Running 占用的唯一输入路径；初始 List、后续 Watch、relist 和 resync 均基于 SchedulerCache 中的已存状态使用相同的幂等 old/new 差量逻辑，不得重复累加回调对象，因此不存在锁外旧快照覆盖较新事件的问题。启动时 assumed 为空。
 
@@ -1006,7 +1008,7 @@ Action 对 Statement 错误的映射固定如下：`ErrConflictRetryable` 生成
 
 每次 `Pop` 成功后，worker 必须保证最终恰好调用一次 `CycleResult.QueueAction` 指定的终结方法。Action 返回前必须已由 Statement 完成本周期需要的 `Forget` 和 status/API 操作，worker 随后才终结 Queue 条目。对于需要“GET 最新 Job 并重新判断”的分支，该 GET 和判断由 Action/Statement 在返回前完成：仍为同一 UID、Pending 且未绑定时填写 `QueueAddBackoff`，否则填写 `QueueDone`；worker 不执行这次 GET。
 
-worker 在终结前统一调用结果校验函数。未知 `QueueAction` 或空 Job UID属于内部契约错误：记录错误和指标、将 readiness 置为失败，并以 `Done` 安全释放当前 inFlight；不得猜测为 `AddBackoff`。结果校验通过后，`QueueDone` 只调用 `Done`，`QueueAddBackoff` 只调用 `AddBackoff`。
+worker 在终结前校验结果。未知 `QueueAction` 或空 Job UID 属于内部契约错误：以 `Done` 释放当前 inFlight，撤销就绪并报错退出；不得猜测为 `AddBackoff`。结果校验通过后，`QueueDone` 只调用 `Done`，`QueueAddBackoff` 只调用 `AddBackoff`。
 
 ## 十、Watch、重同步与关闭
 
@@ -1016,17 +1018,9 @@ worker 在终结前统一调用结果校验函数。未知 `QueueAction` 或空 
 - DELETED 事件必须支持 `DeletedFinalStateUnknown` tombstone。
 - API 暂时不可达时由 client-go watch/retry 机制恢复。
 
-优雅关闭顺序：
+失主、进程停止或调度循环异常时，撤销就绪并关闭队列，唤醒阻塞的 Pop。Informer、worker 和 assumed confirmer 共用取消信号，最多等待 30 秒退出；健康服务另有 5 秒关闭期限。
 
-1. readiness 置为失败。
-2. 停止接受新的调度周期。
-3. 关闭 SchedulingQueue，唤醒 Pop。
-4. 取消正在执行但尚未 Bind 的周期并 Discard。
-5. 停止 assumed confirmer，取消正在执行的 GET。
-6. 等待 worker 和 confirmer 退出。
-7. 停止 informer。
-
-已经成功提交到 apiserver 的 Bind 不回滚。
+在 Assume 和提交 UpdateStatus 前检查取消信号。尚未发出写请求时丢弃本次分配并释放预占；已经发出的请求仍按 Bind 结果分类，不回滚成功的绑定，不重放未知结果。
 
 ## 十一、配置
 
@@ -1036,6 +1030,7 @@ worker 在终结前统一调用结果校验函数。未知 `QueueAction` 或空 
 | `--apiserver-ca` | 条件必填 | 用于验证 ebs-apiserver 服务端证书的 CA 文件；启用 `--insecure-skip-verify` 时可省略 |
 | `--apiserver-client-cert` / `--apiserver-client-key` | 条件必填 | apiserver 启用内部证书认证时成对提供 |
 | `--insecure-skip-verify` | `false` | 跳过 ebs-apiserver 服务端证书校验，仅允许在开发环境显式启用 |
+| `--leader-elect` | `false` | 使用 Pod 命名空间的 Kubernetes Lease 选主 |
 | `--workers` | `4` | 调度 worker 数量 |
 | `--resync-period` | `60s` | informer resync 周期 |
 | `--backoff-initial` | `1s` | 初始退避 |
@@ -1062,12 +1057,13 @@ Scheduler 已支持使用独立的 mTLS 客户端证书直连 ebs-apiserver，ap
 
 当前健康检查：
 
-- `/healthz`：Run 生命周期中的 healthy 标志；健康服务监听失败会置为失败，不独立探测各 worker 是否停滞。
-- `/readyz`：初始 Job/Runner informer 及 handler 同步后置为成功，关闭、结果契约错误或调度返回 terminal-client-error 时置为失败；不保证持续认证有效或 Watch 无延迟。
+- `/healthz`：主备均提供，监听失败时进程退出。
+- `/readyz`：启动时未就绪；备副本观察到其他持有者后就绪。主副本和单实例完成首次同步后就绪，失主或停止时撤销。就绪不等于正在调度。
 - `/metrics`：Prometheus 指标。
 
 指标契约如下；当前统计口径及占位项见[当前实现与限制](#当前实现与限制)，不能将固定零解释为从未发生拒绝或超卖：
 
+- `ebs_scheduler_leader`：持有 Lease 或单实例运行时为 1，其他情况为 0。按 Pod 采集，结合 `/readyz` 判断调度是否可用。
 - `scheduler_queue_depth{queue="active|backoff|inflight"}`
 - `scheduler_scheduling_attempts_total{result}`
 - `scheduler_scheduling_duration_seconds`
@@ -1087,6 +1083,7 @@ Scheduler 已支持使用独立的 mTLS 客户端证书直连 ebs-apiserver，ap
 ```text
 backend/scheduler/
 ├── cmd/scheduler/main.go          # 入口、信号处理与装配
+├── cmd/scheduler/leader.go        # Kubernetes Lease 选主
 ├── pkg/
 │   ├── action/allocate/allocate.go # Allocate Action
 │   ├── cache/cache.go             # 内部状态、快照与 assumed
@@ -1099,6 +1096,7 @@ backend/scheduler/
 │   ├── queue/queue.go             # activeQ、backoffQ、inFlight
 │   ├── scheduler/
 │   │   ├── scheduler.go           # Informer 装配、事件处理、生命周期与 worker
+│   │   ├── health.go              # 探针与指标服务
 │   │   └── metrics.go             # 当前指标采集与输出
 │   └── options/options.go         # 参数解析、校验与 REST 配置
 ├── Dockerfile
@@ -1164,7 +1162,7 @@ framework 不得导入 scheduler 内的任何其他包。plugin 和 queue 不得
 - 非法 Job request、toleration operator 和 effect 不触发 status 写入，以 `QueueDone` 结束；同一 UID 的调度相关更新可以重新激活。
 - tombstone 删除事件。
 
-测试在 `backend/scheduler` module 内运行。当前测试文件集中在 `pkg/cache/cache_test.go`、`pkg/queue/queue_test.go`、`pkg/statement/statement_test.go`、`pkg/plugin/plugins_test.go`、`pkg/framework/resource_test.go` 和 `pkg/options/options_test.go`；文件存在不代表上述所有场景均已覆盖。真实 API Server、Watch 中断、认证失效和停机中的晚到写入仍需单独验证。
+测试在 `backend/scheduler` 模块内运行。`cmd/scheduler/leader_test.go` 使用模拟 Lease 验证主备切换、初始同步、资源占用恢复和续租失败；`pkg/statement/statement_test.go` 覆盖取消后的绑定保护。真实集群中的 RBAC、Watch 中断和旧主晚到写入仍需单独验证。
 
 所有并发相关测试必须通过：
 
@@ -1204,6 +1202,5 @@ go test -race ./...
 - 精准的 unschedulable Job 激活索引。
 - Project Queue、配额和公平调度。
 - 资源预定、抢占和回收。
-- 多副本 leader election。
 - 配置化 Action、Plugin 和 tier。
 - 缓存亲和、镜像亲和和 ccache 亲和。

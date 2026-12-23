@@ -69,6 +69,9 @@ func (s *Statement) Commit(ctx context.Context) error {
 	if s.state != StateNew {
 		return s.commitErr
 	}
+	if err := ctx.Err(); err != nil {
+		return s.discard(err)
+	}
 	generation, err := s.cache.Assume(cache.AssumeRequest{
 		JobKey:             s.request.JobKey,
 		JobUID:             s.request.JobUID,
@@ -95,6 +98,9 @@ func (s *Statement) Commit(ctx context.Context) error {
 	updated := current.DeepCopy()
 	updated.Status.Phase = ebsv1.JobRunning
 	updated.Status.Runner = s.request.RunnerName
+	if err := ctx.Err(); err != nil {
+		return s.discard(err)
+	}
 	response, err := s.jobs.UpdateStatus(ctx, parts[0], parts[1], updated, metav1.UpdateOptions{})
 	if err != nil {
 		var writeErr *client.WriteError
@@ -104,6 +110,9 @@ func (s *Statement) Commit(ctx context.Context) error {
 			return s.commitErr
 		}
 		s.discard(err)
+		if ctx.Err() != nil {
+			return err
+		}
 		if apierrors.IsConflict(err) {
 			latest, getErr := s.jobs.Get(ctx, parts[0], parts[1], metav1.GetOptions{})
 			if getErr != nil {

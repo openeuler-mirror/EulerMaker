@@ -12,13 +12,13 @@ Scheduler watches `ebs/v1` Jobs and Runners and assigns unbound Pending Jobs:
 scheduler -> ebs-apiserver -> etcd
 ```
 
-All resource reads and writes go through ebs-apiserver. Scheduler does not access etcd directly, execute Jobs, or maintain Runner-local execution state. `Job.status.runner` is the persistent binding authority.
+All Job and Runner requests go through ebs-apiserver. Scheduler does not access etcd directly, execute Jobs, or maintain Runner-local execution state. `Job.status.runner` is the persistent binding authority.
 
 Current scope and non-goals:
 
 - Schedule individual Jobs independently; no PodGroup, Gang Scheduling, or Project Queue.
 - No preemption, reclamation, or resource reservation.
-- One replica without leader election.
+- Only one active Scheduler per set of Jobs, either standalone or elected using a Kubernetes Lease.
 - An event-driven queue; each popped Job gets an independent scheduling cycle.
 - A fixed Allocate Action and static plugins; no runtime hot loading.
 
@@ -94,11 +94,13 @@ The full Job Key separates Projects; UID separates same-name recreations; resour
 
 An independent client connects directly to API Server for Job/Runner List-Watch and Job status writes. See [configuration](#11-configuration) and the [Scheduler README](../../../backend/scheduler/README.md) for configuration, certificates, deployment, and builds.
 
-- **Startup:** load flags and TLS configuration; create Cache, Queue, Informers, and handlers. Start workers and the assumed confirmer after both Informers and both handler registrations synchronize. Never schedule after failed initial synchronization.
+- **Election:** standalone and Compose deployments do not require Kubernetes. With `--leader-elect`, all replicas must share the same Kubernetes cluster and the `scheduler` Lease in the Pod namespace, separate from Controller Manager. Each identity combines the hostname and a process UUID. The lease duration is 15s, renew deadline 10s, retry period 2s, and Kubernetes request timeout 5s.
+- **Credentials:** election uses the in-cluster ServiceAccount. The [manifest](../../../deploy/kubernetes/scheduler.yaml) grants get/update on the named Lease and create on Leases in the namespace. Job and Runner requests keep using the separate EBS client. Invalid configuration stops startup; failed acquisition requests are retried without falling back to standalone mode.
+- **Takeover:** a standby does not List/Watch EBS resources, schedule Jobs, or confirm assumptions. On acquisition it withdraws readiness and waits for both Job and Runner Informers and both handler registrations to synchronize before scheduling. In election mode, initial sync times out after two minutes and the process exits.
 - **Operation:** Jobs remain Pending without eligible Runners. Diagnose queue depths, results, Runner conditions, and API errors; do not force binding by manually editing status.
-- **Shutdown:** SIGINT/SIGTERM cancels the lifecycle context, withdraws readiness, closes the queue, and waits for workers and the confirmer. Informers and requests currently share cancellation; section 10's logical sequence is not an implemented series of separate waits. The health HTTP server has a separate 5-second shutdown deadline, not a guarantee that every Bind has completed.
-- **Upgrade/rollback:** keep exactly one active Scheduler. Stop the old instance before starting its replacement; ordinary rolling overlap can create two active schedulers. Before rollback, verify compatibility with API fields and startup flags. Do not clear bindings to restore an older version.
-- **Recovery:** initial List and event delivery rebuild Running usage and pending work. Local assumptions and backoff state are lost. Committed Binds are not rolled back; in-flight writes at shutdown still have an unknown-outcome window.
+- **Shutdown:** loss of leadership or a terminal scheduling client error causes an error exit and Kubernetes restart. SIGINT/SIGTERM stop the process normally. Cancellation does not release the Lease early; takeover includes lease expiry and cache synchronization.
+- **Upgrade/rollback:** versions participating in the same election can roll. Before enabling or disabling election or changing the Lease cluster or namespace, scale the old deployment to zero and wait for every old Pod to exit.
+- **Recovery:** initial List and event delivery rebuild Running usage and pending work. Local assumptions and backoff state are lost. Committed Binds are not rolled back; in-flight writes at shutdown still have an unknown-outcome window. A Lease cannot fence writes already sent by a former leader. UID and resourceVersion checks protect one Job, not aggregate capacity across different Jobs, so late writes can temporarily overcommit a Runner.
 - **Certificate/configuration rotation:** update deployment configuration or mounted files and restart. CA hot reload is not implemented. Fine-grained API authorization remains separate work; certificate identity recognition does not establish verified permission isolation.
 
 ## Current implementation and limitations
@@ -109,11 +111,11 @@ Static plugin scheduling, snapshots, local Assume, conditional Bind, queue backo
 |------|-------------------------------------------------|
 | Startup checks | `pkg/scheduler/scheduler.go` waits for Informers and handlers, but does not perform section 4's separate cache-invariant check |
 | Confirmation errors | `confirmOne` counts all GET errors as error and retains the record; section 8's NotFound cleanup and 401/403 confirmation stop/readiness withdrawal are not distinguished |
-| Probes | `/healthz` reflects Run and health-server state, not individual workers; `/readyz` does not continuously verify Watch freshness or all authentication failures |
+| Probes | `/healthz` does not check individual workers; `/readyz` does not continuously verify Watch freshness, Lease connectivity, or all authentication failures |
 | Metrics | Basic cycle, queue, Bind, and confirmation counts exist; plugin duration, filter rejection, and overcommit metrics are fixed-zero placeholders. Unknown-release counts include all confirmation releases, not precisely the BindUnknown window |
 | Configuration validation | Workers, batch size, QPS, Burst, and some timeouts are checked; positive `assume-retry-interval` is not yet enforced in parsing |
 | Concurrency | Local usage protects ordinary single-instance concurrent Assume and Watch delays; late BindUnknown success, restarts, and multiple active instances do not have equivalent guarantees |
-| Unsupported capabilities | Multi-replica election, Project quotas/fairness, Gang, preemption, reservation, and dynamic plugins |
+| Unsupported capabilities | Project quotas/fairness, Gang, preemption, reservation, and dynamic plugins |
 
 ## Detailed contracts and acceptance
 
@@ -301,7 +303,7 @@ Cache mirrors API objects using `client-go/tools/cache`:
 
 Do not implement another Reflector, DeltaFIFO, or generic Indexer.
 
-Startup contract:
+Active Scheduler startup (start Informers only after acquiring the Lease when election is enabled):
 
 1. Create empty SchedulerCache and SchedulingQueue.
 2. Register event handlers before starting Informers; retain both ResourceEventHandlerRegistration values.
@@ -310,7 +312,7 @@ Startup contract:
 5. Verify cache indexes and usage invariants; start the assumed confirmer and workers.
 6. Report readiness.
 
-Never start workers or report ready before all four sync checks pass. Waiting honors lifecycle cancellation; cancellation/sync failure exits without using incomplete Cache. The separate invariant check remains an implementation gap noted above.
+An active Scheduler must never start workers or report ready before all four sync checks pass. Waiting honors lifecycle cancellation; cancellation/sync failure exits without using incomplete Cache. The separate invariant check remains an implementation gap noted above.
 
 Do not rebuild from Indexer and replace SchedulerCache wholesale at startup, or add an independent Reconcile. Event handlers are the only input for Jobs, Runners, and Running usage. Initial List, Watch, relist, and resync use idempotent old/new deltas against stored state; never repeatedly accumulate callback objects or overwrite newer events with an older unlocked snapshot. Assumed state starts empty.
 
@@ -958,7 +960,7 @@ The following Queue action must be carried in CycleResult.QueueAction. ResultCod
 
 After every successful Pop, finalize exactly once with the specified action. Statement completes necessary Forget/status/API work before Action returns; worker then finalizes. Any reevaluation GET happens inside Action/Statement before return: same UID/Pending/unbound means QueueAddBackoff, otherwise QueueDone. Worker does not perform that GET.
 
-Validate results before finalization. Unknown QueueAction or empty Job UID is an internal contract error: log/count, fail readiness, and safely Done the current inFlight entry. Never guess AddBackoff. Valid QueueDone calls only Done; valid QueueAddBackoff calls only AddBackoff.
+Validate results before finalization. Unknown QueueAction or empty Job UID is an internal contract error: release the inFlight entry with Done, withdraw readiness, and exit with an error. Never guess AddBackoff. Valid QueueDone calls only Done; valid QueueAddBackoff calls only AddBackoff.
 
 <a id="operational-reference"></a>
 
@@ -970,17 +972,9 @@ Validate results before finalization. Unknown QueueAction or empty Job UID is an
 - Support DeletedFinalStateUnknown tombstones for DELETED events.
 - Use client-go watch/retry recovery for temporary API unavailability.
 
-Logical graceful-shutdown sequence:
+On leadership loss, shutdown, or a fatal scheduling error, withdraw readiness and close the queue to wake blocked Pops. Informers, workers, and the assumed confirmer share a cancellation signal and have up to 30 seconds to stop. HTTP shutdown has its own five-second deadline.
 
-1. Fail readiness.
-2. Stop accepting new cycles.
-3. Close SchedulingQueue and wake Pop.
-4. Cancel/Discard active cycles that have not bound.
-5. Stop confirmer and cancel active GETs.
-6. Wait for workers/confirmer.
-7. Stop Informers.
-
-Do not roll back Binds already committed to API Server. The operations section describes current shared-cancellation behavior.
+Check cancellation before Assume and before submitting UpdateStatus. Discard unsent decisions and release their assumptions. Classify writes already sent by their Bind outcomes; never roll back successful writes or replay unknown ones.
 
 ## 11. Configuration
 
@@ -990,6 +984,7 @@ Do not roll back Binds already committed to API Server. The operations section d
 | `--apiserver-ca` | Conditionally required | Server CA; may be omitted with insecure-skip-verify |
 | `--apiserver-client-cert` / `--apiserver-client-key` | Conditionally required | Provide together when internal certificate authentication is enabled |
 | `--insecure-skip-verify` | `false` | Explicit development-only bypass of server certificate validation |
+| `--leader-elect` | `false` | Elect one active scheduler using a Kubernetes Lease in the Pod namespace |
 | `--workers` | `4` | Scheduling workers |
 | `--resync-period` | `60s` | Informer resync interval |
 | `--backoff-initial` | `1s` | Initial backoff |
@@ -1014,13 +1009,14 @@ CA file changes are not watched. Update mounted files and restart Scheduler whil
 
 Current probes:
 
-- `/healthz`: Run's healthy flag, cleared on health-listener failure; no individual worker-stall detection.
-- `/readyz`: true after initial Informer/handler sync, false on shutdown, result-contract errors, or terminal-client-error scheduling results. It does not guarantee continuous authentication validity or lag-free Watch.
+- `/healthz`: served by all replicas. Listener failure stops the process.
+- `/readyz`: initially false. A standby becomes ready after observing another holder. An active or standalone Scheduler becomes ready after initial sync and withdraws readiness on leadership loss or shutdown. Readiness alone does not indicate active scheduling.
 - `/metrics`: Prometheus metrics.
 
 Metric contracts follow; [current limitations](#current-implementation-and-limitations) distinguish actual counters from placeholders. Fixed zero does not prove that rejection or overcommit never occurred.
 
 - `scheduler_queue_depth{queue="active|backoff|inflight"}`
+- `ebs_scheduler_leader`: 1 for the Lease holder or standalone process, 0 otherwise. Scrape per Pod and check `/readyz` to distinguish active scheduling from initialization.
 - `scheduler_scheduling_attempts_total{result}`
 - `scheduler_scheduling_duration_seconds`
 - `scheduler_plugin_duration_seconds{plugin,extension_point}`
@@ -1039,6 +1035,7 @@ Cycle logs include jobKey, runner, result, and reason, but not Job UID.
 ```text
 backend/scheduler/
 ├── cmd/scheduler/main.go          # entry point, signals, and wiring
+├── cmd/scheduler/leader.go        # Kubernetes Lease election
 ├── pkg/
 │   ├── action/allocate/allocate.go # Allocate Action
 │   ├── cache/cache.go             # internal state, snapshots, and assumptions
@@ -1051,6 +1048,7 @@ backend/scheduler/
 │   ├── queue/queue.go             # activeQ, backoffQ, inFlight
 │   ├── scheduler/
 │   │   ├── scheduler.go           # Informer wiring, events, lifecycle, and workers
+│   │   ├── health.go              # probes and metrics server
 │   │   └── metrics.go             # current metric collection and output
 │   └── options/options.go         # flag parsing, validation, and REST configuration
 ├── Dockerfile
@@ -1107,7 +1105,7 @@ These are verification scenarios and acceptance criteria, not evidence of comple
 - Invalid requests/toleration operator/effect never write status and finish QueueDone; relevant same-UID updates can reactivate.
 - Tombstone deletion handling.
 
-Run tests inside the backend/scheduler module. Existing files are pkg/cache/cache_test.go, pkg/queue/queue_test.go, pkg/statement/statement_test.go, pkg/plugin/plugins_test.go, pkg/framework/resource_test.go, and pkg/options/options_test.go. Their existence does not establish coverage of every scenario. Real API Server behavior, Watch interruption, authentication failure, and late writes during shutdown need separate verification.
+Run tests in the `backend/scheduler` module. `cmd/scheduler/leader_test.go` covers takeover, initial sync, usage recovery, and failed renewal with a fake Lease client. `pkg/statement/statement_test.go` checks cancellation before binding. Verify RBAC, Watch interruptions, and late writes from former leaders separately in a real cluster.
 
 Concurrency tests must pass:
 
@@ -1142,6 +1140,5 @@ go test -race ./...
 - Precise unschedulable activation indexes.
 - Project Queue, quotas, and fair scheduling.
 - Reservation, preemption, and reclamation.
-- Multi-replica leader election.
 - Configurable Actions, Plugins, and tiers.
 - Cache, image, and ccache affinity.

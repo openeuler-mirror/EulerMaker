@@ -229,16 +229,31 @@ Job 使用 `generateName`，每次通过 `kubectl create` 生成独立记录；�
 
 ## 5. 部署 Scheduler
 
-Scheduler 只依赖已就绪的 ebs-apiserver，通过独立的内部客户端证书访问 Job 和 Runner；此时尚无 Job 也可以启动。
+[scheduler.yaml](scheduler.yaml) 部署两副本，使用 `--leader-elect=true` 竞争 `ebs/scheduler` Lease。独立的 ServiceAccount、Role、RoleBinding 均名为 `scheduler`，仅用于 Kubernetes 选主。Scheduler 仍使用内部客户端证书访问 ebs-apiserver 的 Job 和 Runner。部署前将清单中的镜像替换为包含选主功能的版本。
+
+**从未选主的版本升级或回滚到该版本**：先停止旧实例，确认所有旧 Pod 退出后再应用目标清单，避免两个实例同时调度。回滚到未选主版本时只运行一个副本。首次安装或使用同一 Lease 的滚动升级跳过此步。
+
+```sh
+kubectl -n ebs scale deployment/scheduler --replicas=0
+kubectl -n ebs wait --for=delete pod -l app.kubernetes.io/name=scheduler --timeout=2m
+```
+
+首次部署创建证书 Secret，已有相同 Secret 时直接应用清单：
 
 ```sh
 kubectl -n ebs create secret generic scheduler-apiserver-tls \
   --from-file=ca.crt="$internal_cert_dir/runtime/server-ca.crt" \
   --from-file=tls.crt="$internal_cert_dir/runtime/scheduler.crt" \
   --from-file=tls.key="$internal_cert_dir/runtime/scheduler.key"
+```
+
+```sh
 kubectl apply -f deploy/kubernetes/scheduler.yaml
 kubectl -n ebs rollout status deployment/scheduler --timeout=10m
+kubectl -n ebs get lease scheduler -o wide
 ```
+
+确认 Lease 的持有者和续租时间。备用副本观察到主副本后也会就绪；应按 Pod 检查 `ebs_scheduler_leader`，稳定时只有一个副本为 1。切换期间新任务保持 Pending，等待租约过期及新主完成缓存同步，已绑定的任务继续执行。
 
 ## 6. 部署 Git Server
 

@@ -2,6 +2,18 @@ package options
 
 import "testing"
 
+func TestLeaderElectionOptIn(t *testing.T) {
+	args := []string{"--apiserver=https://localhost:8443", "--insecure-skip-verify"}
+	o, err := Parse(args)
+	if err != nil || o.LeaderElect {
+		t.Fatalf("expected standalone mode by default: %v, %v", o.LeaderElect, err)
+	}
+	o, err = Parse(append(args, "--leader-elect=true"))
+	if err != nil || !o.LeaderElect {
+		t.Fatalf("expected leader election: %v, %v", o.LeaderElect, err)
+	}
+}
+
 func TestDevelopmentModeWithoutClientCertificate(t *testing.T) {
 	o, err := Parse([]string{
 		"--apiserver=https://localhost:8443",

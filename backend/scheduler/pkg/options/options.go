@@ -20,6 +20,7 @@ type Options struct {
 	ClientBurst         int
 	RequestTimeout      time.Duration
 
+	LeaderElect    bool
 	Workers        int
 	ResyncPeriod   time.Duration
 	BackoffInitial time.Duration
@@ -57,6 +58,7 @@ func Parse(args []string) (Options, error) {
 	f.StringVar(&o.APIServerClientKey, "apiserver-client-key", "", "API server client private key")
 	f.BoolVar(&o.InsecureSkipVerify, "insecure-skip-verify", false,
 		"skip server certificate verification (development only)")
+	f.BoolVar(&o.LeaderElect, "leader-elect", false, "elect one active scheduler using a Kubernetes Lease in the Pod namespace")
 	f.IntVar(&o.Workers, "workers", o.Workers, "scheduler workers")
 	f.DurationVar(&o.ResyncPeriod, "resync-period", o.ResyncPeriod, "informer resync period")
 	f.DurationVar(&o.BackoffInitial, "backoff-initial", o.BackoffInitial, "initial retry backoff")
