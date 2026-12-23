@@ -1948,14 +1948,49 @@ func TestDefaultRpmbuildScriptSyncsInstalledPackages(t *testing.T) {
 	if !found {
 		t.Fatal("default script main call not found")
 	}
-	for _, fail := range []bool{false, true} {
-		t.Run(fmt.Sprintf("syncFailure=%t", fail), func(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		prefer      any
+		preinstall  []string
+		wantInstall string
+		syncFail    bool
+		invalid     bool
+	}{
+		{name: "no preference", preinstall: []string{"extra-tool"}, wantInstall: "install extra-tool"},
+		{name: "prefer only", prefer: "java-1.8.0-openjdk-devel", wantInstall: "install java-1.8.0-openjdk-devel"},
+		{
+			name:        "preferred providers",
+			preinstall:  []string{"extra-tool"},
+			prefer:      "java-1.8.0-openjdk-devel extra-tool libstdc++-devel",
+			wantInstall: "install extra-tool java-1.8.0-openjdk-devel libstdc++-devel",
+		},
+		{name: "sync failure", syncFail: true},
+		{name: "option", prefer: "--allowerasing", invalid: true},
+		{name: "array", prefer: []string{"rpm-a"}, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
+			fields := map[string]any{
+				"clone_url":      "https://example.test/repo.git",
+				"package_name":   "example",
+				"spec_file_name": "example.spec",
+				"commit_id":      strings.Repeat("a", 40),
+				"preinstall":     tc.preinstall,
+			}
+			if tc.prefer != nil {
+				fields["prefer"] = tc.prefer
+			}
+			data, err := json.Marshal(fields)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "payload.json"), data, 0600); err != nil {
+				t.Fatal(err)
+			}
 			setup := `
+payload=$TEST_DIR/payload.json
+load_payload
 dnf_args=(--disablerepo='*' --enablerepo=ebs-0 --setopt=ebs-0.priority=10)
-package_name=example
-unuse_gcc_secure=false
-preinstall_packages=(extra-tool)
 topdir=/workspace/rpmbuild
 spec=/workspace/rpmbuild/SPECS/example.spec
 dnf() {
@@ -1965,10 +2000,16 @@ dnf() {
 install_build_dependencies
 `
 			cmd := exec.Command("bash")
-			cmd.Env = append(os.Environ(), "TEST_DIR="+dir, fmt.Sprintf("SYNC_FAIL=%t", fail))
+			cmd.Env = append(os.Environ(), "TEST_DIR="+dir, fmt.Sprintf("SYNC_FAIL=%t", tc.syncFail))
 			cmd.Stdin = strings.NewReader(script + setup)
 			output, err := cmd.CombinedOutput()
-			if fail {
+			if tc.invalid {
+				if err == nil || !strings.Contains(string(output), "payload.prefer") {
+					t.Fatalf("invalid prefer: %v\n%s", err, output)
+				}
+				return
+			}
+			if tc.syncFail {
 				var exitErr *exec.ExitError
 				if !errors.As(err, &exitErr) || exitErr.ExitCode() != 42 {
 					t.Fatalf("sync failure must stop the build: %v\n%s", err, output)
@@ -1978,8 +2019,8 @@ install_build_dependencies
 			}
 			prefix := "--disablerepo=* --enablerepo=ebs-0 --setopt=ebs-0.priority=10 -y "
 			want := prefix + "distro-sync --allowerasing\n"
-			if !fail {
-				for _, args := range []string{"install gcc_secure", "install extra-tool", "builddep --define _topdir /workspace/rpmbuild /workspace/rpmbuild/SPECS/example.spec"} {
+			if !tc.syncFail {
+				for _, args := range []string{"install gcc_secure", tc.wantInstall, "builddep --define _topdir /workspace/rpmbuild /workspace/rpmbuild/SPECS/example.spec"} {
 					want += prefix + args + "\n"
 				}
 			}

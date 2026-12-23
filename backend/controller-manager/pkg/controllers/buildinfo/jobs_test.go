@@ -759,8 +759,8 @@ func TestJobPayloadPreferIsPerSpec(t *testing.T) {
 	sources := &rpmver.RpmMetaSources{
 		RepoLayer: &rpmver.RpmMetaSource{ProvidesInfo: map[string]map[string]rpmver.ProvideEntry{
 			"cap-a": {
-				"rpm-a@spec-a": {Version: "0:1.0-1", SpecName: "spec-a"},
-				"rpm-b@spec-b": {Version: "0:2.0-1", SpecName: "spec-b"},
+				"rpm-a@spec-a": {Version: "0:2.0-1", SpecName: "spec-a"},
+				"rpm-b@spec-b": {Version: "0:1.0-1", SpecName: "spec-b"},
 			},
 			"cap-b": {
 				"rpm-b": {Version: "0:1.0-1", SpecName: "spec-b"},
@@ -772,15 +772,29 @@ func TestJobPayloadPreferIsPerSpec(t *testing.T) {
 			"cap-a": {"unused": {Version: "0:9.0-1", SpecName: "other"}},
 		}}},
 	}
-	depend := dependEntry("a")
-	depend.BuildRequires = map[string]ebsv1.VersionConstraint{
-		"cap-b": {}, "cap-a": {}, "single": {}, "removed": {},
+	spec := specText("a", "single", "removed") + "%package java\nBuildRequires: cap-a >= 1.0, cap-b, -removed\n"
+	depend, err := specparse.Parse(spec, "a.spec", "repo1", testArch, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	depend.BuildRemoves = map[string]ebsv1.VersionConstraint{"removed": {}}
+	if missing := missingBuildRequires(depend, sources); len(missing) != 0 {
+		t.Fatalf("unexpected missing dependencies: %v", missing)
+	}
+	buildSet := map[string]specparse.SpecDepend{
+		"a":      *depend,
+		"spec-a": dependEntry("spec-a"),
+		"spec-b": dependEntry("spec-b"),
+		"spec-c": dependEntry("spec-c"),
+	}
+	nodes := BuildDcgNodes(buildSet, sources, payloadPrefer(c.parseBuildPayload(round.key, bi.Spec.BuildPayload)))
+	if deps := nodes["a"].InDep; len(deps) != 2 || deps["spec-b"].GE != "1.0" ||
+		!reflect.DeepEqual(nodes["spec-b"].OutDep, []string{"a"}) {
+		t.Fatalf("expected the preferred subpackage build dependency on spec-b, got %v", deps)
+	}
 	job := c.jobForSpec(
 		round,
 		"a",
-		&depend,
+		depend,
 		readyJobSnapshot(),
 		testImage,
 		testRepoURL,
@@ -798,7 +812,7 @@ func TestJobPayloadPreferIsPerSpec(t *testing.T) {
 	job = c.jobForSpec(
 		round,
 		"a",
-		&depend,
+		depend,
 		readyJobSnapshot(),
 		testImage,
 		testRepoURL,

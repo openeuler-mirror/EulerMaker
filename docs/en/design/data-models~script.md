@@ -50,7 +50,9 @@ Before installing dependencies or parsing specs, append macros to `/root/.rpmmac
 
 Before installing `gcc_secure`, preinstall packages, or spec build dependencies, the default script runs `dnf distro-sync -y --allowerasing` with the same Job repository configuration and priorities. This synchronizes installed RPMs, including image-provided build tools such as `debugedit`, to available repository versions; it may upgrade, downgrade, or remove conflicting packages. Synchronization failure stops the build. When no Job repositories are configured, the existing image repositories are used.
 
-The default `rpmbuild` script reads the `preinstall` string array from Job payload, derived from frozen `BuildInfo.spec.buildPayload`. It uses the Job's RPM repositories for `dnf install` before `dnf builddep`. Missing, null, or empty arrays skip preinstallation; other non-array values or empty package names fail the build. This handles only the project-level preinstall list, not legacy `exclude_*` conditions.
+The default `rpmbuild` script reads the `preinstall` string array from Job payload, derived from frozen `BuildInfo.spec.buildPayload`. It uses the Job's RPM repositories for `dnf install` before `dnf builddep`. Missing, null, or empty arrays supply no project packages; other non-array values or empty package names fail the build. This handles only the project-level preinstall list, not legacy `exclude_*` conditions.
+
+The controller writes the selected RPM names to `payload.prefer` as a space-separated string. The default script adds them to the preinstallation list without duplicating entries and installs them before `dnf builddep`, even when `preinstall` is empty. Update `Script/rpmbuild` on existing clusters. Startup preserves existing scripts.
 
 With `skip_check: true` in the Job payload, the default script adds `--nocheck` only to the final `rpmbuild -ba` command for both root and non-root users. This does not affect `rpmspec`, `dnf builddep`, post-build installation checks or tests in other stages such as `%build`. Update `Script/rpmbuild` on existing clusters; startup does not overwrite it.
 

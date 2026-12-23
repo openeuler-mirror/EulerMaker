@@ -1351,7 +1351,7 @@ If `No such file or directory` or Lua `Unable to open` identifies a file inside 
 **Temporary raw-text fallback (all build types):** full, incremental, specified and single share this compatibility path without a configuration switch or new API field:
 
 - After a nonzero rpmspec exit unrelated to supplementary-source failure, discard stdout and try the original spec at the same commit. Never consume potentially partial expanded output. Missing executables, startup failures, timeouts, empty output and missing/oversized/exhausted supplementary sources do not fall back. Transient Git Server reads retain their existing retry classification.
-- Read only the main package header, stopping at the first package, description or execution section; never interpret prose or shell bodies as metadata. Join header lines ending in an unescaped backslash with spaces before parsing tags and simple macros, supporting multiline description macros, dependencies and architecture lists. Reject unfinished continuations, blank/comment continuation lines and continuations crossing section or conditional directives. Use simple spec/buildPayload macro definitions without executing shell/Lua or loading the complete runtime macro set. Reject residual expressions in consumed name/version/dependency/architecture fields or missing Name/Version. Unrecognized standalone macros generate neither dependencies nor subpackages.
+- Read the main header and build requirements from each subpackage header. Skip description text until the next `%package` and stop at a script section, file list or changelog. Join header lines ending in an unescaped backslash with spaces before parsing tags and simple macros, supporting multiline description macros, dependencies and architecture lists. Reject unfinished continuations, blank/comment continuation lines and continuations crossing section or conditional directives. Use simple spec/buildPayload macro definitions without executing shell/Lua or loading the complete runtime macro set. Reject residual expressions in consumed name/version/dependency/architecture fields or missing Name/Version. Unrecognized standalone macros generate neither dependencies nor subpackages.
 - Permissive fallback ignores %if, %ifarch, %ifnarch, %ifos, %ifnos and corresponding %elif*, %else and %endif control lines without evaluating their conditions, including nested blocks. Collect recognizable fields from all branches in source order: dependency and architecture lists accumulate, while the last occurrence wins for scalar fields and same-name macros. Results may include inactive branches, omit macro-generated dependencies or change architecture decisions. This is not complete RPM parsing; actual builds still use the original spec.
 - On success, retain SpecDepend.parseWarning in the parsed cache and initialize the build-set entry's SpecResult.message with `Spec parsing degraded: using raw spec; dependencies may be incomplete or include inactive branches.` followed by the original error summary. The existing frontend reason column displays it. Log SpecParseDegraded; do not mark failure, add a BuildInfo Condition, forward the warning into Job payloads or change actual build macros.
 - Preserve the warning while awaiting dispatch and during Job Pending/Running. Clear it on success or replace it with the actual build/install/architecture/other terminal verdict. Re-entry never overwrites confirmed dispatches or terminal results. If raw parsing also fails, record PrepareFailed with both diagnostics and continue processing sibling specs.
@@ -1369,11 +1369,11 @@ exec.Command runs a local subprocess without a shell wrapper, but RPM expansion 
 
 **Expanded text line grammar:**
 
-- Parse independent lines with no continuation joining. A trailing `\` stays literal. Blank/comment lines are ignored except during multiline accumulation.
-- Try an ordered pattern table and use the first matching tag. `%package`, `%define`, `%global`, `%description`, and `%changelog` precede the fallback for a line starting with `%` plus a lowercase letter or underscore. Patterns anchor at the start. Tag names are case-insensitive, permit whitespace before `:`, and preserve value case. Unmatched lines, including `%Package devel` and plain text, are discarded outside multiline accumulation.
+- Parse independent lines with no continuation joining. A trailing `\` stays literal. Blank/comment lines are ignored.
+- Try an ordered pattern table and use the first matching tag. `%package`, `%define`, `%global`, `%description`, and `%changelog` precede the fallback for a line starting with `%` plus a lowercase letter or underscore. Patterns anchor at the start. Tag names are case-insensitive, permit whitespace before `:`, and preserve value case. Unmatched lines, including `%Package devel` and plain text, are discarded.
 - Single-value tags such as Name/Version/Epoch/Release/URL take the first non-whitespace token after `:`. Requires/BuildRequires/Provides/ExclusiveArch/ExcludeArch take the entire remainder for later tokenization.
-- Case-sensitive `%package <name>` and `%package -n <name>` switch the subpackage context. The -n form takes the final whitespace-delimited field; otherwise use `<main-name>-<name>`. `%prep`, `%build`, `%install`, `%files`, `%check`, `%setup`, `%ifarch`, `%if`, and `%endif` are ignored rather than structural boundaries; tag collection crosses sections and conditionals. `%changelog` resets the subpackage context.
-- Subpackage Requires/BuildRequires/Provides/ExclusiveArch/ExcludeArch stay on the subpackage object and are not merged into spec-level results. Source/Patch tags fall back to the spec object but are not consumed by this controller.
+- Both `%package <name>` and `%package -n <name>` start a subpackage header. Combine `BuildRequires` from all package headers in source order, applying the same version constraints and `buildRemoves` rules. Graph construction, dependency availability checks and per-Job `prefer` selection use the combined set.
+- Ignore `BuildRequires` text in descriptions, scripts, file lists and changelogs. Keep subpackage identity, version, `Requires`, `Provides`, `ExclusiveArch` and `ExcludeArch` separate from the main package.
 
 | Repeated tag category | Merge rule |
 | --- | --- |
@@ -1383,7 +1383,6 @@ exec.Command runs a local subprocess without a shell wrapper, but RPM expansion 
 | Source/Patch with optional numeric suffix | Append to a list and index by tag name; last assignment for an index wins; not consumed |
 | %define/%global | Last macro definition wins; also write a spec property when the name is not an existing tag |
 
-%description/%changelog start multiline accumulation without producing a same-name value; the next matching tag ends it. These fields are not consumed.
 
 **Residual macro expansion after rpmspec -P:**
 
@@ -1394,7 +1393,7 @@ exec.Command runs a local subprocess without a shell wrapper, but RPM expansion 
 - Repeat expansion until a pass makes no change.
 - Expand whole constraint/list lines before tokenization, and field values including version, release, epoch, provides names, specName, architecture entries, and constraint versions.
 
-**Result model:** consume only spec-level fields, never the equivalent subpackage fields.
+The controller reads these fields from the main header and includes `BuildRequires` from each subpackage header.
 
 | Input tag/property | Output |
 | --- | --- |
@@ -1407,7 +1406,7 @@ exec.Command runs a local subprocess without a shell wrapper, but RPM expansion 
 
 Apply expandMacros to string values. Each file produces one specparse.SpecDepend, an internal producer-owned type rather than an API schema. Attach specFileName (basename including .spec) and repoName. Merge within/across repositories by specName, with the later result replacing the earlier one.
 
-**Requirement parsing:** tokenizeRequirements and parseRequirement share these rules for spec-level requires/buildRequires.
+**Requirement parsing:** tokenizeRequirements and parseRequirement share these rules for main package `Requires` and combined `BuildRequires`.
 
 Stage A converts lines into `{name, operator, version}` entries:
 

@@ -91,10 +91,12 @@ spec:
       fi
       preinstall_lines=$(python3 - "$payload" <<'PY'
     import json
+    import re
     import sys
 
     with open(sys.argv[1], encoding='utf-8') as source:
-        packages = json.load(source).get('preinstall')
+        payload = json.load(source)
+    packages = payload.get('preinstall')
     if packages is None:
         packages = []
     if not isinstance(packages, list):
@@ -102,6 +104,15 @@ spec:
     for package in packages:
         if not isinstance(package, str) or not package.strip() or any(char in package for char in '\n\r'):
             sys.exit('payload.preinstall entries must be non-empty single-line strings')
+    # Install the controller's selected providers before builddep chooses a default.
+    prefer = payload.get('prefer', '')
+    if not isinstance(prefer, str):
+        sys.exit('payload.prefer must be a space-separated string of RPM names')
+    for name in prefer.split():
+        if not re.fullmatch(r'[A-Za-z0-9_+.][A-Za-z0-9_+.-]*', name):
+            sys.exit('invalid RPM name in payload.prefer')
+        if name not in packages:
+            packages.append(name)
     print('\n'.join(packages), end='')
     PY
       )
