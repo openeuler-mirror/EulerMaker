@@ -282,6 +282,8 @@ Build 创建请求提交 `arch`，不包含发行版字段；构建历史与详�
 
 ### 5.7 Runner 页面
 
+机器管理顶部展示 Runner 总数、在线 Runner 数（`Online`）、活跃 Job 数、CPU 总量和内存总量。统计复用完整 Runner 列表，不受搜索和分页影响。容量按已上报的 `status.capacity` 汇总，包含离线和已驱逐的机器。活跃 Job 数累加最近一次上报的 `status.activeJobs`，离线数据可能过期，不等同于 `Job.status.phase=Running` 的数量。
+
 Runner 列表使用单个搜索框，支持 `name:runner-01 labels:ebs.io/pool=gating` 组合查询，不带前缀时按名称搜索。
 首次分批加载完整 Runner 列表，名称和标签筛选后在前端分页，默认每页 20 条，可切换为 50 或 100 条。输入、搜索和翻页均不触发 API 请求。
 成功提交搜索或切换每页条数时回到第一页。刷新或移除机器后保留当前页，若页码超出范围则回到最后一页。

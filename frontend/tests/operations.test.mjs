@@ -9,7 +9,7 @@ import ts from "typescript";
 
 const resourcesSource = readFileSync(new URL("../src/utils/runnerResources.ts", import.meta.url), "utf8");
 const { outputText } = ts.transpileModule(resourcesSource, { compilerOptions: { module: ts.ModuleKind.ESNext } });
-const { formatRunnerMemory } = await import("data:text/javascript;base64," + Buffer.from(outputText).toString("base64"));
+const { formatRunnerMemory, summarizeRunners } = await import("data:text/javascript;base64," + Buffer.from(outputText).toString("base64"));
 
 const source = readFileSync(new URL("../src/views/OperationsView.vue", import.meta.url), "utf8");
 const labelsSource = readFileSync(new URL("../src/utils/runnerLabels.ts", import.meta.url), "utf8");
@@ -225,11 +225,11 @@ function runnerFilterView(list) {
   const code = ts.transpileModule(declarations + actions + pagination, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
   }).outputText;
-  return new Function("ref", "computed", "watch", "list", "errorTranslationKey", "runnerSearchOptions", "runnerSearchSuggestions", "nextTick", "compileRunnerLabelSelector", code +
-    `\nreturn { runners, runnerSearch, runnerQuery, runnerLabelQuery, runnerSearchError, runnerSuggestions, filteredRunners,
+  return new Function("ref", "computed", "watch", "list", "errorTranslationKey", "runnerSearchOptions", "runnerSearchSuggestions", "nextTick", "compileRunnerLabelSelector", "summarizeRunners", code +
+    `\nreturn { runners, runnerSummary, runnerSearch, runnerQuery, runnerLabelQuery, runnerSearchError, runnerSuggestions, filteredRunners,
       runnerPage, runnerPageSize, runnerTotalPages, paginatedRunners, changeRunnerPageSize, runnersError, runnersLoading,
       searchRunners, loadRunners, suggestionsOpen, activeSuggestion, showSuggestions, chooseSuggestion, onSearchKeydown };`)(
-    Vue.ref, Vue.computed, Vue.watch, list, () => "operations.loadRunnersFailed", searchHelpers.runnerSearchOptions, searchHelpers.runnerSearchSuggestions, Vue.nextTick, searchHelpers.compileRunnerLabelSelector,
+    Vue.ref, Vue.computed, Vue.watch, list, () => "operations.loadRunnersFailed", searchHelpers.runnerSearchOptions, searchHelpers.runnerSearchSuggestions, Vue.nextTick, searchHelpers.compileRunnerLabelSelector, summarizeRunners,
   );
 }
 
@@ -441,9 +441,22 @@ test("Runner search filters all loaded pages locally and retains conditions duri
   assert.equal(urls.length, 4);
 });
 
+test("Runner cards aggregate reported capacity and active jobs, not allocatable resources", () => {
+  const summary = summarizeRunners([
+    { spec: { unschedulable: true }, status: { phase: "Online", activeJobs: 3, capacity: { cpu: "64", memory: "768Gi" }, allocatable: { cpu: "8", memory: "16Gi" } } },
+    { status: { phase: "Offline", activeJobs: 1, capacity: { cpu: "32", memory: "262144Mi" } } },
+    { status: { phase: "Evicted", capacity: { cpu: "16", memory: "512Gi" } } },
+    { status: { capacity: { cpu: "invalid", memory: "invalid" } } },
+  ]);
+  assert.deepEqual(summary, { total: 4, online: 1, activeJobs: 4, cpu: "112 U", memory: "1.5 TiB" });
+  assert.deepEqual(summarizeRunners([]), { total: 0, online: 0, activeJobs: 0, cpu: "0 U", memory: "0 MiB" });
+  assert.deepEqual(summarizeRunners([{}]), { total: 1, online: 0, activeJobs: 0, cpu: undefined, memory: undefined });
+});
+
 test("Runner pagination applies to all search matches without fetching again", async () => {
   const runners = Array.from({ length: 121 }, (_, i) => ({
     metadata: { name: `runner-${i}`, labels: { pool: i < 80 ? "ci" : "gating" } },
+    status: { phase: "Online", activeJobs: 1, capacity: { cpu: "4", memory: "8Gi" } },
   }));
   let requests = 0;
   const view = runnerFilterView(async path => {
@@ -461,6 +474,7 @@ test("Runner pagination applies to all search matches without fetching again", a
   view.searchRunners();
   assert.equal(view.runnerPage.value, 1);
   assert.equal(view.filteredRunners.value.length, 41);
+  assert.deepEqual(view.runnerSummary.value, { total: 121, online: 121, activeJobs: 121, cpu: "484 U", memory: "968 GiB" });
   assert.equal(view.runnerTotalPages.value, 3);
   assert.equal(view.paginatedRunners.value[0].metadata.name, "runner-80");
   view.runnerPage.value = 3;

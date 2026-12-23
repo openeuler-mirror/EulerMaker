@@ -34,6 +34,28 @@
           <h2>{{ t("operations.runners") }}</h2>
           <button class="icon-button runner-refresh-button" type="button" :aria-label="t('common.refresh')" :title="t('common.refresh')" :disabled="runnersLoading" @click="loadRunners"><Refresh /></button>
         </div>
+        <dl v-if="!runnersError" class="runner-summary" :aria-busy="runnersLoading">
+          <div>
+            <dt><Monitor aria-hidden="true" />{{ t("operations.totalRunners") }}</dt>
+            <dd>{{ runnerSummary?.total ?? t("common.emptyValue") }}</dd>
+          </div>
+          <div>
+            <dt><CircleCheck aria-hidden="true" />{{ t("operations.onlineRunners") }}</dt>
+            <dd>{{ runnerSummary?.online ?? t("common.emptyValue") }}</dd>
+          </div>
+          <div :title="t('operations.activeJobsHint')">
+            <dt><Tickets aria-hidden="true" />{{ t("operations.activeJobs") }}</dt>
+            <dd>{{ runnerSummary?.activeJobs ?? t("common.emptyValue") }}</dd>
+          </div>
+          <div :title="t('operations.totalCapacityHint')">
+            <dt><Cpu aria-hidden="true" />{{ t("operations.totalCPU") }}</dt>
+            <dd>{{ runnerSummary?.cpu ?? t("common.emptyValue") }}</dd>
+          </div>
+          <div :title="t('operations.totalCapacityHint')">
+            <dt><Coin aria-hidden="true" />{{ t("operations.runnerMemory") }}</dt>
+            <dd>{{ runnerSummary?.memory ?? t("common.emptyValue") }}</dd>
+          </div>
+        </dl>
         <form class="operations-project-form" @submit.prevent="searchRunners">
           <div class="field operations-project-field runner-search-field">
             <input v-model="runnerSearch" type="search" role="combobox" autocomplete="off" aria-autocomplete="list" aria-controls="runner-search-suggestions" :aria-expanded="suggestionsOpen && runnerSuggestions.length > 0" :aria-activedescendant="suggestionsOpen && activeSuggestion >= 0 ? `runner-suggestion-${activeSuggestion}` : undefined" :aria-label="t('operations.searchRunners')" :placeholder="t('operations.runnerSearchPlaceholder')" :title="t('operations.runnerSearchHint')" @focus="showSuggestions" @input="showSuggestions" @blur="suggestionsOpen = false" @keydown="onSearchKeydown" />
@@ -129,7 +151,7 @@
 </template>
 
 <script setup lang="ts">
-import { ArrowLeft, ArrowRight, CircleCheckFilled, Refresh, Search, WarningFilled } from "@element-plus/icons-vue";
+import { ArrowLeft, ArrowRight, CircleCheck, CircleCheckFilled, Coin, Cpu, Monitor, Refresh, Search, Tickets, WarningFilled } from "@element-plus/icons-vue";
 import { computed, nextTick, ref, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import { parse, stringify } from "yaml";
@@ -145,7 +167,7 @@ import BuildTargetConfigEditor from "@/components/BuildTargetConfigEditor.vue";
 import ServiceConfigEditor from "@/components/ServiceConfigEditor.vue";
 import ScriptManager from "@/components/ScriptManager.vue";
 import type { BuildResourceContent, Config, Runner } from "@/types";
-import { formatRunnerMemory } from "@/utils/runnerResources";
+import { formatRunnerMemory, summarizeRunners } from "@/utils/runnerResources";
 import { compileRunnerLabelSelector, runnerSearchOptions, runnerSearchSuggestions } from "@/utils/runnerSearch";
 import { isSystemRunnerLabel, runnerLabelPatch, runnerLabelRows, type RunnerLabelRow } from "@/utils/runnerLabels";
 
@@ -209,6 +231,7 @@ watch(runnerTotalPages, total => {
 });
 const runnersLoading = ref(false);
 const runnersError = ref("");
+const runnerSummary = computed(() => runnersLoading.value && !runners.value.length ? null : summarizeRunners(runners.value));
 const resourcesLoading = ref(false);
 const resourcesError = ref("");
 const success = ref("");
@@ -481,6 +504,26 @@ watch(activeSection, loadSection, { immediate: true });
 </script>
 
 <style scoped>
+#operations-panel-runners { container-type: inline-size; }
+.runner-summary { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin: 0 0 20px; }
+.runner-summary > div { padding: 14px 16px; border: 1px solid var(--line); border-radius: 9px; background: #f8fafe; }
+.runner-summary dt { display: flex; align-items: center; gap: 7px; color: #536176; font-size: 14px; }
+.runner-summary svg { flex: none; width: 18px; height: 18px; color: var(--blue); }
+.runner-summary > div:nth-child(2) svg { color: #209660; }
+.runner-summary > div:nth-child(3) svg { color: #7869d8; }
+.runner-summary dd { margin: 8px 0 0; color: var(--ink); font-size: 24px; line-height: 1.2; font-weight: 700; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+@container (max-width: 810px) {
+  .runner-summary { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .runner-summary > div { grid-column: span 2; }
+  .runner-summary > div:nth-last-child(-n+2) { grid-column: span 3; }
+}
+@container (max-width: 515px) {
+  .runner-summary { gap: 8px; }
+  .runner-summary > div { display: grid; grid-template-rows: 1fr auto; padding: 10px 6px; text-align: center; }
+  .runner-summary dt { justify-content: center; font-size: 12px; text-wrap: balance; }
+  .runner-summary svg { display: none; }
+  .runner-summary dd { font-size: 18px; }
+}
 .operations-project-form .runner-search-field { position: relative; width: min(680px, 100%); }
 .runner-search-field input { padding-right: 44px; }
 .runner-search-button { position: absolute; right: 4px; top: 4px; width: 34px; height: 34px; display: grid; place-items: center; padding: 7px; border: 0; border-radius: 5px; color: var(--blue); background: transparent; cursor: pointer; }
