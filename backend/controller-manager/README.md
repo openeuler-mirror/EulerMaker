@@ -44,6 +44,8 @@ docker build -f backend/controller-manager/Dockerfile -t eulermaker/controller-m
 
 BuildInfo Controller 固定使用 `rpmspec -P` 展开 spec，解析失败不会回退到文本解析。运行镜像基于 openEuler 24.03 LTS SP4，显式安装 `rpm-build`、`openEuler-rpm-config`、`python3` 和 `python3-unversioned-command`，支持通过 Python 3 及 `/usr/bin/python` 计算 ABI；`openEuler-rpm-config` 提供 Python RPM 宏以及 `macros.semver` 中的版本拆分和 `installed_version_of` 宏。本地运行时也需准备这些解析依赖。`installed_version_of` 查询解析环境中已安装包的版本；该环境不是目标发行版的完整构建环境，不提供 Python 2，也不会自动安装 spec 的全部 `BuildRequires`。RPM 宏可执行 shell/Lua 代码，当前解析未隔离，包仓库来源必须可信。
 
+默认 `--leader-elect=false`，仅运行一个实例，不需要 Kubernetes 凭据。[Kubernetes 模板](../../deploy/kubernetes/controller-manager.yaml) 启用双副本单主模式，使用独立 ServiceAccount 竞争 Pod 所在命名空间的 `controller-manager` Lease。备用实例不启动调谐；按 Pod 检查 `ebs_controller_manager_leader` 和 `/readyz` 判断活动实例及同步状态。首次从单机模式升级、更换 Lease 名称或回滚到单机模式时先停旧实例，详见[部署说明](../../deploy/kubernetes/README.md#9-部署-controller-manager)。
+
 默认 `--controllers=*` 会选择全部六个 Controller；可用 `--controllers=-<名称>` 单独关闭。
 
 Snapshot、BuildInfo 和 RpmRepo Controller 通过公共服务配置提供者读取 `Config/services`：`gitServer.internalURL` 提供 Git Server 管理地址，`artifactManagers` 提供各 Artifact Manager 实例的内部地址。每轮 reconcile 按需读取一次并固定本轮配置，下一轮读取最新值；启动时不依赖配置读取成功。配置读取失败交由框架重试或记录永久错误，不计入包级失败预算，也不写业务失败终态。Git Server 的请求超时、重试和缓存时长仍由命令行参数配置。

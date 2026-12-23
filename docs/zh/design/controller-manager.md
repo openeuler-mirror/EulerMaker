@@ -91,7 +91,7 @@ BuildInfo 的 spec 解析在 Controller Manager 容器内执行，当前没有�
 | 共享 Source，独立队列和 Worker | 减少重复读取，同时隔离各 Controller 的调谐进度 | 共享缓存必须只读；慢 Controller 仍可能占用公共客户端和远端容量 |
 | key 入队，调谐时重新读取 | 不把旧事件对象作为更新依据，允许重复通知和事件合并 | 读取失败必须重试，版本冲突仍须重读重算；缓存读取不等于强一致读取 |
 | 使用 client-go 队列与两阶段退避 | 复用同 key 串行和关闭语义，持续恢复临时故障 | 退避及延迟任务仅在进程内，重启不保留原等待时间或失败计数 |
-| 单活动实例 | 当前没有领导者选举和跨实例在途协调 | 部署、升级都须避免重叠，不能靠增加副本提高调谐可用性 |
+| 单活动实例 | 可通过 Kubernetes Lease 选出一个活动实例 | 备用副本接管后重建缓存，不分摊调谐负载 |
 
 ## 状态与数据归属
 
@@ -135,7 +135,7 @@ Source 事件和缓存只是通知与读取视图，不能替代对象身份、�
 
 ### 就绪、停止与观测
 
-`/healthz` 表示进程和已注册 HealthChecker 的状态；`/readyz` 聚合初始化与事件源同步条件，不证明所有业务对象已收敛或外部服务可用。WatchSource 首次同步后不按时间判断陈旧，PollingSource 则有成功扫描时间阈值；两者不能解释为相同的新鲜度保证。
+`/healthz` 表示进程和已注册 HealthChecker 的状态；`/readyz` 按角色判断就绪：备用实例已观察到其他持有者，活动实例已完成初始化与事件源同步，不证明所有业务对象已收敛或外部服务可用。WatchSource 首次同步后不按时间判断陈旧，PollingSource 则有成功扫描时间阈值；两者不能解释为相同的新鲜度保证。
 
 单个对象错误不等于 Controller 整体失效。禁用 Controller 后，即使进程 ready，对应状态推进与删除仍会停止。启动、关闭、探针与指标的详细规则分别见 [生命周期](#6-生命周期)和[健康与可观测性](#8-健康检查与可观测性)。退出期限须与容器终止宽限期匹配，并验证停止后的未知操作恢复；默认超时不是恢复 SLA。
 
@@ -145,11 +145,17 @@ Source 事件和缓存只是通知与读取视图，不能替代对象身份、�
 
 ### 升级与回滚
 
-当前未实现 leader election，仅支持一个活动 Controller Manager。部署固定 `replicas: 1`，升级时也必须避免旧、新实例同时推进业务；单副本数量本身不能消除滚动更新的重叠窗口。单 key 串行、resourceVersion 和远端幂等用于重复调谐及重启恢复，不构成多实例生产者互斥。
+默认关闭选主，只允许一个进程运行。Kubernetes 模板启用 `--leader-elect=true`，所有副本使用同一命名空间、同一把锁和相同的 Controller 配置。首次从未选主版本升级、更换 Lease 名称、关闭选主或回滚到未选主版本时，先将旧 Deployment 缩容至 0 并确认 Pod 全部退出，禁止两种模式并行。只有双方都参与同一选举时才能滚动更新。
 
 升级前核对公共 API、检查点、finalizer 及 Job payload/Script 契约；回滚前确认旧版本能够识别已落库状态并继续未完成操作。不可读取的状态或新 finalizer 没有处理者时，不能仅回退镜像。停止进程不等于撤销远端任务，重启须按持久化状态确认结果。
 
-后续若支持多活动部署，需要先设计领导者选举、切换和在途请求的协调协议，再补充跨实例测试；不能只增加副本数。
+### Kubernetes Lease 选主
+
+选主以整个进程为单位。使用 client-go 的集群内客户端访问 Pod 所在命名空间的 `coordination.k8s.io/v1` Lease `controller-manager`，持有者标识由 Pod 主机名和每次启动生成的 UUID 组成。同名 ServiceAccount 通过同名 RoleBinding 绑定命名空间内的 `controller-manager` Role，允许创建 Lease，只允许读取、更新指定名称的 Lease。EBS 业务请求仍使用原有 mTLS 客户端。缺少集群凭据或命名空间时启动失败，竞争或续约失败都不降级为单机运行。
+
+租期 15 秒、续约期限 10 秒、重试间隔 2 秒。备用实例仅提供探针和指标并参与选举，不创建业务 Controller、源、队列或历史扫描任务。获得租约后先撤销备用就绪，再按启动顺序重建缓存。恢复耗时包含租约到期、竞争及首次同步时间。
+
+失主时 client-go 取消活动上下文，停止业务并以错误退出，由 Kubernetes 重启；不在原进程重新参选。正常退出也不主动释放租约（`ReleaseOnCancel=false`），避免在 Worker 停止前主动交接。Lease 不能阻止旧实例已发出的请求完成，也不保证网络分区下绝无重叠；仍须用 resourceVersion、检查点、幂等操作及未知结果确认保护重试。不支持多主并行调谐。
 
 ### 故障与容量边界
 
@@ -579,10 +585,10 @@ Outcome 由共享客户端判断，重试决策由业务 Controller 决定。Job
 
 Manager 必须按以下顺序启动：
 
-1. 解析配置并创建 REST config、客户端、事件记录器和健康服务；
-2. 执行所有 initializer，构造启用的 Controller，并在此阶段向 Source 注册全部 Handler；
-3. 为每个启用的 Controller 注册自定义或默认 ping checker，并冻结健康检查注册表；
-4. 启动 `/healthz` 和 `/readyz`；
+1. 解析配置，创建 EBS API 客户端，独立启动 `/healthz`、`/readyz`、`/metrics`；
+2. 若启用选主，等待获得 Lease；否则直接进入活动状态；
+3. 创建事件源工厂，执行 initializer，构造启用的 Controller 并向 Source 注册 Handler；
+4. 在已启动的健康服务上注册各 Controller 的自定义检查或默认 ping checker；
 5. 结束 Source 注册阶段；后续调用 Source 的 `Run` 时，由 Source 原子地标记 started 并冻结订阅集合；
 6. 从两个 Factory 获取并合并全部已创建 Source，使用同一个 `errgroup.WithContext` 调用其 `Run`；
 7. 使用 cache-sync timeout 等待全部已创建 Source 的 `HasSynced` 返回 true；
@@ -596,14 +602,14 @@ Manager 必须按以下顺序启动：
 
 ### 6.2 停止顺序
 
-`main` 使用 `signal.NotifyContext` 将 SIGINT/SIGTERM 转换为根 context 取消。停止顺序为：
+`main` 使用 `signal.NotifyContext` 处理 SIGINT/SIGTERM；失主也会取消活动上下文。业务停止顺序为：
 
 1. readiness 立即变为 false；
 2. Manager 取消运行 context，Source 的 `Run` 停止 Watch、Polling 和新的 API 请求；
 3. 每个 Controller 调用 `queue.ShutDownWithDrain()`，不再接受新 key；
-4. Worker 完成当前 `Sync` 后退出；
-5. Manager 单独创建 `shutdownCtx`，其超时时间为 `--shutdown-timeout`，并等待 errgroup 返回；
-6. errgroup 在期限内完成则返回其原始结果；`shutdownCtx` 先到期则返回 shutdown timeout 错误，由容器终止宽限期兜底。
+4. Worker 不再调谐队列中的新 key，正在执行的 Sync 响应取消后退出；BuildInfo 等待解析槽位和运行 `rpmspec` 时均使用调谐上下文；
+5. Manager 在 `--shutdown-timeout` 内等待 errgroup 返回；
+6. 期限内返回原始结果，超时则返回 shutdown timeout 错误，由容器终止宽限期兜底。
 
 shutdown timeout 只由 Manager 创建，Source 和 Controller 不得各自建立进程级退出期限。框架不使用游离 goroutine，也不允许丢下不受 context 管理的后台任务。业务外部调用必须设置超时并接受运行 context；收到取消后应尽快返回。
 
@@ -623,6 +629,7 @@ Worker 边界必须捕获 panic，记录 controller、key 和堆栈。发生 pan
 | `--insecure-skip-verify` | false | 仅开发环境允许关闭 TLS 校验 |
 | `--client-qps` | 50 | apiserver 客户端持续请求速率限制 |
 | `--client-burst` | 100 | apiserver 客户端突发请求额度 |
+| `--leader-elect` | false | 在 Pod 所在命名空间使用 Kubernetes Lease 选主 |
 | `--controllers` | `*` | 启用或禁用的 Controller 集合 |
 | `--workers` | 6 | 每个 Controller 默认 reconcile Worker 数量 |
 | `--controller-max-retries` | 15 | 单个 key 进入慢速阶段前的快速连续重试次数 |
@@ -643,7 +650,8 @@ Worker 边界必须捕获 panic，记录 controller、key 和堆栈。发生 pan
 ### 8.1 健康检查
 
 - `/healthz`：进程生命周期正常，且全部已注册 Controller HealthChecker 成功时返回 200；任一检查失败时返回 500，并在响应中标识失败的 Controller；未实现 `HealthCheckable` 的 Controller 使用恒成功 ping checker；
-- `/readyz`：初始化成功、全部启用 Controller 的依赖完成首次同步、PollingSource 未超过 stale threshold，且没有 Source 或 Controller 意外退出时返回 200；停止流程开始后立即返回 500；
+- `/readyz`：观察到其他持有者的备用实例返回 200；活动实例依赖首次同步完成且 PollingSource 未过期时返回 200。等待首次选举、接管同步、事件源过期或停止时返回 503。
+- `/metrics`：`ebs_controller_manager_leader` 为 1 表示活动实例（含未启用选主的单实例），0 表示未持有领导权。按 Pod 采集，结合 readiness 判断是否已开始调谐。
 - 首次 Polling List 失败或 Watch 初始 List 失败时，进程可以继续重试，但 readiness 保持 false，直至同步超时；
 - 运行期间短暂 List/Watch 或 Reconcile 错误不改变 healthz，应通过重试、指标和日志反映；PollingSource 持续超过配置阈值未成功同步时只令 readiness 失败；
 - 单个对象的 401、403、校验失败、Conflict、重试耗尽或永久错误不得自动改变 Controller 健康状态；它们不证明 Controller 主循环已经失效；
@@ -690,7 +698,7 @@ PollingSource 的有效 stale threshold 为 `max(--source-stale-threshold, 3 × 
 - Source 临时错误内部恢复、不可恢复错误返回和 Manager 错误传播；
 - 未实现 HealthCheckable 的 Controller 注册同名 ping checker，自定义 checker 失败和恢复能反映到 healthz；
 - 单次 Reconcile 永久错误、401/403 和重试耗尽不会自动改变 healthz；
-- 健康检查重复注册、启动后注册和检查超时按契约处理；
+- 健康服务先启动，取得领导权后允许注册检查，拒绝重复名称；验证备用就绪、接管重新同步、续约失败取消及 Controller 错误退出；
 - Source Factory 按 GVR 复用、拒绝非 Job/Runner Watch、Polling 周期合并和启动后冻结；
 - 多个 Handler 的事件分发，以及单个 Handler panic 不影响其他订阅者；
 - cache sync 成功、失败、超时和 context 取消；
@@ -750,7 +758,7 @@ go vet ./...
 
 ### 待实现的能力
 
-当前没有 leader election 与多活动实例协调，API Server 按控制器职责细分授权也尚未完成。上述能力需要各自实现及验收，不能用现有副本数、组件证书或进程内 Worker 隔离替代。
+尚不支持多个活动实例并行调谐，API Server 按控制器职责细分授权也尚未完成。
 
 ### 待验证的场景
 
@@ -812,7 +820,7 @@ type HealthCheckable interface {
 - `Run` 启动 Worker 并阻塞到 `ctx` 取消或发生不可恢复错误；
 - 同一个 Controller 实例的 `Run` 只允许调用一次。
 
-与 Kubernetes controller-manager 一致，健康检查是 Controller 的可选扩展，而不是 `Controller` 的必选方法。Manager 在 initializer 全部完成后检查 Controller 是否实现 `HealthCheckable`：实现且返回非 nil checker 时，以 Controller 名称注册该检查；否则注册同名且恒成功的 ping checker。Controller 名称重复、checker 名称冲突或健康服务已经启动后继续注册均属于启动错误。
+与 Kubernetes controller-manager 一致，健康检查是 Controller 的可选扩展，而不是 `Controller` 的必选方法。Manager 在 initializer 全部完成后检查 Controller 是否实现 `HealthCheckable`：实现且返回非 nil checker 时，以 Controller 名称注册该检查；否则注册同名且恒成功的 ping checker。Controller 名称重复或 checker 名称冲突均属于启动错误。
 
 健康检查只读取 Controller 原子维护的内存状态，不得执行 API 请求、等待队列或获取可能长期阻塞的业务锁。每个 checker 使用健康服务派生的短超时 context；超时等同检查失败。Controller 若没有独立于 `Run` 的关键后台状态，不应实现 `HealthCheckable`。
 

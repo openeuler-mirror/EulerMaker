@@ -10,7 +10,7 @@ BuildInfo Controller 负责组装 spec 依赖、构建和持久化依赖图、�
 
 - 本控制器创建 Job 和 BuildGraph，更新 BuildInfo.status 与 BuildGraph.status；父 Build 中止时调用 Job `/abort`，资源访问矩阵见 B.1。
 - Build Controller 创建同名 BuildInfo 并消费其终态；Snapshot Controller 解析并固定仓库 commit；Runner 执行 Job 并提供 install 结果；RpmRepo Controller 负责非 single 的物化和发布。
-- 关联 Job 的独立回收机制见 7.2.2；首版单副本部署。
+- 关联 Job 的独立回收机制见 7.2.2。
 
 正常链路为：读取固定输入 → 解析 spec 并确定构建集 → 持久化依赖图与预建结果 → 按依赖及资源规则派发 Job → 回填结果并推进下游 → 汇总终态。single 复用固定源码和结果回填，但不建 BuildGraph、不做依赖排序；详细差异见 6.2.3。删除和父 Build 中止守卫先于正常阶段推进。
 
@@ -795,7 +795,7 @@ message 经清洗并限制为 1024 字节，不保存逐次重试历史，也不
 
 可用性约定：
 
-- 单 active Controller Manager 部署，无 leader election；乐观锁不等价于跨实例的生产者排他，删除协议不支持多个 active 实例。
+- 遵循 [Controller Manager](controller-manager.md#kubernetes-lease-选主) 单主模式；备用副本不派发 Job。失主会取消解析槽位等待和 `rpmspec` 命令，不触发原始文本降级。乐观锁不能保证多主删除安全。
 - Manager 完成 PollingSource 首次同步（`waitForSync`）后才启动 worker。
 - 不实现自定义 HealthChecker；通过启动打点日志（9.2.1）确认已恢复处理。NFR-05 是待压测目标，实际恢复时间还受首次同步、队列积压、API 和外部服务可用性影响，不是重启时限保证。
 
@@ -889,7 +889,7 @@ Worker 数和轮询周期属于运行配置，统一见 9.1，不作为性能达
 
 ## 10. 假设与限制 <a id="二十一假设与限制"></a>
 
-- 单副本部署；并发与恢复边界见第 8 节。
+- 单活动实例；并发与恢复边界见第 8 节。
 - Snapshot 生命周期与条目稳定性是输入前提，见 B.7/B.11。
 - RPM 版本比较的精度边界见 C.2；rpmspec 的部署依赖与失败行为见 C.3。
 - 正常等待与停止派发后的收敛均无等待超时，分别见 4.3/5.5；依赖失败计数见 4.4。

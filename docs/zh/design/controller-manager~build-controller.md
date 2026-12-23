@@ -547,7 +547,7 @@ Unknown 后使用仍有效的 reconcile context GET 最新 Build，只执行一�
 | 崩在读取发布结果或创建 BuildResult 前后 | 重新进入 5.5，按持久化状态确认结果；已终态则停止推进 |
 | 崩在终态写入之前 | 按当前 phase/stage 重算，写入与未崩溃时相同的终态；观察到终态后不再更新 |
 
-可用性：本轮仅运行单个 active controller-manager 实例，未实现 leader election。普通状态写入使用 resourceVersion 防止覆盖，但删除协调不支持多个活跃控制器；启用删除清理后不得把多副本视为受支持部署，需完成 5.7 的跨实例协调后再扩展。
+可用性：按 [Controller Manager](controller-manager.md#kubernetes-lease-选主) 的单活动实例模型运行。接管后按持久化对象恢复；resourceVersion 保护普通状态写入，但不能让多个活动实例并发执行删除。
 
 本控制器不实现自定义 `HealthChecker`：对象是否就绪属于业务状态，不应令进程 `/healthz` 失败；Source 同步与陈旧状态由 manager 的 `/readyz` 负责。
 
@@ -579,7 +579,7 @@ Unknown 后使用仍有效的 reconcile context GET 最新 Build，只执行一�
 - 配套 API 契约：使用 `RpmRepoReleaseSkipped` 枚举；创建 RpmRepo 时保留成对的 repositoryUID / contentURL，以及显式传入的 `release.phase=Skipped`。Skipped 不要求 release.contentURL，不允许 release.transition；未提供 repository 时保持 nil。创建保留规则与状态校验见 [apiserver 设计](ebs-apiserver.md)。
 - `ebs.io/target-arch`、`ebs.io/build-type` 由创建方或 apiserver 补齐，且必须与 spec 一致；`GetLastPublishedBuild` 依赖 `ebs.io/target-arch` 标签 与 `status.phase` / `status.stage` 字段，`PollingSource` 只依赖 `status.phase` 字段，不依赖任何 label。
 - 本轮不设未就绪超时。
-- 启动入队、单副本和重启恢复的取舍见第 8.1 节；部署身份与授权的范围见第 9.1 节。
+- 启动入队、单活动实例和重启恢复的取舍见第 8.1 节；部署身份与授权的范围见第 9.1 节。
 
 ## 9. 权限与可观测性
 

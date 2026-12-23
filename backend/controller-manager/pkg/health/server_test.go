@@ -26,12 +26,15 @@ func TestHealthCheckerRegistrationAndExecution(t *testing.T) {
 	}
 }
 
-func TestHealthCheckerRegistrationFreezesAtStart(t *testing.T) {
+func TestLeaderCanRegisterChecksAfterHealthServerStarts(t *testing.T) {
 	server := New(":0")
 	server.mu.Lock()
 	server.started = true
 	server.mu.Unlock()
-	if err := server.AddHealthChecker("late", controller.HealthCheckFunc(func(context.Context) error { return nil })); err == nil {
-		t.Fatal("late checker registration succeeded")
+	if err := server.AddHealthChecker("leader", controller.HealthCheckFunc(func(context.Context) error { return errors.New("failed") })); err != nil {
+		t.Fatal(err)
+	}
+	if failures := server.checkHealth(t.Context()); len(failures) != 1 {
+		t.Fatalf("missing leader health check: %v", failures)
 	}
 }

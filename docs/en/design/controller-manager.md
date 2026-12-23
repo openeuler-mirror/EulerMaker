@@ -76,7 +76,7 @@ BuildInfo spec parsing runs in the Controller Manager container without independ
 | Shared Source, separate queues and Workers | Reduce duplicate reads while isolating Controller progress | Shared cache is read-only; slow Controllers may still consume shared client/service capacity |
 | Queue keys and read during reconciliation | Avoid updating from old events; tolerate coalescing/repetition | Failed reads require retries; conflicts require recomputation; cached reads are not strongly consistent |
 | client-go queue and two-stage backoff | Reuse per-key serialization/shutdown and keep recovering temporary failures | Backoff/delayed work are process-local; restart loses delays and failure counts |
-| One active instance | No leader election or cross-instance in-flight coordination exists | Deployment/upgrades must prevent overlap; adding replicas does not safely improve reconciliation availability |
+| One active instance | A Kubernetes Lease can elect one active process | Standby replicas rebuild caches on takeover, not share reconciliation work |
 
 ## State and data ownership
 
@@ -120,17 +120,23 @@ Health/metrics endpoints serve internal probes and observation; deployment shoul
 
 ### Readiness, shutdown, and observation
 
-`/healthz` reflects process and registered HealthChecker state. `/readyz` aggregates initialization/source synchronization; it does not prove business convergence or external-service availability. WatchSource has no time-based staleness check after initial sync; PollingSource uses last successful scan time. They do not provide the same freshness guarantee.
+`/healthz` reflects process and registered HealthChecker state. `/readyz` requires an observed holder on standby or initialized, synchronized Sources on the active instance; it does not prove business convergence or external-service availability. WatchSource has no time-based staleness check after initial sync; PollingSource uses last successful scan time. They do not provide the same freshness guarantee.
 
 An individual object error is not overall Controller failure. Disabling a Controller can leave the process ready while its state/deletion stops converging. See [lifecycle](#6-lifecycle) and [health/observability](#8-health-and-observability) for details. Align shutdown deadline with container termination grace and verify unknown-operation recovery. Default timeouts are not recovery SLAs.
 
 ### Upgrades and rollback
 
-Leader election is not implemented; only one active Controller Manager is supported. Deploy `replicas: 1` and prevent old/new instances from advancing business state simultaneously during upgrades. A single replica setting alone does not remove rolling-update overlap. Per-key serialization, resourceVersion, and remote idempotency support repeated reconciliation/restart, not multi-instance producer exclusion.
+Election is off by default; run only one process in this mode. The Kubernetes manifest enables `--leader-elect=true`. All replicas must use the same namespace, lock and Controller selection. Before changing the Lease name or switching to or from standalone operation, scale the old Deployment to zero and wait for all Pods to exit. Only roll between versions that participate in the same election.
 
 Before upgrading, check public API, checkpoints, finalizers, and Job payload/Script contracts. Before rollback, verify the old version can interpret persisted states and continue incomplete operations. Unreadable states or finalizers without handlers cannot be fixed by reverting the image alone. Process shutdown does not cancel remote tasks; restart must confirm persisted outcomes.
 
-Multi-active deployment requires leader election, failover, and in-flight coordination design plus cross-instance tests before increasing replicas.
+### Kubernetes Lease election
+
+The whole process participates in one election. A separate client-go in-cluster client accesses the `coordination.k8s.io/v1` Lease `controller-manager` in the Pod namespace. The holder identity combines the Pod hostname with a fresh UUID per process. The ServiceAccount, Role and RoleBinding are also named `controller-manager`. They permit Lease creation within the namespace and restrict reads and updates to the named Lease. EBS requests continue to use mTLS. Missing credentials or namespace fail startup; neither election nor renewal errors enable standalone mode.
+
+The lease lasts 15 seconds, with a 10-second renewal deadline and a 2-second retry period. Standbys serve probes and metrics and participate in election without starting Controllers, Sources, queues or history scans. On acquisition, clear standby readiness and rebuild caches. Recovery includes lease expiry, election and initial synchronization.
+
+On leadership loss, client-go cancels the active context. Stop reconciliation and exit with an error so Kubernetes restarts the Pod. Do not re-enter the election in the same process. Keep `ReleaseOnCancel=false` even on normal shutdown to avoid explicitly handing over before Workers stop. Election cannot fence old requests or guarantee zero overlap during partitions. Retain resourceVersion checks, durable checkpoints, idempotency and confirmation of unknown outcomes. Multi-active reconciliation remains unsupported.
 
 ### Failure and capacity boundaries
 
@@ -496,10 +502,10 @@ The Client classifies outcomes; business Controllers decide retries. Job/Snapsho
 
 ### 6.1 Startup order
 
-1. Parse configuration and create REST config, clients, event recorder, and health service.
-2. Execute initializers, construct enabled Controllers, and register all Source Handlers.
-3. Register custom/default ping checkers and freeze health-check registration.
-4. Start /healthz and /readyz.
+1. Parse configuration, create the EBS API client and independently start /healthz, /readyz and /metrics.
+2. Wait for the Lease if election is enabled; otherwise become active immediately.
+3. Create Source factories, run initializers, construct enabled Controllers and register Source handlers.
+4. Register custom or default ping checkers with the running health service.
 5. End Source registration; each subsequent Run atomically marks its Source started and freezes subscribers.
 6. Merge both factories' Sources and run them under one errgroup.WithContext.
 7. Wait for every created Source to HasSynced within cache-sync timeout.
@@ -513,13 +519,13 @@ Startup order does not encode business dependencies. Controllers coordinate thro
 
 ### 6.2 Shutdown order
 
-main uses signal.NotifyContext to turn SIGINT/SIGTERM into root cancellation:
+main uses signal.NotifyContext for SIGINT/SIGTERM. Leadership loss also cancels the active context. Shutdown proceeds as follows:
 
 1. Set readiness false immediately.
 2. Cancel runtime context; sources stop Watch, Polling, and new API requests.
 3. Each Controller calls queue.ShutDownWithDrain(), refusing new keys.
-4. Workers finish active Sync and exit.
-5. Manager creates one shutdownCtx with --shutdown-timeout and waits for errgroup.
+4. Skip queued keys and cancel active Sync calls. BuildInfo respects cancellation while waiting for a parser slot and running rpmspec.
+5. Manager waits up to --shutdown-timeout for the errgroup.
 6. If the group finishes in time, return its original result. Otherwise return shutdown timeout; container termination grace supplies the final bound.
 
 Only Manager owns process-level shutdown timeout. Sources/Controllers must not create separate process exit deadlines, detached goroutines, or unmanaged background work. External business calls require timeouts and runtime context and should return promptly after cancellation.
@@ -540,6 +546,7 @@ The framework configuration includes:
 | --insecure-skip-verify | false | Disable TLS verification for development only |
 | --client-qps | 50 | Sustained API request rate |
 | --client-burst | 100 | API burst allowance |
+| --leader-elect | false | Elect the active instance using a Kubernetes Lease in the Pod namespace |
 | --controllers | `*` | Enabled/disabled Controller set |
 | --workers | 6 | Default reconciliation Workers per Controller |
 | --controller-max-retries | 15 | Consecutive fast retries before slow phase |
@@ -560,7 +567,8 @@ Controllers may override Worker counts/polling periods. Counts, periods, and tim
 ### 8.1 Health checks
 
 - /healthz returns 200 for a healthy lifecycle and successful registered HealthCheckers, otherwise 500 identifying the failed Controller. Controllers without HealthCheckable use always-successful ping checkers.
-- /readyz returns 200 after successful initialization/initial synchronization, with PollingSources within staleness bounds and no unexpected Source/Controller exit. Shutdown immediately changes it to 500.
+- /readyz returns 200 for a standby that has observed another holder or an active instance after initial synchronization while PollingSources remain fresh. It returns 503 before the first election result, during takeover synchronization, for stale Sources and during shutdown.
+- /metrics exposes `ebs_controller_manager_leader`: 1 for the active instance (including standalone), 0 otherwise. Scrape each Pod and check readiness to confirm synchronization.
 - Failed initial Polling/Watch List may retry while readiness stays false until success or sync timeout.
 - Temporary runtime List/Watch/Reconcile errors do not change healthz; retries, logs, and metrics expose them. Prolonged Polling failure changes readiness only.
 - Object-level 401/403, validation errors, Conflict, retry exhaustion, or permanent errors must not automatically mark a Controller unhealthy; they do not prove main-loop failure.
@@ -596,7 +604,7 @@ These are verification scenarios and acceptance requirements, not evidence that 
 - Internal recovery of temporary source errors, unrecoverable returns, and Manager propagation.
 - Default named ping checkers and custom-checker failure/recovery reflected in healthz.
 - Permanent errors, 401/403, and retry exhaustion do not automatically change healthz.
-- Duplicate/late health registration and check timeouts.
+- Permit health registration after election, reject duplicates, and verify standby readiness, takeover and resynchronization, cancellation on renewal failure, and Controller error propagation.
 - GVR sharing, rejection of non-Job/Runner Watch, polling-period merging, and factory freeze.
 - Multi-handler dispatch and isolation of subscriber panic.
 - Cache-sync success/failure/timeout/cancellation; staleness readiness failure and successful-scan recovery.
@@ -647,7 +655,7 @@ go vet ./...
 
 ### Capabilities not implemented
 
-Leader election/multi-active coordination and API Server authorization by Controller responsibility are unfinished. Each requires implementation and acceptance; replica counts, component certificates, and in-process Worker separation do not substitute for them.
+Multi-active reconciliation and API Server authorization by Controller responsibility remain unsupported.
 
 ### Scenarios awaiting verification
 
@@ -703,7 +711,7 @@ type HealthCheckable interface {
 
 Name is stable/unique for configuration, logs, and metric labels. Run starts Workers and blocks until cancellation or unrecoverable failure; call it only once per instance.
 
-Following Kubernetes controller-manager, health checks are optional extensions, not mandatory Controller methods. After initialization, Manager checks HealthCheckable: a non-nil custom checker is registered under the Controller name; otherwise an always-successful named ping checker is registered. Duplicate Controller/checker names or registration after health-service startup are startup errors.
+Following Kubernetes controller-manager, health checks are optional extensions, not mandatory Controller methods. After initialization, Manager checks HealthCheckable: a non-nil custom checker is registered under the Controller name; otherwise an always-successful named ping checker is registered. Duplicate Controller/checker names are startup errors.
 
 Checks read atomically maintained memory only: no API calls, queue waiting, or potentially long-held business locks. Each receives a short health-service timeout context; timeout means failure. Controllers without critical background state independent of Run should not implement HealthCheckable.
 

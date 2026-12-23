@@ -1,6 +1,7 @@
 package specparse
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -681,6 +682,23 @@ BuildRequires: must-not-be-collected
 	}
 }
 
+func TestRpmspecStopsWithReconcileContext(t *testing.T) {
+	old := rpmspecCommand
+	rpmspecCommand = filepath.Join(t.TempDir(), "rpmspec")
+	t.Cleanup(func() { rpmspecCommand = old })
+	if err := os.WriteFile(rpmspecCommand, []byte("#!/bin/sh\nexec sleep 5\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	timer := time.AfterFunc(50*time.Millisecond, cancel)
+	defer timer.Stop()
+	result, err := ParseWithSources(ctx, "Name: demo\nVersion: 1\n", "demo.spec", "demo", "aarch64", nil, nil)
+	if result != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation without fallback: result=%v err=%v", result, err)
+	}
+}
+
 func TestRpmspecTimeoutDoesNotFallback(t *testing.T) {
 	oldCommand, oldTimeout := rpmspecCommand, rpmspecTimeout
 	script := filepath.Join(t.TempDir(), "rpmspec-stub")
@@ -715,6 +733,7 @@ printf 'Name: demo\nVersion: 1\n'
 	t.Cleanup(func() { rpmspecCommand = old })
 	calls := 0
 	result, err := ParseWithSources(
+		t.Context(),
 		"Name: demo\nVersion: 1\n",
 		"demo.spec",
 		"demo",
@@ -793,7 +812,7 @@ printf 'Name: demo\nVersion: 1\n'
 		"Source5: %{name}-modules.txt\n%{load:%{SOURCE4}}\n" +
 		"%{lua: io.open(rpm.expand(\"%SOURCE5\"))}\n"
 	var fetched []string
-	result, err := ParseWithSources(spec, "lodash.spec", "lodash", "x86_64", nil, func(name string) (string, error) {
+	result, err := ParseWithSources(t.Context(), spec, "lodash.spec", "lodash", "x86_64", nil, func(name string) (string, error) {
 		fetched = append(fetched, name)
 		return "text", nil
 	})
@@ -808,6 +827,7 @@ func TestExplicitSourceFetchFailureIsClassified(t *testing.T) {
 	spec := "Name: demo\nSource4: macros.ruby\n%{load:%{SOURCE4}}\n"
 	want := errors.New("git temporarily unavailable")
 	_, err := ParseWithSources(
+		t.Context(),
 		spec,
 		"demo.spec",
 		"demo",
@@ -831,6 +851,7 @@ func TestParseDoesNotFetchOutsideIsolatedSources(t *testing.T) {
 	rpmspecCommand = script
 	t.Cleanup(func() { rpmspecCommand = old })
 	depend, err := ParseWithSources(
+		t.Context(),
 		"Name: demo\nVersion: 1\n",
 		"demo.spec",
 		"demo",
@@ -863,6 +884,7 @@ exit 1
 	t.Cleanup(func() { rpmspecCommand = old })
 	want := fmt.Errorf("git unavailable")
 	_, err := ParseWithSources(
+		t.Context(),
 		"Name: demo\nVersion: 1\n",
 		"demo.spec",
 		"demo",
@@ -960,7 +982,7 @@ printf 'Name: expanded\nVersion: 1\n'
 			t.Cleanup(func() { rpmspecCommand = old })
 			t.Setenv("TEST_SOURCE_MODE", mode)
 			calls := 0
-			result, err := ParseWithSources("Name: raw\nVersion: 1\n", "fonts.spec", "fonts", "x86_64", nil,
+			result, err := ParseWithSources(t.Context(), "Name: raw\nVersion: 1\n", "fonts.spec", "fonts", "x86_64", nil,
 				func(name string) (string, error) {
 					calls++
 					if mode == "missing" {

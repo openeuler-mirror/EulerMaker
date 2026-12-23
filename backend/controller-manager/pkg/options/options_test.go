@@ -8,6 +8,16 @@ import (
 	"k8s.io/klog/v2"
 )
 
+func TestLeaderElectionOption(t *testing.T) {
+	args := []string{"--apiserver=https://api:8443", "--insecure-skip-verify=true"}
+	if opts, err := Parse(args); err != nil || opts.Manager.LeaderElect {
+		t.Fatalf("expected standalone by default: enabled=%t err=%v", opts.Manager.LeaderElect, err)
+	}
+	if opts, err := Parse(append(args, "--leader-elect")); err != nil || !opts.Manager.LeaderElect {
+		t.Fatalf("expected election enabled: enabled=%t err=%v", opts.Manager.LeaderElect, err)
+	}
+}
+
 func TestJobHistoryAction(t *testing.T) {
 	base := []string{"--apiserver=https://api:8443", "--insecure-skip-verify=true"}
 	for _, action := range []string{"delete", "archive"} {

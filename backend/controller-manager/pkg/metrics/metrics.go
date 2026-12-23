@@ -42,9 +42,14 @@ func (c *Counter) Add(value uint64) { c.value.Add(value) }
 // increment counters.
 func (c *Counter) Value() uint64 { return c.value.Load() }
 
-func Handler() http.Handler {
+func Handler(isLeader func() bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		leader := 0
+		if isLeader() {
+			leader = 1
+		}
+		fmt.Fprintf(w, "# TYPE ebs_controller_manager_leader gauge\nebs_controller_manager_leader %d\n", leader)
 		registry.RLock()
 		names := make([]string, 0, len(registry.counters))
 		for name := range registry.counters {

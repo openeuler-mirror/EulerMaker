@@ -34,6 +34,7 @@ type APIOptions struct {
 }
 
 type ManagerOptions struct {
+	LeaderElect                   bool
 	Controllers                   string
 	Workers, ControllerMaxRetries int
 	CacheSyncTimeout              time.Duration
@@ -117,6 +118,7 @@ func Parse(args []string) (Options, error) {
 	f.StringVar(&o.API.ClientCert, "apiserver-client-cert", "", "API server client certificate")
 	f.StringVar(&o.API.ClientKey, "apiserver-client-key", "", "API server client private key")
 	f.BoolVar(&o.API.InsecureSkipVerify, "insecure-skip-verify", false, "skip server certificate verification (development only)")
+	f.BoolVar(&o.Manager.LeaderElect, "leader-elect", false, "elect one active controller manager using a Kubernetes Lease in the Pod namespace")
 	f.StringVar(&o.Manager.Controllers, "controllers", o.Manager.Controllers, "controllers to enable (*, name, -name)")
 	f.IntVar(&o.Manager.Workers, "workers", o.Manager.Workers, "workers per controller")
 	f.IntVar(&o.Manager.ControllerMaxRetries, "controller-max-retries", o.Manager.ControllerMaxRetries, "maximum consecutive retries for a controller key")

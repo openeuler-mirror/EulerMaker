@@ -33,7 +33,7 @@ func TestBuildControllerMetricsAreRegistered(t *testing.T) {
 func counterValue(t *testing.T, name string) uint64 {
 	t.Helper()
 	recorder := httptest.NewRecorder()
-	metrics.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	metrics.Handler(func() bool { return true }).ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	for _, line := range strings.Split(recorder.Body.String(), "\n") {
 		if !strings.HasPrefix(line, name+" ") {
 			continue
