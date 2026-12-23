@@ -636,7 +636,7 @@ BuildInfo.status and BuildGraph.status.nodes persist business state. Sections 4.
 | After E-31 marker, before/Unknown Failed write | Resume paginated best-effort abort; in-memory attempts are lost, so idempotent abort may repeat. Write Failed after visible Jobs are attempted; confirm Unknown status and skip already terminal objects, without waiting for process exit |
 | Before terminal write | Recompute from current state and idempotently reach the same terminal state |
 
-Only one active Controller Manager is supported; no leader election. Optimistic locking is not cross-instance producer exclusion, and deletion does not support multiple active instances. Workers start only after PollingSource waitForSync. There is no custom HealthChecker; use the startup marker (9.2.1). NFR-05 is an unverified load-test target, not a restart deadline: initial sync, backlog, API, and external services determine actual recovery.
+Follow [Controller Manager](controller-manager.md#kubernetes-lease-election) single-active operation. Standbys do not dispatch Jobs. Loss of leadership cancels parser slot waits and rpmspec commands without triggering raw-text fallback. Optimistic locking is not cross-instance producer exclusion, and deletion does not support multiple active instances. Workers start only after PollingSource waitForSync. There is no custom HealthChecker; use the startup marker (9.2.1). NFR-05 is an unverified load-test target, not a restart deadline: initial sync, backlog, API, and external services determine actual recovery.
 
 ## 9. Configuration, observability, and operational boundaries
 

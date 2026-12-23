@@ -428,6 +428,17 @@ RPM 签名仍默认关闭。两种签名共用 `--signatrust-config`，原 `--rp
 
 客户端证书的 URI SAN 须对应 Controller Manager 身份，不能复用 Gateway 证书。确认 Git Server 和 Artifact Manager 的 Service 已创建，且 Controller Manager Pod 可访问它们。
 
+模板使用两个副本、滚动更新和节点软反亲和，建议准备至少两个控制面节点，并为滚动更新预留一个额外 Pod 的容量。请先构建并推送支持 `--leader-elect=true` 的镜像，替换模板中的镜像引用；旧版镜像不支持该参数。
+
+**首次启用选主、更换 Lease 名称或回滚到未选主版本时，先停旧实例。** 已有部署执行下列命令并确认所有旧 Pod 退出后再应用目标清单。关闭选主时只部署一个副本，使用 Recreate，不能让未选主实例与选主实例并行运行。新装或同一 Lease 下的后续滚动升级不需要缩容。
+
+```sh
+kubectl -n ebs scale deployment/controller-manager --replicas=0
+kubectl -n ebs wait --for=delete pod -l app.kubernetes.io/name=controller-manager --timeout=2m
+```
+
+清单中的 ServiceAccount、Role 和 RoleBinding 均命名为 `controller-manager`，Pod 挂载集群凭据并访问 Kubernetes API。允许在 `ebs` 命名空间创建 Lease，读取和更新仅限 `controller-manager`，无需集群级角色。Lease 由选主客户端创建和续约，不要手动删除或修改正在使用的锁。所有候选实例必须使用同一集群、命名空间和控制器配置。
+
 Kubernetes 模板设置 `--job-history-action=archive`：终态 Job 默认保留 7 天（`--job-history-retention=168h`），到期后的首次历史扫描通过 apiserver 将 Job 归档到 ES `ebs-oldjobs`，确认成功后再从 etcd 删除；归档失败则保留源 Job。归档仅包含 Job 对象，不包含日志和产物文件。
 
 如需自动清理归档、日志和产物，可在 Project 上设置 `ebs.io/job-retention-period: "30d"` 注解（也支持 `"12h"`）。只影响新建 Job。期限从原 Job 结束时起算，归档不重置，按每日扫描处理。若工程期限先到，则直接进入先归档再删除的流程。升级前检查存量对象有无同名自定义键，先部署 API Server 校验，再升级 Controller Manager。
@@ -439,7 +450,10 @@ kubectl -n ebs create secret generic controller-manager-apiserver-tls \
   --from-file=tls.key="$internal_cert_dir/runtime/controller-manager.key"
 kubectl apply -f deploy/kubernetes/controller-manager.yaml
 kubectl -n ebs rollout status deployment/controller-manager --timeout=10m
+kubectl -n ebs get lease controller-manager -o wide
 ```
+
+两个 Pod 均可 Ready。通过 Lease 的 `holderIdentity`、`renewTime` 和各 Pod 的 `ebs_controller_manager_leader` 指标确认当前主实例及续约情况。备用实例取得租约后等待事件源同步才开始调谐；故障恢复时间还包括选举和缓存同步。详见[选主设计](../../docs/zh/design/controller-manager.md#kubernetes-lease-选主)。
 
 ## 10. 部署前端
 

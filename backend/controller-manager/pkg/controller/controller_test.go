@@ -89,6 +89,23 @@ func TestControllerRequeueClearsRateLimit(t *testing.T) {
 	}
 }
 
+func TestCanceledWorkerSkipsQueuedKey(t *testing.T) {
+	c, err := New("test", func(context.Context, string) (ReconcileResult, error) {
+		t.Fatal("started reconciliation after cancellation")
+		return ReconcileResult{}, nil
+	}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.queue.ShutDown()
+	c.Enqueue("key")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if c.processNext(ctx) {
+		t.Fatal("canceled worker should exit")
+	}
+}
+
 func TestControllerHonorsWriteRetryAfter(t *testing.T) {
 	var calls atomic.Int32
 	done := make(chan struct{})

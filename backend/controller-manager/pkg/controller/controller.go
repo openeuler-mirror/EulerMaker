@@ -164,6 +164,10 @@ func (c *BaseController) processNext(ctx context.Context) bool {
 		return false
 	}
 	defer c.queue.Done(item)
+	if ctx.Err() != nil {
+		c.queue.Forget(item)
+		return false
+	}
 	key, ok := item.(string)
 	if !ok {
 		c.queue.Forget(item)

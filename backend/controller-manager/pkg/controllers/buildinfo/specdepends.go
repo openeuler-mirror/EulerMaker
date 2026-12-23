@@ -419,7 +419,7 @@ func (c *Controller) parseRepoSpec(
 		// Raw content remains valid at this commit even if parsing fails.
 		c.specFiles.Add(commitID, file, content)
 	}
-	depend, err := specparse.ParseWithSources(content, file, repo, arch, macros, func(name string) (string, error) {
+	depend, err := specparse.ParseWithSources(ctx, content, file, repo, arch, macros, func(name string) (string, error) {
 		if _, exists := rootFiles[name]; !exists {
 			return "", os.ErrNotExist
 		}

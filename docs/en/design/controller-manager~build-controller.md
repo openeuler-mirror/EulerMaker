@@ -479,7 +479,7 @@ Recover business progress from `Build.status`, incremental `Build.spec.packages`
 | Before/after reading the release or creating BuildResult | Resume under 5.5 and verify persisted state; stop if Build is terminal |
 | Before a terminal write | Recalculate from current phase/stage and write the same terminal state as without the crash; stop after observing terminal state |
 
-Availability: only one active controller-manager instance is supported; leader election is not implemented. resourceVersion protects ordinary writes, but deletion coordination does not support multiple active Controllers. Do not treat multiple replicas as supported with cleanup enabled; complete cross-instance coordination for Section 5.7 before scaling out.
+Availability: follow the [Controller Manager](controller-manager.md#kubernetes-lease-election) single-active model. Recover from persisted objects on takeover. resourceVersion protects ordinary writes but does not make deletion safe with multiple active Controllers.
 
 There is no custom `HealthChecker`: object readiness is business state and should not fail process `/healthz`. Manager's `/readyz` covers Source synchronization and staleness.
 

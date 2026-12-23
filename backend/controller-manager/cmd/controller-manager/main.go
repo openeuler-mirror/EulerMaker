@@ -7,6 +7,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"golang.org/x/sync/errgroup"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"controller-manager/pkg/clients/apiserver"
@@ -42,11 +43,34 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	healthServer := health.New(o.Health.Address)
+	group, ctx := errgroup.WithContext(ctx)
+	group.Go(func() error { return healthServer.Run(ctx) })
+	group.Go(func() error {
+		run := func(active context.Context) error {
+			return runControllers(active, o, apiClient, healthServer)
+		}
+		if !o.Manager.LeaderElect {
+			healthServer.SetLeader(true)
+			defer healthServer.SetLeader(false)
+			return run(ctx)
+		}
+		cfg, err := leaderElectionConfig()
+		if err != nil {
+			return err
+		}
+		return runWithLeaderElection(ctx, cfg, healthServer, run)
+	})
+	if err := group.Wait(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func runControllers(ctx context.Context, o options.Options, apiClient *apiserver.Client, healthServer *health.Server) error {
 	watchFactory := source.NewWatchSourceFactory(func(gvr schema.GroupVersionResource) (source.WatchResource, error) {
 		return apiClient.ResolveWatch(ctx, gvr)
 	}, o.Source.ResyncPeriod, o.Source.SourceStaleThreshold)
 	pollingFactory := source.NewPollingSourceFactory(apiClient.ListPage, int64(o.Source.PollPageSize), o.Source.SourceStaleThreshold)
-	healthServer := health.New(o.Health.Address)
 	services := serviceconfig.New(apiClient, gitserver.Config{Timeout: o.GitServer.Timeout, Retries: o.GitServer.Retries, CacheTTL: o.GitServer.CacheTTL})
 	initializers := map[string]manager.InitFunc{
 		buildcontroller.Name: buildcontroller.Initializer(buildcontroller.Config{PollPeriod: o.Source.PollPeriod, MaxRetries: o.Manager.ControllerMaxRetries}),
@@ -82,9 +106,7 @@ func main() {
 	}
 	m, err := manager.New(initializers, manager.Dependencies{Client: apiClient, WatchFactory: watchFactory, PollingFactory: pollingFactory}, manager.Config{Workers: o.Manager.Workers, Controllers: o.Manager.Controllers, CacheSyncTimeout: o.Manager.CacheSyncTimeout, ShutdownTimeout: o.Manager.ShutdownTimeout, SlowRetryInitial: o.Manager.SlowRetryInitialDelay, SlowRetryMax: o.Manager.SlowRetryMaxDelay, SlowRetryJitter: o.Manager.SlowRetryJitter}, healthServer)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
-	if err := m.Run(ctx); err != nil {
-		log.Fatal(err)
-	}
+	return m.Run(ctx)
 }

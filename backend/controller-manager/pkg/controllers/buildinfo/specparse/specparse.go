@@ -83,17 +83,18 @@ func (e *SourceFetchError) Unwrap() error { return e.Err }
 // Parse expands one *.spec file using rpmspec and parses the result. arch is the --target value; macros are
 // buildPayload.macros lines passed to --load.
 func Parse(specText, specFileName, repoName, arch string, macros []string) (*SpecDepend, error) {
-	return ParseWithSources(specText, specFileName, repoName, arch, macros, nil)
+	return ParseWithSources(context.Background(), specText, specFileName, repoName, arch, macros, nil)
 }
 
 // ParseWithSources may fetch a bounded number of missing, root-level text files into an isolated SOURCES directory
 // before retrying rpmspec.
 func ParseWithSources(
+	ctx context.Context,
 	specText, specFileName, repoName, arch string,
 	macros []string,
 	fetch func(string) (string, error),
 ) (*SpecDepend, error) {
-	text, err := expandWithSources(specText, arch, macros, fetch)
+	text, err := expandWithSources(ctx, specText, arch, macros, fetch)
 	if err != nil {
 		var failed *expansionFailure
 		if !errors.As(err, &failed) {
@@ -112,10 +113,13 @@ func ParseWithSources(
 // expandWithRpmspec returns an error on startup, execution, timeout or empty output instead of silently parsing the
 // unexpanded input.
 func expandWithRpmspec(specText, arch string, macros []string) (string, error) {
-	return expandWithSources(specText, arch, macros, nil)
+	return expandWithSources(context.Background(), specText, arch, macros, nil)
 }
 
-func expandWithSources(specText, arch string, macros []string, fetch func(string) (string, error)) (string, error) {
+func expandWithSources(parent context.Context, specText, arch string, macros []string, fetch func(string) (string, error)) (string, error) {
+	if err := parent.Err(); err != nil {
+		return "", err
+	}
 	if _, err := exec.LookPath(rpmspecCommand); err != nil {
 		return "", err
 	}
@@ -160,8 +164,12 @@ func expandWithSources(specText, arch string, macros []string, fetch func(string
 		}
 	}
 	for attempt := 0; attempt <= maxSourceFiles; attempt++ {
-		rpmspecProcessSlots <- struct{}{}
-		ctx, cancel := context.WithTimeout(context.Background(), rpmspecTimeout)
+		select {
+		case <-parent.Done():
+			return "", parent.Err()
+		case rpmspecProcessSlots <- struct{}{}:
+		}
+		ctx, cancel := context.WithTimeout(parent, rpmspecTimeout)
 		cmd := exec.CommandContext(
 			ctx,
 			rpmspecCommand,
@@ -172,6 +180,8 @@ func expandWithSources(specText, arch string, macros []string, fetch func(string
 			"--define",
 			"_sourcedir "+sourceDir,
 		)
+		// A macro subprocess may still hold the output pipes after rpmspec exits.
+		cmd.WaitDelay = time.Second
 		out, runErr := cmd.Output()
 		ctxErr := ctx.Err()
 		cancel()

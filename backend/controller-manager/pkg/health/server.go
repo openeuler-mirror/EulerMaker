@@ -18,6 +18,7 @@ import (
 type Server struct {
 	address        string
 	ready          atomic.Bool
+	leader         atomic.Bool
 	mu             sync.RWMutex
 	started        bool
 	healthCheckers map[string]controller.HealthChecker
@@ -26,13 +27,14 @@ type Server struct {
 func New(address string) *Server {
 	return &Server{address: address, healthCheckers: make(map[string]controller.HealthChecker)}
 }
+
 func (s *Server) SetReady(value bool) { s.ready.Store(value) }
+
+func (s *Server) SetLeader(value bool) { s.leader.Store(value) }
+
 func (s *Server) AddHealthChecker(name string, checker controller.HealthChecker) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.started {
-		return fmt.Errorf("health checker registration is closed")
-	}
 	if name == "" || checker == nil {
 		return fmt.Errorf("health checker name and implementation are required")
 	}
@@ -42,15 +44,8 @@ func (s *Server) AddHealthChecker(name string, checker controller.HealthChecker)
 	s.healthCheckers[name] = checker
 	return nil
 }
-func (s *Server) Run(ctx context.Context) error {
-	s.mu.Lock()
-	if s.started {
-		s.mu.Unlock()
-		return fmt.Errorf("health server already started")
-	}
-	s.started = true
-	s.mu.Unlock()
 
+func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, request *http.Request) {
 		failures := s.checkHealth(request.Context())
@@ -69,8 +64,20 @@ func (s *Server) Run(ctx context.Context) error {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
-	mux.Handle("/metrics", metrics.Handler())
-	server := &http.Server{Addr: s.address, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	mux.Handle("/metrics", metrics.Handler(s.leader.Load))
+	return mux
+}
+
+func (s *Server) Run(ctx context.Context) error {
+	s.mu.Lock()
+	if s.started {
+		s.mu.Unlock()
+		return fmt.Errorf("health server already started")
+	}
+	s.started = true
+	s.mu.Unlock()
+
+	server := &http.Server{Addr: s.address, Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second}
 	done := make(chan error, 1)
 	go func() { done <- server.ListenAndServe() }()
 	select {

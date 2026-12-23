@@ -57,8 +57,7 @@ type fakeHealth struct {
 	names []string
 }
 
-func (f *fakeHealth) SetReady(value bool)           { f.ready.Store(value) }
-func (f *fakeHealth) Run(ctx context.Context) error { <-ctx.Done(); return nil }
+func (f *fakeHealth) SetReady(value bool) { f.ready.Store(value) }
 func (f *fakeHealth) AddHealthChecker(name string, _ controller.HealthChecker) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -96,8 +95,12 @@ func TestManagerStartsAfterSourcesSyncAndStops(t *testing.T) {
 	if observedConfig.SlowRetryInitial != time.Second || observedConfig.SlowRetryMax != time.Minute || observedConfig.SlowRetryJitter != 0.2 {
 		t.Fatalf("unexpected controller retry config: %+v", observedConfig)
 	}
-	if !h.ready.Load() {
-		t.Fatal("manager not ready")
+	deadline := time.Now().Add(time.Second)
+	for !h.ready.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("manager not ready")
+		}
+		time.Sleep(time.Millisecond)
 	}
 	h.mu.Lock()
 	if len(h.names) != 1 || h.names[0] != "test" {
@@ -118,6 +121,26 @@ type observedController struct {
 func (c *observedController) Run(ctx context.Context, workers int) error {
 	close(c.started)
 	return c.Controller.Run(ctx, workers)
+}
+
+func TestManagerCanceledDuringInitialSync(t *testing.T) {
+	h := &fakeHealth{}
+	m, err := New(map[string]InitFunc{}, Dependencies{
+		Client:         &clientpkg.Client{},
+		WatchFactory:   &fakeWatchFactory{items: []source.Source{&fakeSource{name: "pending"}}},
+		PollingFactory: &fakePollingFactory{},
+	}, Config{
+		Workers: 1, Controllers: "*", CacheSyncTimeout: time.Second, ShutdownTimeout: time.Second,
+		SlowRetryInitial: time.Second, SlowRetryMax: time.Minute,
+	}, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := m.Run(ctx); err != nil || h.ready.Load() {
+		t.Fatalf("canceled synchronization: ready=%t err=%v", h.ready.Load(), err)
+	}
 }
 
 func TestManagerPropagatesSourceError(t *testing.T) {

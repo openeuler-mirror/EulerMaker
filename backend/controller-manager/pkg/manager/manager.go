@@ -15,7 +15,6 @@ import (
 )
 
 type HealthServer interface {
-	Run(context.Context) error
 	SetReady(bool)
 	AddHealthChecker(string, controller.HealthChecker) error
 }
@@ -85,7 +84,6 @@ func (m *Manager) Run(parent context.Context) error {
 	runCtx, cancel := context.WithCancel(parent)
 	defer cancel()
 	group, groupCtx := errgroup.WithContext(runCtx)
-	group.Go(func() error { return m.health.Run(groupCtx) })
 	for _, current := range sources {
 		item := current
 		group.Go(func() error {
@@ -95,8 +93,11 @@ func (m *Manager) Run(parent context.Context) error {
 			return nil
 		})
 	}
-	if err := waitForSync(groupCtx, sources, m.config.CacheSyncTimeout); err != nil {
+	if err := waitForSync(groupCtx, sources, m.config.CacheSyncTimeout); err != nil || groupCtx.Err() != nil {
 		cancel()
+		if parent.Err() != nil {
+			err = nil
+		}
 		return waitAfterCancel(group, m.config.ShutdownTimeout, err)
 	}
 	for _, current := range controllers {
