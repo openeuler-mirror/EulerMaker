@@ -117,20 +117,22 @@ Job Controller 把 `Succeeded`、`Failed`、`Aborted` 视为终态，不再更�
 
 ### 3.1 队列键 <a id="41-队列键"></a>
 
-Runner 丢失处理使用工作队列键：
+Job Controller 共用一个工作队列，键为 `{action}/{project}/{name}`。调谐入口按第一段分发，未知动作、段数错误或空段均按永久错误处理。
 
-```text
-{namespace}/{name}
-```
+| 动作 | 入队来源 | 处理内容 |
+|---|---|---|
+| `running` | Job、Runner 事件 | 检查运行中 Job 绑定的 Runner 是否失联 |
+| `archive` | Job 删除标记、生命周期轮询 | 归档 Job，按删除意图处理 OldJob，完成源 Job 收尾 |
+| `cleanup` | 生命周期轮询 | 清理删除中 OldJob 的产物和日志，移除清理 finalizer |
 
-UID 不编码在字符串键中。`Sync` 每次从缓存取得最新对象，并在写入前通过 GET 再次确认 UID 和 `resourceVersion`，防止同名 Job 删除重建后旧周期更新新对象。
+动作仅用于队列分发和重试。Job 缓存、Runner 反向索引和失联观察记录仍使用 `{project}/{name}`，工程名不参与动作判断。队列键不含 UID；写入前仍须核对最新对象的 UID 和 `resourceVersion`，避免误操作同名重建的 Job。
 
 ### 3.2 Job 事件 <a id="42-job-事件"></a>
 
 - 实时处理范围统一为未删除、`phase=Running` 且 `status.runner` 非空的 Job；调谐入口、实时入队和反向索引使用同一判断。
 - `Add`：范围内的 Job 加入反向索引并立即入队。
 - `Update`：按新对象维护索引，离开范围时清理索引和本地宽限期记录。UID、phase、runner、`endTime` 或删除状态变化及 Informer resync 时，重新判断是否入队；仅有无关字段变化不重复入队。
-- 删除中的 Job 改入 5.4 的生命周期队列，不参与 Runner 丢失处理。
+- 已标记删除的 Job 以 `archive` 动作入队，不参与 Runner 丢失处理。
 - `Delete`：删除反向索引和本地宽限期记录，不需要写 API。Job 进入终态后离开 selector 也产生删除事件，不代表 API 对象已删除。
 
 事件处理器只做类型检查、索引维护和入队，不调用外部 API，不执行状态机。
@@ -330,7 +332,7 @@ archive finalizer 是源 Job 在删除前必须完成迁移的保护，不是归
 
 ### 5.4 OldJob 数据清理
 
-本节与 5.3 共用独立生命周期队列，键为 `{resource}/{project}/{name}`，resource 仅为 jobs/oldjobs；同名 Job 和 OldJob 不合并成一个队列项。原 Runner 丢失队列仍使用 `{project}/{name}`。
+同名 Job 和 OldJob 分别以 `archive` 和 `cleanup` 入队，独立重试。处理时直接从 API Server 读取相应对象，确认删除标记后再推进。
 
 启动时及每轮轮询完成后 10 秒扫描一次，周期为内部常量。分别分页查询 deletionTimestamp 非空的 Job/OldJob，仅取 metadata，每页 500 个；两种迁移入口都设置源删除标记，不需要按 archive finalizer 或终态 phase 扫描全部历史对象。不常驻完整历史对象，不注册 OldJob Watch；查询失败下次从首页重试，不影响已入队对象。
 
@@ -617,7 +619,7 @@ Job API 终态不能证明 Runner 已停止上传。停止写入、停止使用�
 | Build 删除与归档重叠 | 阻止新 retain、允许删除必需的归档；已有 retain 升级 delete，父 finalizer 最后释放 | 跨控制器集成测试 |
 | 同名源与归档对象 | 队列键区分资源；UID/实例不匹配时保留并告警 | 单元测试 |
 | 生命周期推进与等待 | 归档确认后立即重入；OldJob 删除成功同轮收尾源对象，Conflict/Unknown 停止推进；等待外部条件或清理完成时不主动延迟重排 | 单元测试 |
-| 实时处理范围 | 入队、反向索引与调谐共用 Running 且已绑定 Runner 的范围；退出范围清理宽限期；删除事件走生命周期队列 | 单元测试 |
+| 实时处理范围 | 入队、反向索引与调谐共用 Running 且已绑定 Runner 的范围；退出范围清理宽限期；已标记删除的 Job 以 `archive` 入队 | 单元测试 |
 | 历史候选失败日志 | archive/delete 单个候选失败均只打印一次 HistoryJobDeferred，并保留分类指标 | 单元测试 |
 | 源 finalizer 已移除但物理删除失败 | 轮询重新发现空 finalizers 的源 Job；使用最新 UID/resourceVersion 调用受控收尾接口，重启后也可恢复；源消失前 OldJob 不清理数据 | Controller 与 apiserver 单元测试 |
 | 终态删除与 retain 迁移 | 两者均有删除标记；生命周期轮询可发现；普通 Job 的默认 finalizer 不造成入队；GC 关闭仍推进 | 轮询集成测试 |

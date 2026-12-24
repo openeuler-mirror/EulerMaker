@@ -6,11 +6,9 @@ import (
 	"fmt"
 	"log"
 	"slices"
-	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/client-go/tools/cache"
 
 	clientpkg "controller-manager/pkg/clients/apiserver"
 	"controller-manager/pkg/controller"
@@ -36,14 +34,10 @@ func (c *Controller) lifecycleLoop(ctx context.Context) {
 
 // scanLifecycle keeps deleting objects discoverable even when history GC is disabled or a watch excludes terminal Jobs.
 func (c *Controller) scanLifecycle(ctx context.Context) error {
-	for _, oldJob := range []bool{false, true} {
-		prefix := "jobs/"
-		if oldJob {
-			prefix = "oldjobs/"
-		}
+	for _, action := range []string{actionArchive, actionCleanup} {
 		token := ""
 		for {
-			page, err := c.client.ListDeletingPage(ctx, oldJob, token, historyPageSize)
+			page, err := c.client.ListDeletingPage(ctx, action == actionCleanup, token, historyPageSize)
 			if err != nil {
 				return err
 			}
@@ -52,7 +46,7 @@ func (c *Controller) scanLifecycle(ctx context.Context) error {
 				if !ok || job == nil || job.Namespace == "" || job.Name == "" || job.UID == "" || job.ResourceVersion == "" || job.DeletionTimestamp == nil {
 					return fmt.Errorf("unexpected deleting Job projection: %T", obj)
 				}
-				c.Enqueue(prefix + job.Namespace + "/" + job.Name)
+				c.Enqueue(action + "/" + job.Namespace + "/" + job.Name)
 			}
 			if page.Continue == "" {
 				break
@@ -66,14 +60,10 @@ func (c *Controller) scanLifecycle(ctx context.Context) error {
 	return nil
 }
 
-func (c *Controller) syncLifecycle(ctx context.Context, key string) (controller.ReconcileResult, error) {
-	kind, identity, _ := strings.Cut(key, "/")
-	project, name, err := cache.SplitMetaNamespaceKey(identity)
-	if err != nil || project == "" || name == "" {
-		return controller.ReconcileResult{}, controller.NewPermanentError(fmt.Errorf("invalid lifecycle key %q", key))
-	}
+func (c *Controller) syncLifecycle(ctx context.Context, action, project, name string) (controller.ReconcileResult, error) {
 	var job *ebsv1.Job
-	if kind == "oldjobs" {
+	var err error
+	if action == actionCleanup {
 		job, err = c.client.GetOldJob(ctx, project, name)
 	} else {
 		job, err = c.client.GetJob(ctx, project, name)
@@ -88,7 +78,7 @@ func (c *Controller) syncLifecycle(ctx context.Context, key string) (controller.
 		return controller.ReconcileResult{}, nil
 	}
 	var progressed bool
-	if kind == "oldjobs" {
+	if action == actionCleanup {
 		err = c.cleanupOldJob(ctx, job)
 	} else {
 		progressed, err = c.migrateJob(ctx, job)
@@ -98,7 +88,8 @@ func (c *Controller) syncLifecycle(ctx context.Context, key string) (controller.
 		var cleanup *cleanupError
 		if errors.As(err, &cleanup) {
 			if cleanup.status == 429 || cleanup.status == 503 {
-				log.Printf("controller=%s key=%s reason=JobDataCleanupDeferred retryAfter=%s error=%v", Name, key, cleanup.retryAfter, err)
+				log.Printf("controller=%s key=%s/%s/%s reason=JobDataCleanupDeferred retryAfter=%s error=%v",
+					Name, action, project, name, cleanup.retryAfter, err)
 				return controller.ReconcileResult{RequeueAfter: cleanup.retryAfter}, nil
 			}
 			if cleanup.status >= 400 && cleanup.status < 500 && cleanup.status != 408 {

@@ -117,20 +117,22 @@ Job Controller never updates terminal Job status. Historical cleanup follows the
 
 ### 3.1 Queue key
 
-Runner-loss processing uses:
+The Job Controller uses one work queue keyed by `{action}/{project}/{name}`. The first segment selects the action. Unknown actions, empty segments and incorrect segment counts are permanent errors.
 
-```text
-{namespace}/{name}
-```
+| Action | Enqueued by | Processing |
+|---|---|---|
+| `running` | Job and Runner events | Check whether a running Job has lost its assigned Runner |
+| `archive` | Job deletion marker or lifecycle poll | Archive the Job, request OldJob deletion if required, and finalize the source Job |
+| `cleanup` | Lifecycle poll | Delete artifacts and logs for a deleting OldJob and remove its cleanup finalizer |
 
-The string key contains no UID. Every Sync reads the latest cached object, then confirms UID and resourceVersion through GET before writing, preventing an old cycle from updating a replacement Job with the same name.
+The action distinguishes queue entries and their retries only. The Job cache, Runner reverse index and Runner-loss observations still use `{project}/{name}`. Project names never determine the action. Queue keys omit the UID; writes still check the latest UID and `resourceVersion` to avoid modifying a replacement Job with the same name.
 
 ### 3.2 Job events
 
 - Live processing, enqueueing, and reverse indexing share one predicate: not deleting, phase=Running, and nonempty status.runner.
 - Add indexes and immediately enqueues an eligible Job.
 - Update maintains the index from the new object. Leaving scope clears index and grace-period state. Reevaluate enqueueing on UID, phase, runner, endTime, deletion-state changes, or informer resync; unrelated changes do not repeatedly enqueue.
-- Deleting Jobs enter the lifecycle queue (5.4), not Runner-loss processing.
+- Jobs marked for deletion are enqueued for `archive`, not Runner-loss processing.
 - Delete removes index and grace-period state without an API write. Leaving the nonterminal selector also produces a delete event; this does not imply physical API deletion.
 
 Handlers only check types, maintain indexes, and enqueue. They neither call external APIs nor execute state machines.
@@ -321,7 +323,7 @@ Parent Build deletion closes admission for new retain requests but permits delet
 
 ### 5.4 OldJob data cleanup
 
-Sections 5.3 and 5.4 share an independent lifecycle queue keyed by `{resource}/{project}/{name}`, with resource restricted to jobs/oldjobs. Same-name Job and OldJob are separate entries. Runner-loss processing continues to use `{project}/{name}`.
+Same-name Jobs and OldJobs use separate `archive` and `cleanup` entries with independent retries. Each action reads the corresponding object directly from the API server and checks its deletion marker before proceeding.
 
 Scan at startup and 10 seconds after each polling round; the interval is an internal constant. Separately page through Job/OldJob objects with nonempty deletionTimestamp, 500 per page, metadata only. Both migration entry points mark the source deleting, so no whole-history archive-finalizer/terminal-phase scan is needed. Keep no full history cache and register no OldJob Watch. Query failure restarts from the first page next round without affecting queued objects.
 
@@ -594,7 +596,7 @@ After restart, initial List restores nonterminal Job/Runner views; paginated sca
 | Build deletion overlaps archival | Block new retain, permit deletion-required archival, upgrade existing retain to delete, release parent finalizer last | Cross-controller integration |
 | Same-name source/archive | Queue keys distinguish resources; UID/instance mismatch retains and alerts | Unit tests |
 | Lifecycle progress/waiting | Immediately requeue confirmed archival; confirmed OldJob deletion permits same-round source completion; Conflict/Unknown stops progress; external waits/completed cleanup do not schedule delayed retries | Unit tests |
-| Live processing scope | Enqueue/index/reconcile share Running-and-bound predicate; leaving scope clears observations; deleting objects enter lifecycle queue | Unit tests |
+| Live processing scope | Enqueue/index/reconcile share Running-and-bound predicate; leaving scope clears observations; Jobs marked for deletion are enqueued for `archive` | Unit tests |
 | Historical candidate failure logs | Each archive/delete candidate failure logs HistoryJobDeferred once and retains classified metrics | Unit tests |
 | Source finalizer removed but physical deletion fails | Poll rediscovers empty-finalizer source; controlled completion uses latest UID/resourceVersion and survives restart; OldJob waits for disappearance before cleanup | Controller/apiserver unit tests |
 | Terminal deletion and retain migration | Both mark source deleting and are discoverable by polling; default Job finalizer alone does not enqueue; disabled GC still advances registered intent | Polling integration |

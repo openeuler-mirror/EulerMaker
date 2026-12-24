@@ -300,7 +300,7 @@ func TestJobEventsUseReconcileScope(t *testing.T) {
 	}{
 		{name: "pending", phase: ebsv1.JobPending, runner: "runner"},
 		{name: "unassigned", phase: ebsv1.JobRunning},
-		{name: "running", phase: ebsv1.JobRunning, runner: "runner", queueKey: "project/job", indexed: true},
+		{name: "running", phase: ebsv1.JobRunning, runner: "runner", queueKey: "running/project/job", indexed: true},
 		{name: "terminal recent", phase: ebsv1.JobSucceeded, runner: "runner",
 			endTime: metav1.NewTime(now.Add(-time.Hour)), gc: true},
 		{name: "terminal expired", phase: ebsv1.JobFailed, runner: "runner",
@@ -308,7 +308,7 @@ func TestJobEventsUseReconcileScope(t *testing.T) {
 		{name: "terminal missing endTime", phase: ebsv1.JobAborted, runner: "runner", gc: true},
 		{name: "terminal GC disabled", phase: ebsv1.JobFailed, runner: "runner",
 			endTime: metav1.NewTime(now.Add(-31 * 24 * time.Hour))},
-		{name: "deleting", phase: ebsv1.JobRunning, runner: "runner", deleting: true, queueKey: "jobs/project/job"},
+		{name: "deleting", phase: ebsv1.JobRunning, runner: "runner", deleting: true, queueKey: "archive/project/job"},
 	} {
 		for _, event := range []string{"add", "update", "resync"} {
 			t.Run(tc.name+"/"+event, func(t *testing.T) {
@@ -394,7 +394,7 @@ func TestRunnerLostGraceAndFailure(t *testing.T) {
 	client.deleteFn = func(context.Context, string, string, clientpkg.DeletePreconditions) error { return nil }
 	c, clk, _, _ := newTestController(t, now, job, runner("Offline"), client, true)
 
-	result, err := c.sync(context.Background(), "project/job")
+	result, err := c.sync(context.Background(), "running/project/job")
 	if err != nil || result.RequeueAfter != 5*time.Minute {
 		t.Fatalf("first Sync result=%+v err=%v", result, err)
 	}
@@ -402,7 +402,7 @@ func TestRunnerLostGraceAndFailure(t *testing.T) {
 		t.Fatal("API called before grace period expired")
 	}
 	clk.Step(5 * time.Minute)
-	result, err = c.sync(context.Background(), "project/job")
+	result, err = c.sync(context.Background(), "running/project/job")
 	if err != nil || result != (controller.ReconcileResult{}) {
 		t.Fatalf("second Sync result=%+v err=%v", result, err)
 	}
@@ -429,11 +429,11 @@ func TestAuthoritativeRunnerRecoveryPreventsFailure(t *testing.T) {
 	}
 	client.deleteFn = func(context.Context, string, string, clientpkg.DeletePreconditions) error { return nil }
 	c, clk, _, _ := newTestController(t, time.Unix(1000, 0), job, runner("Offline"), client, true)
-	if _, err := c.sync(context.Background(), "project/job"); err != nil {
+	if _, err := c.sync(context.Background(), "running/project/job"); err != nil {
 		t.Fatal(err)
 	}
 	clk.Step(5 * time.Minute)
-	if result, err := c.sync(context.Background(), "project/job"); err != nil || result != (controller.ReconcileResult{}) {
+	if result, err := c.sync(context.Background(), "running/project/job"); err != nil || result != (controller.ReconcileResult{}) {
 		t.Fatalf("result=%+v err=%v", result, err)
 	}
 	if client.updateCalls != 0 {
@@ -457,9 +457,9 @@ func TestStatusWriteUnknownIsConfirmed(t *testing.T) {
 	client.updateFn = func(context.Context, *ebsv1.Job) (*ebsv1.Job, error) { return nil, errors.New("connection reset") }
 	client.deleteFn = func(context.Context, string, string, clientpkg.DeletePreconditions) error { return nil }
 	c, clk, _, _ := newTestController(t, time.Unix(1000, 0), job, runner("Offline"), client, true)
-	_, _ = c.sync(context.Background(), "project/job")
+	_, _ = c.sync(context.Background(), "running/project/job")
 	clk.Step(5 * time.Minute)
-	result, err := c.sync(context.Background(), "project/job")
+	result, err := c.sync(context.Background(), "running/project/job")
 	if err != nil || result != (controller.ReconcileResult{}) || getCalls != 2 {
 		t.Fatalf("result=%+v err=%v getCalls=%d", result, err, getCalls)
 	}
@@ -527,7 +527,7 @@ func TestDeletingNonterminalJobReportsInvalidState(t *testing.T) {
 		return job.DeepCopy(), nil
 	}}
 	c, _, _, _ := newTestController(t, now, job, nil, client, false)
-	if _, err := c.sync(context.Background(), "jobs/project/job"); !controller.IsPermanent(err) {
+	if _, err := c.sync(context.Background(), "archive/project/job"); !controller.IsPermanent(err) {
 		t.Fatalf("invalid deleting Job: %v", err)
 	}
 }
@@ -609,12 +609,12 @@ func TestDeletionLifecycleResumesAndHandsOff(t *testing.T) {
 	for round := 0; round < 3; round++ {
 		// Each round gets a new controller: no in-memory migration state is required.
 		c, _, _, _ := newTestController(t, now, runningJob(), nil, client, false)
-		result, err := c.sync(ctx, "jobs/project/job")
+		result, err := c.sync(ctx, "archive/project/job")
 		if (round < 2) != (err != nil) || result != (controller.ReconcileResult{}) {
 			t.Fatalf("round=%d result=%+v err=%v", round, result, err)
 		}
 		if round == 1 {
-			if result, err := c.sync(ctx, "oldjobs/project/job"); err != nil || result != (controller.ReconcileResult{}) {
+			if result, err := c.sync(ctx, "cleanup/project/job"); err != nil || result != (controller.ReconcileResult{}) {
 				t.Fatalf("waiting for source deletion: result=%+v err=%v", result, err)
 			}
 			if actions[len(actions)-1] != "handoff" {
@@ -623,11 +623,11 @@ func TestDeletionLifecycleResumesAndHandsOff(t *testing.T) {
 		}
 	}
 	c, _, _, _ := newTestController(t, now, runningJob(), nil, client, false)
-	if _, err := c.sync(ctx, "oldjobs/project/job"); err == nil || old == nil {
+	if _, err := c.sync(ctx, "cleanup/project/job"); err == nil || old == nil {
 		t.Fatal("cleanup failure must retain OldJob")
 	}
 	cleanupFails = false
-	if result, err := c.sync(ctx, "oldjobs/project/job"); err != nil || result != (controller.ReconcileResult{}) {
+	if result, err := c.sync(ctx, "cleanup/project/job"); err != nil || result != (controller.ReconcileResult{}) {
 		t.Fatalf("finished cleanup: result=%+v err=%v", result, err)
 	}
 	want := []string{"archive", "handoff", "finish-source", "cleanup", "cleanup", "finish-old"}
@@ -678,7 +678,7 @@ func TestOldJobHandoffFinalizesSourceInSameReconcile(t *testing.T) {
 			}
 			c, _, _, _ := newTestController(t, now, job, nil, client, false)
 			defer c.Queue().ShutDown()
-			result, err := c.sync(context.Background(), "jobs/project/job")
+			result, err := c.sync(context.Background(), "archive/project/job")
 			if (err == nil) != (outcome == "success") || result != (controller.ReconcileResult{}) {
 				t.Fatalf("result=%+v err=%v", result, err)
 			}
@@ -747,11 +747,22 @@ func TestLifecyclePollingWorksWithoutHistoryGC(t *testing.T) {
 		return source.ListPage{Items: []runtime.Object{deleting.DeepCopy()}}, nil
 	}}
 	c, _, _, _ := newTestController(t, now, runningJob(), nil, client, false)
+	defer c.Queue().ShutDown()
 	if err := c.scanLifecycle(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(scopes, []bool{false, true}) {
 		t.Fatalf("scopes=%v", scopes)
+	}
+	if c.Queue().Len() != 2 {
+		t.Fatalf("expected separate Job and OldJob entries, got %d", c.Queue().Len())
+	}
+	for _, want := range []string{"archive/project/job", "cleanup/project/job"} {
+		key, _ := c.Queue().Get()
+		c.Queue().Done(key)
+		if key != want {
+			t.Errorf("key=%v, want %s", key, want)
+		}
 	}
 }
 
@@ -804,7 +815,7 @@ func TestLifecycleContinuesConfirmedArchiveImmediately(t *testing.T) {
 	c, _, _, _ := newTestController(t, now, job, nil, client, false)
 	defer c.Queue().ShutDown()
 	for round, want := range []controller.ReconcileResult{{Requeue: true}, {}, {}} {
-		result, err := c.sync(context.Background(), "jobs/project/job")
+		result, err := c.sync(context.Background(), "archive/project/job")
 		if err != nil || result != want {
 			t.Fatalf("round=%d result=%+v err=%v", round, result, err)
 		}
@@ -865,19 +876,19 @@ func TestSourceDeletionRetriesAfterFinalizerRemoval(t *testing.T) {
 			}
 			c, _, _, _ := newTestController(t, ts.Time, runningJob(), nil, client, false)
 			defer c.Queue().ShutDown()
-			if _, err := c.sync(ctx, "jobs/project/job"); err == nil || job == nil || len(job.Finalizers) != 0 {
+			if _, err := c.sync(ctx, "archive/project/job"); err == nil || job == nil || len(job.Finalizers) != 0 {
 				t.Fatalf("interrupted finalization: job=%+v err=%v", job, err)
 			}
-			if _, err := c.sync(ctx, "oldjobs/project/job"); err != nil || cleanupCalls != 0 {
+			if _, err := c.sync(ctx, "cleanup/project/job"); err != nil || cleanupCalls != 0 {
 				t.Fatalf("cleanup before source deletion: calls=%d err=%v", cleanupCalls, err)
 			}
 			// Recover with a fresh controller to ensure the retry does not depend on in-memory state.
 			restarted, _, _, _ := newTestController(t, ts.Time, runningJob(), nil, client, false)
 			defer restarted.Queue().ShutDown()
-			if result, err := restarted.sync(ctx, "jobs/project/job"); err != nil || result != (controller.ReconcileResult{}) || job != nil || finalizeCalls != 2 {
+			if result, err := restarted.sync(ctx, "archive/project/job"); err != nil || result != (controller.ReconcileResult{}) || job != nil || finalizeCalls != 2 {
 				t.Fatalf("recovery: result=%+v err=%v source=%+v calls=%d", result, err, job, finalizeCalls)
 			}
-			if _, err := restarted.sync(ctx, "oldjobs/project/job"); err != nil {
+			if _, err := restarted.sync(ctx, "cleanup/project/job"); err != nil {
 				t.Fatal(err)
 			}
 			if (cleanupCalls == 1) != (action == "delete") {
@@ -920,7 +931,7 @@ func TestOldJobCleanupScheduling(t *testing.T) {
 			}
 			c, _, _, _ := newTestController(t, ts.Time, runningJob(), nil, client, false)
 			defer c.Queue().ShutDown()
-			result, err := c.sync(context.Background(), "oldjobs/project/job")
+			result, err := c.sync(context.Background(), "cleanup/project/job")
 			wantError := tc.cleanup != nil && tc.want.RequeueAfter == 0
 			if result != tc.want || (err != nil) != wantError || controller.IsPermanent(err) != tc.permanent {
 				t.Fatalf("result=%+v err=%v", result, err)
@@ -1293,7 +1304,7 @@ func TestSyncReadsClockOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.sync(context.Background(), "project/job"); err != nil {
+	if _, err := c.sync(context.Background(), "running/project/job"); err != nil {
 		t.Fatal(err)
 	}
 	if clk.calls != 1 {
@@ -1352,19 +1363,19 @@ func TestEvictedRunnerContinuesUntilHeartbeatTimeoutAndGrace(t *testing.T) {
 		r = r.DeepCopy()
 		r.Status.Heartbeat = metav1.NewTime(clk.Now())
 		runners.objects["runner"] = r
-		result, err := c.sync(context.Background(), "project/job")
+		result, err := c.sync(context.Background(), "running/project/job")
 		if err != nil || result.RequeueAfter != 2*time.Minute || len(c.observations) != 0 || client.updateCalls != 0 {
 			t.Fatalf("healthy eviction: result=%+v err=%v updates=%d", result, err, client.updateCalls)
 		}
 		clk.Step(time.Minute)
 	}
 	clk.Step(time.Minute)
-	result, err := c.sync(context.Background(), "project/job")
+	result, err := c.sync(context.Background(), "running/project/job")
 	if err != nil || result.RequeueAfter != 5*time.Minute || client.updateCalls != 0 {
 		t.Fatalf("timeout must start grace: %+v %v", result, err)
 	}
 	clk.Step(5 * time.Minute)
-	if _, err := c.sync(context.Background(), "project/job"); err != nil || client.updateCalls != 1 || client.getRunnerCalls != 1 {
+	if _, err := c.sync(context.Background(), "running/project/job"); err != nil || client.updateCalls != 1 || client.getRunnerCalls != 1 {
 		t.Fatalf("confirmed timeout: err=%v updates=%d GETs=%d", err, client.updateCalls, client.getRunnerCalls)
 	}
 	if r.Status.Phase != ebsv1.RunnerEvicted {
@@ -1385,7 +1396,7 @@ func TestEvictedRunnerRecoveryClearsGrace(t *testing.T) {
 			}
 			c, clk, _, runners := newTestController(t, now, job, r, client, false)
 			defer c.Queue().ShutDown()
-			if _, err := c.sync(context.Background(), "project/job"); err != nil {
+			if _, err := c.sync(context.Background(), "running/project/job"); err != nil {
 				t.Fatal(err)
 			}
 			clk.Step(5 * time.Minute)
@@ -1394,7 +1405,7 @@ func TestEvictedRunnerRecoveryClearsGrace(t *testing.T) {
 			if !authoritativeOnly {
 				runners.objects["runner"] = r
 			}
-			result, err := c.sync(context.Background(), "project/job")
+			result, err := c.sync(context.Background(), "running/project/job")
 			if err != nil || result.RequeueAfter != 2*time.Minute || len(c.observations) != 0 || client.updateCalls != 0 {
 				t.Fatalf("recovery: result=%+v err=%v observations=%v", result, err, c.observations)
 			}
@@ -1416,6 +1427,11 @@ func TestEvictedRunnerEventsEnqueueJobs(t *testing.T) {
 			c.onRunnerUpdate(old, current)
 			if c.Queue().Len() != 1 {
 				t.Fatal("eviction transition or heartbeat did not enqueue bound Job")
+			}
+			key, _ := c.Queue().Get()
+			c.Queue().Done(key)
+			if key != "running/project/job" {
+				t.Fatalf("unexpected Runner event key %v", key)
 			}
 		})
 	}

@@ -20,14 +20,23 @@ import (
 )
 
 func (c *Controller) sync(ctx context.Context, key string) (controller.ReconcileResult, error) {
-	if strings.HasPrefix(key, "jobs/") || strings.HasPrefix(key, "oldjobs/") {
-		return c.syncLifecycle(ctx, key)
-	}
-	now := c.clock.Now()
-	namespace, name, err := cache.SplitMetaNamespaceKey(key)
-	if err != nil || namespace == "" || name == "" {
+	action, identity, _ := strings.Cut(key, "/")
+	project, name, err := cache.SplitMetaNamespaceKey(identity)
+	if err != nil || project == "" || name == "" {
 		return controller.ReconcileResult{}, controller.NewPermanentError(fmt.Errorf("invalid Job key %q", key))
 	}
+	switch action {
+	case actionRunning:
+		return c.syncRunning(ctx, identity)
+	case actionArchive, actionCleanup:
+		return c.syncLifecycle(ctx, action, project, name)
+	default:
+		return controller.ReconcileResult{}, controller.NewPermanentError(fmt.Errorf("unknown Job action %q", action))
+	}
+}
+
+func (c *Controller) syncRunning(ctx context.Context, key string) (controller.ReconcileResult, error) {
+	now := c.clock.Now()
 	obj, exists, err := c.jobs.GetByKey(key)
 	if err != nil {
 		return controller.ReconcileResult{}, err
