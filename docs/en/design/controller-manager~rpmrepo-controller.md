@@ -80,7 +80,7 @@ Business/deletion sources share a queue and --poll-period (default 10s). Complet
 
 1. Build Controller creates same-name/same-project RpmRepo only for non-single Builds, initializes inherited repositoryUID/contentURL, and writes target-arch from Build.spec.arch.
 2. BuildInfo Controller writes Job build-name/spec-name/target-arch labels. Completed means no further Job creation and every Job terminal. Failed means configuration validation stopped dispatch immediately; existing Jobs or late creation results may remain. Only Completed permits first-publication revalidation and no-artifacts decisions. Failed closes publication as failure; Pending/Processing still permits materializing successful Jobs.
-3. Runner writes Succeeded only after sealing a required Manifest. Jobs needing no archival may have no Manifest. Successful sealing happens once and freezes contents, including optional RPM signing; no extra signing call/poll is needed here. See [Manifest completion](../../zh/design/artifact-manager.md#52-提交并完成-job-上传清单).
+3. Runner writes Succeeded only after sealing a required Manifest. Jobs needing no archival may have no Manifest. Successful sealing happens once and freezes contents, including optional RPM signing; no extra signing call/poll is needed here. See [Manifest completion](artifact-manager.md#52-submit-and-complete-a-job-manifest).
 4. Artifact Manager provides idempotent submission, automatic activation, checkpoint recovery, and authoritative process-repository attempt counts (6.1).
 
 ## 3. State machine
@@ -359,7 +359,7 @@ Abort cannot revoke accepted remote work or guarantee activation rollback. Clean
 
 ### 6.1 Artifact Manager contract
 
-Paths/types are in A.3. See [RPM materialization](../../zh/design/artifact-manager.md#八rpm-仓库物化) for the server protocol. Normal responses/retries follow this section; deletion follows section 7. The controller never handles repository files directly.
+Paths/types are in A.3. See [RPM materialization](artifact-manager.md#8-rpm-repository-materialization) for the server protocol. Normal responses/retries follow this section; deletion follows section 7. The controller never handles repository files directly.
 
 | Submission response | Meaning/action |
 | --- | --- |
@@ -388,7 +388,7 @@ Paths/types are in A.3. See [RPM materialization](../../zh/design/artifact-manag
 
 **Detaching a release.** Abort stops business reconciliation, not an accepted activation. Artifact Manager may switch `current` before an abort wins the result or terminal write race. Do not infer the need for rollback from `Success/publish`, release.phase or the presence of BuildResult.
 
-1. When deleting a publication-enabled parent Build, including Failed or Aborted, first request [Artifact Manager rollback](../../zh/design/artifact-manager.md#104-按-build-删除过程仓和发布仓) for this Build. Use frozen `status.baseBuildRef.name`; resolved `{}` withdraws a first publication. If RpmRepo exists but the reference is nil, keep checkpoints and alert; never infer withdrawal. The operation fences and drains work first, then changes `current` only if it still points to this Build. Leave a missing pointer or another release untouched.
+1. When deleting a publication-enabled parent Build, including Failed or Aborted, first request [Artifact Manager rollback](artifact-manager.md#published-build-deletion-and-rollback) for this Build. Use frozen `status.baseBuildRef.name`; resolved `{}` withdraws a first publication. If RpmRepo exists but the reference is nil, keep checkpoints and alert; never infer withdrawal. The operation fences and drains work first, then changes `current` only if it still points to this Build. Leave a missing pointer or another release untouched.
 2. Wait and retry on 202. On an unavailable target, failure or unknown outcome retain admission and finalizers and retry the same target. Only after rollback 204 send Build UID and resourceVersion to `POST builds/{name}/release-admission`. Confirm release of admission before deleting the release repository. Lost responses permit safe retries without replacing a newer publication or releasing its claim.
 3. With `publish=false`, skip rollback and release admission after release DELETE completes. Both paths require release deletion and admission release before `CleanupReady=True`; rollback 204 alone is insufficient. If only BuildInfo is deleting or the parent Build is absent, infer neither a rollback target nor the right to release admission.
 
@@ -396,7 +396,7 @@ Apiserver creates RpmRepo with ebs.io/rpmrepo-cleanup. DELETE marks deletionTime
 
 For a nondeleting object without CleanupReady, parent Build NotFound or deleting Build/BuildInfo triggers draining before terminal, BuildInfo-failure, or ordinary-recovery branches. Do not create a replacement RpmRepo.
 
-Under the object's own queue key, stop new operations and DELETE `/internal/v1/projects/{project}/builds/{buildName}/releases`. Artifact Manager persists a stop marker, rejects late submissions of both repository types and automatic activation, waits for accepted work, then deletes release versions. 202 retains checkpoints and requeues after 5s. DELETE 204 and the applicable admission release above authorize one CAS clearing both transitions and setting CleanupReady=True. Process repositories remain for Job use; BuildInfo may now clean Job/OldJob without waiting for RpmRepo deletion. Even with no checkpoint/release record, issue DELETE to block late submissions. 404/conflict/network/storage failures never confirm draining. See [Build-scoped repository cleanup](../../zh/design/artifact-manager.md#104-按-build-删除过程仓和发布仓).
+Under the object's own queue key, stop new operations and DELETE `/internal/v1/projects/{project}/builds/{buildName}/releases`. Artifact Manager persists a stop marker, rejects late submissions of both repository types and automatic activation, waits for accepted work, then deletes release versions. 202 retains checkpoints and requeues after 5s. DELETE 204 and the applicable admission release above authorize one CAS clearing both transitions and setting CleanupReady=True. Process repositories remain for Job use; BuildInfo may now clean Job/OldJob without waiting for RpmRepo deletion. Even with no checkpoint/release record, issue DELETE to block late submissions. 404/conflict/network/storage failures never confirm draining. See [Build-scoped repository cleanup](artifact-manager.md#104-delete-process-repositories-and-releases-by-build).
 
 CleanupReady is irreversible and prevents new operations. Apiserver guarantees both transitions are empty when it is True; consumers check the Condition rather than repeating structural validation. BuildInfo waits for this confirmation before removing Job inputs. BuildGraph is not a materialization input and may be cleaned independently once local production stops. Parent cleanup removes release versions but retains process repositories; RpmRepo deletion later removes the latter.
 
@@ -422,7 +422,7 @@ projects:        get
 configs:         get
 ```
 
-Do not create/update/delete Jobs or write Build/BuildInfo/Job status. Do not create/delete RpmRepo; main-resource update only removes the owned finalizer. Build Controller creates it (Appendix B). Artifact Manager internal APIs currently do not validate Token and must remain on trusted networks; do not expose the internal address to other components/users. Reuse Controller Manager's mTLS identity. Component-level authorization remains unimplemented; see [API Server authentication](../../zh/design/ebs-apiserver.md#内部-mtls-认证与授权).
+Do not create/update/delete Jobs or write Build/BuildInfo/Job status. Do not create/delete RpmRepo; main-resource update only removes the owned finalizer. Build Controller creates it (Appendix B). Artifact Manager internal APIs currently do not validate Token and must remain on trusted networks; do not expose the internal address to other components/users. Reuse Controller Manager's mTLS identity. Component-level authorization remains unimplemented; see [API Server authentication](ebs-apiserver.md#internal-mtls-authentication-and-authorization).
 
 ### 8.2 Observability
 
@@ -471,7 +471,7 @@ Only one active instance is supported. CAS and remote idempotency do not replace
 
 Restart restores frozen repository/release transitions and queries remote outcomes before submitting/promoting. Persisted attempt/updatedAt preserves retry budget and windows; do not derive them from process startup time. See sections 5 and 6.1.
 
-Upgrade checks must cover API Server checkpoint/CleanupReady validation and Artifact Manager submit/query/delete contracts. Do not directly roll back to a version that cannot interpret new checkpoints or stop markers. Abort revokes neither accepted work nor current activation. See [Controller Manager boundaries](../../zh/design/controller-manager.md#9-运行边界升级与回滚).
+Upgrade checks must cover API Server checkpoint/CleanupReady validation and Artifact Manager submit/query/delete contracts. Do not directly roll back to a version that cannot interpret new checkpoints or stop markers. Abort revokes neither accepted work nor current activation. See [Controller Manager upgrades and rollback](controller-manager.md#upgrades-and-rollback).
 
 ## 10. Test plan
 
@@ -571,7 +571,7 @@ Test inputs and invariants below refer to complete state/error/queue rules in se
 
 **Release crash windows:** before a checkpoint, reevaluate policy from current inputs (the same unchanged deterministic policy inputs yield the same exclusions); persisted checkpoint/GET 404 replays identically; accepted Creating repairs phase; activated Ready closes success; permanent failure closes again; unknown closure after restart rereads current state, handles deletion first, and recomputes without stale targets. Lost Requeue=true recovers through polling. No window creates a second release version.
 
-Include [Artifact Manager materialization acceptance](../../zh/design/artifact-manager.md#1242-过程仓物化) in service integration, checking confirmed versions, failure retention, and repeat submission end to end.
+Include [Artifact Manager materialization acceptance](artifact-manager.md#1242-process-repository-materialization) in service integration, checking confirmed versions, failure retention, and repeat submission end to end.
 
 ## Appendix A: Typed clients and Fakes
 
@@ -690,7 +690,7 @@ type PublishPolicy interface {
 type DefaultPublishPolicy struct{}
 ```
 
-PublishPolicyInput carries all current evidence; future policy changes replace the implementation. Decide returns Publish and ExcludeSpecs together to avoid inconsistent observations between calls. DefaultPublishPolicy returns Publish=false iff spec.publish=false, true otherwise, and always empty ExcludeSpecs; buildType does not participate. Deduplicate/sort exclusions before requesting, matching [Artifact Manager publication normalization](../../zh/design/artifact-manager.md#九正式发布). Policy error is retryable, with logs/metrics but no submission or PublishSucceed write. Inject policy in the initializer; the initial version uses DefaultPublishPolicy.
+PublishPolicyInput carries all current evidence; future policy changes replace the implementation. Decide returns Publish and ExcludeSpecs together to avoid inconsistent observations between calls. DefaultPublishPolicy returns Publish=false iff spec.publish=false, true otherwise, and always empty ExcludeSpecs; buildType does not participate. Deduplicate/sort exclusions before requesting, matching [Artifact Manager publication normalization](artifact-manager.md#9-formal-releases). Policy error is retryable, with logs/metrics but no submission or PublishSucceed write. Inject policy in the initializer; the initial version uses DefaultPublishPolicy.
 
 ### A.4 Fake
 

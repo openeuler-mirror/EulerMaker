@@ -8,7 +8,7 @@ The project uses a multi-module Go backend and a Vue 3 / TypeScript frontend. Ku
 
 ## Capabilities
 
-- Project and source management: distributions, build architectures, package repositories, and bootstrap repositories; Git Server synchronizes sources and Snapshot pins main and additional source commits. [Multi-source manifests](docs/zh/design/data-models~script.md#8-多源码清单与脚本消费) support LFS downloads after pinned-commit checkout, directory exports, and source archive exports.
+- Project and source management: distributions, build architectures, package repositories, and bootstrap repositories; Git Server synchronizes sources and Snapshot pins main and additional source commits. [Multi-source manifests](docs/en/design/data-models~script.md#8-multiple-source-manifests-and-script-consumption) support LFS downloads after pinned-commit checkout, directory exports, and source archive exports.
 - Build management: full, incremental, specified incremental, and single builds. The API accepts repositories or individual files (e.g. `kernel/haoc-kernel.spec`) for specified and single builds. A single build with exactly one selector can use `ebs.io/git-ref` for a full ref such as a PR head. Package build history is paginated by descending start time and shows the explicit Git ref, if any, and the commit used for each build. Publishing is configurable for non-single builds.
 - Scheduling and execution: build priorities, resource matching, label selectors, taints, and tolerations, with dedicated gating pools for task isolation. Runner uses native Docker or containerd clients.
 - Artifact and repository services: log viewing and downloads, artifact uploads, optional RPM signing, build-time file signing, intermediate repository materialization, and release publication. On RPM filename or NEVRA conflicts, Artifact Manager keeps the first file and continues processing the Job’s remaining RPMs. The RpmRepo `PackageConflict` condition summarizes these conflicts.
@@ -51,7 +51,7 @@ Jobs and Runners are stored in etcd and support List/Watch. Other business resou
 
 ## Documentation
 
-The overview, core concepts, and component designs are available in English. Deployment and operational guides linked below are currently in Chinese.
+The overview, core concepts, and component designs are available in English. The Kubernetes, Compose, and Release Management guides below are in Chinese.
 
 | Reading goal | Entry points |
 | --- | --- |
@@ -62,7 +62,7 @@ The overview, core concepts, and component designs are available in English. Dep
 | Develop locally and test TLS | [Compose guide](hacks/README.md); use the [TLS override](hacks/docker-compose.tls.yml) together with the base Compose file |
 | Use the command line | [ebsctl](tools/ebsctl/README.md), including personal access credential login and resource operations |
 | Synchronize package manifests | [Release Management](backend/release-management/README.md), including machine credentials, change previews, and synchronization commands |
-| Review release changes | [Changelog](CHANGELOG.md) |
+| Review release changes | [Changelog](CHANGELOG.en.md) |
 
 Run `plan` before enabling Release Management to review the effects of replacing the entire package list.
 

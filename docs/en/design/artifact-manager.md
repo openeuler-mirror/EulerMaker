@@ -1137,7 +1137,7 @@ No repomd.xml signing, cross-instance replication, mirrors, delta RPMs or extern
 
 ##### 8.3.1 RpmRepo Controller
 
-Select base/Jobs, persist advancement intent and update business status. See [RpmRepo Controller](../../zh/design/controller-manager~rpmrepo-controller.md) for business rules.
+Select base/Jobs, persist advancement intent and update business status. See [RpmRepo Controller](controller-manager~rpmrepo-controller.md) for business rules.
 
 ##### 8.3.2 Artifact Manager
 
@@ -1200,7 +1200,7 @@ Ready directories are immutable. New versions require new repositoryUID and expl
 
 #### 8.5 Data model
 
-Control-plane types are in [data models](data-models.md), advancement/recovery in [RpmRepo Controller](../../zh/design/controller-manager~rpmrepo-controller.md). These local/request/response states are not control-plane RpmRepo states.
+Control-plane types are in [data models](data-models.md), advancement/recovery in [RpmRepo Controller](controller-manager~rpmrepo-controller.md). These local/request/response states are not control-plane RpmRepo states.
 
 ```go
 type RepositoryState string
@@ -1389,7 +1389,7 @@ Use fixed `.trash/{repositoryUID}-deleting` or `.trash/{buildName}-deleting` pat
 
 #### 9.1 Responsibilities
 
-RpmRepo Controller decides gates, source and excluded specs, persists the fixed request, submits and confirms. See its [design](../../zh/design/controller-manager~rpmrepo-controller.md). Artifact Manager validates, generates content, switches atomically, serves/query results and recovers/retains them under 9.2–9.6.
+RpmRepo Controller decides gates, source and excluded specs, persists the fixed request, submits and confirms. See its [design](controller-manager~rpmrepo-controller.md). Artifact Manager validates, generates content, switches atomically, serves/query results and recovers/retains them under 9.2–9.6.
 
 Do not infer exclusions from Build type. Full/incremental Builds submit their final process repository UID; callers derive excludeSpecs completely from Project, BuildInfo and policy. Artifact Manager does not supplement it. Control plane serializes each Project/arch; the service does not infer order across requests. Process Ready is not release Ready.
 
@@ -1624,7 +1624,7 @@ DELETE /internal/v1/projects/{project}/jobs/{job}
 
 Delete under Job lock, not Store global lock, without requiring metadata recovery. After success briefly lock globally to close SSE and clear Job recovery-complete markers and interrupted-log-write/sealing flags. pkg/filesigning blocks/cancels/drains this Job and cleans temporary files before Job-body removal (7.6). There is no durable deletion tombstone or post-completion reupload prevention.
 
-Only Job Controller invokes this for deleting OldJob after original Job disappearance, confirmed archival, writer shutdown and input drain; not from the live-Job branch or dry-run. Only 204 permits removal of ebs.io/job-cleanup. On error/unknown outcome retain object/finalizer. API objects may remain after file deletion; do not recreate data to roll back. Archive intent, migration confirmation and stopped archive writes follow the [API Server archival contract](../../zh/design/ebs-apiserver.md#job-删除与归档-finalizer), not a DELETE/Watch event alone.
+Only Job Controller invokes this for deleting OldJob after original Job disappearance, confirmed archival, writer shutdown and input drain; not from the live-Job branch or dry-run. Only 204 permits removal of ebs.io/job-cleanup. On error/unknown outcome retain object/finalizer. API objects may remain after file deletion; do not recreate data to roll back. Archive intent, migration confirmation and stopped archive writes follow the [API Server archival contract](ebs-apiserver.md#job-archival-and-deletion-ebs-oldjobs), not a DELETE/Watch event alone.
 
 API Server never directly calls Artifact Manager. BuildInfo Controller coordinates Job/OldJob deletion and Build Controller waits for BuildInfo cleanup; neither calls this endpoint directly. Acceptance is in 12.4.
 
@@ -1665,7 +1665,7 @@ Scan architecture directories under Project for this Build, skipping Project .st
 - During reservation, same-Build submit/activation/per-repository deletion returns RepositoryDeleting/ReleaseDeleting; retention skips that Build. Remove indexes under lock on success. Release reservations on success/failure, retain indexes on failure for retry. Reservations are not durable; stop markers and active recovery protect restart.
 - Validate parents, reject symlink parents, use os.Root, unlink child symlinks and sync parent. Unopenable data root is storage failure, not absence.
 
-Order is release DELETE 204 → upstream Job/OldJob cleanup → process DELETE. Direct RpmRepo deletion also removes releases first. Only 204 advances deletion; other/unknown results retain progress for retry. Checkpoints, CleanupReady and finalizers follow [RpmRepo deletion coordination](../../zh/design/controller-manager~rpmrepo-controller.md#删除收敛与父资源协作); parent/child order follows [Build Controller 7.7](../../zh/design/controller-manager~build-controller.md#77-build-删除与派生-api-资源清理). See 12.4 for acceptance.
+Order is release DELETE 204 → upstream Job/OldJob cleanup → process DELETE. Direct RpmRepo deletion also removes releases first. Only 204 advances deletion; other/unknown results retain progress for retry. Checkpoints, CleanupReady and finalizers follow [RpmRepo deletion coordination](controller-manager~rpmrepo-controller.md#7-deletion-convergence-and-parent-coordination); parent/child order follows [Build Controller 5.7](controller-manager~build-controller.md#57-build-deletion-and-derived-api-resource-cleanup). See 12.4 for acceptance.
 
 #
 ### Published Build deletion and rollback
@@ -1807,7 +1807,7 @@ These are required checks, not evidence that every scenario has automated covera
 | Crash/activation retry | Fail around content/current rename, directory sync and Ready; auto-retry Prepared, recognize current on restart, no historical auto-selection or old-Ready rollback |
 | Retention/cleanup | Current protection, count+age conditions, fixed trash, runtime retry; preserve source repository/Artifacts |
 
-Also validate [Job Controller deletion/archival acceptance](../../zh/design/controller-manager~job-controller.md#113-删除与归档协议验收). Artifact Manager 204 confirms data cleanup, not simultaneous API-object/finalizer commit.
+Also validate [Job Controller deletion/archival acceptance](controller-manager~job-controller.md#103-deletion-and-archival-protocol-acceptance). Artifact Manager 204 confirms data cleanup, not simultaneous API-object/finalizer commit.
 
 <a id="十八待完善事项"></a>
 

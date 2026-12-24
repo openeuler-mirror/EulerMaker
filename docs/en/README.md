@@ -14,7 +14,7 @@ EulerMaker organizes package builds for openEuler and derivative distributions, 
 | [Kubernetes deployment](../../deploy/kubernetes/README.md) | How do you deploy components and configure networking and storage? |
 | [Compose development environment](../../hacks/README.md) | How do you start a local development environment? |
 | [ebsctl](../../tools/ebsctl/README.md) | How do you access the system from the command line? |
-| [Release notes](../../CHANGELOG.md) | Which features, interfaces, and configuration settings change during an upgrade? |
+| [Release notes](../../CHANGELOG.en.md) | Which features, interfaces, and configuration settings change during an upgrade? |
 
 Start with the overview, then read about [projects](concepts/projects.md), [sources and snapshots](concepts/sources.md), and [builds](concepts/builds.md).
 Operators should also understand [component architecture](concepts/architecture.md), [scheduling and execution](concepts/scheduling.md), and [identity and permissions](concepts/access-control.md).
@@ -22,7 +22,7 @@ Operators should also understand [component architecture](concepts/architecture.
 ## Implementation and design
 
 Concept guides explain the models and behavior needed to use the system. For field validation, controller state machines, and recovery mechanisms, continue to the [design-document index](design/README.md), organized by workflow with links to core designs and detailed references.
-The operational guides linked above are in Chinese. For the design decisions behind deployment and CLI access, see [Kubernetes deployment](design/kubernetes-deployment.md) and [ebsctl](design/ebsctl.md).
+The Kubernetes and Compose guides above are in Chinese. For the design decisions behind deployment and CLI access, see [Kubernetes deployment](design/kubernetes-deployment.md) and [ebsctl](design/ebsctl.md).
 
 ## Maintaining documentation
 

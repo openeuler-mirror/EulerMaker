@@ -21,7 +21,7 @@ Boundaries:
 - Runner Controller owns Runner health; the respective controllers aggregate Build and BuildInfo state.
 - Archive through apiserver, never directly through ES. This controller calls Artifact Manager for Job/OldJob data cleanup and retains recovery entry points through finalizers. Build Controller only initiates child deletion and waits.
 
-Job/OldJob finalizers and archival handoff follow the [apiserver deletion and archival protocol](../../zh/design/ebs-apiserver.md#job-删除与归档-finalizer). Upper-level business workflows must stop uploads and drain input consumers. This controller adds no Runner-stop acknowledgment protocol.
+Job/OldJob finalizers and archival handoff follow the [apiserver deletion and archival protocol](ebs-apiserver.md#job-archival-and-deletion-ebs-oldjobs). Upper-level business workflows must stop uploads and drain input consumers. This controller adds no Runner-stop acknowledgment protocol.
 
 ## 2. Dependencies and component boundaries
 
@@ -84,7 +84,7 @@ The typed client validates GET response types, path identity, UID, and resourceV
 
 ArchiveJob sends UID/resourceVersion preconditions without a Job body. Success and unknown-outcome handling follow 5.3. Source Job and OldJob lifecycle metadata/resourceVersion differ, so whole-object equality is not valid confirmation. Use complete live GET responses, not projections. The persisted apiserver migration record is authoritative for archival identity and the frozen business snapshot.
 
-DeleteJob requires both UID and resourceVersion; expose no unconditional deletion. GET preserves standard Kubernetes read errors. Apiserver write errors expose Outcome as below while retaining apierrors.IsConflict, IsNotFound, IsUnauthorized, IsForbidden, and IsTooManyRequests classification. DeleteJobData follows the [Artifact Manager Job-data deletion contract](../../zh/design/artifact-manager.md#103-job-数据同步删除); do not disguise its errors as apiserver WriteError.
+DeleteJob requires both UID and resourceVersion; expose no unconditional deletion. GET preserves standard Kubernetes read errors. Apiserver write errors expose Outcome as below while retaining apierrors.IsConflict, IsNotFound, IsUnauthorized, IsForbidden, and IsTooManyRequests classification. DeleteJobData follows the [Artifact Manager Job-data deletion contract](artifact-manager.md#103-synchronous-job-data-deletion); do not disguise its errors as apiserver WriteError.
 
 ```go
 var writeErr *apiserver.WriteError
@@ -295,7 +295,7 @@ With `168h + archive`, `30d` means archive after 7 days and clean up 30 days aft
 
 ### 5.3 Archival reconciliation and recovery
 
-The archive finalizer protects source migration before deletion; it indicates neither started archival nor permission to clean data. Action, frozen snapshot, and upper-level write-quiescence requirements follow [apiserver archival](../../zh/design/ebs-apiserver.md#历史-job-归档ebs-oldjobs).
+The archive finalizer protects source migration before deletion; it indicates neither started archival nor permission to clean data. Action, frozen snapshot, and upper-level write-quiescence requirements follow [apiserver archival](ebs-apiserver.md#job-archival-and-deletion-ebs-oldjobs).
 
 1. Process deleting source Jobs carrying archive. If only other finalizers remain, wait for their owners. If finalizers are empty but the source still exists, validate archival and use the controlled finalizers endpoint to finish physical deletion. Removing the finalizer and deleting the body are separate writes. GET the latest source and migration record; confirm UID/action. Missing records violate the contract; never infer retain/delete from deletionTimestamp.
 2. Verify terminal phase and nonzero endTime before requesting archival. Apiserver rejects nonterminal deletion; callers must abort and confirm terminal state first. Log and retain anomalous nonterminal deleting objects without automatically aborting. Upper layers ensure writing has stopped. Parent Build deletion/absence must not block archival required for deletion.
@@ -329,7 +329,7 @@ Scan at startup and 10 seconds after each polling round; the interval is an inte
 2. Process OldJob only when deleting and carrying cleanup. Without the owned finalizer, do not take over other cleanup. Job carrying cleanup or OldJob carrying archive is a contract violation: retain and alert.
 3. Upper layers must stop uploading/signing and drain materialization and other input consumers. Terminal Job state—especially Aborted/RunnerLost—does not prove containers or in-flight uploads have stopped. There is no separate stop-acknowledgment field; deleting files is not a way to abort work.
 4. GET archive and confirm same-UID migration phase Transferred: archival confirmed and source absent. Upper layers must ensure archival writes/retries have finished. Missing records, read failures, or incomplete transfer retain the object; source GET 404 alone never authorizes cleanup.
-5. Resolve the instance using frozen ebs.io/artifacts and Config/services, then call [Artifact Manager Job-data deletion](../../zh/design/artifact-manager.md#103-job-数据同步删除). Only complete 204 confirms completion. Unknown may repeat the idempotent DELETE; HTTP 404 is not a successful data-absence receipt.
+5. Resolve the instance using frozen ebs.io/artifacts and Config/services, then call [Artifact Manager Job-data deletion](artifact-manager.md#103-synchronous-job-data-deletion). Only complete 204 confirms completion. Unknown may repeat the idempotent DELETE; HTTP 404 is not a successful data-absence receipt.
 6. After cleanup, call finalizers using this round's UID/resourceVersion. The server rechecks deletion and migration completion. Conflict/Unknown requires fresh GET next round; repeating idempotent cleanup is allowed. Do not merely replace the version and replay the old object.
 7. Preserve other finalizers, business status, and instance ownership. Do not delete process/release repositories or current. Cleanup followed by API-update failure may temporarily leave the API object without files; repeat cleanup next round.
 
@@ -369,7 +369,7 @@ Once Failed is persisted, recovery cannot revert it. Do not GET Runner after wri
 
 Eliminating this window would require an apiserver transition endpoint that atomically validates Runner identity, phase, or version. More client GETs cannot create that transaction.
 
-See [Job abort](../../zh/design/ebs-apiserver.md#job-主动中止) for terminal-status protection. Recheck Job before RunnerLost writes and during Conflict/Unknown handling; terminal state preserves its original reason and endTime. Deletion does not abort; terminal preconditions follow 5.3.
+See [Job abort](ebs-apiserver.md#explicit-job-abort) for terminal-status protection. Recheck Job before RunnerLost writes and during Conflict/Unknown handling; terminal state preserves its original reason and endTime. Deletion does not abort; terminal preconditions follow 5.3.
 
 ### 6.4 Complete error matrix
 
@@ -400,7 +400,7 @@ Only a valid Runner response with enough information to determine availability o
 
 This table concerns live Job status updates. Non-2xx entries are WriteRejected. History scans return errors and continue under 5.2; registered deletion/archival recovers under 5.3–5.4.
 
-Use [common write-error classification](../../zh/design/controller-manager.md#51-通用错误分流与业务确认边界) for rejections without business-specific handling. Call-site differences are:
+Use [common write-error classification](controller-manager.md#51-common-error-routing-and-business-confirmation) for rejections without business-specific handling. Call-site differences are:
 
 | HTTP result | Status update handling |
 | --- | --- |
@@ -413,7 +413,7 @@ Use [common write-error classification](../../zh/design/controller-manager.md#51
 
 #### 6.4.3 WriteNotSent
 
-Follow [common write-error classification](../../zh/design/controller-manager.md#51-通用错误分流与业务确认边界) for deterministic local errors versus provably unsent transient errors. Do not parse error strings. Without proof of non-transmission, use 6.4.4; cancellation does not justify relabeling the request NotSent.
+Follow [common write-error classification](controller-manager.md#51-common-error-routing-and-business-confirmation) for deterministic local errors versus provably unsent transient errors. Do not parse error strings. Without proof of non-transmission, use 6.4.4; cancellation does not justify relabeling the request NotSent.
 
 #### 6.4.4 WriteUnknown and confirmation reads
 
@@ -528,11 +528,11 @@ Rate-limit or aggregate repeated reasons to avoid storms during Runner outages. 
 
 Before rolling out Project retention, check existing Project annotations and Job/OldJob labels for key collisions so custom values do not trigger deletion. Deploy API Server validation before enabling label propagation and expiry scans. Removing the Project annotation cannot revoke frozen deadlines. Disable history GC to pause new selections; registered intents still complete.
 
-[API Server](../../zh/design/ebs-apiserver.md#job-删除与归档-finalizer) defines migration storage atomicity, identity, and Search visibility. This controller rereads persisted intent and advances it, never directly accesses ES, and never equates source absence with completed data cleanup.
+[API Server](ebs-apiserver.md#job-archival-and-deletion-ebs-oldjobs) defines migration storage atomicity, identity, and Search visibility. This controller rereads persisted intent and advances it, never directly accesses ES, and never equates source absence with completed data cleanup.
 
 Terminal Job state does not prove uploads stopped. Upper layers must stop writers and process-repository consumers. No new execution-stop acknowledgment is added. Permission failures, Artifact Manager outages, or unknown deletion results preserve recovery entry points; never forcibly release finalizers.
 
-After restart, initial List restores nonterminal Job/Runner views; paginated scans and lifecycle polling rediscover history. In-memory grace state cannot replace authoritative GET. Upgrades must verify archive/finalizers endpoints, migration records, and data-deletion contracts. Rollback requires the old version to handle already-registered archival/cleanup. Only one active instance is supported; see [Controller Manager operational boundaries](../../zh/design/controller-manager.md#9-运行边界升级与回滚).
+After restart, initial List restores nonterminal Job/Runner views; paginated scans and lifecycle polling rediscover history. In-memory grace state cannot replace authoritative GET. Upgrades must verify archive/finalizers endpoints, migration records, and data-deletion contracts. Rollback requires the old version to handle already-registered archival/cleanup. Only one active instance is supported; see [Controller Manager upgrades and rollback](controller-manager.md#upgrades-and-rollback).
 
 ## 10. Test requirements
 

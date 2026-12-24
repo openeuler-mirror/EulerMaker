@@ -23,7 +23,7 @@ Job and Runner use etcd for scheduling, heartbeats, and execution-state List/Wat
 - Emulate Watch for every resource or provide a general transaction across objects or etcd/ES.
 - Automatically migrate historical business data or guarantee arbitrary mixed-version operation and downgrades.
 
-This document covers request, data, and recovery boundaries before detailed protocols. See the [data model](data-models.md) for public fields and the appendix for implementation locations, flags, and examples. Links to component documents without an English version point to their Chinese editions. API paths here are internal apiserver contracts, not a promise that Gateway exposes the same methods.
+This document covers request, data, and recovery boundaries before detailed protocols. See the [data model](data-models.md) for public fields and the appendix for implementation locations, flags, and examples. API paths here are internal apiserver contracts, not a promise that Gateway exposes the same methods.
 
 ## 2. Architecture and core request flows
 
@@ -569,7 +569,7 @@ Creation adds `ebs.io/build-cleanup`, preserving other valid finalizers. DELETE 
 
 Controller Manager removes its finalizer through a resourceVersion-protected main update, retaining spec/status and other metadata. During deletion, spec changes, deletionTimestamp clearing, and finalizer additions are forbidden. Removing the last finalizer triggers physical deletion and claim-release callbacks. Marking deletion alone cannot release a nonterminal claim; terminal runtime claims remain released, while non-single deletion releases its separate admission claim after confirmed publication detachment; physical deletion remains a fallback for releasing its own claim. Gateway exposes no Build PUT/PATCH bypass.
 
-[Build Controller cleanup](../../zh/design/controller-manager~build-controller.md#77-build-删除与派生-api-资源清理) owns child orchestration. DELETE does not traverse children synchronously or call Artifact Manager. There is no generic ownerReferences garbage collector or cascading guarantee from propagationPolicy.
+[Build Controller cleanup](controller-manager~build-controller.md#57-build-deletion-and-derived-api-resource-cleanup) owns child orchestration. DELETE does not traverse children synchronously or call Artifact Manager. There is no generic ownerReferences garbage collector or cascading guarantee from propagationPolicy.
 
 BuildInfo similarly receives `ebs.io/buildinfo-cleanup`. Its controller cleans owned Job, OldJob, and BuildGraph resources, then removes its entry through main Update. DELETE does not alter terminal results, delete the parent Build, or transfer cleanup ownership. Its controller stops dispatch and graph production during deletion.
 
@@ -580,7 +580,7 @@ BuildInfo similarly receives `ebs.io/buildinfo-cleanup`. Its controller cleans o
 
 Build/BuildInfo/RpmRepo mappings include data.metadata.deletionTimestamp for `metadata.deletionTimestamp!=null` polling. BuildGraph cleanup need not wait for Jobs. Job/OldJob cleanup waits for RpmRepo CleanupReady=True, not merely a momentarily empty checkpoint.
 
-Verify phase/stage eligibility, single/collection/dry-run parity, status/delete CAS races, last-finalizer physical deletion and claim release, and [end-to-end deletion failures](../../zh/design/controller-manager~build-controller.md#143-删除协议验收). Extreme late-creation failures may leave child resources; cross-store atomic deletion is not promised.
+Verify phase/stage eligibility, single/collection/dry-run parity, status/delete CAS races, last-finalizer physical deletion and claim release, and [end-to-end deletion failures](controller-manager~build-controller.md#103-deletion-protocol-acceptance). Extreme late-creation failures may leave child resources; cross-store atomic deletion is not promised.
 
 ### RpmRepo deletion finalizer
 
@@ -588,7 +588,7 @@ Creation adds `ebs.io/rpmrepo-cleanup`; DELETE only marks deletion. Main updates
 
 CleanupReady accepts only True with reason=OperationsDrained, requiring both transitions empty at write time. Once confirmed, it cannot be removed or made non-True, and no new transition may be recorded. Duplicate condition types are rejected. DeletionTimestamp has a date mapping for polling.
 
-Apiserver never contacts Artifact Manager directly. RpmRepo Controller drains operations, confirms repository-file cleanup, and removes the finalizer; see its [deletion protocol](../../zh/design/controller-manager~rpmrepo-controller.md#删除收敛与父资源协作).
+Apiserver never contacts Artifact Manager directly. RpmRepo Controller drains operations, confirms repository-file cleanup, and removes the finalizer; see its [deletion protocol](controller-manager~rpmrepo-controller.md#7-deletion-convergence-and-parent-coordination).
 
 ### Job archival and deletion (ebs-oldjobs)
 
@@ -624,7 +624,7 @@ OldJob reuses Job/JobList without a new Go type or GVK. Discovery exposes get/li
 1. Job DELETE accepts DeleteOptions, checks supplied UID/resourceVersion, and validates Succeeded/Failed/Aborted in the same etcd CAS. Nonterminal, empty, or unknown phases return 409 unchanged. Terminal deletion records action=delete and deletionTimestamp while retaining spec/status/archive finalizer. DeleteCollection and dry-run apply the same gate. Repeated deletion is idempotent; acceptance does not confirm removal.
 2. Callers abort nonterminal Jobs first and confirm terminal state. Job Controller requires terminal phase and nonzero endTime before archival; it does not call abort during deletion. An anomalous deleting nonterminal object is retained and reported.
 3. For delete intent, confirm the persisted OldJob has a deletion marker before removing the source archive finalizer. Data cleanup waits until the source disappears so restarts cannot lose intent.
-4. OldJob DELETE retains cleanup finalizer. Job Controller follows [data cleanup](../../zh/design/controller-manager~job-controller.md#64-oldjob-数据清理), then removes its entry; final physical deletion uses CAS.
+4. OldJob DELETE retains cleanup finalizer. Job Controller follows [data cleanup](controller-manager~job-controller.md#54-oldjob-data-cleanup), then removes its entry; final physical deletion uses CAS.
 5. Failure/unknown outcomes retain objects and recovery state. Timeouts never force finalizer removal. Dry-run writes no intent, archive, or data-plane effects.
 
 Internal project-scoped PUT jobs/{name}/finalizers and oldjobs/{name}/finalizers use the archive precondition body. They remove only the component's entry on a deleting object, retaining business fields, markers, and other entries. Before source finalization, the server checks archive UID/digest against the frozen source; delete intent additionally requires the same-UID OldJob to be deleting. An old retain decision cannot finish newer delete intent. OldJob finalization requires Transferred. Retain completion does not send another Job DELETE, which would upgrade intent.
