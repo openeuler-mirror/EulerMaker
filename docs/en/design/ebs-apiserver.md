@@ -299,7 +299,7 @@ Build query fields come from the full persisted API object, not another projecti
 
 #### Label and field selectors
 
-See [label conventions](../../zh/design/labels.md) for reserved labels. ESStore translates parsed `internalversion.ListOptions` selectors into bool queries:
+See [label conventions](labels.md) for reserved labels. ESStore translates parsed `internalversion.ListOptions` selectors into bool queries:
 
 | Selector | ES query |
 | --- | --- |
@@ -350,7 +350,7 @@ This section defines admission, protected state, and commit points. Controllers 
 
 ### Defaults and validation
 
-Config creation/updates fully validate `build-target`, `build-resource`, and `services`. Project creation/main updates default a missing `ebs.io/project-type` to `personal`; explicit values are limited to `community` or `personal`. Status updates retain labels. Historical missing-label semantics are defined in [label conventions](../../zh/design/labels.md#33-工程分类).
+Config creation/updates fully validate `build-target`, `build-resource`, and `services`. Project creation/main updates default a missing `ebs.io/project-type` to `personal`; explicit values are limited to `community` or `personal`. Status updates retain labels. Historical missing-label semantics are defined in [label conventions](labels.md#33-project-classification).
 
 Resource strategies preserve old status on ordinary updates and old spec on `/status` updates:
 
@@ -392,7 +392,7 @@ Business validation is organized under `pkg/apis/ebs/validation`:
 - Job creation and main PUT/PATCH validate runtimeSpec through `ValidateJob`. A decoded `privileged=true` is rejected for every caller/runtime with `422 Invalid`, field `spec.runtimeSpec.privileged`, cause `FieldValueForbidden`. Omitted/null configuration and omitted/false/null privileged are allowed. Invalid JSON, non-object configuration, or wrong privileged types return 422 on runtimeSpec without echoing the body. Decode with the same Go struct semantics as Runner, including casing, escaped keys, and duplicates; an exact map-key check is insufficient. Other runtime fields remain executor-defined, not a complete allowlist. `/status` cannot change spec. This does not revoke existing container privileges or imply runtime/network/seccomp isolation; deployments must inspect existing privileged Jobs. Regression tests cover normal input, explicit false, casing/duplicates/types, and actual storage strategies.
 - Project names are DNS1123 labels other than `default`. Distro is required, follows distribution identifier syntax, and cannot change or disappear after creation; violations return 422 on spec.distro. BuildArches is a nonempty array of nonempty unique strings. Creation or a buildArches change validates distro and every arch against `Config/build-target`; a missing mapping returns 422, a configuration read/parse failure returns 503. Other updates do not repeat this lookup. See [Project and Build configuration](data-models~config.md#251-project-and-build).
 - Build creation fills missing `ebs.io/target-arch` and `ebs.io/build-type` from defaulted spec; inconsistent explicit labels return 422. Spec is immutable except for Build Controller's Pending incremental package selection. Protected labels cannot change through main updates; status updates retain metadata.
-- A new Job carrying `ebs.io/build-name` must also have valid `ebs.io/spec-name` and `ebs.io/package-name`; absent/invalid labels return 422. BuildInfo Controller derives the package label from this round's `specDepends[specName].repoName` under the [label contract](../../zh/design/labels.md#7-job-构建归属标签). Existing ownership labels are immutable and status retains metadata. Generic Jobs without build-name are exempt. Existing build Jobs missing package-name remain updatable without implicit backfill.
+- A new Job carrying `ebs.io/build-name` must also have valid `ebs.io/spec-name` and `ebs.io/package-name`; absent/invalid labels return 422. BuildInfo Controller derives the package label from this round's `specDepends[specName].repoName` under the [label contract](labels.md#7-job-build-ownership-labels). Existing ownership labels are immutable and status retains metadata. Generic Jobs without build-name are exempt. Existing build Jobs missing package-name remain updatable without implicit backfill.
 - Snapshot Controller fills status.packageRepoStatuses from spec.packageRepos: successful resolution records commitID and the `git-server:///git/...` cloneURL generated from confirmed Git Server clone_path; failures record package errors. Origin URLs remain in spec.packageRepos[].url. Creation cannot supply this status; overall errors use conditions.
 - Build admission reuses its Project read to verify arch membership and `Project.spec.distro + Build.spec.arch` in the image configuration. Build has no distro field. Perform these checks before target claims; Project lookup errors do not create a Build or claim.
 - Build requires buildType and nonempty arch. Names must be canonical lowercase hyphenated UUIDs (`8-4-4-4-12`, not restricted to v4) on create/main update; malformed or missing names return 422 on metadata.name. Format validation does not guarantee historical non-reuse.

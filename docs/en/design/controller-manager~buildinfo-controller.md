@@ -1002,7 +1002,7 @@ status:                                            # apiserver forces initial Pe
 | spec.timeoutSeconds | Execution seconds per Job, default 7200. All build types and retries use `buildPayload.timeout_seconds` frozen at BuildInfo creation. Later Project changes do not affect that BuildInfo. The key is not forwarded to the Job payload. |
 | spec.resources | Deep-copy CPU/memory requests/limits from Config/build-resource: default → packages[packageName].default → packages[packageName].arches[arch], fieldwise. Unavailable configuration pauses under E-27 ([matching rules](data-models~config.md#32-matching-and-validation)) |
 | spec.nodeSelector | ebs.io/runner-arch=Build.arch; gating adds ebs.io/pool=gating based on frozen Build ebs.io/build-purpose, never current Project labels |
-| spec.tolerations | Empty normally; gating adds key=ebs.io/dedicated,value=gating,operator=Equal,effect=NoSchedule and label ebs.io/build-purpose=gating ([labels](../../zh/design/labels.md#34-门禁构建用途)); same for redispatch |
+| spec.tolerations | Empty normally; gating adds key=ebs.io/dedicated,value=gating,operator=Equal,effect=NoSchedule and label ebs.io/build-purpose=gating ([labels](labels.md#34-gating-builds)); same for redispatch |
 | spec.payload | Whitelisted/derived JSON string below |
 | status.phase / stage | Pending/Pending, overridden authoritatively by apiserver |
 

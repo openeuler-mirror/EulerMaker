@@ -662,7 +662,7 @@ Run in this order. Stop filtering a Runner on the first non-Success:
 | 5 | TaintFilter | Job tolerations tolerate all hard taints |
 | 6 | CapacityFilter | CPU/memory available satisfies requests |
 
-Reserved scheduling labels are defined in [EulerMaker label conventions](../../zh/design/labels.md). API Server defaults spec.runtime to ct. RuntimeFilter compares structured fields, not the ebs.io/runner-type label.
+Reserved scheduling labels are defined in [EulerMaker label conventions](labels.md). API Server defaults spec.runtime to ct. RuntimeFilter compares structured fields, not the ebs.io/runner-type label.
 
 TaintFilter rules:
 
@@ -672,7 +672,7 @@ TaintFilter rules:
 - Invalid operator/effect invalidates the entire cycle under 5.2: record invalid input without status write. Do not simply exclude one Runner and try another.
 - Empty effect matches all effects for the key; Exists ignores value, while Equal requires both key and value equality.
 
-Gating pools reuse NodeSelectorFilter/TaintFilter without a dedicated purpose plugin. BuildInfo-generated gating Jobs match architecture and `ebs.io/pool=gating`, and tolerate `ebs.io/dedicated=gating:NoSchedule`; ordinary builds lack that toleration. No eligible Runner means ordinary Unschedulable waiting, not dropping pool constraints. See [label conventions 3.4](../../zh/design/labels.md#34-门禁构建用途).
+Gating pools reuse NodeSelectorFilter/TaintFilter without a dedicated purpose plugin. BuildInfo-generated gating Jobs match architecture and `ebs.io/pool=gating`, and tolerate `ebs.io/dedicated=gating:NoSchedule`; ordinary builds lack that toleration. No eligible Runner means ordinary Unschedulable waiting, not dropping pool constraints. See [label conventions 3.4](labels.md#34-gating-builds).
 
 ### 6.2 Score Plugin
 

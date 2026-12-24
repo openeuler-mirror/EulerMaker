@@ -169,7 +169,7 @@ BuildGraph fields/lifecycle are in the [data model](data-models.md#buildgraph). 
 
 Cluster Script uses `/apis/ebs/v1/scripts`: authenticated Users (including Ops/Admin) and Runners can get/list; Service receives 403, anonymous/invalid tokens 401. Reads/writes use authenticated limits; only Ops/Admin can create, PUT/PATCH, or delete. No Watch, status, or Project-scoped routes. Apiserver validates supplied delete UID/resourceVersion preconditions, contents, and update conflicts; Gateway has no name-based delete restriction and does not validate script bodies. See [Script](data-models~script.md).
 
-Gateway exposes no Build or Build `/status` PUT/PATCH for any identity. Build Controller directly fixes incremental packages through apiserver. Existing create/abort permissions remain. Project classification labels and PATCH protection follow [label conventions](../../zh/design/labels.md#33-工程分类) and do not alter access permissions.
+Gateway exposes no Build or Build `/status` PUT/PATCH for any identity. Build Controller directly fixes incremental packages through apiserver. Existing create/abort permissions remain. Project classification labels and PATCH protection follow [label conventions](labels.md#33-project-classification) and do not alter access permissions.
 
 ### 3.1 User model
 
@@ -230,7 +230,7 @@ Compare complete candidates for PUT, Merge Patch, and JSON Patch, including pare
 /apis/ebs/v1/projects/{project}/jobs
 ```
 
-Apiserver maps `{project}` to metadata.namespace. Gateway injects no user fields into these children. [Labels](../../zh/design/labels.md) centrally define names, values, and write permissions:
+Apiserver maps `{project}` to metadata.namespace. Gateway injects no user fields into these children. [Labels](labels.md) centrally define names, values, and write permissions:
 
 ```yaml
 metadata:
@@ -240,9 +240,9 @@ metadata:
     ebs.io/member-user.carol: owner
 ```
 
-The creator becomes an owner. All owners may manage members and edit the Project. Both owners and builders may create/abort Builds, abort Jobs and watch Project Jobs. Service may update under 4.3.1 grants but cannot change members. Gateway exposes no Project deletion; internal operations use apiserver. See [membership migration](../../zh/design/labels.md#32-成员).
+The creator becomes an owner. All owners may manage members and edit the Project. Both owners and builders may create/abort Builds, abort Jobs and watch Project Jobs. Service may update under 4.3.1 grants but cannot change members. Gateway exposes no Project deletion; internal operations use apiserver. See [membership migration](labels.md#32-members).
 
-Creating build-purpose requires Ops/Admin; updating it requires both ownership and Ops/Admin. Ordinary owners can only preserve it, including parent replacement or PATCH deletion cases. Ops/Admin owners may edit configuration, annotations, labels, and members; non-owner Ops/Admin cannot change the purpose label. See [gating purpose](../../zh/design/labels.md#34-门禁构建用途). Public reads follow 4.1; authenticated Project-child writes follow ownership/member permissions. Runner uses its own token identity. User access requires an existing enabled User.
+Creating build-purpose requires Ops/Admin; updating it requires both ownership and Ops/Admin. Ordinary owners can only preserve it, including parent replacement or PATCH deletion cases. Ops/Admin owners may edit configuration, annotations, labels, and members; non-owner Ops/Admin cannot change the purpose label. See [gating purpose](labels.md#34-gating-builds). Public reads follow 4.1; authenticated Project-child writes follow ownership/member permissions. Runner uses its own token identity. User access requires an existing enabled User.
 
 ## Authentication, authorization, and proxy contracts
 
@@ -1141,7 +1141,7 @@ Streaming requirements:
 
 ### 5.3 Public OpenAPI document
 
-Gateway publishes OpenAPI 3.0 JSON; see [frontend API documentation](../../zh/design/frontend.md#510-api-文档). Publication changes neither permissions nor exposed APIs. This version is documentation-only, without online execution.
+Gateway publishes OpenAPI 3.0 JSON; see [frontend API documentation](frontend.md#510-api-documentation). Publication changes neither permissions nor exposed APIs. This version is documentation-only, without online execution.
 
 #### Scope and sources
 

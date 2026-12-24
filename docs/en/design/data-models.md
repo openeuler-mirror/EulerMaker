@@ -34,7 +34,7 @@ metav1.ObjectMeta `json:"metadata,omitempty"`
 | resourceVersion | string | resourceVersion | Optimistic concurrency version |
 | generation | int64 | generation | Increments on spec changes |
 | creationTimestamp | Time | creationTimestamp | Creation time |
-| labels | map[string]string | labels | Query/filter labels; reserved labels follow [label conventions](../../zh/design/labels.md) |
+| labels | map[string]string | labels | Query/filter labels; reserved labels follow [label conventions](labels.md) |
 | annotations | map[string]string | annotations | Non-identifying metadata |
 | deletionTimestamp | Time | deletionTimestamp | Deletion marker time |
 | finalizers | []string | finalizers | Cleanup before deletion |
@@ -756,7 +756,7 @@ type Job struct {
 }
 ```
 
-BuildInfo-generated Jobs label Build, spec, and repository using ebs.io/build-name, ebs.io/spec-name, and ebs.io/package-name. Repository labels use [truncation/encoding rules](../../zh/design/labels.md#7-job-构建归属标签) and come from the current parsing result specDepends[specName].repoName.
+BuildInfo-generated Jobs label Build, spec, and repository using ebs.io/build-name, ebs.io/spec-name, and ebs.io/package-name. Repository labels use [truncation/encoding rules](labels.md#7-job-build-ownership-labels) and come from the current parsing result specDepends[specName].repoName.
 
 Job annotation ebs.io/artifacts freezes Project's selected Artifact Manager name, defaulting to default. Runner chooses upload/log endpoints from Gateway's instance list using that name. The annotation is immutable.
 
