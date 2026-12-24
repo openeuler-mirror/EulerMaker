@@ -21,6 +21,12 @@ import (
 
 const Name = "job"
 
+const (
+	actionRunning = "running"
+	actionArchive = "archive"
+	actionCleanup = "cleanup"
+)
+
 type Config struct {
 	ArtifactManagerTimeout   time.Duration
 	RunnerLostGracePeriod    time.Duration
@@ -145,11 +151,11 @@ func (c *Controller) onJobUpdate(oldObj, newObj runtime.Object) {
 
 func (c *Controller) enqueueJob(key string, job *ebsv1.Job) {
 	if job.DeletionTimestamp != nil {
-		c.Enqueue("jobs/" + key)
+		c.Enqueue(actionArchive + "/" + key)
 		return
 	}
 	if processable(job) {
-		c.Enqueue(key)
+		c.Enqueue(actionRunning + "/" + key)
 	}
 }
 
@@ -203,7 +209,7 @@ func (c *Controller) updateIndex(key string, job *ebsv1.Job) {
 
 func (c *Controller) enqueueRunnerJobs(runner string) {
 	for _, key := range c.index.jobs(runner) {
-		c.Enqueue(key)
+		c.Enqueue(actionRunning + "/" + key)
 	}
 }
 
