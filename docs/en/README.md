@@ -21,10 +21,10 @@ Operators should also understand [component architecture](concepts/architecture.
 
 ## Implementation and design
 
-Concept guides explain the models and behavior needed to use the system. For field validation, controller state machines, and recovery mechanisms, continue to the [design-document index](../zh/design/README.md), organized by workflow with links to core designs and detailed references.
-The design index and operational guides linked above are currently in Chinese; English design documents are available under `docs/en/design/`.
+Concept guides explain the models and behavior needed to use the system. For field validation, controller state machines, and recovery mechanisms, continue to the [design-document index](design/README.md), organized by workflow with links to core designs and detailed references.
+The operational guides linked above are in Chinese. For the design decisions behind deployment and CLI access, see [Kubernetes deployment](design/kubernetes-deployment.md) and [ebsctl](design/ebsctl.md).
 
 ## Maintaining documentation
 
 Edit documentation in `docs/` and update the corresponding reading entry points when adding pages. Check content, links, and formatting before submitting changes.
-See the [design-document index](../zh/design/README.md) for design-document structure and maintenance conventions.
+See the [design-document index](design/README.md) for design-document structure and maintenance conventions.

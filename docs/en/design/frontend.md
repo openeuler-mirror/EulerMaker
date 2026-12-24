@@ -377,7 +377,7 @@ Show a loading placeholder. Network, HTTP, and parsing errors offer retry withou
 
 ### 5.11 Personal access credentials
 
-The `/settings` page lets password and OAuth users create personal access tokens (PATs) for ebsctl even when local password login is disabled. This section is separate from admin account lists and creates no MachineAccount. See [Gateway personal credentials](ebs-gateway.md#personal-access-credentials) and [ebsctl login](../../zh/design/ebsctl.md#32-登录与-context).
+The `/settings` page lets password and OAuth users create personal access tokens (PATs) for ebsctl even when local password login is disabled. This section is separate from admin account lists and creates no MachineAccount. See [Gateway personal credentials](ebs-gateway.md#personal-access-credentials) and [ebsctl login](ebsctl.md#32-login-and-contexts).
 
 - Load `GET /auth/credentials` on entering settings. Show only the user's active credential names, creation and expiry times, revoke actions, and count `n/5`. Omit digests, full tokens, invented last-use times, and inactive history.
 - Collect name and lifetime, defaulting to 365 days within 1–730 days. The server validates independently. At five active credentials disable creation and suggest revocation. On a concurrent `409 CredentialLimitExceeded` refresh the list and retain the draft.

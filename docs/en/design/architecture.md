@@ -123,6 +123,6 @@ References without an English edition link to the Chinese documents:
 | Sources and dependency orchestration | [Git Server](git-server.md), [Snapshot Controller](../../zh/design/controller-manager~snapshot-controller.md), [BuildInfo Controller](../../zh/design/controller-manager~buildinfo-controller.md) |
 | Scheduling and execution recovery | [Scheduler](scheduler.md), [Runner](runner.md), [Script](data-models~script.md) |
 | Artifacts and publication | [Artifact Manager](artifact-manager.md), [RpmRepo Controller](../../zh/design/controller-manager~rpmrepo-controller.md) |
-| Deployment constraints and procedures | [Kubernetes deployment design](../../zh/design/kubernetes-deployment.md), [deployment guide](../../../deploy/kubernetes/README.md), [Compose development environment](../../../hacks/README.md) |
+| Deployment constraints and procedures | [Kubernetes deployment design](kubernetes-deployment.md), [deployment guide](../../../deploy/kubernetes/README.md), [Compose development environment](../../../hacks/README.md) |
 
 Deployment guides and repository manifests are authoritative for commands, ports, certificates, and storage volumes. This architecture document does not maintain a duplicate configuration list.
