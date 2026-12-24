@@ -181,12 +181,12 @@ spec:
     - aarch64
   buildPayload: |
     timeout_seconds: 21600
-    skip_check: true
+    skip_check: [haoc-kernel, python-requests]
 ```
 
 `buildPayload.timeout_seconds` 指定工程内每个 Job 的执行超时，适用于所有构建类型。取值为正整数，单位为秒，默认 7200 秒（2 小时）。示例中每个 Job 最多执行 6 小时，调度等待和执行结束后的产物上传不计入该时间。这不是整次 Build 的总时限。
 
-`buildPayload.skip_check` 为工程级布尔开关，默认 `false`。设为 `true` 时，所有构建类型的[默认构建脚本](data-models~script.md#构建环境参数)跳过 RPM Spec 的 `%check` 阶段，仍执行构建后的安装检查。
+`buildPayload.skip_check` 按解析出的 `specName` 区分大小写精确匹配，不按仓库名或文件名匹配。示例中 `haoc-kernel` 跳过检查，同仓的 `kernel` 仍执行检查。`["*"]` 匹配所有 Spec，省略或 `[]` 不跳过任何 Spec。此规则适用于所有构建类型，仅跳过[默认构建脚本](data-models~script.md#构建环境参数)中的 RPM `%check` 阶段，不影响构建后的安装检查。
 
 ### ProjectStatus
 

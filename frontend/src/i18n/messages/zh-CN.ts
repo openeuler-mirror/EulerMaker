@@ -282,7 +282,7 @@ export default {
     deleteBuild: "删除",
     buildDeleting: "删除中",
     deleteBuildConfirm: "确定删除构建 {name} 吗？",
-    latestPublishedLoadFailed: "最新已发布构建查询失败，相关删除操作已禁用。请重新加载。",
+    buildDeletionCheckFailed: "无法核实部分架构的构建删除条件，已隐藏相关删除按钮。请重新加载。",
     deleteBuildBaselineUnknown: "无法确定上一版构建，暂不能删除。请刷新后重试。",
     deleteBuildRollback: "删除后将回滚到构建 {name}；回滚成功后才会清理本次构建的数据。",
     deleteBuildWithdraw: "这是最后一版已发布构建。删除后将撤销发布，仓库入口将不可用。",

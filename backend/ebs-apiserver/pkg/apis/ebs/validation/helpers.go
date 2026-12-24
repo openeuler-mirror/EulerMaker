@@ -3,6 +3,7 @@ package validation
 import (
 	"regexp"
 	"strings"
+	"unicode"
 
 	"gopkg.in/yaml.v2"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -43,8 +44,28 @@ func validateBuildPayload(raw string) field.ErrorList {
 		}
 	}
 	if value, exists := payload["skip_check"]; exists {
-		if _, ok := value.(bool); !ok {
-			errs = append(errs, field.Invalid(path.Child("skip_check"), field.OmitValueType{}, "must be a boolean"))
+		errs = append(errs, validateSkipCheck(value, path.Child("skip_check"))...)
+	}
+	return errs
+}
+
+func validateSkipCheck(value any, path *field.Path) field.ErrorList {
+	items, ok := value.([]any)
+	if !ok {
+		return field.ErrorList{field.Invalid(path, field.OmitValueType{}, `must be a list of spec names or ["*"]`)}
+	}
+	var errs field.ErrorList
+	for i, item := range items {
+		name, ok := item.(string)
+		if name == "*" {
+			if len(items) != 1 {
+				return field.ErrorList{field.Invalid(path, field.OmitValueType{}, "wildcard * must be the only entry")}
+			}
+			continue
+		}
+		if !ok || name == "" || strings.ContainsAny(name, "/\\*") || strings.IndexFunc(name, unicode.IsSpace) >= 0 {
+			errs = append(errs, field.Invalid(path.Index(i), field.OmitValueType{},
+				"must be a non-empty spec name without whitespace, path separators or wildcards"))
 		}
 	}
 	return errs

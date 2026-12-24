@@ -217,7 +217,7 @@
         <article class="content-panel build-history-list-panel">
           <div class="section-heading build-history-heading"><h2>{{ t("project.buildHistory") }}</h2><label class="build-history-filter" :class="{ selected: hideSingleBuilds }"><input v-model="hideSingleBuilds" type="checkbox" @change="changeBuildFilter" /><span class="spec-status-filter-check" aria-hidden="true"><Check /></span>{{ t("project.hideSingleBuilds") }}</label></div>
           <div v-if="buildPageErrorKey" class="inline-error compact-error" role="alert"><WarningFilled /><span>{{ t(buildPageErrorKey) }}</span><button type="button" :disabled="buildPageLoading" @click="loadBuildPage(buildPageTokens[buildCurrentPage - 1] || '', buildCurrentPage)">{{ t('common.reload') }}</button></div>
-          <div v-if="latestPublishedError" class="inline-error compact-error" role="alert"><WarningFilled /><span>{{ t('project.latestPublishedLoadFailed') }}</span><button type="button" :disabled="buildPageLoading" @click="loadBuildPage(buildPageTokens[buildCurrentPage - 1] || '', buildCurrentPage)">{{ t('common.reload') }}</button></div>
+          <div v-if="buildDeletionCheckFailed" class="inline-error compact-error" role="alert"><WarningFilled /><span>{{ t('project.buildDeletionCheckFailed') }}</span><button type="button" :disabled="buildPageLoading" @click="loadBuildPage(buildPageTokens[buildCurrentPage - 1] || '', buildCurrentPage)">{{ t('common.reload') }}</button></div>
           <p v-if="!builds.length" class="config-empty">{{ t("project.noMatchingBuilds") }}</p>
           <div v-else class="build-history-list">
             <div v-for="build in builds" :key="build.metadata?.name" class="build-history-item" :class="{ active: selectedBuildName === build.metadata?.name }">
@@ -575,8 +575,8 @@ const buildTotalPages = computed(() => Math.max(1, Math.ceil((buildTotalCount.va
 const buildPageLoading = ref(false);
 const buildPageErrorKey = ref("");
 let buildLoadSequence = 0;
-const latestPublishedBuilds = ref<Record<string, Build | undefined>>({});
-const latestPublishedError = ref(false);
+const deletableBuildUIDs = ref(new Set<string>());
+const buildDeletionCheckFailed = ref(false);
 const pendingBuildDeletions = ref<Record<string, string>>({});
 const completedBuildDeletions = ref<string[]>([]);
 const buildDeletionRefreshFailed = ref(false);
@@ -832,19 +832,83 @@ function canAbortBuild(build: Build): boolean {
   return canStartBuild.value && Boolean(build.metadata?.name) && ["Pending", "Prepared", "Processing"].includes(build.status?.phase || "");
 }
 
-function isLatestPublishedBuild(build: Build): boolean {
-  return Boolean(build.spec?.arch && build.metadata?.uid &&
-    latestPublishedBuilds.value[build.spec.arch]?.metadata?.uid === build.metadata.uid);
+function isTerminalBuild(build: Build): boolean {
+  return ["Success", "Failed", "Aborted"].includes(build.status?.phase || "");
+}
+
+function buildDeletionCandidate(build: Build) {
+  const meta = build.metadata;
+  if (!meta?.name || !meta.uid || !meta.resourceVersion || meta.deletionTimestamp ||
+    pendingBuildDeletions.value[meta.name] === meta.uid || !isTerminalBuild(build)) return;
+  return { name: meta.name, uid: meta.uid };
 }
 
 function canDeleteBuild(build: Build): boolean {
-  if (!isProjectOwner.value || build.metadata?.deletionTimestamp ||
-    pendingBuildDeletions.value[build.metadata?.name || ''] === build.metadata?.uid) return false;
-  if (!['Success', 'Failed', 'Aborted'].includes(build.status?.phase || '')) return false;
-  if (build.status?.phase === 'Success' && build.status?.stage === 'publish' &&
-    (buildPageLoading.value || !isLatestPublishedBuild(build))) return false;
-  return Boolean(build.metadata?.name && build.metadata.uid && build.metadata.resourceVersion);
+  const candidate = buildDeletionCandidate(build);
+  if (!isProjectOwner.value || !candidate) return false;
+  return build.spec?.buildType === "single" || (!buildPageLoading.value && deletableBuildUIDs.value.has(candidate.uid));
 }
+
+async function checkBuildDeletions(projectName: string, arch: string, candidates: Map<string, string>, signal: AbortSignal): Promise<void> {
+  // The history page can be filtered or pinned to an older snapshot. Check all live builds independently.
+  const query = new URLSearchParams({
+    limit: "100",
+    labelSelector: `ebs.io/target-arch=${arch}`,
+    fieldSelector: "metadata.deletionTimestamp=null",
+    includeFields: "metadata.name,metadata.uid,status.phase,status.stage,status.baseBuildRef.name",
+  });
+  const found = new Set<string>();
+  let publishedSeen = false;
+  const cursors = new Set<string>();
+  while (!signal.aborted) {
+    const result = await list<Build>(`/apis/ebs/v1/projects/${encodeURIComponent(projectName)}/builds?${query}`, signal);
+    if (signal.aborted) return;
+    for (const build of result.items) {
+      if (!isTerminalBuild(build)) return;
+      const { name, uid } = build.metadata || {};
+      if (!name || !uid) throw new Error("Missing build identity");
+      const base = build.status?.baseBuildRef?.name;
+      if (base && base !== name) candidates.delete(base);
+      // Build lists are newest first. Only the first published build can be rolled back.
+      if (build.status?.phase === "Success" && build.status.stage === "publish") {
+        if (publishedSeen) candidates.delete(name);
+        publishedSeen = true;
+      }
+      if (candidates.get(name) === uid) found.add(uid);
+    }
+    if (!candidates.size) return;
+    if (!result.next) break;
+    if (cursors.has(result.next)) throw new Error("Repeated build continuation token");
+    cursors.add(result.next);
+    query.set("continue", result.next);
+  }
+  for (const uid of candidates.values()) {
+    if (found.has(uid)) deletableBuildUIDs.value.add(uid);
+  }
+}
+
+watch([activeTab, isProjectOwner, buildPageLoading, name], (_, __, onCleanup) => {
+  deletableBuildUIDs.value.clear();
+  buildDeletionCheckFailed.value = false;
+  if (activeTab.value !== "builds" || !isProjectOwner.value || buildPageLoading.value || buildPageErrorKey.value) return;
+
+  const targets = new Map<string, Map<string, string>>();
+  for (const build of builds.value) {
+    const arch = build.spec?.arch;
+    const candidate = buildDeletionCandidate(build);
+    if (!arch || build.spec?.buildType === "single" || !candidate) continue;
+    const candidates = targets.get(arch) ?? new Map<string, string>();
+    candidates.set(candidate.name, candidate.uid);
+    targets.set(arch, candidates);
+  }
+  const controller = new AbortController();
+  onCleanup(() => controller.abort());
+  for (const [arch, candidates] of targets) {
+    void checkBuildDeletions(name.value, arch, candidates, controller.signal).catch(() => {
+      if (!controller.signal.aborted) buildDeletionCheckFailed.value = true;
+    });
+  }
+});
 
 function openBuildDelete(build: Build): void {
   if (!canDeleteBuild(build)) return;
@@ -1002,8 +1066,6 @@ watch(name, async () => {
   window.clearTimeout(buildDeletionTimer);
   closePackageDetails();
   resetBuildPagination();
-  latestPublishedBuilds.value = {};
-  latestPublishedError.value = false;
   pendingBuildDeletions.value = {};
   completedBuildDeletions.value = [];
   buildDeletionRefreshFailed.value = false;
@@ -1151,7 +1213,6 @@ async function loadBuildPage(token: string, page: number): Promise<boolean> {
   const projectName = name.value;
   const sequence = ++buildLoadSequence;
   buildPageLoading.value = true;
-  latestPublishedBuilds.value = {};
   buildPageErrorKey.value = "";
   const query = new URLSearchParams({ limit: String(buildPageSize.value) });
   if (hideSingleBuilds.value) query.set("labelSelector", "ebs.io/build-type!=single");
@@ -1159,19 +1220,6 @@ async function loadBuildPage(token: string, page: number): Promise<boolean> {
   try {
     const result = await list<Build>(`/apis/ebs/v1/projects/${encodeURIComponent(name.value)}/builds?${query}`);
     if (sequence !== buildLoadSequence || buildHistoryDisposed || name.value !== projectName) return false;
-    const arches = [...new Set([...(project.value?.spec?.buildArches || []), ...result.items.map(item => item.spec?.arch || '')])].filter(Boolean);
-    const latest = await Promise.allSettled(arches.map(async arch => {
-      const query = new URLSearchParams({
-        limit: '1', labelSelector: `ebs.io/target-arch=${arch}`,
-        fieldSelector: 'status.phase=Success,status.stage=publish',
-        includeFields: 'metadata,spec.arch,status.phase,status.stage,status.baseBuildRef',
-      });
-      const published = await list<Build>(`/apis/ebs/v1/projects/${encodeURIComponent(projectName)}/builds?${query}`);
-      return [arch, published.items[0]] as const;
-    }));
-    if (sequence !== buildLoadSequence || buildHistoryDisposed || name.value !== projectName) return false;
-    latestPublishedError.value = latest.some(result => result.status === 'rejected');
-    latestPublishedBuilds.value = Object.fromEntries(latest.flatMap(result => result.status === 'fulfilled' ? [result.value] : []));
     builds.value = result.items;
     for (const item of result.items) {
       if (item.metadata?.deletionTimestamp && item.metadata.name && item.metadata.uid) {
