@@ -855,7 +855,7 @@ Check visible controls, methods, fields, page state and refreshed resources. Ver
 
 ## 9. References
 
-- [Frontend design (Chinese)](../../zh/design/frontend.md)
+- [Frontend design](../design/frontend.md)
 - [Frontend operations guide](../../../frontend/README.md)
 - [Gateway functional specification](ebs-gateway.md)
 - [API Server functional specification](ebs-apiserver.md)

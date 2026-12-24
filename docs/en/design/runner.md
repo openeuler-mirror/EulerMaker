@@ -315,7 +315,7 @@ type RunnerSpec struct {
 
 Runner declares instanceID/type/arch; ID is immutable. Ops/Admin manage unschedulable and post-creation taints. Runner may declare initial taints but preserves them on reregistration/heartbeat.
 
-Scheduling labels live in metadata.labels, not duplicate spec fields. See [label conventions](../../zh/design/labels.md).
+Scheduling labels live in metadata.labels, not duplicate spec fields. See [label conventions](labels.md).
 
 --labels=ebs.io/runner-capability.kvm=true,ebs.io/runner-capability.network=internal accepts repeated flags and only ebs.io/runner-capability.* keys. Follow Kubernetes label syntax, name/value length at most 63, allowing empty values. Duplicate keys or invalid formats fail startup. Type/arch labels are generated; this flag cannot override them. Ops/Admin maintain other labels such as ebs.io/pool.
 

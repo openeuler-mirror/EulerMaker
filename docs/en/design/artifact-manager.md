@@ -818,7 +818,7 @@ Return X-Artifact-ID only after finalization. The endpoint continues serving the
 
 ##### 6.2.4 Log client integration
 
-The current Web UI polls a trailing Range; see [frontend log design](../../zh/design/frontend.md#八实时日志与产物). Clients may use SSE as follows:
+The current Web UI polls a trailing Range; see [frontend log design](frontend.md#8-live-logs-and-artifacts). Clients may use SSE as follows:
 
 1. Read a Range snapshot and save X-Committed-Bytes and X-Log-Next-Sequence minus one; do not open SSE for Completed.
 2. Use that sequence as afterSequence, advance by event IDs, Base64-decode bytes, track offsets and stream-decode UTF-8 across chunks.

@@ -65,4 +65,4 @@ Aborting and deleting a build are different operations. Abort stops business exe
 
 - [Projects](projects.md)
 - [Builds and status](builds.md)
-- Fields and rules: [data models](../design/data-models.md), [label conventions](../../zh/design/labels.md)
+- Fields and rules: [data models](../design/data-models.md), [label conventions](../design/labels.md)
