@@ -167,12 +167,12 @@ spec:
     - aarch64
   buildPayload: |
     timeout_seconds: 21600
-    skip_check: true
+    skip_check: [haoc-kernel, python-requests]
 ```
 
 `buildPayload.timeout_seconds` sets the execution timeout for each Job in the Project across all build types. It accepts a positive integer in seconds and defaults to 7200 seconds (2 hours). In this example, each Job can execute for up to 6 hours, excluding scheduling and post-run uploads. This is not a deadline for the entire Build.
 
-`buildPayload.skip_check` is a project-wide boolean that defaults to `false`. When set to `true`, the [default build script](data-models~script.md#build-environment-parameters) skips the RPM spec's `%check` stage for all build types. The post-build installation check still runs.
+`buildPayload.skip_check` matches the parsed `specName` exactly, including case, not the repository name or filename. In this example, `haoc-kernel` skips checks while `kernel` in the same repository still runs them. Use `["*"]` for all specs, or omit the field or use `[]` for none. For all build types, the [default build script](data-models~script.md#build-environment-parameters) skips only the RPM `%check` stage. The post-build installation check still runs.
 
 ### ProjectStatus
 

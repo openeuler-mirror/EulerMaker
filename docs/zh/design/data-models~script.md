@@ -54,7 +54,7 @@ PR 引用在 Snapshot 阶段解析，完整引用保留在 Job payload 的 `orig
 
 控制器将本次 Job 实际选中的 RPM 包名以空格分隔写入 `payload.prefer`。默认脚本将这些包与 `preinstall` 去重合并，在 `dnf builddep` 前安装，确保优先选中的提供包已就绪。仅配置 `prefer` 也会执行安装。已有集群需同步更新 `Script/rpmbuild`，启动时不会覆盖已有脚本。
 
-Job payload 中的 `skip_check: true` 仅给最终执行的 `rpmbuild -ba` 增加 `--nocheck`，root 和普通用户行为一致。不改变 `rpmspec` 解析、`dnf builddep` 或构建后的安装检查，也不会跳过写在 `%build` 等其他阶段的测试。已有集群须更新 `Script/rpmbuild`，启动初始化不会覆盖同名脚本。
+BuildInfo Controller 将 `skip_check` 列表按 Spec 匹配，脚本只接收匹配结果。Job payload 中的 `skip_check: true` 仅给最终执行的 `rpmbuild -ba` 增加 `--nocheck`，root 和普通用户行为一致。不改变 `rpmspec` 解析、`dnf builddep` 或构建后的安装检查，也不会跳过写在 `%build` 等其他阶段的测试。已有集群须更新 `Script/rpmbuild`，启动初始化不会覆盖同名脚本。
 
 `BuildInfo.spec.buildPayload.use_root` 是包仓库名列表。命中时 Job 携带 `use_root: true`，默认脚本直接以 root 运行 `rpmbuild -ba`；未命中时，在安装构建依赖和准备源码后，将 `/workspace/rpmbuild` 交给 `eulermaker` 用户，并以该用户运行 `rpmbuild -ba`。执行 `rpmbuild` 前，脚本为实际构建用户写入 Maven `settings.xml`：root 使用 `/root/.m2`，普通构建使用 `/home/eulermaker/.m2`；默认将全部 Maven 仓库请求转向华为云镜像，本地仓库位于对应的 `.m2/repository`，目录归构建用户所有。其他准备、产物拷贝和安装检查步骤仍以 root 运行。构建镜像需提供 `useradd` 和 `runuser`。
 

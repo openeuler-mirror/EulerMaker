@@ -285,7 +285,7 @@ export default {
     deleteBuild: "Delete",
     buildDeleting: "Deleting",
     deleteBuildConfirm: "Delete build {name}?",
-    latestPublishedLoadFailed: "Could not load the latest published builds. Related deletion actions are disabled. Please reload.",
+    buildDeletionCheckFailed: "Could not verify build deletion eligibility for some architectures. The affected delete buttons are hidden. Please reload.",
     deleteBuildBaselineUnknown: "The previous build is unknown. Reload before attempting deletion.",
     deleteBuildRollback: "Deletion will roll back to build {name}. This build’s data will only be cleaned up after rollback succeeds.",
     deleteBuildWithdraw: "This is the last published build. Deletion will withdraw publication and make the repository unavailable.",

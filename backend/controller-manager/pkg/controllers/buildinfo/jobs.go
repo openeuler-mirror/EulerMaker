@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -532,7 +533,8 @@ func (c *Controller) jobPayload(
 	if macros, exists := configured["macros"]; exists {
 		payload["macros"] = macros
 	}
-	if configured["skip_check"] == true {
+	skipCheck := stringList(configured["skip_check"])
+	if slices.Contains(skipCheck, "*") || slices.Contains(skipCheck, specName) {
 		payload["skip_check"] = true
 	}
 	configuredPrefer := payloadPrefer(configured)

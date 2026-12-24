@@ -52,8 +52,8 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
   return (await response.json()) as T;
 }
 
-export async function list<T>(path: string): Promise<{ items: T[]; next: string; remaining?: number }> {
-  const response = await request<ResourceList<T>>(path);
+export async function list<T>(path: string, signal?: AbortSignal): Promise<{ items: T[]; next: string; remaining?: number }> {
+  const response = await request<ResourceList<T>>(path, { signal });
   return {
     items: Array.isArray(response.items) ? response.items : [],
     next: response.metadata?.continue || "",

@@ -664,28 +664,38 @@ func TestJobRepositoryReferenceNormalizesArtifactPath(t *testing.T) {
 
 func TestJobPayloadSkipCheck(t *testing.T) {
 	c, _, _, _ := newTestController(t)
-	depend := dependEntry("a")
 	for _, buildType := range ebsv1.BuildTypeValues() {
 		round := &reconcileRound{
 			current: testBuildInfoObj(ebsv1.BuildInfoProcessing),
 			build:   testBuildObj(buildType),
-			project: &ebsv1.Project{Spec: ebsv1.ProjectSpec{BuildPayload: "skip_check: true"}},
+			project: &ebsv1.Project{Spec: ebsv1.ProjectSpec{BuildPayload: "skip_check: ['*']"}},
 		}
 		for _, tc := range []struct {
-			payload string
-			enabled bool
+			payload  string
+			specName string
+			enabled  bool
 		}{
-			{"", false},
-			{"skip_check: false", false},
-			{"skip_check: true", true},
+			{"", "kernel", false},
+			{"skip_check: []", "kernel", false},
+			{"skip_check: ['*']", "kernel", true},
+			{"skip_check: [other, haoc-kernel]", "haoc-kernel", true},
+			{"skip_check: [other, haoc-kernel]", "kernel", false},
+			{"skip_check: [kernel]", "haoc-kernel", false},
+			{"skip_check: [Kernel]", "kernel", false},
+			{"skip_check: [repo1]", "kernel", false},
+			{"skip_check: [file-kernel, file-kernel.spec]", "kernel", false},
+			{"skip_check: true", "kernel", false},
 		} {
 			round.current.Spec.BuildPayload = tc.payload
+			depend := dependEntry(tc.specName)
+			depend.SpecFileName = "file-" + tc.specName + ".spec"
 			for _, generation := range []int64{1, 2} {
-				job := c.jobForSpec(round, "a", &depend, readyJobSnapshot(), testImage, testRepoURL,
+				job := c.jobForSpec(round, tc.specName, &depend, readyJobSnapshot(), testImage, testRepoURL,
 					testBuildResourceContent(), testScriptRef(), "job-check", generation, nil)
 				value, present := payloadFields(t, job.Spec.Payload)["skip_check"]
 				if present != tc.enabled || present && value != true {
-					t.Errorf("type=%s generation=%d payload=%q: skip_check=%v, present=%t", buildType, generation, tc.payload, value, present)
+					t.Errorf("type=%s generation=%d spec=%s payload=%q: skip_check=%v, present=%t",
+						buildType, generation, tc.specName, tc.payload, value, present)
 				}
 			}
 		}
