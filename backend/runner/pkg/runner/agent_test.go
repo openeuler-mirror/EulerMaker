@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"ebs-runner/pkg/artifact"
@@ -361,6 +362,182 @@ func (f *fakeRunnerAPI) WatchAssignedJobs(context.Context, string, string) (<-ch
 	close(events)
 	close(errs)
 	return events, errs
+}
+
+type assignedJobAPI struct {
+	lifecycleAPI
+	listed      gateway.JobResource
+	failFirst   bool
+	lists, gets int
+}
+
+func (f *assignedJobAPI) ListAssignedJobs(context.Context, string) (*gateway.JobList, error) {
+	f.lists++
+	if f.failFirst && f.lists == 1 {
+		return nil, errors.New("list unavailable")
+	}
+	return &gateway.JobList{Items: []gateway.JobResource{f.listed}}, nil
+}
+
+func (f *assignedJobAPI) GetJob(ctx context.Context, project, name string) (*gateway.JobResource, error) {
+	f.gets++
+	if f.failFirst && f.gets == 1 {
+		return nil, errors.New("gateway unavailable")
+	}
+	return f.lifecycleAPI.GetJob(ctx, project, name)
+}
+
+func TestRecoverAssignedJobAfterMissedStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		job := completionJob()
+		job.Status.Stage = "Pending"
+		api := &assignedJobAPI{listed: job, failFirst: true}
+		api.job = job
+		executor := &cancellingExecutor{started: make(chan struct{}), stopped: make(chan struct{})}
+		a := &Agent{cfg: options.Config{Name: "r", RootDir: t.TempDir()}, client: api, executor: executor}
+		a.setLastResourceVersion("watch-version")
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		event := gateway.WatchEvent{Type: "ADDED", Object: job}
+		a.handleEvent(ctx, event)
+		synctest.Wait()
+		if api.gets != 1 || len(a.executions) != 0 {
+			t.Fatal("failed verification did not release the execution")
+		}
+		go a.recoverAssignedJobsLoop(ctx)
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		select {
+		case <-executor.started:
+			t.Fatal("acted on failed list")
+		default:
+		}
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		select {
+		case <-executor.started:
+		default:
+			t.Fatal("missed assignment was not started by the next scan")
+		}
+		a.handleEvent(ctx, event)
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		if api.gets != 2 || len(a.executions) != 1 || a.lastResourceVersion() != "watch-version" {
+			t.Fatalf("duplicate verification or changed Watch cursor: gets=%d active=%d rv=%s", api.gets, len(a.executions), a.lastRV)
+		}
+	})
+}
+
+func TestAssignedJobRecoveryChecksLatestState(t *testing.T) {
+	for _, scenario := range []string{"replaced", "reassigned", "aborted", "deleting", "post-run", "completion", "corrupt completion"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				job := completionJob()
+				api := &assignedJobAPI{listed: job}
+				api.job = job
+				root := t.TempDir()
+				executor := &fakeExecutor{}
+				a := &Agent{
+					cfg:    options.Config{Name: "r", RootDir: root, Artifact: artifact.Config{Upload: artifact.UploadConfig{Timeout: time.Minute}}},
+					client: api, executor: executor,
+					artifacts: &artifact.Processor{Remote: &fakeArtifactRemote{}, RootDir: root},
+					cleanup:   &artifact.CleanupManager{RootDir: root},
+				}
+				switch scenario {
+				case "replaced":
+					api.job.Metadata.UID = "new"
+				case "reassigned":
+					api.job.Status.Runner = "other"
+				case "aborted":
+					api.job.Status.Phase = "Aborted"
+				case "deleting":
+					now := time.Now()
+					api.job.Metadata.DeletionTimestamp = &now
+				case "post-run":
+					api.job.Status.Stage = "PostRun"
+					api.job.Status.Message = "script failed"
+				case "completion", "corrupt completion":
+					if err := recordExecution(root, job, errors.New("script failed"), false); err != nil {
+						t.Fatal(err)
+					}
+					if scenario == "corrupt completion" {
+						path, err := completionPath(root, job)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				before := api.job.Status
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				go a.recoverAssignedJobsLoop(ctx)
+				time.Sleep(30 * time.Second)
+				synctest.Wait()
+				if api.gets != 1 || executor.called || len(a.executions) != 0 {
+					t.Fatalf("gets=%d executed=%t active=%d", api.gets, executor.called, len(a.executions))
+				}
+				if scenario == "post-run" || scenario == "completion" {
+					if api.job.Status.Phase != "Failed" || api.job.Status.Message != "script failed" {
+						t.Fatalf("did not resume finalization: %+v", api.job.Status)
+					}
+				} else if !reflect.DeepEqual(api.job.Status, before) {
+					t.Fatalf("unexpected status update: %+v", api.job.Status)
+				}
+			})
+		})
+	}
+}
+
+func TestAssignedJobRecoveryRetriesCompletionWithoutExecutingAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		// Prevent completion records from being created even when running as root.
+		blocker := filepath.Join(root, "executions")
+		if err := os.WriteFile(blocker, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		job := completionJob()
+		job.Status.Stage = "Pending"
+		api := &assignedJobAPI{listed: job}
+		api.job = job
+		executor := &fakeExecutor{err: errors.New("script failed")}
+		a := &Agent{
+			cfg:    options.Config{Name: "r", RootDir: root, Artifact: artifact.Config{Upload: artifact.UploadConfig{Timeout: time.Minute}}},
+			client: api, executor: executor,
+			artifacts: &artifact.Processor{Remote: &fakeArtifactRemote{}, RootDir: root},
+			cleanup:   &artifact.CleanupManager{RootDir: root},
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		execCtx, key, ok := a.registerExecution(ctx, job)
+		if !ok {
+			t.Fatal("could not register execution")
+		}
+		go a.recoverAssignedJobsLoop(ctx)
+		// Let each scan observe the registration before the next persistence retry.
+		time.Sleep(time.Second)
+		go a.runJob(execCtx, key, job)
+		synctest.Wait()
+		if !executor.called || a.currentStatus().ActiveJobs != 1 {
+			t.Fatal("finished execution not retained until its record is persisted")
+		}
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		if a.currentStatus().ActiveJobs != 1 {
+			t.Fatal("restarted Job while completion storage was unavailable")
+		}
+		if err := os.Remove(blocker); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		if api.gets != 0 || len(a.executions) != 0 || api.job.Status.Phase != "Failed" || api.job.Status.Message != "script failed" {
+			t.Fatalf("unexpected recovery: gets=%d active=%d status=%+v", api.gets, len(a.executions), api.job.Status)
+		}
+	})
 }
 
 func TestJobTimeoutDuration(t *testing.T) {

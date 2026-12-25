@@ -26,37 +26,6 @@ type completionRecord struct {
 	UploadFailed bool              `json:"uploadFailed"`
 }
 
-// Retry persisted completions even when recovering API permissions produces no
-// watch event. The normal execution registration serializes this with watch.
-func (a *Agent) recoverCompletionsLoop(ctx context.Context) {
-	ticker := time.NewTicker(30 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			list, err := a.client.ListAssignedJobs(checkCtx, a.cfg.Name)
-			cancel()
-			if err != nil || list == nil {
-				continue
-			}
-			for _, job := range list.Items {
-				if job.Status.Phase != "Running" {
-					continue
-				}
-				record, err := loadCompletion(a.cfg.RootDir, job)
-				if err != nil {
-					log.Printf("load pending Job completion %s: %v", jobKey(job), err)
-				} else if record != nil {
-					a.handleEvent(ctx, gateway.WatchEvent{Type: "MODIFIED", Object: job})
-				}
-			}
-		}
-	}
-}
-
 func completionPath(root string, job gateway.JobResource) (string, error) {
 	if err := artifact.ValidateJobIdentity(job); err != nil {
 		return "", err

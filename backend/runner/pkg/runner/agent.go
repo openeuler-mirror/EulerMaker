@@ -200,7 +200,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	go a.refreshEndpointsLoop(ctx)
 	go a.cleanup.Run(ctx)
 	go a.sweepJobDataLoop(ctx)
-	go a.recoverCompletionsLoop(ctx)
+	go a.recoverAssignedJobsLoop(ctx)
 	if err := a.patchRunnerPhase(ctx, "Online"); err != nil {
 		log.Printf("update online status failed: %v", err)
 	}
@@ -529,13 +529,49 @@ func (a *Agent) watchOnce(ctx context.Context) error {
 	}
 }
 
+const assignedJobScanInterval = 30 * time.Second
+
+// A failed start or status write may not produce another Watch event. This
+// scan shares execution registration with Watch but never advances its cursor.
+func (a *Agent) recoverAssignedJobsLoop(ctx context.Context) {
+	ticker := time.NewTicker(assignedJobScanInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			listCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			list, err := a.client.ListAssignedJobs(listCtx, a.cfg.Name)
+			cancel()
+			if err != nil {
+				log.Printf("list assigned Jobs for recovery: %v", err)
+				continue
+			}
+			if list == nil {
+				continue
+			}
+			for _, job := range list.Items {
+				if ctx.Err() != nil {
+					return
+				}
+				a.handleAssignedJob(ctx, job)
+			}
+		}
+	}
+}
+
 func (a *Agent) handleEvent(ctx context.Context, event gateway.WatchEvent) {
 	job := event.Object
 	if event.Type == "DELETED" || terminalJob(job.Status.Phase) {
 		a.cancelExecution(job.Metadata.UID)
 		return
 	}
-	if job.Status.Runner != a.cfg.Name || job.Status.Phase != "Running" {
+	a.handleAssignedJob(ctx, job)
+}
+
+func (a *Agent) handleAssignedJob(ctx context.Context, job gateway.JobResource) {
+	if job.Status.Runner != a.cfg.Name || job.Status.Phase != "Running" || job.Metadata.DeletionTimestamp != nil {
 		return
 	}
 	execCtx, key, ok := a.registerExecution(ctx, job)
@@ -617,9 +653,19 @@ func (a *Agent) runJob(parent context.Context, key string, job gateway.JobResour
 		a.cleanupJobWork(job)
 		return
 	}
-	if err := recordExecution(a.cfg.RootDir, job, executionErr, a.logFactory != nil); err != nil {
+	// Keep the execution registered until recovery can distinguish a finished
+	// script from an assignment that never started.
+	for {
+		err := recordExecution(a.cfg.RootDir, job, executionErr, a.logFactory != nil)
+		if err == nil {
+			break
+		}
 		log.Printf("persist Job completion failed: %v", err)
-		return
+		select {
+		case <-parent.Done():
+			return
+		case <-time.After(assignedJobScanInterval):
+		}
 	}
 	record, err := loadCompletion(a.cfg.RootDir, job)
 	if err != nil {

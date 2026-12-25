@@ -445,6 +445,9 @@ watch /apis/ebs/v1/runners/{runner}/jobs?watch=true&resourceVersion={rv}
 3. ADDED/MODIFIED/DELETED update local state; BOOKMARK advances resourceVersion only.
 4. After normal stream closure, request timeout or network interruption, list again and watch from the returned version. A 410 restarts list-watch immediately.
 5. 429 respects Retry-After; network errors use jittered exponential backoff; 401 gets one refresh/retry, then identity diagnostics; 403 is authorization/identity failure.
+6. Every 30 seconds, independently list this Runner's assigned Jobs with a 10-second request deadline. A failed scan waits for the next round and never changes the Watch resourceVersion. Running, non-deleting assignments for this Runner use the same admission and verification path as Watch, even without a completion record. A transient initial GET, start-status write or old-container cleanup failure no longer requires a new event.
+
+Skip registration if the UID is active, the workspace is in use or being cleaned, or a cancelled execution is still stopping. After registration, GET the latest Job and verify UID, Runner, Running phase and absence of deletion before checking managed containers and completion records. Follow 8.6 for existing records. A Job already in PostRun without a record only resumes finalization. The scan request deadline does not apply to execution.
 
 Gateway and apiserver must verify Runner path identity. Server-side filtering is authoritative; hiding other Jobs in the client is insufficient.
 
@@ -739,7 +742,8 @@ Abort and orphan cleanup:
 - After executor return save log-processing result. After artifact processing persist final Failed/Succeeded intent, endTime, and upload-failure marker before server write. Keep records until confirmation.
 - On list/watch startup, GET UID/Runner/Running/deletion before reading the matching UID record. Existing records resume only logs/status/artifacts, never scripts/startTime. Final intent only retries status, not upload. Corruption/identity mismatch halts recovery with alert, never fallback reexecution.
 - Confirm Running/PostRun before resuming spool under 8.3.5, not a separate 30-second remote-finalization deadline. Remote Completed requires matching complete local size/SHA-256. Persisted final intent only writes status.
-- Conditional PostRun/final writes confirm complete intent by GET after lost responses. Transient retry backoff is 200 ms–30 seconds; reread identity/ownership/terminal state before each write. Stop on terminal/deletion/reassignment. 400/403/422 ends the cycle but retains records. Independent 30-second recovery checks allow resumption after permission recovery without new watch events.
+- If recording execution completion after the executor returns fails, keep the execution registered and retry persistence every 30 seconds until successful or cancelled. Do not rerun the script or start sealing during this period.
+- Conditional PostRun/final writes confirm complete intent by GET after lost responses. Transient retry backoff is 200 ms–30 seconds; reread identity/ownership/terminal state before each write. Stop on terminal/deletion/reassignment. 400/403/422 ends the cycle but retains records for the periodic scan in section 7.
 - Remove completion records after terminal confirmation; retain failed-upload diagnostics under original retention. Periodic executions cleanup requires confirmed terminal/404 and no active work.
 - Local durable storage is required. A crash window remains between process exit and persisted completion; strict exactly-once execution across runtime/filesystem is not promised. Old tasks without records cannot infer script result from finalized logs.
 

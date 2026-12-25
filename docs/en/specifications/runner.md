@@ -162,7 +162,7 @@ Handle old managed containers and stale signing sockets before watches and recov
 | --- | --- |
 | Feature ID | `RUN-JOB-001` |
 | Actors | Scheduler, Runner |
-| Trigger | Watch startup, Job event or disconnect |
+| Trigger | Watch startup, Job event, disconnect or periodic scan |
 | Preconditions | Gateway permits this node's assignment list |
 | Inputs | Assignment list, resource version, Job UID, phase and node |
 | Outputs and postconditions | Execute or recover verified Running assignments only |
@@ -554,7 +554,7 @@ Defaults and fixed deadlines follow. Deployments can override startup settings. 
 | Logs | 256 KiB chunks, 500 ms flush, 4 GiB spool per Job and 30 seconds to drain container logs |
 | Regular artifacts | 25 GiB per file, 100 GiB and 10000 files per Job, 4 concurrent uploads |
 | Post-processing | 2 hours shared by log finalization, uploads and manifest verification. Log and file retry delays cap at 30 seconds. |
-| Recovery | Check completion records every 30 seconds. Back off transient status retries from 200 ms to 30 seconds. |
+| Recovery | Every 30 seconds, check assigned Jobs for missed starts or unfinished finalization without restarting active work. Back off transient status retries from 200 ms to 30 seconds. |
 | Failed upload data | 24 hours by default |
 | Exited containerd tasks | 30 seconds per deletion attempt. Retry only timeouts after 1 second, up to 3 attempts total. |
 
