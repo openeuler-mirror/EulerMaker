@@ -765,6 +765,7 @@ Follow [API Server abort and first-terminal-write rules](ebs-apiserver.md#explic
 
 - Aborted cancels execution and ordinary/PostRun uploads. CT Stop waits grace then Kill; shell execution must terminate the whole process group.
 - Stop/Kill/Wait use bounded independent contexts. Failed stopping warns and retains retryable execution/container records; do not release local occupancy before actual exit.
+- Docker `Stop`, `Kill` and `Remove` treat a typed `NotFound` as success, so a missing container does not trigger repeated stop attempts. The same applies if the container disappears during label lookup for memory recovery before removal. Other errors still propagate. A missing container does not imply a successful build.
 - Best-effort log drain uses --log-drain-timeout, then cancel/wait uploader. Start no new completion or ordinary scanning/upload. Accepted remote uploads cannot always be revoked; do not delete completed Manifests. RpmRepo excludes Aborted by Job phase, not Manifest alone; already frozen/published batches are not guaranteed rollback.
 - PostRun/final writes use resourceVersion. After Conflict/Unknown GET, any terminal state stops all business status writes; never replace Aborted with Failed/Succeeded or alter endTime/message/artifact-related state. Later log cleanup touches only local/Artifact Manager state.
 - Timeout remains execution failure; server Aborted governs user abort. Cancellation exceptions alone do not dictate Failed. Concurrent final write and /abort accept the first server-persisted terminal state.

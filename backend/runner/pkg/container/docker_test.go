@@ -172,6 +172,32 @@ func TestDockerLifecycleAndRecovery(t *testing.T) {
 	}
 }
 
+func TestDockerCleanupOnlyIgnoresNotFound(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusInternalServerError} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			runtime := dockerTestRuntime(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				// The same message must not turn a daemon failure into success.
+				fmt.Fprint(w, `{"message":"No such container: job"}`)
+			})
+			ctx := t.Context()
+			for operation, err := range map[string]error{
+				"Stop":   runtime.Stop(ctx, "job", time.Second),
+				"Kill":   runtime.Kill(ctx, "job"),
+				"Remove": runtime.Remove(ctx, "job"),
+			} {
+				if status == http.StatusNotFound && err != nil {
+					t.Errorf("%s on missing container: %v", operation, err)
+				}
+				if status == http.StatusInternalServerError && !errdefs.IsInternal(err) {
+					t.Errorf("%s lost daemon error: %v", operation, err)
+				}
+			}
+		})
+	}
+}
+
 func TestDockerLogs(t *testing.T) {
 	for _, tty := range []bool{false, true} {
 		t.Run(fmt.Sprintf("tty=%v", tty), func(t *testing.T) {
@@ -301,7 +327,7 @@ func TestDockerIntegration(t *testing.T) {
 		t.Cleanup(func() {
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			if err := r.Remove(cleanupCtx, id); err != nil && !errdefs.IsNotFound(err) {
+			if err := r.Remove(cleanupCtx, id); err != nil {
 				t.Errorf("clean test container: %v", err)
 			}
 		})

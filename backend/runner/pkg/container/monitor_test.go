@@ -3,6 +3,7 @@ package container
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -59,6 +60,22 @@ func TestMemorySavedBeforeRemovalAndRecovered(t *testing.T) {
 	r, err := memory.Load(root, "p", "j", "uid")
 	if err != nil || !f.removed || r.Memory.OOMKills == nil || *r.Memory.OOMKills != 2 {
 		t.Fatalf("record=%+v error=%v", r, err)
+	}
+}
+
+func TestMonitoredRemoveMissingDockerContainer(t *testing.T) {
+	runtime := dockerTestRuntime(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1.44/containers/job/json" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `{"message":"No such container: job"}`)
+	})
+	// After restart, removal first inspects the container to recover its memory record.
+	m := WithMemory(runtime, t.TempDir())
+	if err := m.Remove(t.Context(), "job"); err != nil {
+		t.Fatal(err)
 	}
 }
 
