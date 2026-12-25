@@ -1563,6 +1563,8 @@ Before HTTP listens:
 6. Clean expired release work directories not owned by active workers.
 7. Continue Deleting using 8.10's fixed trash paths/retries.
 
+Distinguish invalid content from storage errors. A confirmed missing directory or index, invalid file type, malformed index, or identity or digest mismatch fails Ready and Prepared releases and leaves Creating releases pending for retry. If an I/O or permission error prevents reading the index, walking the directory, inspecting a file or computing the digest, abort startup with a recovery error. Leave the affected record and `current` unchanged. Restart after storage access is restored to resume recovery from the original record.
+
 Read Ready/Failed on demand for query/replay/delete. Update caches after persistence: retain active states, remove terminal states. Storage errors are retryable, not absence authorizing a new record.
 
 Switching `current` preserves previous releases and their records until RpmRepo Controller explicitly requests cleanup for the deleted Build (10.4). No count or age limit prunes the release chain, so successive rollbacks can still use earlier versions. Budget storage for historical metadata, indexes and RPMs still referenced by hard links.
@@ -1805,6 +1807,7 @@ These are required checks, not evidence that every scenario has automated covera
 | Content/exclusions | DNF-usable Ready source, excluded specs absent, optional key/index digest matches, no-key release remains usable |
 | Idempotency/activation | Same request once, changed input conflicts, failure preserves old version, per-request consistency and cross-request retry |
 | Crash/activation retry | Fail around content/current rename, directory sync and Ready; auto-retry Prepared, recognize current on restart, no historical auto-selection or old-Ready rollback |
+| Recovery read failures | Temporarily deny index or content reads. Startup must fail without rewriting the record and recover on restart after access is restored. Confirmed missing or invalid content still follows the state-specific rules. |
 | Retention/cleanup | Preserve older releases across restart, roll back and delete successive Builds, withdraw the last version, protect current and recover persisted Deleting records |
 
 Also validate [Job Controller deletion/archival acceptance](controller-manager~job-controller.md#103-deletion-and-archival-protocol-acceptance). Artifact Manager 204 confirms data cleanup, not simultaneous API-object/finalizer commit.

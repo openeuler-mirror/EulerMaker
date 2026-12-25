@@ -249,14 +249,17 @@ func digestReleaseDirectoryWithRPMMetadata(root string, rpms map[string]reposito
 			return err
 		}
 		if entry.Type()&os.ModeSymlink != 0 {
-			return errors.New("symbolic links are not allowed")
+			return errInvalidReleaseContent
 		}
 		if entry.IsDir() {
 			return nil
 		}
 		info, err := entry.Info()
-		if err != nil || !info.Mode().IsRegular() {
-			return errors.New("invalid release file")
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return errInvalidReleaseContent
 		}
 		relative, err := filepath.Rel(root, path)
 		if err != nil {
