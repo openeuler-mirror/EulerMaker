@@ -3,7 +3,6 @@ package release
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"time"
@@ -12,6 +11,13 @@ import (
 	"artifact-manager/pkg/fileutil"
 	"artifact-manager/pkg/repository"
 )
+
+var errInvalidReleaseContent = errors.New("invalid release content")
+
+// Only confirmed absence or invalid content can justify changing a release on disk.
+func isReleaseStorageError(err error) bool {
+	return err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, errInvalidReleaseContent)
+}
 
 func (m *Manager) recover(workTTL time.Duration) error {
 	paths, err := fileutil.RepositoryMetadataPaths(m.root, "releases")
@@ -50,6 +56,9 @@ func (m *Manager) recoverRecord(record *ReleaseRecord, now time.Time) error {
 		}
 	}
 	index, err := readReleaseIndex(m.Path(record))
+	if isReleaseStorageError(err) {
+		return diagnostics.Wrap("read release index", err)
+	}
 	if err != nil || index.BuildName != record.BuildName || index.RequestDigest != record.RequestDigest {
 		if record.State == ReleaseReady {
 			record.State, record.UpdatedAt = ReleaseFailed, now
@@ -71,6 +80,9 @@ func (m *Manager) recoverRecord(record *ReleaseRecord, now time.Time) error {
 		}
 	} else {
 		digest, err = digestReleaseDirectory(m.Path(record))
+		if isReleaseStorageError(err) {
+			return diagnostics.Wrap("compute release directory digest", err)
+		}
 		if err != nil || digest != index.ReleaseDigest ||
 			(record.State == ReleasePrepared && digest != record.ReleaseDigest) {
 			if record.State == ReleasePrepared {
@@ -109,7 +121,7 @@ func readReleaseIndex(path string) (releaseIndex, error) {
 		return index, err
 	}
 	if !rootInfo.IsDir() {
-		return index, fmt.Errorf("invalid release directory %s", path)
+		return index, errInvalidReleaseContent
 	}
 	indexPath := filepath.Join(path, ".release.json")
 	indexInfo, err := os.Lstat(indexPath)
@@ -117,12 +129,14 @@ func readReleaseIndex(path string) (releaseIndex, error) {
 		return index, err
 	}
 	if !indexInfo.Mode().IsRegular() {
-		return index, fmt.Errorf("invalid release index %s", indexPath)
+		return index, errInvalidReleaseContent
 	}
 	data, err := os.ReadFile(indexPath)
 	if err != nil {
 		return index, err
 	}
-	err = json.Unmarshal(data, &index)
-	return index, err
+	if err := json.Unmarshal(data, &index); err != nil {
+		return index, errInvalidReleaseContent
+	}
+	return index, nil
 }
