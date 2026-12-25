@@ -381,7 +381,7 @@ Require `Completed` with `uploadDigest` matching the original request. Signing c
 | Preconditions | Writable local completion record |
 | Inputs | Exit result, `job-result.json`, memory summary and log progress |
 | Outputs and postconditions | Persist execution outcome then confirm `Running/PostRun` without setting end time |
-| Error handling | Invalid results or explicit `BuildFailed` fail execution. Persistence failure pauses finalization. |
+| Error handling | Invalid results or explicit `BuildFailed` fail execution. Retry failed completion writes without finalizing or changing the execution result. |
 | Acceptance criteria | [RUN-AC-015](#run-ac-015) |
 
 **Business rules**
@@ -643,7 +643,7 @@ Record UID, assignment, execution count, transitions, log digest and Manifest. P
 | <a id="run-ac-012"></a>RUN-AC-012 | [RUN-DELIVERY-001](#run-delivery-001) | Interrupt chunk response then recover. Separately restore a completed log with wrong digest. | Resume without gaps or overlaps. Digest mismatch prevents success. |
 | <a id="run-ac-013"></a>RUN-AC-013 | [RUN-DELIVERY-002](#run-delivery-002) | Test nested RPM and dotfile, symlink, oversize and partial files after script failure | Relative paths preserved. Invalid batches fail before upload and partial builds stay unpublished. |
 | <a id="run-ac-014"></a>RUN-AC-014 | [RUN-DELIVERY-003](#run-delivery-003) | Lose response after signing changes RPM digest but upload digest matches. Test conflicting digest and empty directory. | First confirmed, conflict rejected and empty results produce log-only manifest |
-| <a id="run-ac-015"></a>RUN-AC-015 | [RUN-STATUS-001](#run-status-001) | Exit zero with installation failure, build failure, missing result or malformed result | Installation failure retains missing dependencies and permits delivery. Build failure and malformed data fail. Missing result stays unknown. |
+| <a id="run-ac-015"></a>RUN-AC-015 | [RUN-STATUS-001](#run-status-001) | Exit zero with installation failure, build failure, missing result or malformed result. Also simulate a transient completion write failure after execution. | Installation failure retains missing dependencies and permits delivery. Build failure and malformed data fail. Missing result stays unknown. After recovery successful Jobs upload artifacts and logs; failed Jobs upload only logs and retain the original error. |
 | <a id="run-ac-016"></a>RUN-AC-016 | [RUN-STATUS-002](#run-status-002) | Test failed installation with delivery, successful script with failed finalization and lost final status response | Success with installation failure, failure preserving script result and confirmed terminal readback respectively |
 | <a id="run-ac-017"></a>RUN-AC-017 | [RUN-STATUS-003](#run-status-003) | Restart after PostRun and after persisting final status. Count script runs and uploads. | Neither reruns scripts. Second only checks or writes terminal status. |
 | <a id="run-ac-018"></a>RUN-AC-018 | [RUN-STOP-001](#run-stop-001) | Abort during execution, delete during upload and time out another Job | Aborted remains stopped, deletion stops delivery and timeout excludes regular artifacts |

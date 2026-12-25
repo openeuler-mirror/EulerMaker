@@ -80,31 +80,55 @@ func TestCTExecutorSigningMountAndCleanup(t *testing.T) {
 }
 
 func TestCTExecutorRecordsCompletionBeforeLogSeal(t *testing.T) {
-	for _, persistFails := range []bool{false, true} {
-		sink := &recordingLogSink{}
-		called := false
-		root := t.TempDir()
-		e := &CTExecutor{WorkDir: filepath.Join(root, "work"), ResultRoot: filepath.Join(root, "results"), Runtime: &fakeContainerRuntime{exitCode: 1}, LogFactory: staticLogFactory{sink: sink}}
-		e.RecordCompletion = func(job gateway.JobResource, err error) error {
-			called = true
-			if sink.completed || !sink.synced {
-				t.Error("completion requires durable local logs without remote sealing")
+	for _, tc := range []struct {
+		name         string
+		exitCode     int
+		persistFails bool
+		wantError    string
+	}{
+		{name: "success"},
+		{name: "success with failed checkpoint", persistFails: true},
+		{name: "failure", exitCode: 1, wantError: "container exited with code 1"},
+		{name: "failure with failed checkpoint", exitCode: 1, persistFails: true, wantError: "container exited with code 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := &recordingLogSink{}
+			called := false
+			root := t.TempDir()
+			e := &CTExecutor{
+				WorkDir:    filepath.Join(root, "work"),
+				ResultRoot: filepath.Join(root, "results"),
+				Runtime:    &fakeContainerRuntime{exitCode: tc.exitCode},
+				LogFactory: staticLogFactory{sink: sink},
 			}
-			if err == nil {
-				t.Error("missing execution error")
+			checkResult := func(err error) {
+				t.Helper()
+				var message string
+				if err != nil {
+					message = err.Error()
+				}
+				if message != tc.wantError {
+					t.Errorf("execution error = %v, want %q", err, tc.wantError)
+				}
 			}
-			if persistFails {
-				return errors.New("disk full")
+			e.RecordCompletion = func(job gateway.JobResource, err error) error {
+				called = true
+				if sink.completed || !sink.synced {
+					t.Error("completion requires durable local logs without remote sealing")
+				}
+				checkResult(err)
+				if tc.persistFails {
+					return errors.New("disk full")
+				}
+				return nil
 			}
-			return nil
-		}
-		job := gateway.JobResource{Metadata: gateway.ObjectMeta{Name: "job", Namespace: "project", UID: "uid"}, Spec: gateway.JobSpec{RuntimeSpec: mustJSON(t, ContainerRuntimeSpec{Image: "test"})}}
-		if _, err := e.Execute(context.Background(), job); err == nil {
-			t.Fatal("expected failure")
-		}
-		if !called || sink.completed || !sink.aborted {
-			t.Fatalf("called=%v sealed=%v persistFails=%v", called, sink.completed, persistFails)
-		}
+			job := gateway.JobResource{Metadata: gateway.ObjectMeta{Name: "job", Namespace: "project", UID: "uid"}, Spec: gateway.JobSpec{RuntimeSpec: mustJSON(t, ContainerRuntimeSpec{Image: "test"})}}
+			_, err := e.Execute(t.Context(), job)
+			checkResult(err)
+			if !called || sink.completed || !sink.aborted {
+				t.Fatalf("called=%v sealed=%v aborted=%v", called, sink.completed, sink.aborted)
+			}
+		})
 	}
 }
 
