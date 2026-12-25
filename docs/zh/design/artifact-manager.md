@@ -59,7 +59,7 @@ Artifact（包含上传幂等信息）和 Job 上传清单均以元数据文件�
 | `pkg/server` | 装配业务模块，注册路由，处理 HTTP 协议与响应转换 |
 | `pkg/upload` | Artifact、Manifest、日志及其本地存储；封账调用 server 注入的最小签名接口，不依赖仓库或发布模块 |
 | `pkg/repository` | 过程仓物化；通过最小产物读取接口访问上传数据，由 server 注入 `upload.Store` |
-| `pkg/release` | 正式发布与保留清理，依赖 repository 获取源仓，不直接管理上传记录 |
+| `pkg/release` | 正式发布、回滚与按 Build 清理，依赖 repository 获取源仓，不直接管理上传记录 |
 | `pkg/auth` | Gateway Token 校验和自动过期的认证缓存；文件签名实时 Job/Project 授权检查 |
 | `pkg/signing` | RPM 签名后端、验签与指纹管理；构建文件的 Signatrust 客户端适配 |
 | `pkg/filesigning` | 请求级文件签名并发、私有临时目录和取消清理 |
@@ -163,7 +163,7 @@ RpmRepo Controller 根据 Job phase 与 labels 选批，不预查 Manifest；Art
 | 峰值磁盘 | 保留数据 + 在途上传临时正文 + 活动日志 + 并行物化/发布工作目录 + trash/隔离残留；工作目录不能跨文件系统 |
 | 常驻与峰值内存 | 常驻活动任务、已访问 Job 的恢复完成标记、仓库/发布元数据路径索引、队列、认证缓存和 SSE 订阅；历史完整记录按需加载。峰值还包括并行仓库的完整 RPM 索引、单 Job Artifact 列表、日志重放与外部命令输出 |
 | 子任务并发 | 封账签名全服务默认最多 8 个 worker，物化不再创建签名 worker；发布 worker 和 `createrepo_c` 另占资源 |
-| 启动成本 | 不扫描 Job 产物和日志元数据，首次访问按 Job 恢复；仓库与发布记录仍需扫描，临时上传清理及首次历史发布保留扫描在后台执行 |
+| 启动成本 | 不扫描 Job 产物和日志元数据，首次访问按 Job 恢复；仓库与发布记录仍需扫描，过期上传临时文件清理在后台执行 |
 
 若单份完整仓库索引 JSON 平均每 RPM 2 KiB，25000 个 RPM 的索引约 49 MiB；Go 解码后的对象、map 和临时副本会进一步放大内存，必须实测，不能据此直接设置 49 MiB 内存限额。
 
@@ -212,7 +212,7 @@ GET /healthz   # HTTP 监听后固定返回 200
 GET /readyz    # HTTP 监听后固定返回 200
 ```
 
-仓库与发布的必要恢复及签名初始化在 HTTP 监听之前执行，期间探针无法连接。Job 产物和日志在首次相关访问时恢复，不阻塞监听；过期上传临时文件清理及首次历史发布保留扫描异步执行，就绪不等待这两项清理完成。监听后两项探针都不持续检查存储可用性、current 指针或后台 worker 健康，也没有停机状态切换；不能把 `/readyz` 的 200 视为所有业务依赖正常。
+仓库与发布的必要恢复及签名初始化在 HTTP 监听之前执行，期间探针无法连接。Job 产物和日志在首次相关访问时恢复，不阻塞监听；过期上传临时文件在后台清理，不阻塞就绪。监听后两项探针都不持续检查存储可用性、current 指针或后台 worker 健康，也没有停机状态切换；不能把 `/readyz` 的 200 视为所有业务依赖正常。
 
 <a id="123-备份恢复与磁盘故障"></a>
 
@@ -1562,15 +1562,15 @@ GET /repositories/{project}/builds/{buildName}/{repositoryUID}/{path...}
 
 #### 8.10 清理与保留
 
-仓库与 Artifact 的生命周期及硬链接语义见 10.2。以下为内部单条记录删除协议（也供历史发布保留复用），不是另一条公开 DELETE API；按 Build 删除两类仓库的外部协议统一见 10.4。
+仓库与 Artifact 的生命周期及硬链接语义见 10.2。以下为已持久化的单条 `Deleting` 记录的恢复协议。新发布仓清理只走 10.4 的 Build 级 DELETE，不再生成单条发布删除任务。
 
 删除顺序：
 
-1. 将记录持久化为 `Deleting`，拒绝新的内容请求和基础仓引用；
+1. 恢复 `Deleting` 记录，拒绝新的内容请求和基础仓引用；
 2. 把最终目录原子移动到同一目标仓下的 `history/{buildName}/.trash/`（过程仓）或 `releases/.trash/`（正式仓）；
 3. 删除 trash 中的目录，再移除元数据和内存记录。
 
-删除暂存路径固定为过程仓 `.trash/{repositoryUID}-deleting` 或正式仓 `.trash/{buildName}-deleting`，无需另存随机路径。创建暂存目录、移动正文、递归删除或删除元数据任一步失败，均保留 Deleting 记录及定位索引；只有正文和暂存目录清理成功才移除元数据。每 5 秒队列补偿会重试未排队且未运行的 Deleting 任务，重复 DELETE 也可触发入队；重启恢复沿用同一暂存路径。删除与创建共用有界 worker，同一任务仍在物化或发布时先等待其退出，不并发清理工作结果。
+删除暂存路径固定为过程仓 `.trash/{repositoryUID}-deleting` 或正式仓 `.trash/{buildName}-deleting`，无需另存随机路径。创建暂存目录、移动正文、递归删除或删除元数据任一步失败，均保留 Deleting 记录及定位索引；只有正文和暂存目录清理成功才移除元数据。每 5 秒队列补偿会重试未排队且未运行的 Deleting 任务；重启恢复沿用同一暂存路径。删除与创建共用有界 worker，同一任务仍在物化或发布时先等待其退出，不并发清理工作结果。
 
 ### 九、正式发布
 
@@ -1646,7 +1646,7 @@ Creating/Prepared/Ready/Failed -> Deleting
 
 `Prepared` 是内部持久化检查点，表示不可变正文已经完整落盘但尚未确认稳定入口切换；创建和查询响应将其投影为 `Creating`，不允许读取其内容。worker 保存检查点后自动激活，激活失败保留 Prepared 并记录日志，每 5 秒补投一次；重试只执行入口切换与 Ready 落盘，不重复生成发布目录。停止标记和清理占用始终优先于自动激活。
 
-`Ready` 表示该版本至少成功激活过，即使后续被新版本替代也保持 Ready；启动恢复发现索引缺失、身份或摘要不一致时可标记为 Failed。正文创建失败不会切换此前的 current。Deleting 是历史清理的中间状态，当前稳定入口指向的版本禁止删除。
+`Ready` 表示该版本至少成功激活过，即使后续被新版本替代也保持 Ready；启动恢复发现索引缺失、身份或摘要不一致时可标记为 Failed。正文创建失败不会切换此前的 current。已持久化的 Deleting 任务继续恢复，当前稳定入口指向的版本禁止删除。
 
 #### 9.3 内部 API
 
@@ -1766,7 +1766,7 @@ single 传给 Job 的地址为 `artifact://{instance}/repositories/{project}/{ar
 
 Ready、Failed 记录在查询、重复提交或删除时按需从磁盘读取，不加入常驻缓存。状态成功持久化后同步更新缓存：进入活动状态时加入，进入 Ready、Failed 时移除。存储读取错误与记录不存在分开处理，前者返回可重试错误，不作为新请求创建记录。
 
-历史保留扫描由后台任务在初始化完成后执行首轮，之后每小时执行一次；首次扫描不阻塞 HTTP 监听和就绪。扫描磁盘上的 Ready 记录并临时分组，处理后释放扫描结果。按 `UpdatedAt` 倒序保留指定数量，并额外保护当前版本；非当前且超出数量的记录，只有 `UpdatedAt` 距今超过 TTL 才可删除。服务停止时取消扫描并等待扫描任务退出；磁盘错误记录脱敏日志，后续周期重新尝试。当前没有独立激活历史，也不以被替换时刻计时；恢复可能刷新 `UpdatedAt`。配置统一见附录 C。清理只处理 `releases`，不连带删除源过程仓或 Artifact。
+切换 `current` 不删除旧版本。发布仓及其记录保留到对应 Build 删除，由 RpmRepo Controller 显式请求清理（10.4）。Artifact Manager 不按版本数量或时间回收，确保仍在使用的发布链可逐级回滚。容量规划需计入历史版本的元数据、索引和硬链接仍引用的 RPM 正文。
 
 ### 十、并发、删除与生命周期
 
@@ -1805,9 +1805,7 @@ Store 全局锁只保护 Job 锁表、Job 恢复完成标记、日志写入中�
 
 - 初始化完成后在后台调用一次 `CleanupTemporary`，仅扫描各 Job 的 `.uploads/`，按修改时间清理超过 `--temporary-upload-ttl` 的普通 `.tmp` 文件，跳过其它正文和元数据目录，不跟随符号链接。删除前在 Job 锁内复查文件及 Artifact 状态，跳过 Pending 上传，避免与在线上传冲突；并发删除导致文件或目录消失视为已处理。扫描失败记录脱敏日志，不阻止 HTTP 就绪，下次启动再次尝试；服务停止时取消扫描并等待退出。没有周期扫描，因此该值不是严格的最长存活时间。
 - worker 启动前，仅扫描各 `repositories/{project}/{arch}/` 下的 `history/{buildName}/.work/` 和 `releases/.work/`，按任务目录修改时间清理超过对应 WorkTTL 的目录，跳过 steps、发布正文、元数据及 trash 目录，不跟随符号链接；所有工作和删除暂存目录均不在公开浏览或下载白名单中。
-- 过程仓通过显式 DELETE 请求删除，没有自动仓库 TTL；删除及中断恢复的边界见 8.10。
-- 正式发布每小时执行历史保留清理，规则见 9.6。
-- RpmRepo 删除通过 10.4 的构建级接口清理该 Build 的所有过程仓版本及发布仓。
+- 过程仓和发布仓由 RpmRepo Controller 按 Build 显式删除（10.4）。工作目录 TTL 不适用于已发布的版本。
 
 临时文件后台清理不触发 Job 恢复；尚未访问的 Pending 上传仍受保护，等待该 Job 首次访问恢复或显式删除，不因 TTL 直接清除未判定的上传。
 
@@ -1873,7 +1871,7 @@ DELETE /internal/v1/projects/{project}/builds/{buildName}/repositories
 - 删除后移除对应的内存定位索引和非活动记录。不清理 Job 产物/日志、其它 Build/Project 的仓库，也不删除继承基线。硬链接仅解除本目录项，不修改共享正文。
 - 发布仓 DELETE 先检查所有架构的 current；被引用时按上表拒绝删除，保持 current 和发布仓不变，不回退到历史版本。是否允许删除 Build 由上层判断。
 - 每个 Manager 在自身锁内复核活动任务并登记 Build 清理占用；条件不满足时按上表返回等待响应，避免排空检查与文件删除之间出现竞争。
-- 递归文件删除在全局锁外执行，其他 Build 可继续查询、提交和持久化结果。清理占用期间，同一 Build 的提交、发布激活及已有单仓的删除返回 `409 RepositoryDeleting/ReleaseDeleting`，历史回收跳过该 Build，避免与本次文件操作竞争；成功后回到锁内移除对应索引。成功或失败均释放临时占用，失败保留索引供下一次请求重试。占用不持久化，重启后的安全边界仍由 DELETE 的持久停止标记和活动任务恢复保证。
+- 递归文件删除在全局锁外执行，其他 Build 可继续查询、提交和持久化结果。清理占用期间，同一 Build 的提交、发布激活及已有单个过程仓的删除返回 `409 RepositoryDeleting/ReleaseDeleting`，避免与本次文件操作竞争；成功后回到锁内移除对应索引。成功或失败均释放临时占用，失败保留索引供下一次请求重试。占用不持久化，重启后的安全边界仍由 DELETE 的持久停止标记和活动任务恢复保证。
 - 逐层核验父目录，拒绝符号链接父目录；使用 `os.Root` 删除，子项符号链接仅解除链接，成功后同步父目录。数据根目录无法打开属于存储故障，不能当作仓库不存在。
 
 调用方先确认发布仓 DELETE 返回 204，再按上层删除顺序清理 Job/OldJob，最后调用过程仓 DELETE；直接删除 RpmRepo 也先删除发布仓。仅 204 表示对应阶段完成，其他响应或未知结果均保留删除进度并重试。检查点、`CleanupReady` 和 finalizer 的更新统一见 [RpmRepo Controller 删除协作](controller-manager~rpmrepo-controller.md#删除收敛与父资源协作)，父子资源顺序见 [Build Controller 7.7](controller-manager~build-controller.md#77-build-删除与派生-api-资源清理)。
@@ -1891,7 +1889,7 @@ RpmRepo Controller 调用 `POST /internal/v1/projects/{project}/builds/{build}/r
 先持久停止待删除构建的新提交与激活并等待排空，再在发布锁内校验 current。
 仅当 current 指向待删除构建时执行回滚；指向其它版本或不存在时保持不变，并确认当前目录持久化后成功返回。删除重试不会覆盖后续的新发布。
 需要实际回滚时，目标必须属于同 Project/Arch、处于 Ready、未停止且 repomd.xml 可用；否则返回 409 RollbackReleaseUnavailable，
-保留 current 和构建数据。历史发布仓已被保留策略清理时不会自动重建或跳过该版本。
+保留 current 和构建数据，不自动重建或跳过缺失的版本。
 使用临时链接 rename 原子切换；最后一版移除 current，稳定仓库入口返回未发布。
 目录 fsync 后返回 204；等待排空返回 202。Controller 收到 204 后可请求释放删除准入占用，再继续产物清理。重试及重启不覆盖意外的新 current。
 普通发布仓 DELETE 仍保留 ReleaseInUse 检查，只有回滚/撤销确认后才删除当前构建的发布仓与过程仓。
@@ -2029,7 +2027,7 @@ Project 配额、单 Job 文件数、服务端 Runner 上传并发、速率和 S
 | 正文与排除集合 | Ready 过程仓发布后 DNF 可用，被排除 spec 不存在；可选公钥与索引摘要一致，未配置公钥仍可使用 |
 | 幂等与切换 | 相同请求只生成一次，不同输入冲突；失败保留旧版本；单请求版本一致，跨请求允许遇到切换并按协议重试 |
 | 崩溃与激活重试 | 正文 rename、current rename、目录同步和 Ready 落盘前后注入故障；Prepared 自动重试，重启确认已有 current，不自动选择其它历史版本，不由旧 Ready 重放覆盖新 current |
-| 保留与清理 | current 保护、数量与时间联合保留、固定 trash 路径、删除失败运行期重试；不连带删除源过程仓和 Artifact |
+| 保留与清理 | 重启后保留多个历史版本，按 Build 逐级回滚、删除和撤销最后一版；保护 current，恢复已持久化的 Deleting 记录 |
 
 上层删除协作另按 [Job Controller 验收矩阵](controller-manager~job-controller.md#113-删除与归档协议验收) 验证；Artifact Manager 的 204 是数据清理确认，不代表 API 对象及其 finalizer 已同时提交。
 
@@ -2050,7 +2048,7 @@ Project 配额、单 Job 文件数、服务端 Runner 上传并发、速率和 S
 - 服务级停止接收、worker 排空与状态落盘的完整停机协议，以及反映停机和关键依赖故障的 readiness。
 - 按需补充 primary 元数据与 RPM 集合的一致性验证、激活前内容复核及审计记录。
 - Project 容量、单 Job 文件数、普通上传并发、日志速率及 SSE 总连接数限制；文件签名已有的并发与空间限额不属于此待办。
-- Artifact/Manifest/日志保留策略、周期性上传临时文件清理、孤儿扫描及 Project 删除联动。启动后的临时上传清理、历史发布保留和按 Job 删除接口已经实现，边界见第十章。
+- Artifact/Manifest/日志保留策略、周期性上传临时文件清理、孤儿扫描及 Project 删除联动。启动后的临时上传清理、按 Build 删除仓库和按 Job 删除接口已经实现，边界见第十章。
 - 上传、日志和仓库队列指标，以及持续失败日志的限频与聚合。
 - 不支持的 schemaVersion 的读取拒绝或隔离策略。
 - Artifact 内容扫描、Project 自定义保留策略、跨实例复制及外部镜像发布。
@@ -2341,8 +2339,6 @@ RPM 与文件签名的并发和超时参数相互独立。
 | `--release-queue-capacity` | `20` | 待发布队列上限 |
 | `--release-timeout` | `30m` | 单次发布正文生成上限 |
 | `--release-work-ttl` | `24h` | 孤立工作目录保留时间 |
-| `--release-history-count` | `2` | 每个目标保留的最新 Ready 版本数，另保护当前版本 |
-| `--release-history-ttl` | `168h` | 非当前版本按 UpdatedAt 计算的最短保留时间 |
 | `--release-public-key` | 空 | 只读公钥路径；未启用签名且为空时不发布公钥 |
 
 #### C.4 构建文件签名

@@ -40,7 +40,7 @@ RPM 签名默认关闭。启用本地 GPG 签名时，配置 `--rpm-signing-mode
 
 创建请求从路径取得 Project、BuildName，JSON 正文不重复传递。两个 DELETE 都内置停止两类仓库生产、等待在途任务排空和文件清理；202 表示等待后重试，204 表示对应类型已清理完成。Controller 先删除发布仓，写 CleanupReady 后允许 BuildInfo 清理 Job，再删除过程仓。发布仓删除保留 current 保护，两类删除互不清理对方的目录。
 
-构建过程仓保存在 `${dataDir}/repositories/{project}/{arch}/history/{buildName}/steps/{repositoryUID}`，正式版本保存在 `${dataDir}/repositories/{project}/{arch}/releases/{buildName}`。Artifact Manager 通过原子替换 架构目录中的 `current` 链接切换稳定入口。`--release-public-key` 可以指定复制到每个正式版本的只读公钥；历史版本由 `--release-history-count` 和 `--release-history-ttl` 控制。
+构建过程仓保存在 `${dataDir}/repositories/{project}/{arch}/history/{buildName}/steps/{repositoryUID}`，正式版本保存在 `${dataDir}/repositories/{project}/{arch}/releases/{buildName}`。Artifact Manager 通过原子替换架构目录中的 `current` 链接切换稳定入口。`--release-public-key` 可以指定复制到每个正式版本的只读公钥。历史版本随对应 Build 删除，不按数量或时间回收。
 
 
 服务启动后可以检查健康状态和监控指标：

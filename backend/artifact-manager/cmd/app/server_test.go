@@ -25,7 +25,7 @@ func TestServerCommandBindsOptions(t *testing.T) {
 	cmd.SetArgs([]string{
 		"--listen=:9000", "--gateway-url=https://gateway.example", "--auth-cache-ttl=2h",
 		"--max-job-size=1048576", "--log-chunk-size=131072", "--repository-workers=4",
-		"--release-history-ttl=48h", "--rpm-signing-workers=3", "--v=4", "--logtostderr=true",
+		"--release-work-ttl=48h", "--rpm-signing-workers=3", "--v=4", "--logtostderr=true",
 		"--signatrust-config=/private/client.toml", "--file-signing-enabled", "--file-signing-workers=2", "--file-signing-timeout=30s",
 	})
 	if err := cmd.Execute(); err != nil {
@@ -36,7 +36,7 @@ func TestServerCommandBindsOptions(t *testing.T) {
 	}
 	if got.listen != ":9000" || got.config.Gateway.URL != "https://gateway.example" || got.config.Gateway.AuthCacheTTL != 2*time.Hour ||
 		got.config.Upload.MaxJobSize != 1048576 || got.config.Upload.LogChunkSize != 131072 ||
-		got.config.Repository.Workers != 4 || got.config.Release.HistoryTTL != 48*time.Hour || got.config.Signing.Workers != 3 {
+		got.config.Repository.Workers != 4 || got.config.Release.WorkTTL != 48*time.Hour || got.config.Signing.Workers != 3 {
 		t.Fatalf("unexpected command options: %+v", got)
 	}
 	if got.config.Upload.MaxFileSize != server.DefaultConfig().Upload.MaxFileSize {

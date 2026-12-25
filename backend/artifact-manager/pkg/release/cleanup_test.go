@@ -19,13 +19,15 @@ func TestReleaseDeletionRetriesAtRuntime(t *testing.T) {
 		root: t.TempDir(), records: map[string]*ReleaseRecord{}, ctx: ctx,
 		queued: map[string]bool{}, running: map[string]bool{}, queue: make(chan string, 1),
 	}
-	record := &ReleaseRecord{Project: "project", TargetArch: "arch", BuildName: "build", State: ReleasePrepared}
+	record := &ReleaseRecord{Project: "project", TargetArch: "arch", BuildName: "build", State: ReleaseDeleting}
 	if err := m.persist(record); err != nil {
 		t.Fatal(err)
 	}
-	if _, status, err := m.Delete(record.BuildName); err != nil || status != http.StatusAccepted {
-		t.Fatalf("delete: status=%d, error=%v", status, err)
+	m.records = map[string]*ReleaseRecord{}
+	if err := m.recover(time.Hour); err != nil {
+		t.Fatal(err)
 	}
+	m.retryPending()
 	// Fail metadata removal after the content has already been moved and removed.
 	metaPath := m.metaPath(record.BuildName)
 	if err := os.Rename(metaPath, metaPath+"-saved"); err != nil {
@@ -291,10 +293,6 @@ func TestBuildCleanupReleasesGlobalLock(t *testing.T) {
 	if done, err := m.DeleteBuild("project", "build"); done || err != nil {
 		t.Fatalf("concurrent same-build deletion: %t, %v", done, err)
 	}
-	var conflict *Error
-	if _, _, err := m.Delete(record.BuildName); !errors.As(err, &conflict) || conflict.Status != http.StatusConflict || len(m.queue) != 0 {
-		t.Fatalf("single release deletion raced with build cleanup: %v", err)
-	}
 	if err := m.activate(record.BuildName); err == nil {
 		t.Fatal("release was activated during cleanup")
 	}
@@ -302,10 +300,6 @@ func TestBuildCleanupReleasesGlobalLock(t *testing.T) {
 		Project: "project", TargetArch: "arch", BuildName: "build", SourceRepositoryUID: "source",
 	}); err == nil {
 		t.Fatal("release submission was accepted during cleanup")
-	}
-	m.cleanupHistory(time.Now().UTC())
-	if len(m.queue) != 0 {
-		t.Fatal("retention queued a release already being cleaned")
 	}
 	// Another build can persist and activate a result while this build's removal is paused.
 	other := &ReleaseRecord{Project: "project", TargetArch: "arch", BuildName: "other", State: ReleaseCreating}

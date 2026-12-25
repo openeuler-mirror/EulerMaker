@@ -118,7 +118,7 @@ func (m *Manager) beginBuildCleanup(project, buildName string) (bool, error) {
 	if m.cleaningBuilds == nil {
 		m.cleaningBuilds = make(map[string]bool)
 	}
-	// Build names are globally unique in release metadata; also block activation and retention for this name.
+	// Build names are globally unique in release metadata; block activation during cleanup.
 	m.cleaningBuilds[buildName] = true
 	return true, nil
 }

@@ -13,21 +13,6 @@ import (
 	"artifact-manager/pkg/repository"
 )
 
-func (m *Manager) scanRecords(visit func(*ReleaseRecord) error) error {
-	for name := range m.metadataPaths {
-		record, err := m.readRecord(name)
-		if err != nil {
-			return diagnostics.Wrap("read release metadata", err)
-		}
-		if record != nil {
-			if err := visit(record); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
 func (m *Manager) recover(workTTL time.Duration) error {
 	paths, err := fileutil.RepositoryMetadataPaths(m.root, "releases")
 	if err != nil {
@@ -35,14 +20,18 @@ func (m *Manager) recover(workTTL time.Duration) error {
 	}
 	m.metadataPaths = paths
 	now := time.Now().UTC()
-	if err := m.scanRecords(func(record *ReleaseRecord) error {
+	for name := range paths {
+		record, err := m.readRecord(name)
+		if err != nil {
+			return diagnostics.Wrap("read release metadata", err)
+		}
+		if record == nil {
+			continue
+		}
 		if err := m.recoverRecord(record, now); err != nil {
 			return err
 		}
 		m.cacheActive(record)
-		return nil
-	}); err != nil {
-		return err
 	}
 	return diagnostics.Wrap("clean expired release work", fileutil.CleanupRepositoryWork(m.root, "releases", now.Add(-workTTL)))
 }

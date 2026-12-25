@@ -148,7 +148,7 @@ func TestReleaseActivationResumesAfterRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			restarted, err := NewManager(m.root, Config{
-				Workers: 1, QueueCapacity: 1, WorkTTL: time.Hour, HistoryTTL: time.Hour, HistoryCount: 2,
+				Workers: 1, QueueCapacity: 1, WorkTTL: time.Hour,
 			}, nil, nil)
 			if err != nil {
 				t.Fatal(err)
