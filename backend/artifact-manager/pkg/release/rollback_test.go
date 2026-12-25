@@ -1,37 +1,30 @@
 package release
 
 import (
-	"artifact-manager/pkg/fileutil"
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
 	"artifact-manager/pkg/repository"
 )
 
-func TestRollbackBuildAndWithdraw(t *testing.T) {
+func TestReleaseHistorySurvivesRestartUntilBuildDeletion(t *testing.T) {
 	root := t.TempDir()
 	repositories, err := repository.NewManager(root, repository.Config{WorkTTL: time.Hour}, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer repositories.Stop()
-	m := &Manager{root: root, repositories: repositories, records: map[string]*ReleaseRecord{}, running: map[string]bool{}}
-	for _, name := range []string{"old", "latest"} {
-		r := &ReleaseRecord{Project: "project", TargetArch: "arch", BuildName: name, State: ReleaseReady, ReleaseDigest: strings.Repeat("a", 64)}
-		if err := m.persist(r); err != nil {
-			t.Fatal(err)
+	seed := &Manager{root: root, records: map[string]*ReleaseRecord{}}
+	for i, name := range []string{"old", "previous", "latest"} {
+		r := &ReleaseRecord{
+			Project: "project", TargetArch: "arch", BuildName: name, State: ReleaseReady,
+			UpdatedAt: time.Now().UTC().AddDate(0, -3+i, 0),
 		}
-		if err := os.MkdirAll(filepath.Join(m.Path(r), "repodata"), 0750); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(m.Path(r), "repodata/repomd.xml"), []byte("metadata"), 0640); err != nil {
-			t.Fatal(err)
-		}
-		if err := fileutil.AtomicJSON(filepath.Join(m.Path(r), ".release.json"), releaseIndex{BuildName: name, RequestDigest: r.RequestDigest, ReleaseDigest: r.ReleaseDigest}); err != nil {
+		writePreparedRelease(t, seed, r)
+		if err := seed.persist(r); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -39,26 +32,43 @@ func TestRollbackBuildAndWithdraw(t *testing.T) {
 	if err := os.Symlink("releases/latest", pointer); err != nil {
 		t.Fatal(err)
 	}
+	cfg := Config{Workers: 1, QueueCapacity: 3, WorkTTL: time.Hour}
+	m, err := NewManager(root, cfg, repositories, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Stop()
 	if done, err := m.DeleteBuild("project", "latest"); done || err == nil {
 		t.Fatal("direct cleanup must still protect current")
 	}
-	for range 2 {
-		if done, err := m.RollbackBuild("project", "latest", "arch", "old"); !done || err != nil {
-			t.Fatalf("rollback: done=%v err=%v", done, err)
+	// Even the oldest release must remain available across successive Build deletions.
+	for _, step := range []struct{ build, previous string }{{"latest", "previous"}, {"previous", "old"}} {
+		for range 2 {
+			if done, err := m.RollbackBuild("project", step.build, "arch", step.previous); !done || err != nil {
+				t.Fatalf("rollback %s: done=%v err=%v", step.build, done, err)
+			}
+		}
+		if got, err := os.Readlink(pointer); err != nil || got != "releases/"+step.previous {
+			t.Fatalf("current=%q %v", got, err)
+		}
+		if done, err := m.DeleteBuild("project", step.build); !done || err != nil {
+			t.Fatalf("cleanup %s: %v %v", step.build, done, err)
+		}
+		if _, ok, err := m.Get(step.build); err != nil || ok {
+			t.Fatalf("deleted release %s: exists=%v err=%v", step.build, ok, err)
 		}
 	}
-	if got, err := os.Readlink(pointer); err != nil || got != "releases/old" {
-		t.Fatalf("current=%q %v", got, err)
-	}
-	if done, err := m.DeleteBuild("project", "latest"); !done || err != nil {
-		t.Fatalf("cleanup: %v %v", done, err)
-	}
-	// Reconstruct manager caches to exercise retries after process restart and source cleanup.
-	m = &Manager{root: root, repositories: repositories, records: map[string]*ReleaseRecord{}, running: map[string]bool{}}
-	if err := m.recover(time.Hour); err != nil {
+	// Retry after a restart with the deleted builds no longer on disk.
+	m.Stop()
+	m, err = NewManager(root, cfg, repositories, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if done, err := m.RollbackBuild("project", "latest", "arch", "old"); !done || err != nil {
+	defer m.Stop()
+	if r, ok, err := m.Get("old"); err != nil || !ok || r.State != ReleaseReady {
+		t.Fatalf("oldest release after restart: %+v, %v", r, err)
+	}
+	if done, err := m.RollbackBuild("project", "previous", "arch", "old"); !done || err != nil {
 		t.Fatalf("restart retry: %v %v", done, err)
 	}
 	for range 2 {

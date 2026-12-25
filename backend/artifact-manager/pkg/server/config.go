@@ -55,10 +55,8 @@ func DefaultConfig() Config {
 		Release: release.Config{
 			Timeout:       30 * time.Minute,
 			WorkTTL:       24 * time.Hour,
-			HistoryTTL:    7 * 24 * time.Hour,
 			Workers:       1,
 			QueueCapacity: 20,
-			HistoryCount:  2,
 		},
 		Signing: signing.Config{
 			Mode:              "disabled",

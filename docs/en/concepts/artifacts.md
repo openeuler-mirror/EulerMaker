@@ -38,7 +38,7 @@ Publication creates a release version and switches the stable endpoint, typicall
 ```
 
 The same stable address can point to different release versions, so it is not an immutable address for a historical build.
-For traceability, use Build, RpmRepo, and physical-version information together. Deployment configuration controls historical-version retention.
+For traceability, use Build, RpmRepo, and physical-version information together. Publishing a new version preserves older releases until their Builds are deleted.
 
 single creates neither process repositories nor releases; non-single builds may disable publication. Check build and publication success separately; see [builds](builds.md).
 
@@ -54,7 +54,7 @@ End-to-end acceptance with real files must still occur in the target signing env
 
 ## Retention and deletion
 
-Build completion does not immediately delete logs or artifacts. Resource archival, build deletion, and release-history policies separately affect queryable records and file lifecycles.
+Build completion does not immediately delete logs or artifacts. Job archival and Build deletion affect queryable records and file lifecycles.
 Deleting a build involves stopping in-flight operations and cleaning related resources. Do not replace system cleanup with direct removal of shared directories or database records.
 
 Back up Artifact Manager's persistent directory separately. Successful status in the resource database cannot restore lost RPM or log contents.

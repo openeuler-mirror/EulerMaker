@@ -57,7 +57,7 @@ Ordinary artifacts, live logs and build-time signing use different protocols: wh
 | `pkg/server` | Assemble modules, register routes and translate HTTP requests/responses |
 | `pkg/upload` | Artifacts, Manifests, logs and local storage; sealing uses a minimal signing interface injected by server, without repository/release dependencies |
 | `pkg/repository` | Materialization using a minimal artifact-read interface implemented by the injected `upload.Store` |
-| `pkg/release` | Formal publication and retention; reads source repositories without directly managing upload records |
+| `pkg/release` | Publication, rollback and Build-scoped cleanup; reads source repositories without directly managing upload records |
 | `pkg/auth` | Gateway Token checks, expiring authentication cache, and live Job/Project authorization for file signing |
 | `pkg/signing` | RPM signing backends, verification and fingerprints; Signatrust client adaptation for build files |
 | `pkg/filesigning` | Per-request signing concurrency, private temporary directories and cancellation/cleanup |
@@ -161,7 +161,7 @@ For 5,000 packages, one Job each, five RPMs including SRPMs per Job, expect abou
 | Peak disk | Retained data + uploads + active logs + materialization/release work + trash/quarantine; work cannot cross filesystems |
 | Memory | Active tasks, recovery-complete markers for accessed Jobs, repository/release path indexes, queues, auth cache and SSE; history loads on demand. Peaks include full concurrent RPM indexes, per-Job lists, log replay and command output |
 | Concurrency | Default eight service-wide sealing workers; materialization creates no signing workers; release workers and createrepo_c consume additional resources |
-| Startup | No Job artifact/log metadata scan; recover each Job on first access. Repository/release scans remain; temporary-upload cleanup and initial release-retention scan run in background |
+| Startup | No Job artifact/log metadata scan; recover each Job on first access. Repository/release scans remain; temporary-upload cleanup runs in background |
 
 At 2 KiB of JSON index per RPM, 25,000 entries require about 49 MiB before Go decoding, maps and temporary copies. Do not use that estimate as a 49 MiB process limit.
 
@@ -202,7 +202,7 @@ GET /healthz   # always 200 after HTTP starts listening
 GET /readyz    # always 200 after HTTP starts listening
 ```
 
-Required repository/release recovery and signing initialization happen before HTTP listens, so probes cannot connect during that work. Job artifacts/logs recover on first related access, not before listening. Expired-upload cleanup and initial historical-release retention run asynchronously; readiness does not wait for them. After listening, neither probe continuously checks storage, current pointers or worker health, and neither switches state for shutdown. A readyz 200 does not establish healthy business dependencies.
+Required repository/release recovery and signing initialization happen before HTTP listens, so probes cannot connect during that work. Job artifacts/logs recover on first related access, not before listening. Expired temporary uploads are cleaned up in the background without blocking readiness. After listening, neither probe continuously checks storage, current pointers or worker health, and neither switches state for shutdown. A readyz 200 does not establish healthy business dependencies.
 
 <a id="123-备份恢复与磁盘故障"></a>
 
@@ -1377,13 +1377,13 @@ For Creating, validate final .repository.json, request and directory digests: re
 
 #### 8.10 Cleanup and retention
 
-This internal per-record deletion protocol also serves release retention; it is not another public DELETE. Build-level APIs are in 10.4; hard-link lifecycle in 10.2.
+The following protocol recovers persisted per-record `Deleting` operations. New release cleanup uses only Build-scoped DELETE (10.4), without creating per-release deletion tasks. See 10.2 for hard-link semantics.
 
-1. Persist Deleting and reject new content/base use.
+1. Recover Deleting records and reject new content/base use.
 2. Atomically move final content to history/{buildName}/.trash/ or releases/.trash/ on the same target filesystem.
 3. Remove trash content, then metadata/memory records.
 
-Use fixed `.trash/{repositoryUID}-deleting` or `.trash/{buildName}-deleting` paths without persisting random locations. Any staging/move/recursive-delete/metadata-delete failure retains Deleting and its index. Remove metadata only after final/trash cleanup succeeds. Every five seconds requeue nonqueued/nonrunning Deleting tasks; repeat DELETE can also enqueue. Restart reuses the same path. Deletion shares bounded creation workers and waits for same-ID materialization/publication exit before cleaning results.
+Use fixed `.trash/{repositoryUID}-deleting` or `.trash/{buildName}-deleting` paths without persisting random locations. Any staging/move/recursive-delete/metadata-delete failure retains Deleting and its index. Remove metadata only after final/trash cleanup succeeds. Every five seconds requeue nonqueued/nonrunning Deleting tasks. Restart reuses the same path. Deletion shares bounded creation workers and waits for same-ID materialization/publication exit before cleaning results.
 
 ### 9. Formal releases
 
@@ -1453,7 +1453,7 @@ Creating/Prepared/Ready/Failed -> Deleting
 
 Prepared means immutable content persisted but stable activation unconfirmed. Expose it as Creating and do not serve content. Workers activate after checkpointing; failures retain Prepared/log errors and retry every five seconds, only switching/persisting Ready, not regenerating content. Stop markers and cleanup reservations take precedence.
 
-Ready means activated at least once, even after replacement. Recovery may mark Failed for missing/inconsistent indexes/identity/digests. Content-generation failure preserves prior current. Deleting is an intermediate cleanup state; current versions cannot be removed.
+Ready means activated at least once, even after replacement. Recovery may mark Failed for missing/inconsistent indexes/identity/digests. Content-generation failure preserves prior current. Persisted Deleting tasks resume on recovery; current versions cannot be removed.
 
 #### 9.3 Internal API
 
@@ -1563,7 +1563,7 @@ Before HTTP listens:
 
 Read Ready/Failed on demand for query/replay/delete. Update caches after persistence: retain active states, remove terminal states. Storage errors are retryable, not absence authorizing a new record.
 
-Run retention once in background after initialization, then hourly, without delaying listening/readiness. Temporarily scan/group Ready records, retain configured newest UpdatedAt count plus current, and delete only noncurrent records beyond both count and TTL. Cancel/wait for scanner on shutdown. Log sanitized disk errors and retry next period. No activation history/replacement timestamp exists; recovery may refresh UpdatedAt. Appendix C configures this. Clean releases only, not sources/Artifacts.
+Switching `current` preserves previous releases and their records until RpmRepo Controller explicitly requests cleanup for the deleted Build (10.4). No count or age limit prunes the release chain, so successive rollbacks can still use earlier versions. Budget storage for historical metadata, indexes and RPMs still referenced by hard links.
 
 ### 10. Concurrency, deletion and lifecycle
 
@@ -1597,9 +1597,7 @@ Temporary cleanup does not trigger Job recovery. Pending uploads in unaccessed J
 
 - After initialization, run CleanupTemporary once in background over Job .uploads/ only. Remove expired regular .tmp files by mtime under temporary-upload-ttl, without following symlinks or scanning other content/metadata. Recheck under Job lock and skip Pending. Concurrent disappearance counts as handled. Log sanitized scan failure, do not block readiness, retry next startup; cancel/wait at shutdown. No periodic scan means TTL is not a strict maximum lifetime.
 - Before workers start, scan only history/{buildName}/.work/ and releases/.work/ per target for expired task directories under WorkTTL. Skip steps, release content, metadata, trash and symlinks. Work/trash are never public.
-- Process repositories have explicit DELETE but no automatic repository TTL; see 8.10.
-- Release retention runs hourly (9.6).
-- RpmRepo deletion uses Build-scoped cleanup (10.4).
+- RpmRepo Controller explicitly deletes process repositories and releases by Build (10.4). Work directory TTLs do not expire published versions.
 
 Artifacts, Manifests and active logs have no automatic TTL or complete orphan scan. Job Controller integrates synchronous Job deletion through OldJob finalizers (10.3); business-history collection is not log-age cleanup by this service.
 
@@ -1662,7 +1660,7 @@ Scan architecture directories under Project for this Build, skipping Project .st
 - Remove corresponding indexes/nonactive records after deletion. Never remove Job data, other Builds/Projects or inherited bases. Unlink without mutating shared bodies.
 - Check every architecture's current before release deletion; preserve it and the release on conflict, without historical fallback. Upstream determines Build deletion eligibility.
 - Each Manager rechecks tasks/reserves cleanup under its lock to avoid a drain/delete race. Recursive deletion runs outside global locks, allowing other Builds to query/submit/persist.
-- During reservation, same-Build submit/activation/per-repository deletion returns RepositoryDeleting/ReleaseDeleting; retention skips that Build. Remove indexes under lock on success. Release reservations on success/failure, retain indexes on failure for retry. Reservations are not durable; stop markers and active recovery protect restart.
+- During reservation, same-Build submit/activation/individual process repository deletion returns RepositoryDeleting/ReleaseDeleting. Remove indexes under lock on success. Release reservations on success/failure, retain indexes on failure for retry. Reservations are not durable; stop markers and active recovery protect restart.
 - Validate parents, reject symlink parents, use os.Root, unlink child symlinks and sync parent. Unopenable data root is storage failure, not absence.
 
 Order is release DELETE 204 → upstream Job/OldJob cleanup → process DELETE. Direct RpmRepo deletion also removes releases first. Only 204 advances deletion; other/unknown results retain progress for retry. Checkpoints, CleanupReady and finalizers follow [RpmRepo deletion coordination](controller-manager~rpmrepo-controller.md#7-deletion-convergence-and-parent-coordination); parent/child order follows [Build Controller 5.7](controller-manager~build-controller.md#57-build-deletion-and-derived-api-resource-cleanup). See 12.4 for acceptance.
@@ -1678,7 +1676,7 @@ The manager only changes `current` when it still points to the deleted build. If
 or is absent, the manager syncs the directory and returns success. When a rollback needs to restore a previous
 release, that release must belong to the same Project/Arch, be Ready and active, and have
 a usable repomd.xml. Otherwise, 409 RollbackReleaseUnavailable preserves the pointer and build data.
-A historical release removed by retention is not automatically rebuilt or skipped.
+Missing rollback targets are never automatically rebuilt or skipped.
 Switching uses an atomic symlink rename; withdrawal removes current and the stable endpoint reports unpublished.
 The manager returns 202 while draining and 204 after directory fsync. After 204, the controller can release
 admission before artifact cleanup. Rollback retries preserve newer publications even after a restart.
@@ -1805,7 +1803,7 @@ These are required checks, not evidence that every scenario has automated covera
 | Content/exclusions | DNF-usable Ready source, excluded specs absent, optional key/index digest matches, no-key release remains usable |
 | Idempotency/activation | Same request once, changed input conflicts, failure preserves old version, per-request consistency and cross-request retry |
 | Crash/activation retry | Fail around content/current rename, directory sync and Ready; auto-retry Prepared, recognize current on restart, no historical auto-selection or old-Ready rollback |
-| Retention/cleanup | Current protection, count+age conditions, fixed trash, runtime retry; preserve source repository/Artifacts |
+| Retention/cleanup | Preserve older releases across restart, roll back and delete successive Builds, withdraw the last version, protect current and recover persisted Deleting records |
 
 Also validate [Job Controller deletion/archival acceptance](controller-manager~job-controller.md#103-deletion-and-archival-protocol-acceptance). Artifact Manager 204 confirms data cleanup, not simultaneous API-object/finalizer commit.
 
@@ -1826,7 +1824,7 @@ Also validate [Job Controller deletion/archival acceptance](controller-manager~j
 - Complete service stop-admission/worker-drain/persistence shutdown and dependency/shutdown-aware readiness.
 - Further primary-versus-RPM consistency validation, preactivation content revalidation and audit as needed.
 - Project capacity, files/Job, ordinary-upload concurrency, log-rate and total SSE limits. Existing file-signing concurrency/space limits are already implemented.
-- Artifact/Manifest/log retention, periodic upload-temporary cleanup, orphan scans and Project-deletion coordination. Startup temporary cleanup, release retention and Job deletion already exist (10).
+- Artifact/Manifest/log retention, periodic upload-temporary cleanup, orphan scans and Project-deletion coordination. Startup temporary cleanup, Build-scoped repository cleanup and Job deletion already exist (10).
 - Upload, log and repository queue metrics, plus rate limiting and aggregation of repeated failure logs.
 - Reject/isolate unsupported durable schemaVersion values.
 - Content scanning, Project-specific retention, cross-instance replication and external mirror publication.
@@ -2109,8 +2107,6 @@ signatrust-config is shared by RPM and build-file signing. Concurrency/timeouts 
 | `--release-queue-capacity` | `20` | Pending release queue cap |
 | `--release-timeout` | `30m` | Content-generation deadline |
 | `--release-work-ttl` | `24h` | Orphan workspace retention |
-| `--release-history-count` | `2` | Newest Ready versions per target, with current additionally protected |
-| `--release-history-ttl` | `168h` | Minimum noncurrent age measured from UpdatedAt |
 | `--release-public-key` | Empty | Read-only key; omitted from releases when empty and signing disabled |
 
 #### C.4 Build-file signing

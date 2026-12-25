@@ -22,8 +22,6 @@ import (
 type Manager struct {
 	root, publicKey string
 	timeout         time.Duration
-	historyTTL      time.Duration
-	historyCount    int
 	repositories    *repository.Manager
 	materializer    Materializer
 	mu              sync.RWMutex
@@ -34,7 +32,6 @@ type Manager struct {
 	queue           chan string
 	ctx             context.Context
 	cancel          context.CancelFunc
-	retention       sync.WaitGroup
 }
 
 func NewManager(root string, c Config, repositories *repository.Manager, materializer Materializer) (*Manager, error) {
@@ -46,8 +43,6 @@ func NewManager(root string, c Config, repositories *repository.Manager, materia
 		root:         root,
 		publicKey:    c.PublicKey,
 		timeout:      c.Timeout,
-		historyTTL:   c.HistoryTTL,
-		historyCount: c.HistoryCount,
 		repositories: repositories,
 		materializer: materializer,
 		records:      map[string]*ReleaseRecord{},
@@ -66,11 +61,6 @@ func NewManager(root string, c Config, repositories *repository.Manager, materia
 		go m.worker()
 	}
 	go m.recoverQueue()
-	m.retention.Add(1)
-	go func() {
-		defer m.retention.Done()
-		m.retentionLoop()
-	}()
 	return m, nil
 }
 
@@ -378,33 +368,7 @@ func (m *Manager) Get(name string) (*ReleaseRecord, bool, error) {
 	return record, record != nil, nil
 }
 
-func (m *Manager) Delete(name string) (*ReleaseRecord, int, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	record, err := m.recordLocked(name)
-	if err != nil {
-		return nil, 0, releaseStorageError()
-	}
-	if record == nil {
-		return nil, http.StatusNoContent, nil
-	}
-	if m.cleaningBuilds[name] {
-		return nil, 0, &Error{Code: "ReleaseDeleting", Status: http.StatusConflict}
-	}
-	current := filepath.Join(m.releaseTargetDir(record), "current")
-	if target, err := os.Readlink(current); err == nil && target == filepath.ToSlash(filepath.Join("releases", name)) {
-		return nil, 0, &Error{Code: "ReleaseInUse", Status: http.StatusConflict}
-	}
-	if record.State != ReleaseDeleting {
-		record.State, record.UpdatedAt = ReleaseDeleting, time.Now().UTC()
-		if err := m.persist(record); err != nil {
-			return nil, 0, releaseStorageError()
-		}
-	}
-	m.enqueueLocked(name)
-	return cloneRelease(record), http.StatusAccepted, nil
-}
-
+// Finish deletions persisted before startup. New cleanup requests go through DeleteBuild.
 func (m *Manager) remove(name string) {
 	m.mu.RLock()
 	record := cloneRelease(m.records[name])
@@ -492,7 +456,6 @@ func (m *Manager) retryPending() {
 
 func (m *Manager) Stop() {
 	m.cancel()
-	m.retention.Wait()
 }
 
 func (m *Manager) persist(record *ReleaseRecord) (err error) {

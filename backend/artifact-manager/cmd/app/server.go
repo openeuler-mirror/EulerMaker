@@ -84,8 +84,6 @@ func newCommand(start func(options) error) *cobra.Command {
 	flags.IntVar(&c.Release.Workers, "release-workers", c.Release.Workers, "release creation workers")
 	flags.IntVar(&c.Release.QueueCapacity, "release-queue-capacity", c.Release.QueueCapacity, "release queue capacity")
 	flags.StringVar(&c.Release.PublicKey, "release-public-key", c.Release.PublicKey, "read-only public key copied into releases")
-	flags.IntVar(&c.Release.HistoryCount, "release-history-count", c.Release.HistoryCount, "minimum ready releases retained per target")
-	flags.DurationVar(&c.Release.HistoryTTL, "release-history-ttl", c.Release.HistoryTTL, "minimum non-current release retention")
 
 	// RPM signing.
 	flags.StringVar(&c.Signing.Mode, "rpm-signing-mode", c.Signing.Mode, "RPM signing mode: disabled, local-gpg, or signatrust")
@@ -136,8 +134,6 @@ func (opts options) validate() error {
 		{"release-work-ttl", c.Release.WorkTTL <= 0, "must be greater than 0"},
 		{"release-workers", c.Release.Workers <= 0, "must be greater than 0"},
 		{"release-queue-capacity", c.Release.QueueCapacity <= 0, "must be greater than 0"},
-		{"release-history-count", c.Release.HistoryCount <= 0, "must be greater than 0"},
-		{"release-history-ttl", c.Release.HistoryTTL <= 0, "must be greater than 0"},
 
 		{"rpm-signing-timeout", c.Signing.Timeout <= 0, "must be greater than 0"},
 		{"rpm-signing-workers", c.Signing.Workers <= 0, "must be greater than 0"},

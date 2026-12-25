@@ -40,7 +40,7 @@ Runner collects output, submits originals and manifests and reports Job results.
 | Manifests and signing | Receipts, signing policy or independent signing request | Completed Manifest or synchronous signing response |
 | Intermediate repositories | Base repository and Job batch | Ready record and version-specific URL |
 | Publication | Ready intermediate repository, exclusions and target architecture | Release status and stable URL |
-| Data cleanup | Exact Job or build scope and history retention policy | Deletion confirmed or still pending |
+| Data cleanup | Exact Job or build scope | Deletion confirmed or still pending |
 | Operations | Service configuration, Runner identity and disk state | Authentication outcome, recovery progress and metrics |
 
 Files become queryable individually after upload. Repository generation also requires a finalized manifest containing valid RPMs. Ready intermediate repositories support subsequent builds. Submit and activate releases separately.
@@ -67,7 +67,6 @@ Files become queryable individually after upload. Repository generation also req
 | [AM-REL-004](#am-rel-004) | Publication | Roll back or withdraw the current release | Supported |
 | [AM-GC-001](#am-gc-001) | Data cleanup | Delete one Job's artifacts and logs | Supported |
 | [AM-GC-002](#am-gc-002) | Data cleanup | Stop and clean build repositories | Supported |
-| [AM-GC-003](#am-gc-003) | Data cleanup | Reclaim historical releases | Supported |
 | [AM-OPS-001](#am-ops-001) | Operations | Authenticate Runner | Supported |
 | [AM-OPS-002](#am-ops-002) | Operations | Recover persistent state and monitor storage | Supported |
 
@@ -431,30 +430,11 @@ Job and OldJob share artifacts. Remove files, logs, manifests, signed copies and
 | Inputs | Project, build and repository category |
 | Outputs and postconditions | Persist stop and remove selected category after producers drain |
 | Error handling | 202 during active work. ReleaseInUse protects current release from direct deletion. |
-| Acceptance criteria | [AM-AC-018](#am-ac-018) |
+| Acceptance criteria | [AM-AC-018](#am-ac-018), [AM-AC-019](#am-ac-019) |
 
 **Business rules**
 
 Both endpoints stop further production for the build. Delete release and intermediate directories independently. Controllers clean releases first and wait for descendant cleanup before removing intermediate repositories. Only 204 confirms the requested category is clean.
-
-<a id="am-gc-003"></a>
-
-#### 3.6.3 Reclaim historical releases
-
-| Property | Specification |
-| --- | --- |
-| Feature ID | `AM-GC-003` |
-| Actors | Operators |
-| Trigger | Initial scan after startup and periodic scans |
-| Preconditions | Release records readable by project and architecture |
-| Inputs | Ready records, update times, count, retention age and current pointer |
-| Outputs and postconditions | Reclaim only noncurrent versions beyond both count and age limits |
-| Error handling | Log scan failures and wait for later scans without changing release selection |
-| Acceptance criteria | [AM-AC-019](#am-ac-019) |
-
-**Business rules**
-
-Group by project and architecture. Keep the configured newest records by UpdatedAt and additionally protect current. Measure age from UpdatedAt. Preserve source repositories and original artifacts.
 
 ### 3.7 Operations
 
@@ -556,7 +536,7 @@ Artifact Manager checks Bearer tokens through Gateway `POST /auth/check`. Build 
 | Upload recovery | Whole regular files, chunked log resume and display-only SSE |
 | Signing | Deployment policy for RPMs at finalization and synchronous on-demand signing for independent files. Enable separately. |
 | Intermediate repositories and publication | Reuse same-project and architecture bases, replace or exclude by source package, switch stable pointers and roll back explicitly |
-| Lifecycle | Controllers delete Job and build data. Release history also supports retention. |
+| Lifecycle | Controllers initiate cleanup. Historical releases are removed with their Builds. |
 | Deployment limits | No shared active writers or copy fallback for cross-filesystem link failures |
 
 ### 5.2 Capacity and limits
@@ -574,7 +554,6 @@ Service defaults and fixed protocol limits follow. Check Runner, proxy and files
 | Intermediate repository | 2 workers, queue 100, 30-minute timeout and 24-hour workspace retention |
 | Metadata generation | `createrepo_c` concurrency defaults to the smaller of visible CPU count and 8 |
 | Publication | 1 worker, queue 20, 30-minute timeout and 24-hour workspace retention |
-| Release history | Keep newest 2. Older noncurrent releases expire after 7 days. Scan after initialization and hourly. |
 
 Runner spool and service ingestion limits are independent. Defaults allow 4 GiB locally and 1 GiB remotely. Check both and free disk space before increasing log size.
 
@@ -582,7 +561,7 @@ Runner spool and service ingestion limits are independent. Defaults allow 4 GiB 
 
 Back up content, metadata, manifests, indexes, release records and current pointers consistently before upgrading. Check pending finalizations and original signer fingerprints before changing signing settings.
 
-For release rollback and deletion admission, upgrade Artifact Manager first, all API Server instances second and Controller Manager last. Verify access to original instances and retention of required predecessors.
+For release rollback and deletion admission, upgrade Artifact Manager first, all API Server instances second and Controller Manager last. Verify access to original instances and availability of required predecessors.
 
 ## 6. Error handling and recovery
 
@@ -660,10 +639,10 @@ Record requester, HTTP and business status, original and final digests, sequence
 | <a id="am-ac-013"></a>AM-AC-013 | [AM-REL-001](#am-rel-001) | Publish independent complete and source-excluded builds | Complete matches source. Filtered packages and metadata omit exclusion. Source remains readable. |
 | <a id="am-ac-014"></a>AM-AC-014 | [AM-REL-002](#am-rel-002) | Read unpublished target, publish twice and restart after second switch before confirmation | ReleaseNotPublished initially. Recovery serves second release without duplicates. |
 | <a id="am-ac-015"></a>AM-AC-015 | [AM-REL-003](#am-rel-003) | Browse and read published index. Test missing current and missing index under current. | Readable XML, 404 and 503 respectively |
-| <a id="am-ac-016"></a>AM-AC-016 | [AM-REL-004](#am-rel-004) | Roll B back to A, publish C and retry B rollback. Test last withdrawal and expired predecessor. | C preserved. Last withdrawal clears current. Unavailable predecessor preserves endpoint. |
+| <a id="am-ac-016"></a>AM-AC-016 | [AM-REL-004](#am-rel-004) | Roll B back to A, publish C and retry B rollback. Test last withdrawal and missing predecessor. | C preserved. Last withdrawal clears current. Unavailable predecessor preserves endpoint. |
 | <a id="am-ac-017"></a>AM-AC-017 | [AM-GC-001](#am-gc-001) | Delete one of two Jobs twice alongside an existing repository | Both return 204. Only target data disappears. |
 | <a id="am-ac-018"></a>AM-AC-018 | [AM-GC-002](#am-gc-002) | Clean during materialization, drain, delete categories separately and attempt direct current deletion | No regeneration or cross-category deletion. Current must switch or withdraw first. |
-| <a id="am-ac-019"></a>AM-AC-019 | [AM-GC-003](#am-gc-003) | Set retention to 2 and provide two recent releases, an older active release and both expired and unexpired history | Only excess expired noncurrent releases removed. Source repositories survive. |
+| <a id="am-ac-019"></a>AM-AC-019 | [AM-GC-002](#am-gc-002) | Publish A, B and C a month apart. Restart and delete C, then B. | All releases survive until their Builds are deleted. The current pointer rolls back to B and then A. A remains readable. |
 | <a id="am-ac-020"></a>AM-AC-020 | [AM-OPS-001](#am-ops-001) | Check log progress with valid, expired and user tokens then revoke signing eligibility during cache lifetime | Only valid Runner sees progress. Cached identity cannot override live denial. |
 | <a id="am-ac-021"></a>AM-AC-021 | [AM-OPS-002](#am-ops-002) | Restart during generation and inspect tasks, probes, storage metrics and broken release | Eligible work resumes. Stopped work stays stopped. Broken content fails even with healthy probes. |
 
