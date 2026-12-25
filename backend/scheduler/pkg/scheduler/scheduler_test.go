@@ -1,0 +1,73 @@
+package scheduler
+
+import (
+	"context"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	ebsv1 "ebs-api/ebs/v1"
+	"scheduler/pkg/action/allocate"
+	"scheduler/pkg/cache"
+	"scheduler/pkg/client"
+	"scheduler/pkg/queue"
+)
+
+type bindingJobs struct {
+	client.JobInterface
+	current *ebsv1.Job
+	writes  []*ebsv1.Job
+}
+
+func (j *bindingJobs) Get(context.Context, string, string, metav1.GetOptions) (*ebsv1.Job, error) {
+	return j.current.DeepCopy(), nil
+}
+
+func (j *bindingJobs) UpdateStatus(_ context.Context, _, _ string, job *ebsv1.Job, _ metav1.UpdateOptions) (*ebsv1.Job, error) {
+	j.writes = append(j.writes, job)
+	return job.DeepCopy(), nil
+}
+
+func TestWorkerRetriesAfterMetadataOnlyUpdate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		job := &ebsv1.Job{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "p", Name: "j", UID: "u", ResourceVersion: "1"},
+			Status:     ebsv1.JobStatus{Phase: ebsv1.JobPending},
+		}
+		latest := job.DeepCopy()
+		latest.ResourceVersion = "2"
+		latest.Annotations = map[string]string{"note": "updated"}
+		jobs := &bindingJobs{current: latest}
+		s := &Scheduler{cache: cache.New(), queue: queue.New(time.Second, time.Second), metrics: newMetrics()}
+		s.action = allocate.New(s.cache, jobs)
+		defer s.queue.ShutDown()
+		s.onRunnerAdd(&ebsv1.Runner{
+			ObjectMeta: metav1.ObjectMeta{Name: "node", UID: "runner"},
+			Status:     ebsv1.RunnerStatus{Phase: ebsv1.RunnerOnline, Allocatable: map[string]string{"cpu": "1", "memory": "1Gi"}},
+		})
+		s.onJobAdd(job)
+		go func() {
+			if err := s.worker(t.Context()); err != nil {
+				t.Errorf("worker: %v", err)
+			}
+		}()
+		synctest.Wait()
+		if _, backoff, _ := s.queue.Depths(); backoff != 1 || len(jobs.writes) != 0 {
+			t.Fatalf("stale decision: backoff=%d writes=%d", backoff, len(jobs.writes))
+		}
+
+		// This event refreshes the cache but does not enqueue the Job.
+		s.onJobUpdate(job, latest)
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if len(jobs.writes) != 1 {
+			t.Fatalf("got %d binds, want one", len(jobs.writes))
+		}
+		bound := jobs.writes[0]
+		if bound.ResourceVersion != latest.ResourceVersion || bound.Status.Phase != ebsv1.JobRunning || bound.Status.Runner != "node" {
+			t.Fatalf("unexpected binding: version=%s status=%+v", bound.ResourceVersion, bound.Status)
+		}
+	})
+}

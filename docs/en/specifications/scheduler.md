@@ -343,7 +343,7 @@ Recheck Job, node and residual capacity in one critical section. Identical reser
 | Preconditions | Direct Job read by project and name available |
 | Inputs | Current Job, original UID and version, target name |
 | Outputs and postconditions | Write `Running` and `status.runner` through Job status |
-| Error handling | Release and stop on changed UID, version, phase or binding |
+| Error handling | Release the reservation on a mismatch. Back off and select again if the same unbound Pending Job changed version; otherwise stop the old cycle. |
 | Acceptance criteria | [SCH-AC-014](#sch-ac-014) |
 
 **Business rules**
@@ -466,8 +466,8 @@ These are cycle outcomes, separate from Job phases. For prolonged Pending states
 | No candidates and a node or plugin error | `runner-or-plugin-error` | Back off and inspect capacity formats, existing requests and tolerations |
 | Invalid Job request | `invalid-job-resources` | End the attempt and count the invalid Job without capacity retries |
 | Stale dequeued Job | `stale-queue-entry` | Discard and use current events |
-| Reservation check failed or still eligible after conflict | `conflict` | Take a fresh snapshot after backoff |
-| Already bound or version changed before submission | `job-no-longer-schedulable` | Release and stop this cycle pending relevant events |
+| Reservation check failed or Job still eligible after a pre-bind version change or write conflict | `conflict` | Take a fresh snapshot after backoff |
+| UID changed, no longer Pending or already bound | `job-no-longer-schedulable` | Release the reservation and stop this cycle |
 | Disconnect after write or incomplete response | `bind-outcome-unknown` | Retain until watch update or expiry check |
 | 401 or 403 during binding | `terminal-client-error` | Stop scheduling, fix access and restart |
 | Expiry read fails | `error` | Retain and check again. Persistent failure can understate available capacity. |

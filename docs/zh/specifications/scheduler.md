@@ -341,7 +341,7 @@ BuildInfo 控制器决定何时创建 Job 并填写执行需求。Scheduler 负�
 | 前置条件 | 能按工程和名称直接读取 Job |
 | 输入 | 当前 Job、选点时的 UID 和资源版本、目标节点名 |
 | 输出与后置条件 | 通过 Job 状态子资源写入 `Running` 和 `status.runner` |
-| 异常处理 | 写入前发现 UID、版本、阶段或绑定不符，释放预占并结束旧周期 |
+| 异常处理 | 写入前复核不符时释放预占。同一 UID 仍为未绑定 Pending 但版本变化时退避重选；否则结束旧周期 |
 | 验收标准 | [SCH-AC-014](#sch-ac-014) |
 
 **业务规则**
@@ -464,8 +464,8 @@ API Server 需支持全局 Job 和 Runner 订阅、工程内 Job 回读及带版
 | 无可用候选且出现节点或插件错误 | `runner-or-plugin-error` | 退避，检查容量格式、已有任务请求和容忍度 |
 | Job 请求非法 | `invalid-job-resources` | 结束本次处理，记录非法任务计数，不按容量不足循环重试 |
 | 出队任务已失效 | `stale-queue-entry` | 丢弃旧条目，按最新事件处理 |
-| 预占复核失败或写入冲突后仍可调度 | `conflict` | 退避后重新获取快照 |
-| 已绑定或提交前版本不符 | `job-no-longer-schedulable` | 释放预占并结束旧周期，后续依赖有效事件 |
+| 预占复核失败，或提交前版本变化、写入冲突后仍可调度 | `conflict` | 退避后重新获取快照 |
+| UID 已变、非 Pending 或已绑定 | `job-no-longer-schedulable` | 释放预占并结束旧周期 |
 | 写入后断连或响应不完整 | `bind-outcome-unknown` | 保留预占，等待订阅或到期确认 |
 | 绑定路径返回 401 或 403 | `terminal-client-error` | 停止调度运行，修复访问权限后重启 |
 | 到期确认读取失败 | `error` | 保留预占并再次确认，持续失败可能使节点可用量偏低 |

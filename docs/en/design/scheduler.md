@@ -595,8 +595,8 @@ Transitions are New → Assumed or Discarded, then Assumed → Committed, Unknow
 Commit order:
 
 1. Only StateNew begins. Assume atomically checks Job, Runner UID/Revision, and capacity and inserts both indexes. Save Generation and enter Assumed; failure enters Discarded with ErrStaleSnapshot.
-2. After unlocking Cache, GET latest Job and validate UID, phase, runner, and the resourceVersion used for this decision.
-3. Update status with the latest GET resourceVersion.
+2. After unlocking the cache, GET the latest Job. Return `ErrJobNoLongerSchedulable` if the UID changed or the Job is no longer Pending or is already bound. If the same Job is still Pending and unbound but its `resourceVersion` differs from the snapshot, return `ErrConflictRetryable`, release the assumption and select again after backoff. Metadata-only changes refresh the cache without re-enqueuing the Job.
+3. Update status using the returned Job only if its version also matches.
 4. GET/validation failure or a definite write rejection invokes Forget with Generation and enters Discarded with the error. False from Forget means already cleaned/replaced; do not reclassify or clean again.
 5. Unknown write outcome enters Unknown with ErrBindOutcomeUnknown without Forget. Watch/confirmation owns the assumption.
 6. Validate successful response: non-nil object, matching UID, Running phase, target runner, nonempty resourceVersion. If valid, enter Committed with nil and retain assumption for Watch. Otherwise enter Unknown with a wrapped ErrBindOutcomeUnknown and reason `unexpected-success-response`.
@@ -951,7 +951,8 @@ The following Queue action must be carried in CycleResult.QueueAction. ResultCod
 | All Runner data invalid | Unschedulable | None | Keep Pending; metric | AddBackoff | +1 |
 | Invalid Job input | UnschedulableError | None | Log/count; no status write | Done | Unchanged; await relevant same-UID update |
 | ErrStaleSnapshot | Conflict | Forget if Generation exists | No Bind | AddBackoff | +1; no separate immediate-retry path |
-| Bind resourceVersion conflict | Conflict | Forget | GET latest and reevaluate | AddBackoff if Pending/unbound, otherwise Done | +1 only for AddBackoff |
+| Pre-bind GET finds a new version of the same unbound Pending Job | Conflict | Forget | No status write or second GET | AddBackoff | +1 |
+| UpdateStatus returns a version conflict | Conflict | Forget | GET latest and reevaluate | AddBackoff if same UID and Pending/unbound, otherwise Done | +1 only for AddBackoff |
 | Explicit 429/5xx or network failure before sending | InternalError | Forget | No client replay | AddBackoff | +1 |
 | Plugin Error or transient internal error | InternalError | Forget if assumed | Record error | AddBackoff | +1 |
 | API 401/403 | InternalError | Forget if assumed | Fail readiness; stop taking new entries | Done current inFlight | Unchanged; restart required for recovery |
@@ -1097,6 +1098,7 @@ These are verification scenarios and acceptance criteria, not evidence of comple
 - Every state obeys ownership rules; no Statement method Forgets after Committed/Unknown.
 - Nil or invalid successful UpdateStatus responses (UID, phase, runner, version) enter Unknown with errors.Is-compatible ErrBindOutcomeUnknown and retain assumptions.
 - Anomalous success never updates Cache or replays; Action returns BindUnknown/QueueDone for Watch/confirmer resolution.
+- Change only a Job annotation after reservation. The first GET detects the version change without writing status. Once the informer refreshes the cache, backoff expiry alone triggers one bind using the new version.
 - Explicit conflict triggers Statement's second GET: eligible same-UID Job → ErrConflictRetryable/QueueAddBackoff, otherwise ErrJobNoLongerSchedulable/QueueDone.
 - REST write failures preserve APIStatus and classify NotSent/Rejected/Unknown, defaulting unprovable outcomes to Unknown.
 - Action returns CycleResult; Action, Plugin, and Statement never call Queue. Each Pop gets exactly one worker finalization.

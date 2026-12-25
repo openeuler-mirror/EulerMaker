@@ -91,9 +91,12 @@ func (s *Statement) Commit(ctx context.Context) error {
 	if err != nil {
 		return s.discard(err)
 	}
-	if current == nil || current.UID != s.request.JobUID || current.Status.Phase != ebsv1.JobPending ||
-		current.Status.Runner != "" || current.ResourceVersion != s.request.JobResourceVersion {
+	if current == nil || current.UID != s.request.JobUID || current.Status.Phase != ebsv1.JobPending || current.Status.Runner != "" {
 		return s.discard(ErrJobNoLongerSchedulable)
+	}
+	// Metadata-only updates refresh the cache without re-enqueuing the Job.
+	if current.ResourceVersion != s.request.JobResourceVersion {
+		return s.discard(ErrConflictRetryable)
 	}
 	updated := current.DeepCopy()
 	updated.Status.Phase = ebsv1.JobRunning

@@ -630,8 +630,8 @@ func New(
 `Commit` 用于绑定 Job，必须按以下顺序执行：
 
 1. 只有 `StateNew` 可以开始首次 Commit。调用 `SchedulerCache.Assume`，在同一锁内校验 Job、Runner UID、Runner Revision 和当前容量，并写入双索引 assumed 记录；成功时保存 Generation 并进入 `StateAssumed`；失败时进入 `StateDiscarded`，保存并返回 `ErrStaleSnapshot`。
-2. Cache 解锁后 GET 最新 Job，验证 UID、phase、runner 和用于本次决策的 resourceVersion。
-3. 使用 GET 返回的最新 resourceVersion 更新 Job status。
+2. Cache 解锁后 GET 最新 Job。UID 已变、非 Pending 或已绑定时返回 `ErrJobNoLongerSchedulable`。同一 UID 仍为未绑定 Pending，但 `resourceVersion` 与快照不一致时，返回 `ErrConflictRetryable`，释放预占并退避后重新选点。仅元数据变化不会触发 Informer 重新入队，不能依赖后续事件恢复。
+3. 仅当版本也匹配时，使用 GET 返回的 Job 更新 status。
 4. GET、校验失败，或 UpdateStatus 明确返回未写入错误时，立即携带 Generation 调用 `Forget`，进入 `StateDiscarded` 并保存对应错误。`Forget` 返回 false 表示记录已由 handler 清理或替换，不改变本次错误分类，也不得再次清理。
 5. UpdateStatus 返回写入结果未知的错误时，不调用 `Forget`，进入 `StateUnknown`，保存并返回 `ErrBindOutcomeUnknown`；assumed 的所有权转交给 Job watch 和超时确认流程。
 6. UpdateStatus 返回成功后校验响应对象：对象必须非 nil，UID 必须与 Request 一致，phase 必须为 Running，runner 必须为目标 Runner，resourceVersion 必须非空。全部满足时进入 `StateCommitted`，保存 nil 并保留 assumed，等待 Job watch 确认；任一条件不满足都说明客户端取得了成功响应但无法证明预期绑定结果，必须进入 `StateUnknown`，保存并返回包装了 `ErrBindOutcomeUnknown` 的错误，reason 固定为 `unexpected-success-response`。
@@ -999,7 +999,8 @@ Action 对 Statement 错误的映射固定如下：`ErrConflictRetryable` 生成
 | 所有 Runner 数据非法 | Unschedulable | 无 | 保持 Job Pending 并记录指标 | `AddBackoff` | 加一 |
 | 防御性发现非法 Job 输入 | UnschedulableError | 无 | 不写 status；记录日志和非法对象指标 | `Done` | 不增加；等待同一 UID 的调度相关更新 |
 | `ErrStaleSnapshot` | Conflict | 若已产生 Generation 则 `Forget` | 不执行 Bind | `AddBackoff` | 加一，不提供独立的立即重试终结路径 |
-| Bind resourceVersion 冲突 | Conflict | `Forget` | GET 最新 Job 并重新判断 | 仍为 Pending 且未绑定时 `AddBackoff`，否则 `Done` | AddBackoff 时加一 |
+| Bind 前 GET 发现同一未绑定 Pending Job 的版本变化 | Conflict | `Forget` | 不写 status，不重复 GET | `AddBackoff` | 加一 |
+| UpdateStatus 返回版本冲突 | Conflict | `Forget` | GET 最新 Job 并重新判断 | 同一 UID 仍为 Pending 且未绑定时 `AddBackoff`，否则 `Done` | AddBackoff 时加一 |
 | Bind 明确返回 429、5xx 或请求发送前发生网络错误 | InternalError | `Forget` | 不在客户端内部重放请求 | `AddBackoff` | 加一 |
 | Plugin 返回 Error 或 Scheduler 内部临时错误 | InternalError | 已 Assume 时 `Forget` | 记录错误 | `AddBackoff` | 加一 |
 | API 401/403 | InternalError | 已 Assume 时 `Forget` | readiness 失败并停止获取新的 Queue 条目 | 当前 inFlight 调用 `Done` | 不增加；恢复依赖进程重启 |
@@ -1153,6 +1154,7 @@ framework 不得导入 scheduler 内的任何其他包。plugin 和 queue 不得
 - 每个状态的 assumed 所有权符合状态表；进入 Committed 或 Unknown 后任何 Statement 方法都不会调用 Forget。
 - UpdateStatus 成功返回 nil 对象，或响应的 UID、phase、runner、resourceVersion 任一不符合预期时进入 Unknown，返回可由 `errors.Is` 识别的 `ErrBindOutcomeUnknown` 并保留 assumed。
 - 成功响应异常后不更新 Cache、不重放 UpdateStatus，Action 固定返回 `BindUnknown/QueueDone`，由 watch 或 assumed confirmer 完成后续处理。
+- 预占后仅更新 Job 注解，首次 GET 发现版本变化时不写入；Informer 刷新缓存后，无需额外事件，退避到期使用新版本绑定一次。
 - Bind 明确冲突后由 Statement 二次 GET；仍为同一 UID、Pending 且未绑定时返回 `ErrConflictRetryable`，其他状态返回 `ErrJobNoLongerSchedulable`，Action 分别生成 `QueueAddBackoff` 和 `QueueDone`。
 - REST client 将写失败稳定分类为 `WriteNotSent`、`WriteRejected` 和 `WriteUnknown`，保留底层 APIStatus，并将无法证明明确失败的情况归入 `WriteUnknown`。
 - Action 只返回 `CycleResult`，Action、Plugin 和 Statement 不会调用 Queue，每次成功 `Pop` 仅由 worker 调用一次 `Done` 或 `AddBackoff`。

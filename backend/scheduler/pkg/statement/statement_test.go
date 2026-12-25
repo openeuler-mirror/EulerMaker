@@ -153,6 +153,40 @@ func TestUnexpectedSuccessResponseIsUnknown(t *testing.T) {
 	}
 }
 
+func TestPreBindVersionChange(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		uid    types.UID
+		phase  ebsv1.JobPhase
+		runner string
+		want   error
+	}{
+		{"still eligible", "u", ebsv1.JobPending, "", ErrConflictRetryable},
+		{"replaced", "other", ebsv1.JobPending, "", ErrJobNoLongerSchedulable},
+		{"aborted", "u", ebsv1.JobAborted, "", ErrJobNoLongerSchedulable},
+		{"assigned", "u", ebsv1.JobPending, "other", ErrJobNoLongerSchedulable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := pending()
+			job.ResourceVersion = "2"
+			job.UID, job.Status.Phase, job.Status.Runner = tc.uid, tc.phase, tc.runner
+			fc := &fakeCache{}
+			jobs := &fakeJobs{current: job}
+			s, err := New(fc, jobs, request())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Commit(t.Context()); !errors.Is(err, tc.want) || s.State() != StateDiscarded {
+				t.Fatalf("state=%s err=%v, want Discarded and %v", s.State(), err, tc.want)
+			}
+			s.Discard()
+			if fc.assumes != 1 || fc.forgets != 1 || jobs.gets != 1 || jobs.updates != 0 {
+				t.Fatalf("unexpected operations: cache=%+v jobs=%+v", fc, jobs)
+			}
+		})
+	}
+}
+
 func TestConflictIsRechecked(t *testing.T) {
 	fc := &fakeCache{}
 	jobs := &fakeJobs{
