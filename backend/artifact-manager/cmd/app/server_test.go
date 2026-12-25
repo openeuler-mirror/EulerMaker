@@ -105,6 +105,7 @@ func TestOptionsValidation(t *testing.T) {
 		{name: "defaults"},
 		{name: "listen", args: []string{"--listen="}, want: "--listen must not be empty"},
 		{name: "upload", args: []string{"--max-file-size=0"}, want: "--max-file-size must be greater than 0"},
+		{name: "upload timeout", args: []string{"--upload-timeout=0s"}, want: "--upload-timeout must be greater than 0"},
 		{name: "repository", args: []string{"--repository-workers=-1"}, want: "--repository-workers must be greater than 0"},
 		{name: "release", args: []string{"--release-timeout=0s"}, want: "--release-timeout must be greater than 0"},
 		{name: "signing", args: []string{"--rpm-signing-workers=0"}, want: "--rpm-signing-workers must be greater than 0"},

@@ -31,6 +31,61 @@ func pendingJob(t *testing.T, s *Store, job string) *Artifact {
 	return a
 }
 
+func TestFailedUploadPersistenceRecovery(t *testing.T) {
+	s, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := UploadMetadata{Category: CategoryArtifact, FileName: "file", RelativePath: "file", Size: 3, SHA256: hashText("rpm")}
+	a, _, err := s.BeginUpload("project", "job", "key", meta, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := meta
+	other.RelativePath = "other"
+	live, _, err := s.BeginUpload("project", "job", "other", other, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := s.TemporaryUploadPath("project", "job", live.ID)
+	if err := os.WriteFile(tmp, []byte("rpm"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Block the atomic rename even when the test runs as root.
+	path := s.artifactMeta("project", "job", a.ID)
+	if err := os.Rename(path, path+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FailUpload("project", "job", a, "UploadTimeout", "upload timed out"); err == nil {
+		t.Fatal("lost failure persistence error")
+	}
+	if _, _, err := s.BeginUpload("project", "job", "key", meta, 1024); !errors.Is(err, ErrJobRecovery) {
+		t.Fatalf("recovery while storage unavailable: %v", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path+".saved", path); err != nil {
+		t.Fatal(err)
+	}
+	retry, replay, err := s.BeginUpload("project", "job", "key", meta, 1024)
+	if err != nil || replay || retry.ID != a.ID {
+		t.Fatalf("retry: %+v, replay=%t, err=%v", retry, replay, err)
+	}
+	for key, metadata := range map[string]UploadMetadata{"other": other, "key": meta} {
+		if _, _, err := s.BeginUpload("project", "job", key, metadata, 1024); err == nil || err.Error() != "UploadInProgress" {
+			t.Fatalf("active upload %s: %v", key, err)
+		}
+	}
+	if err := s.CompleteUpload("project", "job", live, tmp); err != nil {
+		t.Fatalf("concurrent upload interrupted: %v", err)
+	}
+}
+
 func TestJobRecoveryOnFirstAccess(t *testing.T) {
 	for _, operation := range []string{"artifact", "list", "manifest", "seal", "upload", "log", "content", "replay", "append", "complete"} {
 		t.Run(operation, func(t *testing.T) {
