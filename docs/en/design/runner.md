@@ -738,16 +738,16 @@ Abort and orphan cleanup:
 
 ### 8.6 Recovering Status after Execution
 
-- After exit/collection stop and before log completion, atomically write ${rootDir}/executions/{project}/{jobName}/{jobUID}.json and fsync file/parent. Record version, UID, Runner, execution end, PostRun intent including script result/error, and whether logs still need completion. Persistence failure stops finalization.
-- After executor return save log-processing result. After artifact processing persist final Failed/Succeeded intent, endTime, and upload-failure marker before server write. Keep records until confirmation.
+- After exit/collection stop and before log completion, atomically write ${rootDir}/executions/{project}/{jobName}/{jobUID}.json and fsync file/parent. Record version, UID, Runner, execution end, PostRun intent including script result/error, and whether logs still need completion. If this initial write fails, the executor logs the error separately from container and log collection errors.
+- On return, the Agent immediately persists the original execution result. If the write fails, keep the execution registered and retry every 30 seconds until successful or cancelled. Do not rerun the script or seal logs while waiting. After persistence succeeds, use the original result to decide whether to upload ordinary artifacts.
+- After artifact processing persist final Failed/Succeeded intent, endTime, and upload-failure marker before server write. Keep records until confirmation.
 - On list/watch startup, GET UID/Runner/Running/deletion before reading the matching UID record. Existing records resume only logs/status/artifacts, never scripts/startTime. Final intent only retries status, not upload. Corruption/identity mismatch halts recovery with alert, never fallback reexecution.
 - Confirm Running/PostRun before resuming spool under 8.3.5, not a separate 30-second remote-finalization deadline. Remote Completed requires matching complete local size/SHA-256. Persisted final intent only writes status.
-- If recording execution completion after the executor returns fails, keep the execution registered and retry persistence every 30 seconds until successful or cancelled. Do not rerun the script or start sealing during this period.
 - Conditional PostRun/final writes confirm complete intent by GET after lost responses. Transient retry backoff is 200 ms–30 seconds; reread identity/ownership/terminal state before each write. Stop on terminal/deletion/reassignment. 400/403/422 ends the cycle but retains records for the periodic scan in section 7.
 - Remove completion records after terminal confirmation; retain failed-upload diagnostics under original retention. Periodic executions cleanup requires confirmed terminal/404 and no active work.
 - Local durable storage is required. A crash window remains between process exit and persisted completion; strict exactly-once execution across runtime/filesystem is not promised. Old tasks without records cannot infer script result from finalized logs.
 
-Test record-before-finalization, persistence failure, version refresh after 502, lost-response confirmation, restart after 403, abort/UID/ownership/deletion changes, corrupt records, and completed-log digest match/mismatch.
+Test record-before-finalization, preservation of the execution result and upload policy after a failed write, version refresh after 502, lost-response confirmation, restart after 403, abort/UID/ownership/deletion changes, corrupt records, and completed-log digest match/mismatch.
 
 ### 8.7 Active Job Abort
 

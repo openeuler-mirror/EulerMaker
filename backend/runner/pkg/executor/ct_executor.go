@@ -332,22 +332,17 @@ func (e *CTExecutor) Execute(ctx context.Context, job gateway.JobResource) (stri
 			logErr = errors.Join(logErr, fmt.Errorf("persist container log: %w", err))
 		}
 	}
-	completionErr := errors.Join(waitErr, logErr)
-	if exitCode != 0 {
-		completionErr = errors.Join(completionErr, fmt.Errorf("container exited with code %d", exitCode))
+	if waitErr == nil && exitCode != 0 {
+		waitErr = fmt.Errorf("container exited with code %d", exitCode)
 	}
+	executionErr := errors.Join(waitErr, logErr)
 	if e.RecordCompletion != nil {
-		if err := e.RecordCompletion(job, completionErr); err != nil {
-			return resultRoot, errors.Join(completionErr, fmt.Errorf("persist execution completion: %w", err))
+		if err := e.RecordCompletion(job, executionErr); err != nil {
+			// The Agent retries persistence before PostRun. A failed checkpoint is not a build failure.
+			log.Printf("persist initial Job completion %s/%s failed: %v", project, jobName, err)
 		}
 	}
-	if waitErr != nil {
-		return resultRoot, errors.Join(waitErr, logErr)
-	}
-	if exitCode != 0 {
-		return resultRoot, errors.Join(fmt.Errorf("container exited with code %d", exitCode), logErr)
-	}
-	return resultRoot, logErr
+	return resultRoot, executionErr
 }
 
 func writeJobScript(path, content string) error {

@@ -492,52 +492,80 @@ func TestAssignedJobRecoveryChecksLatestState(t *testing.T) {
 }
 
 func TestAssignedJobRecoveryRetriesCompletionWithoutExecutingAgain(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		root := t.TempDir()
-		// Prevent completion records from being created even when running as root.
-		blocker := filepath.Join(root, "executions")
-		if err := os.WriteFile(blocker, nil, 0600); err != nil {
-			t.Fatal(err)
-		}
-		job := completionJob()
-		job.Status.Stage = "Pending"
-		api := &assignedJobAPI{listed: job}
-		api.job = job
-		executor := &fakeExecutor{err: errors.New("script failed")}
-		a := &Agent{
-			cfg:    options.Config{Name: "r", RootDir: root, Artifact: artifact.Config{Upload: artifact.UploadConfig{Timeout: time.Minute}}},
-			client: api, executor: executor,
-			artifacts: &artifact.Processor{Remote: &fakeArtifactRemote{}, RootDir: root},
-			cleanup:   &artifact.CleanupManager{RootDir: root},
-		}
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		execCtx, key, ok := a.registerExecution(ctx, job)
-		if !ok {
-			t.Fatal("could not register execution")
-		}
-		go a.recoverAssignedJobsLoop(ctx)
-		// Let each scan observe the registration before the next persistence retry.
-		time.Sleep(time.Second)
-		go a.runJob(execCtx, key, job)
-		synctest.Wait()
-		if !executor.called || a.currentStatus().ActiveJobs != 1 {
-			t.Fatal("finished execution not retained until its record is persisted")
-		}
-		time.Sleep(30 * time.Second)
-		synctest.Wait()
-		if a.currentStatus().ActiveJobs != 1 {
-			t.Fatal("restarted Job while completion storage was unavailable")
-		}
-		if err := os.Remove(blocker); err != nil {
-			t.Fatal(err)
-		}
-		time.Sleep(30 * time.Second)
-		synctest.Wait()
-		if api.gets != 0 || len(a.executions) != 0 || api.job.Status.Phase != "Failed" || api.job.Status.Message != "script failed" {
-			t.Fatalf("unexpected recovery: gets=%d active=%d status=%+v", api.gets, len(a.executions), api.job.Status)
-		}
-	})
+	for _, tc := range []struct {
+		name         string
+		executionErr error
+		wantPhase    string
+		wantMessage  string
+		wantFiles    int
+	}{
+		{name: "success uploads RPM and log", wantPhase: "Succeeded", wantFiles: 2},
+		{name: "failure uploads only log", executionErr: errors.New("script failed"), wantPhase: "Failed", wantMessage: "script failed", wantFiles: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				root := t.TempDir()
+				// Prevent completion records from being created even when running as root.
+				blocker := filepath.Join(root, "executions")
+				if err := os.WriteFile(blocker, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+				job := completionJob()
+				job.Status.Stage = "Pending"
+				api := &assignedJobAPI{listed: job}
+				api.job = job
+				resultDir := filepath.Join(root, "results", "p", "j")
+				if err := os.MkdirAll(resultDir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(resultDir, "package.rpm"), []byte("rpm"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				executor := &fakeExecutor{resultRoot: resultDir, err: tc.executionErr}
+				remote := &postRunLogRemote{status: artifact.LogStatus{State: "Open"}}
+				a := &Agent{
+					cfg:        options.Config{Name: "r", RootDir: root, Artifact: artifact.Config{Upload: artifact.UploadConfig{Timeout: time.Minute}}},
+					client:     api,
+					executor:   executor,
+					logFactory: &artifact.LogFactory{Remote: remote, RootDir: root},
+					artifacts:  &artifact.Processor{Remote: remote, RootDir: root},
+					cleanup:    &artifact.CleanupManager{RootDir: root},
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				execCtx, key, ok := a.registerExecution(ctx, job)
+				if !ok {
+					t.Fatal("could not register execution")
+				}
+				go a.recoverAssignedJobsLoop(ctx)
+				// Let each scan observe the registration before the next persistence retry.
+				time.Sleep(time.Second)
+				go a.runJob(execCtx, key, job)
+				synctest.Wait()
+				if !executor.called || a.currentStatus().ActiveJobs != 1 {
+					t.Fatal("finished execution not retained until its record is persisted")
+				}
+				time.Sleep(30 * time.Second)
+				synctest.Wait()
+				current, _ := api.lifecycleAPI.GetJob(ctx, "p", "j")
+				logStatus, _ := remote.LogStatus(ctx, "p", "j")
+				if a.currentStatus().ActiveJobs != 1 || current.Status.Stage != "Running" || logStatus.State != "Open" {
+					t.Fatal("execution released or finalization started before persisting completion")
+				}
+				if err := os.Remove(blocker); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(30 * time.Second)
+				synctest.Wait()
+				if api.gets != 0 || len(a.executions) != 0 || api.job.Status.Phase != tc.wantPhase || api.job.Status.Message != tc.wantMessage {
+					t.Fatalf("unexpected recovery: gets=%d active=%d status=%+v", api.gets, len(a.executions), api.job.Status)
+				}
+				if remote.manifestFiles != tc.wantFiles {
+					t.Fatalf("manifest files = %d, want %d", remote.manifestFiles, tc.wantFiles)
+				}
+			})
+		})
+	}
 }
 
 func TestJobTimeoutDuration(t *testing.T) {
