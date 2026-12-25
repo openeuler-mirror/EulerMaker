@@ -3,11 +3,13 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -66,6 +68,43 @@ func TestTokenProviderCoalescesConcurrentExchange(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("exchange calls=%d", calls.Load())
 	}
+}
+
+func TestTokenExchangeTimeoutReleasesWaiters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			calls++
+			if calls == 1 {
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			}
+			return response(http.StatusOK, `{"accessToken":"new","tokenType":"Bearer","expiresIn":3600}`), nil
+		})}
+		provider, err := NewTokenProvider("https://gateway.example", "runner-a", testMachineCredential(), client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		started := time.Now()
+		errs := make(chan error, 2)
+		for range 2 {
+			go func() {
+				_, err := provider.Token(t.Context())
+				errs <- err
+			}()
+		}
+		for range 2 {
+			if err := <-errs; !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("exchange: %v", err)
+			}
+		}
+		if calls != 1 || time.Since(started) != 10*time.Second {
+			t.Fatalf("calls=%d elapsed=%s", calls, time.Since(started))
+		}
+		if token, err := provider.Token(t.Context()); err != nil || token != "new" {
+			t.Fatalf("next exchange failed: %v", err)
+		}
+	})
 }
 
 func TestTokenProviderDoesNotInvalidateConcurrentReplacement(t *testing.T) {

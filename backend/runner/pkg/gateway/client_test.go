@@ -3,16 +3,63 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"ebs-runner/pkg/memory"
 )
 
 const testRunnerInstanceID = "01234567-89ab-4def-8123-456789abcdef"
+
+func TestRequestDeadlineIncludesReplayAndResponseBody(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		attempts := 0
+		client := newTestClient(t, func(req *http.Request) (*http.Response, error) {
+			attempts++
+			if attempts == 1 {
+				time.Sleep(5 * time.Second)
+				return response(http.StatusUnauthorized, ""), nil
+			}
+			// Headers arrived, but the server never finishes the JSON body.
+			reader, writer := io.Pipe()
+			context.AfterFunc(req.Context(), func() { writer.CloseWithError(req.Context().Err()) })
+			return &http.Response{StatusCode: http.StatusOK, Body: reader}, nil
+		})
+		started := time.Now()
+		_, err := client.ListAssignedJobs(t.Context(), "runner-a")
+		if !errors.Is(err, context.DeadlineExceeded) || attempts != 2 || time.Since(started) != 30*time.Second {
+			t.Fatalf("attempts=%d elapsed=%s err=%v", attempts, time.Since(started), err)
+		}
+	})
+}
+
+func TestRunnerStatusSharesDeadlineAcrossGetAndPatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := newTestClient(t, func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodGet {
+				time.Sleep(3 * time.Second)
+				return response(http.StatusOK, `{"metadata":{"resourceVersion":"7"}}`), nil
+			}
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		})
+		for _, timeout := range []time.Duration{time.Minute, 5 * time.Second} {
+			ctx, cancel := context.WithTimeout(t.Context(), timeout)
+			started := time.Now()
+			err := client.PatchRunnerStatus(ctx, "runner-a", RunnerStatus{Phase: "Online"})
+			cancel()
+			if !errors.Is(err, context.DeadlineExceeded) || time.Since(started) != min(timeout, 10*time.Second) {
+				t.Fatalf("parent timeout=%s elapsed=%s err=%v", timeout, time.Since(started), err)
+			}
+		}
+	})
+}
 
 func TestClientGetScript(t *testing.T) {
 	client := newTestClient(t, func(req *http.Request) (*http.Response, error) {
@@ -220,6 +267,52 @@ func TestClientWatchAssignedJobsDecodesLineDelimitedEvents(t *testing.T) {
 	if err := <-errs; err != nil {
 		t.Fatalf("watch error: %v", err)
 	}
+}
+
+func TestWatchOutlivesOrdinaryRequestDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader, writer := io.Pipe()
+		client := newTestClient(t, func(req *http.Request) (*http.Response, error) {
+			context.AfterFunc(req.Context(), func() { writer.CloseWithError(req.Context().Err()) })
+			return &http.Response{StatusCode: http.StatusOK, Body: reader}, nil
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		events, errs := client.WatchAssignedJobs(ctx, "runner-a", "10")
+		synctest.Wait()
+		time.Sleep(time.Minute)
+		if _, err := io.WriteString(writer, `{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"11"}}}`+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		if event := <-events; event.Object.Metadata.ResourceVersion != "11" {
+			t.Fatalf("unexpected event: %+v", event)
+		}
+		cancel()
+		if err := <-errs; !errors.Is(err, context.Canceled) {
+			t.Fatalf("watch cancellation: %v", err)
+		}
+	})
+}
+
+func TestRejectedWatchBoundsErrorBodyRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := newTestClient(t, func(req *http.Request) (*http.Response, error) {
+			reader, writer := io.Pipe()
+			context.AfterFunc(req.Context(), func() { writer.CloseWithError(req.Context().Err()) })
+			return &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Header:     http.Header{"Retry-After": {"45"}},
+				Body:       reader,
+			}, nil
+		})
+		started := time.Now()
+		_, errs := client.WatchAssignedJobs(t.Context(), "runner-a", "10")
+		err := <-errs
+		var status StatusError
+		if !errors.As(err, &status) || status.Code != 429 || status.RetryAfter != 45*time.Second || time.Since(started) != 30*time.Second {
+			t.Fatalf("elapsed=%s error=%+v", time.Since(started), err)
+		}
+	})
 }
 
 func TestClientWatchAssignedJobsReturnsWatchError(t *testing.T) {

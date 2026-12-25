@@ -17,6 +17,8 @@ type Config struct {
 
 func (c Config) HTTPClient() (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// The same transport serves Watch streams, so do not set http.Client.Timeout.
+	transport.ResponseHeaderTimeout = requestTimeout
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
 	if c.InsecureSkipVerify {
 		tlsConfig.InsecureSkipVerify = true

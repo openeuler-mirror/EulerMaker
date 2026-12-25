@@ -637,7 +637,7 @@ func (a *Agent) runJob(parent context.Context, key string, job gateway.JobResour
 	}
 	a.cleanupJobWork(job)
 	a.finalizeArtifacts(parent, job, status, resultRoot, executionErr)
-	a.sendHeartbeat(context.Background())
+	a.sendHeartbeat(parent)
 }
 
 // readJobResult leaves an absent result unknown; an exit code does not prove an install-check verdict.
@@ -680,7 +680,7 @@ func (a *Agent) resumePostRun(parent context.Context, key string, job gateway.Jo
 		executionErr = errors.New(job.Status.Message)
 	}
 	a.finalizeArtifacts(parent, job, job.Status, resultDir, executionErr)
-	a.sendHeartbeat(context.Background())
+	a.sendHeartbeat(parent)
 }
 
 func (a *Agent) cleanupJobWork(job gateway.JobResource) {

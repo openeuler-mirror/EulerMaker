@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	minRunnerTokenTTL = 5 * time.Minute
-	maxRunnerTokenTTL = 24 * time.Hour
+	tokenExchangeTimeout = 10 * time.Second
+	minRunnerTokenTTL    = 5 * time.Minute
+	maxRunnerTokenTTL    = 24 * time.Hour
 )
 
 type TokenSource interface {
@@ -171,6 +172,9 @@ func (p *TokenProvider) nextRetryDelay(err error) time.Duration {
 }
 
 func (p *TokenProvider) exchange(ctx context.Context) (string, time.Duration, error) {
+	ctx, cancel := context.WithTimeout(ctx, tokenExchangeTimeout)
+	defer cancel()
+
 	payload, _ := json.Marshal(map[string]string{"runner": p.runner})
 	u := *p.baseURL
 	u.Path = singleJoiningSlash(p.baseURL.Path, "/auth/machine-token")
