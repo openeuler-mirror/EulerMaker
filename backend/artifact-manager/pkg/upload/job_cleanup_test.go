@@ -21,6 +21,8 @@ func TestDeleteJobClearsTransientState(t *testing.T) {
 	s.sealing[logKey("project", "other", "")] = true
 	s.recovered[logKey("project", "job", "")] = struct{}{}
 	s.recovered[logKey("project", "other", "")] = struct{}{}
+	s.uploadRecovery[logKey("project", "job", "")] = map[string]struct{}{"a": {}}
+	s.uploadRecovery[logKey("project", "other", "")] = map[string]struct{}{"b": {}}
 	if err := s.DeleteJob("project", "job"); err != nil {
 		t.Fatal(err)
 	}
@@ -46,6 +48,9 @@ func TestDeleteJobClearsTransientState(t *testing.T) {
 	}
 	if _, exists := s.recovered[logKey("project", "other", "")]; !exists || len(s.recovered) != 1 {
 		t.Fatalf("recovery state after deletion: %v", s.recovered)
+	}
+	if len(s.uploadRecovery) != 1 || len(s.uploadRecovery[logKey("project", "other", "")]) != 1 {
+		t.Fatalf("upload recovery state after deletion: %v", s.uploadRecovery)
 	}
 	done() // A deferred SSE unsubscribe remains safe after deletion closes the channel.
 }

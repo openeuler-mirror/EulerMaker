@@ -303,7 +303,7 @@ Artifact 元数据按 Project、JobName、artifactID 直接定位文件，不保
 
 启动不遍历 Job 产物和日志元数据。每个 Job 的首次上传、查询、下载、日志读取/追加/封账或 Manifest 读取/封账，在对应 Job 锁内先恢复 `.artifacts/` 中的 Artifact，再恢复 `logs/.combined.json` 对应日志；仓库物化读取 Manifest 也经过该入口。仅检查该 Job 的直接元数据，不递归扫描其它正文或目录。Completed 产物和日志不在恢复时重算正文摘要，Manifest 仍按需读取。
 
-只有恢复成功才保留进程内的轻量完成标记，不缓存完整历史记录；后续请求跳过恢复扫描，避免把正在接收正文的 Pending 上传误判为崩溃残留。不存在且未创建数据的 Job 不保留标记。标记随访问过的 Job 数增长，删除成功时移除，重启后重新按需建立；不能在进程运行中随意淘汰，否则可能重置活动上传。日志写入中断标记与此独立，后续访问仍须恢复该次中断。
+只有恢复成功才保留进程内的轻量完成标记，不缓存完整历史记录；后续请求跳过恢复扫描，避免把正在接收正文的 Pending 上传误判为崩溃残留。不存在且未创建数据的 Job 不保留标记。标记随访问过的 Job 数增长，删除成功时移除，重启后重新按需建立；不能在进程运行中随意淘汰，否则可能重置活动上传。上传元数据写入异常（5.1.2）和日志写入中断各自记录恢复标记，不重置整个 Job。
 
 恢复发生 I/O 或元数据读取错误时，不标记完成，也不继续业务读写；HTTP 返回 `503 StorageError / retryable=true`、`Retry-After: 5`，不伪装为空日志或不存在。下次请求重试恢复，同 Job 串行等待，其他 Job 不受全局锁阻塞。首个请求承担该 Job 的元数据读取、未完成正文校验和日志索引恢复开销。删除不依赖恢复，按 10.3 直接清理，损坏元数据不能阻止删除。
 
@@ -580,9 +580,9 @@ Artifact 元数据持久化 `idempotencyKey` 和上传元数据，所在目录�
 - 请求可以不带总 `Content-Length`，服务以实际流式读取和校验为准。
 - file 正文允许为 0 字节；到达 multipart 结尾时实际大小必须严格等于 metadata.size。
 - 临时文件使用服务端生成的 Artifact ID 并以独占方式创建，禁止覆盖现有临时文件，不使用客户端文件名拼接路径。
-- HTTP 请求头读取超时为 10 秒；`--upload-timeout` 设置上传处理的 context 超时，当前未给正文读取设置独立 deadline，不能保证中断阻塞中的 `io.Copy`。最低上传速率限制尚未实现。
+- HTTP 请求头读取超时为 10 秒。普通上传的请求 context 和 HTTP 正文读取共用 `--upload-timeout` 的绝对截止时间，覆盖 metadata、文件流和 multipart 结束边界，不随读取进度续期。未限制最低上传速率。
 
-首个 metadata 或第二个 file part 的格式、顺序、header 校验失败返回 `400 InvalidMultipartRequest`；metadata 解码或字段校验失败返回 `422 InvalidArtifactMetadata`。文件读取异常、大小或摘要不符，以及 file 后仍有额外 part，返回 `422 ArtifactChecksumMismatch`，不统一返回 413。
+首个 metadata 或第二个 file part 的格式、顺序、header 校验失败返回 `400 InvalidMultipartRequest`；metadata 解码或字段校验失败返回 `422 InvalidArtifactMetadata`。非超时的文件读取异常、大小或摘要不符，以及 file 后仍有额外 part，返回 `422 ArtifactChecksumMismatch`，不统一返回 413。
 
 ##### 5.1.2 可恢复提交顺序
 
@@ -596,6 +596,8 @@ Artifact 元数据持久化 `idempotencyKey` 和上传元数据，所在目录�
 6. 释放 Job 锁，返回成功响应。
 
 步骤 4 之后任何失败都不能删除最终正文；服务应返回可重试错误，由相同幂等键请求或重启后的首次 Job 访问补齐元数据。步骤 4 之前失败则关闭并删除临时正文，将 Artifact 标记为 `Failed`，允许上传元数据相同的请求整文件重传。
+
+上传元数据原子写入报错时，磁盘上可能仍是 `Pending`，也可能已完成替换。若 `Failed` 写入失败，优先返回可重试的 `503 StorageError`。对已恢复的 Job，进程记录写入结果不确定的 Artifact ID；下次访问在 Job 锁内仅重读这些记录，按下表修复仍为 `Pending` 的条目，不处理其他在途上传。恢复失败保留标记并按 4.1 重试，成功或删除 Job 后清除标记；进程重启后由首次访问恢复。
 
 按 4.1 首次恢复 Job 时，只校验该 Job 带有幂等键且处于 `Pending` 的 Artifact 正文；`Completed` 和 `Failed` Artifact 读取后即释放，不重新计算正文摘要。未完成上传按以下规则恢复：
 
@@ -1946,7 +1948,7 @@ SSE 和活动日志正文读取遵循公开只读策略，不使用 Runner Token
 |------|------|
 | 单文件大小 | 防止异常大文件耗尽存储 |
 | 单 Job 总大小 | 控制单次构建产物规模 |
-| 请求体大小和上传 context 超时 | 有界读取；阻塞正文读取的超时缺口见 5.1.1 |
+| 请求体大小和上传超时 | 有界读取，普通上传按请求截止时间中断阻塞读取（5.1.1） |
 | Multipart metadata 和 header | 防止解析器被超大元数据或 header 耗尽内存 |
 | 日志 chunk 大小 | 限制压缩请求和解压后正文大小，不单独计算解压比例 |
 | 单 Job 日志总大小 | 限制活动日志规模，不包含日志速率限制 |
@@ -2044,7 +2046,7 @@ Project 配额、单 Job 文件数、服务端 Runner 上传并发、速率和 S
 
 #### 待实现
 
-- 文件系统防竞态访问、有界外部命令输出、普通上传阻塞读取超时及最低速率限制。
+- 文件系统防竞态访问、有界外部命令输出、普通上传最低速率限制。
 - 服务级停止接收、worker 排空与状态落盘的完整停机协议，以及反映停机和关键依赖故障的 readiness。
 - 按需补充 primary 元数据与 RPM 集合的一致性验证、激活前内容复核及审计记录。
 - Project 容量、单 Job 文件数、普通上传并发、日志速率及 SSE 总连接数限制；文件签名已有的并发与空间限额不属于此待办。
@@ -2259,7 +2261,9 @@ type ReleaseResponse struct {
 | 相同幂等键对应不同元数据 | 返回 409 `IdempotencyConflict` |
 | 同一幂等键仍在上传 | 返回 409 `UploadInProgress` |
 | 文件大小或 SHA-256 校验失败 | 返回 422，删除临时正文，Runner 整文件重传 |
-| 上传正文读取返回错误 | 清理临时正文并返回 422 `ArtifactChecksumMismatch`；阻塞读取不保证被 context 超时中断 |
+| 普通上传读取超时 | 返回可重试的 `408 UploadTimeout`；已登记的上传清理临时正文并写入 `Failed`，允许原键重传 |
+| 上传失败状态写入失败 | 返回可重试的 `503 StorageError`，下次访问按 5.1.2 恢复 |
+| 其他上传正文读取错误 | 清理临时正文并返回 422 `ArtifactChecksumMismatch` |
 | 首个 metadata 或第二个 file part 的顺序、类型、header 不合法 | 返回 400 `InvalidMultipartRequest` |
 | metadata 解码、大小或字段校验失败 | 返回 422 `InvalidArtifactMetadata` |
 | file 后还有额外 part，或流式正文校验失败 | 返回 422 `ArtifactChecksumMismatch` |
@@ -2298,7 +2302,7 @@ header 总大小上限 32 KiB；日志去重和 SSE 重放窗口均为 1024，SS
 | `--insecure-skip-verify` | `false` | 跳过 Gateway TLS 证书校验，仅用于受控开发环境 |
 | `--auth-cache-ttl` | `1h` | Token 认证结果最大缓存时间 |
 | `--data-dir` | `/var/lib/ebs-artifacts` | 本地持久化目录 |
-| `--upload-timeout` | `2h` | 上传及单次 Manifest 封账请求的 context 超时，包含签名排队和执行；阻塞正文读取的超时控制仍待完善 |
+| `--upload-timeout` | `2h` | 必须大于 0。普通上传的请求及正文读取期限；单次 Manifest 封账处理期限（含签名排队和执行） |
 | `--temporary-upload-ttl` | `24h` | 启动后的后台清理判断临时正文过期的时间阈值 |
 | `--max-metadata-size` | `64KiB` | multipart metadata part 的最大正文大小 |
 | `--max-file-size` | `25GiB` | 单文件上限 |

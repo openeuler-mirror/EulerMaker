@@ -293,7 +293,7 @@ Metadata is addressed directly by Project/JobName/artifactID, without global Art
 
 Startup does not scan Job artifact/log metadata. On a Job's first upload, query, download, log read/append/finalization or Manifest read/sealing, recover its `.artifacts/` records and then its `logs/.combined.json` stream under the Job lock. Repository materialization goes through the same Manifest read boundary. Inspect only that Job's direct metadata, without recursive content traversal. Do not rehash Completed artifacts/logs during recovery; Manifests still load on demand.
 
-Keep only a process-local completion marker after successful recovery, not complete historical records. Later requests skip recovery scans so a currently streaming Pending upload cannot be mistaken for a crash remnant. Do not retain markers for missing Jobs without newly created data. Markers grow with accessed Jobs, are removed on deletion and rebuilt lazily after restart; arbitrary runtime eviction could reset active uploads. Separate interrupted-log-write markers still trigger runtime recovery.
+Keep only a process-local completion marker after successful recovery, not complete historical records. Later requests skip recovery scans so a currently streaming Pending upload cannot be mistaken for a crash remnant. Do not retain markers for missing Jobs without newly created data. Markers grow with accessed Jobs, are removed on deletion and rebuilt lazily after restart; arbitrary runtime eviction could reset active uploads. Separate markers track uncertain upload metadata writes (5.1.2) and interrupted log writes without resetting the entire Job.
 
 On recovery I/O or metadata-read failure, do not mark completion or proceed with business reads/writes. HTTP returns `503 StorageError`, `retryable=true` and `Retry-After: 5`, never an empty log or a false not-found result. Retry recovery on the next request. Same-Job requests serialize; no global lock blocks other Jobs. First access pays metadata, incomplete-content verification and log-index recovery costs. Deletion bypasses recovery under Section 10.3, so corrupt metadata cannot prevent cleanup.
 
@@ -554,9 +554,9 @@ Returning Completed does not require consuming all duplicate request bytes. Runn
 - MaxBytesReader caps the request at `max-file-size + max-metadata-size + 1 MiB`. Read at most declared size plus one byte, then verify size/digest. Error classes are in B.4.
 - Total Content-Length is optional; actual streamed bytes determine validity. Zero-byte file content is allowed, but final size must exactly match metadata.size.
 - Create temporary files exclusively with a server-generated Artifact ID. Never overwrite an existing temporary file or construct a disk path from a client filename.
-- Header-read timeout is 10 seconds. `--upload-timeout` sets a handling-context deadline, but there is no independent body-read deadline to guarantee interruption of blocked io.Copy. Minimum-rate enforcement is unimplemented.
+- The request header timeout is 10 seconds. Ordinary uploads share one absolute `--upload-timeout` deadline across the request context and HTTP body reads, including metadata, file content and the closing multipart boundary. Progress does not extend it. No minimum upload rate is enforced.
 
-Invalid part order, format or headers return `400 InvalidMultipartRequest`. Invalid metadata decoding/fields return `422 InvalidArtifactMetadata`. File-read errors, size/digest mismatch or parts after file return `422 ArtifactChecksumMismatch`, not a blanket 413.
+Invalid part order, format or headers return `400 InvalidMultipartRequest`. Invalid metadata decoding/fields return `422 InvalidArtifactMetadata`. Non-timeout file-read errors, size/digest mismatch or parts after file return `422 ArtifactChecksumMismatch`, not a blanket 413.
 
 ##### 5.1.2 Recoverable commit order
 
@@ -570,6 +570,8 @@ This is not a multi-file atomic transaction. The final-content rename is the con
 6. Release the lock and return success.
 
 After step 4, never delete final content on failure. Return a retryable error; same-key retry or first Job access after restart completes metadata. Before step 4, close/delete temporary content and mark Failed, allowing identical-metadata whole-file retry.
+
+An atomic metadata write can fail before or after replacement. If persisting Failed fails, return retryable `503 StorageError` in preference to the original error. For an already recovered Job, remember only the affected Artifact IDs. On the next access, reread those records under the Job lock and repair remaining Pending entries as below, leaving concurrent uploads untouched. Retain markers on recovery errors (4.1); clear them on success or Job deletion. After restart, first-access recovery handles these records.
 
 During first-access Job recovery (4.1), read that Job's artifact records and check content only for Pending Artifacts with an idempotency key; release Completed/Failed records without rehashing.
 
@@ -1730,7 +1732,7 @@ Cache by Token digest with lifetime at most min(authCacheTTL, remaining Token va
 |---|---|
 | Per-file size | Bound exceptional content storage |
 | Per-Job aggregate size | Bound one build's output |
-| Request size/upload context timeout | Bounded reading, with blocked-read deadline gap in 5.1.1 |
+| Request size and upload timeout | Bounded reads; the request deadline interrupts stalled ordinary uploads (5.1.1) |
 | Multipart metadata/headers | Bound parser memory |
 | Log chunk size | Cap compressed/decompressed bytes, not a separate expansion ratio |
 | Per-Job log size | Bound active logs, not log rate |
@@ -1820,7 +1822,7 @@ Also validate [Job Controller deletion/archival acceptance](controller-manager~j
 
 #### Not yet implemented
 
-- Race-resistant file access, bounded external command output, enforceable blocked ordinary-upload read deadlines and minimum rates.
+- Race-resistant file access, bounded external command output, minimum upload rates.
 - Complete service stop-admission/worker-drain/persistence shutdown and dependency/shutdown-aware readiness.
 - Further primary-versus-RPM consistency validation, preactivation content revalidation and audit as needed.
 - Project capacity, files/Job, ordinary-upload concurrency, log-rate and total SSE limits. Existing file-signing concurrency/space limits are already implemented.
@@ -2030,7 +2032,9 @@ type ReleaseResponse struct {
 | Same key/different metadata | 409 IdempotencyConflict |
 | Same key still uploading | 409 UploadInProgress |
 | Size/SHA-256 mismatch | 422; delete temporary content; Runner retries whole file |
-| Upload body read error | Clean temporary content, 422 ArtifactChecksumMismatch; context timeout may not interrupt blocked reads |
+| Ordinary upload read timeout | Retryable 408 UploadTimeout; remove temporary content and mark admitted uploads Failed for same-key retry |
+| Failure state could not be persisted | Retryable 503 StorageError; recover on next access (5.1.2) |
+| Other upload body read errors | Clean temporary content, 422 ArtifactChecksumMismatch |
 | Invalid metadata/file part order/type/headers | 400 InvalidMultipartRequest |
 | Metadata decode/size/field failure | 422 InvalidArtifactMetadata |
 | Extra part after file or streamed-body validation failure | 422 ArtifactChecksumMismatch |
@@ -2068,7 +2072,7 @@ Internal protocol constants: at most 16 headers per multipart part, 8 KiB per li
 | `--insecure-skip-verify` | `false` | Skip Gateway certificate checks only in controlled development |
 | `--auth-cache-ttl` | `1h` | Maximum authentication cache lifetime |
 | `--data-dir` | `/var/lib/ebs-artifacts` | Local persistent directory |
-| `--upload-timeout` | `2h` | Upload/single sealing request context deadline including signing queue/execution; blocked-body enforcement remains incomplete |
+| `--upload-timeout` | `2h` | Must be positive. Ordinary upload request and body read deadline; single Manifest sealing deadline including signing queue and execution |
 | `--temporary-upload-ttl` | `24h` | Expiry threshold for post-startup background temporary cleanup |
 | `--max-metadata-size` | `64KiB` | Maximum multipart metadata body |
 | `--max-file-size` | `25GiB` | Per-file limit |

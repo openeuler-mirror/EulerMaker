@@ -101,10 +101,44 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request, p, j string) {
 	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Upload.Timeout)
 	defer cancel()
 	r = r.WithContext(ctx)
+	deadline, _ := ctx.Deadline()
+	rc := http.NewResponseController(w)
+	if err := rc.SetReadDeadline(deadline); errors.Is(err, http.ErrNotSupported) {
+		// Non-network handlers may not expose connection deadlines.
+		body := r.Body
+		stop := context.AfterFunc(ctx, func() { _ = body.Close() })
+		defer stop()
+	} else if err != nil {
+		recordFailure(r, "", err)
+		writeErr(w, r, 503, "StorageError", "cannot set upload deadline", true, nil)
+		return
+	}
+	var a *upload.Artifact
+	fail := func(status int, code, message string, retryable bool) {
+		// The socket can time out before the context timer runs. Multipart
+		// parsing may also wrap a read timeout as a malformed request.
+		if status < 500 && !time.Now().Before(deadline) {
+			status, code, message, retryable = http.StatusRequestTimeout, "UploadTimeout", "upload timed out", true
+			if r.ProtoMajor == 1 {
+				w.Header().Set("Connection", "close")
+			}
+		}
+		if a != nil {
+			if err := s.store.FailUpload(p, j, a, code, message); err != nil {
+				recordFailure(r, "", err)
+				writeErr(w, r, 503, "StorageError", "cannot persist upload failure", true, nil)
+				return
+			}
+		}
+		if code == "TokenExpired" {
+			code = "Unauthorized"
+		}
+		writeErr(w, r, status, code, message, retryable, nil)
+	}
 	id, e := s.identity(r)
 	if e != nil {
 		recordFailure(r, "", e)
-		writeErr(w, r, 401, "Unauthorized", "invalid runner token", false, nil)
+		fail(401, "Unauthorized", "invalid runner token", false)
 		return
 	}
 	key := r.Header.Get("Idempotency-Key")
@@ -121,17 +155,18 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request, p, j string) {
 	mr := multipart.NewReader(r.Body, params["boundary"])
 	mp, e := mr.NextPart()
 	if e != nil || !s.validPartHeaders(mp) || mp.FormName() != "metadata" || mediaType(mp.Header.Get("Content-Type")) != "application/json" {
-		writeErr(w, r, 400, "InvalidMultipartRequest", "metadata must be first", false, nil)
+		fail(400, "InvalidMultipartRequest", "metadata must be first", false)
 		return
 	}
 	var m upload.UploadMetadata
-	if e = decodeJSON(mp, s.cfg.Upload.MaxMetadataSize, &m); e != nil || m.FileName == "" || len(m.FileName) > 255 || m.Size < 0 || m.Size > s.cfg.Upload.MaxFileSize || !validHash(m.SHA256) || (m.Category != upload.CategoryArtifact && m.Category != upload.CategoryLog) {
-		writeErr(w, r, 422, "InvalidArtifactMetadata", "invalid metadata", false, nil)
+	e = decodeJSON(mp, s.cfg.Upload.MaxMetadataSize, &m)
+	if e != nil || m.FileName == "" || len(m.FileName) > 255 || m.Size < 0 || m.Size > s.cfg.Upload.MaxFileSize || !validHash(m.SHA256) || (m.Category != upload.CategoryArtifact && m.Category != upload.CategoryLog) {
+		fail(422, "InvalidArtifactMetadata", "invalid metadata", false)
 		return
 	}
 	fp, e := mr.NextPart()
 	if e != nil || !s.validPartHeaders(fp) || fp.FormName() != "file" || mediaType(fp.Header.Get("Content-Type")) != "application/octet-stream" {
-		writeErr(w, r, 400, "InvalidMultipartRequest", "file must be second", false, nil)
+		fail(400, "InvalidMultipartRequest", "file must be second", false)
 		return
 	}
 	a, replay, e := s.store.BeginUpload(p, j, key, m, s.cfg.Upload.MaxJobSize)
@@ -147,36 +182,44 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request, p, j string) {
 	f, e := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if e != nil {
 		recordFailure(r, "", e)
-		s.store.FailUpload(p, j, a, "StorageError", e.Error())
-		writeErr(w, r, 503, "StorageError", "storage unavailable", true, nil)
+		fail(503, "StorageError", "storage unavailable", true)
 		return
 	}
 	h := sha256.New()
 	n, e := io.Copy(io.MultiWriter(f, h), io.LimitReader(fp, m.Size+1))
-	if e == nil {
-		e = f.Sync()
+	if e == nil && n == m.Size {
+		if _, err := mr.NextPart(); err != io.EOF {
+			e = errors.New("invalid multipart ending")
+		}
 	}
-	f.Close()
-	extra, xe := mr.NextPart()
-	if e != nil || xe != io.EOF || extra != nil || n != m.Size || hex.EncodeToString(h.Sum(nil)) != m.SHA256 {
+	if e != nil || n != m.Size || hex.EncodeToString(h.Sum(nil)) != m.SHA256 || !time.Now().Before(deadline) {
+		_ = f.Close()
+		_ = os.Remove(tmp)
 		recordFailure(r, "", e)
-		os.Remove(tmp)
-		s.store.FailUpload(p, j, a, "ArtifactChecksumMismatch", "file size or digest mismatch")
-		writeErr(w, r, 422, "ArtifactChecksumMismatch", "file size or digest mismatch", true, nil)
+		fail(422, "ArtifactChecksumMismatch", "file size or digest mismatch", true)
+		return
+	}
+	// Keep the deadline for any HTTP body draining after the multipart
+	// boundary. net/http resets it before reading the next request.
+	if e = errors.Join(f.Sync(), f.Close()); e != nil {
+		_ = os.Remove(tmp)
+		recordFailure(r, "", e)
+		fail(503, "StorageError", "storage unavailable", true)
 		return
 	}
 	if time.Now().After(id.ExpiresAt) {
-		os.Remove(tmp)
-		s.store.FailUpload(p, j, a, "TokenExpired", "token expired")
-		writeErr(w, r, 401, "Unauthorized", "token expired", false, nil)
+		_ = os.Remove(tmp)
+		fail(401, "TokenExpired", "token expired", false)
 		return
 	}
 	if e = s.store.CompleteUpload(p, j, a, tmp); e != nil {
 		recordFailure(r, "", e)
-		if !s.store.UploadCommitted(p, j, a) {
-			s.store.FailUpload(p, j, a, "StorageError", e.Error())
+		if s.store.UploadCommitted(p, j, a) {
+			writeErr(w, r, 503, "StorageError", "storage unavailable", true, nil)
+			return
 		}
-		writeErr(w, r, 503, "StorageError", "storage unavailable", true, nil)
+		_ = os.Remove(tmp)
+		fail(503, "StorageError", "storage unavailable", true)
 		return
 	}
 	writeJSON(w, 201, map[string]any{"artifact": a})

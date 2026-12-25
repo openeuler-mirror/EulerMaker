@@ -62,7 +62,7 @@ func newCommand(start func(options) error) *cobra.Command {
 	flags.Int64Var(&c.Upload.MaxFileSize, "max-file-size", c.Upload.MaxFileSize, "maximum artifact size")
 	flags.Int64Var(&c.Upload.MaxJobSize, "max-job-size", c.Upload.MaxJobSize, "maximum job artifacts size")
 	flags.Int64Var(&c.Upload.MaxMetadataSize, "max-metadata-size", c.Upload.MaxMetadataSize, "maximum metadata bytes")
-	flags.DurationVar(&c.Upload.Timeout, "upload-timeout", c.Upload.Timeout, "upload timeout")
+	flags.DurationVar(&c.Upload.Timeout, "upload-timeout", c.Upload.Timeout, "artifact upload timeout including body reads, or single manifest sealing timeout")
 	flags.DurationVar(&c.Upload.TemporaryUploadTTL, "temporary-upload-ttl", c.Upload.TemporaryUploadTTL, "orphan temporary upload retention")
 
 	// Log uploads and streaming.
@@ -120,6 +120,7 @@ func (opts options) validate() error {
 		{"max-file-size", c.Upload.MaxFileSize <= 0, "must be greater than 0"},
 		{"max-job-size", c.Upload.MaxJobSize <= 0, "must be greater than 0"},
 		{"max-metadata-size", c.Upload.MaxMetadataSize <= 0, "must be greater than 0"},
+		{"upload-timeout", c.Upload.Timeout <= 0, "must be greater than 0"},
 		{"log-chunk-size", c.Upload.LogChunkSize <= 0, "must be greater than 0"},
 
 		{"createrepo-command", c.Repository.CreateRepoCommand == "", "must not be empty"},

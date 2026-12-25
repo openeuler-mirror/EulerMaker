@@ -18,14 +18,15 @@ import (
 )
 
 type Store struct {
-	root        string
-	mu          sync.RWMutex
-	jobs        map[string]*jobLock
-	recovered   map[string]struct{}
-	logRecovery map[string]struct{}
-	subscribers map[string]map[chan LogEvent]struct{}
-	sealer      *Sealer
-	sealing     map[string]bool
+	root           string
+	mu             sync.RWMutex
+	jobs           map[string]*jobLock
+	recovered      map[string]struct{}
+	uploadRecovery map[string]map[string]struct{}
+	logRecovery    map[string]struct{}
+	subscribers    map[string]map[chan LogEvent]struct{}
+	sealer         *Sealer
+	sealing        map[string]bool
 }
 
 type jobLock struct {
@@ -69,12 +70,13 @@ type LogEvent struct {
 
 func NewStore(root string) (*Store, error) {
 	s := &Store{
-		root:        root,
-		jobs:        make(map[string]*jobLock),
-		recovered:   make(map[string]struct{}),
-		logRecovery: make(map[string]struct{}),
-		subscribers: make(map[string]map[chan LogEvent]struct{}),
-		sealing:     make(map[string]bool),
+		root:           root,
+		jobs:           make(map[string]*jobLock),
+		recovered:      make(map[string]struct{}),
+		uploadRecovery: make(map[string]map[string]struct{}),
+		logRecovery:    make(map[string]struct{}),
+		subscribers:    make(map[string]map[chan LogEvent]struct{}),
+		sealing:        make(map[string]bool),
 	}
 	if err := os.MkdirAll(filepath.Join(root, "artifacts"), 0750); err != nil {
 		return nil, err
@@ -152,8 +154,28 @@ func (s *Store) recoverJob(project, job string) (err error) {
 	key := logKey(project, job, "")
 	s.mu.RLock()
 	_, recovered := s.recovered[key]
+	uncertain := s.uploadRecovery[key]
 	s.mu.RUnlock()
 	if recovered {
+		// Only revisit uncertain writes. Other Pending artifacts may still be
+		// streaming outside the Job lock. The Job lock protects this ID set.
+		for id := range uncertain {
+			a, err := s.readArtifact(project, job, id)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("recover upload metadata: %w", err)
+			}
+			if err := s.recoverArtifact(project, job, a); err != nil {
+				return fmt.Errorf("recover upload: %w", err)
+			}
+		}
+		if len(uncertain) != 0 {
+			s.mu.Lock()
+			delete(s.uploadRecovery, key)
+			s.mu.Unlock()
+		}
 		return nil
 	}
 	artifacts, err := s.readJobArtifacts(project, job)
@@ -240,7 +262,21 @@ func (s *Store) artifactMeta(project, job, id string) string {
 }
 
 func (s *Store) persistArtifact(project, job string, a *Artifact) error {
-	return fileutil.AtomicJSON(s.artifactMeta(project, job, a.ID), a)
+	err := fileutil.AtomicJSON(s.artifactMeta(project, job, a.ID), a)
+	if err != nil && a.IdempotencyKey != "" {
+		// AtomicJSON can fail before or after rename. An uncached Job already
+		// gets a full recovery on its next access.
+		key := logKey(project, job, "")
+		s.mu.Lock()
+		if _, recovered := s.recovered[key]; recovered {
+			if s.uploadRecovery[key] == nil {
+				s.uploadRecovery[key] = make(map[string]struct{})
+			}
+			s.uploadRecovery[key][a.ID] = struct{}{}
+		}
+		s.mu.Unlock()
+	}
+	return err
 }
 
 // readArtifact and readJobArtifacts require the Job lock.
@@ -474,19 +510,15 @@ func (s *Store) CompleteUpload(project, job string, a *Artifact, tmp string) err
 func (s *Store) UploadCommitted(project, job string, a *Artifact) bool {
 	unlock := s.lockJob(project, job)
 	defer unlock()
-	if err := s.recoverJob(project, job); err != nil {
-		return false
-	}
 	return fileutil.VerifyFile(s.ArtifactPath(a), a.Size, a.SHA256) == nil
 }
 
-func (s *Store) FailUpload(project, job string, a *Artifact, code, msg string) {
+// FailUpload ends an attempt already admitted by BeginUpload. An unrelated
+// recovery failure must not prevent recording the end of this upload.
+func (s *Store) FailUpload(project, job string, a *Artifact, code, msg string) error {
 	unlock := s.lockJob(project, job)
 	defer unlock()
-	if err := s.recoverJob(project, job); err != nil {
-		return
-	}
-	_ = s.failArtifact(project, job, a, code, msg)
+	return s.failArtifact(project, job, a, code, msg)
 }
 
 // GetJobArtifact returns an artifact only when it belongs to the requested Job.
