@@ -4,7 +4,7 @@
 
 EulerMaker organizes package builds around resource objects and asynchronous control loops. The API stores build intent and state, controllers orchestrate the workflow, Scheduler allocates execution resources, and Runners execute jobs. Source and artifact services supply the data needed for builds.
 
-This document describes system-level boundaries and the complete build lifecycle. Resource definitions are covered in the [data model](data-models.md); component references are listed at the end. Component documents without English editions link to the Chinese originals.
+This document describes system-level boundaries and the complete build lifecycle. Resource definitions are covered in the [data model](data-models.md); component references are listed at the end.
 
 ## 1. Goals and principles
 
@@ -57,14 +57,14 @@ The frontend and ebsctl are clients of Gateway and the artifact APIs. The option
 ![Complete build lifecycle](../../assets/build-lifecycle.png)
 
 1. **Accept build intent**: a user creates a Build through Gateway. API Server validates the input, and Build Controller prepares child resources by stage. Build targets are identified by Project and architecture.
-2. **Pin source and environment inputs**: Snapshot Controller resolves source references and records commits. Build Controller selects an image from `Config/build-target` and records it in BuildInfo. See [Build Controller](../../zh/design/controller-manager~build-controller.md) for when other inputs are captured.
+2. **Pin source and environment inputs**: Snapshot Controller resolves source references and records commits. Build Controller selects an image from `Config/build-target` and records it in BuildInfo. See [Build Controller](controller-manager~build-controller.md) for when other inputs are captured.
 3. **Resolve and dispatch**: BuildInfo Controller persists the dependency graph, selects packages ready to build, reads `Config/build-resource` and the selected Script, and creates Jobs. See [Script](data-models~script.md) for source preparation and default RPM behavior.
 4. **Schedule and execute**: Scheduler assigns a Runner. The Runner receives jobs through its own scoped list/watch, prepares the payload and scripts, starts the build container, and continuously collects logs.
 5. **Seal uploads and report results**: after execution ends, Runner enters PostRun, seals logs, artifacts, and the manifest, then reports the final Job state. Build results, installation-check results, and upload outcomes are handled separately; retrying uploads does not rerun the build.
 6. **Advance the process repository**: for non-single builds, RpmRepo Controller queries successful Jobs, freezes an input batch, and requests materialization from Artifact Manager. Artifact Manager validates the inputs and generates an immutable version. After confirming the result, the controller advances the process-repository pointer for subsequent dependent builds.
 7. **Publish and finalize**: once builds and input consumption converge, non-single builds publish or skip publication according to policy, and Build Controller aggregates the result. Single builds do not create RpmRepo and do not depend on this build's process-repository or publication workflow for finalization.
 
-“Build finished,” “job succeeded,” and “repository published successfully” are distinct conclusions. Some failed packages do not necessarily prevent publication for a non-single build; `publish=false` can retain the process repository while skipping release publication. Precise state transitions and publication gates are defined by [BuildInfo Controller](../../zh/design/controller-manager~buildinfo-controller.md), [Build Controller](../../zh/design/controller-manager~build-controller.md), and [RpmRepo Controller](../../zh/design/controller-manager~rpmrepo-controller.md).
+“Build finished,” “job succeeded,” and “repository published successfully” are distinct conclusions. Some failed packages do not necessarily prevent publication for a non-single build; `publish=false` can retain the process repository while skipping release publication. Precise state transitions and publication gates are defined by [BuildInfo Controller](controller-manager~buildinfo-controller.md), [Build Controller](controller-manager~build-controller.md), and [RpmRepo Controller](controller-manager~rpmrepo-controller.md).
 
 ## 5. Consistency and trust boundaries
 
@@ -114,15 +114,13 @@ See the [deployment guide](../../../deploy/kubernetes/README.md) for procedures.
 - **Pinned source code does not guarantee reproducible builds**: scripts, images, dependency repositories, and external downloads may still change.
 - **Control-plane state is not immediate proof of external side effects**: process termination, file sealing, release activation, and deletion have separate confirmation points.
 
-References without an English edition link to the Chinese documents:
-
 | Topic | Documentation |
 | --- | --- |
 | Resource fields, labels, and configuration | [Data models](data-models.md), [labels](labels.md), [Config](data-models~config.md) |
 | APIs, authentication, and authorization | [API Server](ebs-apiserver.md), [Gateway](ebs-gateway.md) |
-| Sources and dependency orchestration | [Git Server](git-server.md), [Snapshot Controller](../../zh/design/controller-manager~snapshot-controller.md), [BuildInfo Controller](../../zh/design/controller-manager~buildinfo-controller.md) |
+| Sources and dependency orchestration | [Git Server](git-server.md), [Snapshot Controller](controller-manager~snapshot-controller.md), [BuildInfo Controller](controller-manager~buildinfo-controller.md) |
 | Scheduling and execution recovery | [Scheduler](scheduler.md), [Runner](runner.md), [Script](data-models~script.md) |
-| Artifacts and publication | [Artifact Manager](artifact-manager.md), [RpmRepo Controller](../../zh/design/controller-manager~rpmrepo-controller.md) |
+| Artifacts and publication | [Artifact Manager](artifact-manager.md), [RpmRepo Controller](controller-manager~rpmrepo-controller.md) |
 | Deployment constraints and procedures | [Kubernetes deployment design](kubernetes-deployment.md), [deployment guide](../../../deploy/kubernetes/README.md), [Compose development environment](../../../hacks/README.md) |
 
 Deployment guides and repository manifests are authoritative for commands, ports, certificates, and storage volumes. This architecture document does not maintain a duplicate configuration list.

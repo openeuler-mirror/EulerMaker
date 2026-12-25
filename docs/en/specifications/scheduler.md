@@ -537,6 +537,6 @@ Record UIDs, versions, dequeue order, write counts, bindings and allocations. Re
 - [Kubernetes deployment guide](../../../deploy/kubernetes/README.md)
 - [Leader election manifest](../../../deploy/kubernetes/scheduler.yaml)
 - [API Server functional specification](ebs-apiserver.md)
-- [Controller Manager functional specification (Chinese)](../../zh/specifications/controller-manager.md)
+- [Controller Manager functional specification](controller-manager.md)
 - [Runner design](../design/runner.md)
 - [Resource model](../design/data-models.md)

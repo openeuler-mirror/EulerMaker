@@ -48,7 +48,7 @@ Anonymous callers can read complete public business objects, but cannot watch, w
 - Replace apiserver's full validation, storage version checks, or lifecycle guards. Passing authorization is not successful persistence.
 - Provide cluster-wide quotas, cross-instance Watch deduplication, or generic idempotent replay of writes.
 
-Detailed contracts follow the design overview. Public types and generated OpenAPI describe field structure; this document explains authorization, writable boundaries, and recovery. Component documents without an English edition link to Chinese references.
+Detailed contracts follow the design overview. Public types and generated OpenAPI describe field structure; this document explains authorization, writable boundaries, and recovery.
 
 ## Core request flows and design tradeoffs
 
@@ -889,7 +889,7 @@ Ops carries only ebs:ops, never combined with ebs:user. It adds Config writes an
 
 All identities are forbidden to delete Config/build-target, Config/build-resource, and Config/services. Other Configs follow the matrix.
 
-Build DELETE requires the caller’s member role to be `owner`, including Ops/Admin, and forwards deletion preconditions. With ebs.io/build-cleanup finalizer, success means deletion accepted, not cleanup completed. Observe deletionTimestamp/finalizers through GET; 404 means absent. Gateway does not enumerate/delete derived resources and exposes neither Build PUT/PATCH nor OldJob DELETE. See [Build cleanup](../../zh/design/controller-manager~build-controller.md#77-build-删除与派生-api-资源清理). Cleanup covers Job/OldJob logs, artifacts, upload metadata, and the Build's process/release repositories; child-resource Controllers own file cleanup via finalizers.
+Build DELETE requires the caller’s member role to be `owner`, including Ops/Admin, and forwards deletion preconditions. With ebs.io/build-cleanup finalizer, success means deletion accepted, not cleanup completed. Observe deletionTimestamp/finalizers through GET; 404 means absent. Gateway does not enumerate/delete derived resources and exposes neither Build PUT/PATCH nor OldJob DELETE. See [Build cleanup](controller-manager~build-controller.md#57-build-deletion-and-derived-api-resource-cleanup). Cleanup covers Job/OldJob logs, artifacts, upload metadata, and the Build's process/release repositories; child-resource Controllers own file cleanup via finalizers.
 
 [API Server](ebs-apiserver.md#build-deletion-finalizers) validates deletion state eligibility; Gateway preserves 409 Conflict. Permission does not guarantee eligibility. Full-object/field constraints in 4.9 still apply. Users are created through dedicated registration. Admin may read admin Users but change only spec.quota, never delete them, change other fields, or reset another user's password. Runner Job status updates cannot change status.runner.
 

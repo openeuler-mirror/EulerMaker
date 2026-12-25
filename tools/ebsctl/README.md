@@ -46,4 +46,4 @@ If an authenticated `get` or `describe` of Project, Snapshot, Build, Job, BuildI
 
 Writes, watch/wait commands, `--mine`, and Config reads do not fall back to anonymous access. HTTP 401 errors prompt you to run `ebsctl login`; HTTP 403 remains a permission error. A failed anonymous retry is returned without further retries.
 
-The first version intentionally excludes Runner, Artifact, log, `apply`, plugin, exec, and port-forward commands. See `docs/zh/design/ebsctl.md` for the complete command and compatibility contract.
+The first version intentionally excludes Runner, Artifact, log, `apply`, plugin, exec, and port-forward commands. See the [ebsctl design](../../docs/en/design/ebsctl.md) for the complete command and compatibility contract.
