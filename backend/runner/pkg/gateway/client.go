@@ -14,7 +14,11 @@ import (
 	"time"
 )
 
-const apiPrefix = "/apis/ebs/v1"
+const (
+	apiPrefix           = "/apis/ebs/v1"
+	requestTimeout      = 30 * time.Second
+	runnerStatusTimeout = 10 * time.Second
+)
 
 type Client struct {
 	baseURL    *url.URL
@@ -81,10 +85,13 @@ func (c *Client) UpdateRunner(ctx context.Context, runner RunnerResource) error 
 			"arch":       runner.Spec.Arch,
 		},
 	}
-	return c.doMergePatch(ctx, path, body, nil)
+	return c.doJSON(ctx, http.MethodPatch, path, body, nil)
 }
 
 func (c *Client) PatchRunnerStatus(ctx context.Context, name string, status RunnerStatus) error {
+	ctx, cancel := context.WithTimeout(ctx, runnerStatusTimeout)
+	defer cancel()
+
 	current, err := c.GetRunner(ctx, name)
 	if err != nil {
 		return err
@@ -101,7 +108,7 @@ func (c *Client) PatchRunnerStatus(ctx context.Context, name string, status Runn
 		"status":   status,
 	}
 	path := apiPrefix + "/runners/" + url.PathEscape(name) + "/status"
-	return c.doMergePatch(ctx, path, body, nil)
+	return c.doJSON(ctx, http.MethodPatch, path, body, nil)
 }
 
 func (c *Client) GetJob(ctx context.Context, project, name string) (*JobResource, error) {
@@ -140,7 +147,7 @@ func (c *Client) UpdateJobStatus(ctx context.Context, job JobResource, status Jo
 	}
 	path := apiPrefix + "/projects/" + url.PathEscape(job.Metadata.Namespace) + "/jobs/" + url.PathEscape(job.Metadata.Name) + "/status"
 	var updated JobResource
-	err := c.doMergePatch(ctx, path, body, &updated)
+	err := c.doJSON(ctx, http.MethodPatch, path, body, &updated)
 	return &updated, err
 }
 
@@ -160,6 +167,8 @@ func (c *Client) WatchAssignedJobs(ctx context.Context, runner, resourceVersion 
 	go func() {
 		defer close(events)
 		defer close(errs)
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
 
 		values := url.Values{
 			"watch":               []string{"true"},
@@ -182,6 +191,9 @@ func (c *Client) WatchAssignedJobs(ctx context.Context, runner, resourceVersion 
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			// A rejected Watch has an ordinary error body, not an event stream.
+			timer := time.AfterFunc(requestTimeout, cancel)
+			defer timer.Stop()
 			errs <- responseError(resp)
 			return
 		}
@@ -235,20 +247,11 @@ func (c *Client) WatchAssignedJobs(ctx context.Context, runner, resourceVersion 
 	return events, errs
 }
 
-func (c *Client) doMergePatch(ctx context.Context, path string, body any, out any) error {
-	data, err := json.Marshal(body)
-	if err != nil {
-		return err
-	}
-	req, err := c.newRequest(ctx, http.MethodPatch, path, bytes.NewReader(data))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/merge-patch+json")
-	return c.do(req, out)
-}
-
 func (c *Client) doJSON(ctx context.Context, method, path string, body any, out any) error {
+	// Token lookup, a possible 401 replay and the response body share one deadline.
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+
 	var reader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -261,13 +264,11 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, out 
 	if err != nil {
 		return err
 	}
-	if body != nil {
+	if method == http.MethodPatch {
+		req.Header.Set("Content-Type", "application/merge-patch+json")
+	} else if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	return c.do(req, out)
-}
-
-func (c *Client) do(req *http.Request, out any) error {
 	resp, err := c.execute(req)
 	if err != nil {
 		return err
@@ -277,8 +278,8 @@ func (c *Client) do(req *http.Request, out any) error {
 		return responseError(resp)
 	}
 	if out == nil {
-		io.Copy(io.Discard, resp.Body)
-		return nil
+		_, err := io.Copy(io.Discard, resp.Body)
+		return err
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
 }

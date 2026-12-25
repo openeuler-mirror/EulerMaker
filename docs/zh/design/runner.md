@@ -166,6 +166,15 @@ CT 后端由 Runner 部署参数选择，默认 Docker；containerd 后端复用
 
 Runner 访问 `ebs-gateway`，API 路径保持 `ebs-apiserver` 的资源路径不变，由 gateway 转发。
 
+管理面请求采用以下固定时限。调用方取消或设置更短期限时，以调用方为准。
+
+| 操作 | 超时与恢复 |
+| --- | --- |
+| 普通 GET、List、POST、PATCH | 每次调用最多 30 秒，包含获取 Token、401 后的一次刷新与重放、读取响应正文。重放不重新计时。 |
+| 交换 Token | 每次最多 10 秒。超时后唤醒等待者，按下节规则处理旧 Token 和后续刷新。 |
+| Runner 状态上报 | 上线、心跳和下线每次最多 10 秒，读取最新 Runner 与 PATCH 共享期限。心跳失败等待下个周期重新读取。 |
+| Job Watch | 发出请求后最多等待响应头 30 秒。非 2xx 响应的错误正文最多再读取 30 秒，保留状态码和 `Retry-After`。共享 HTTP 客户端不设置整体超时，已建立的流不受普通请求期限限制。 |
+
 ### 3.1 获取 Runner token
 
 统一换取路径为 `/auth/machine-token`，Gateway 与 Runner 须配套使用该路径，契约见
@@ -481,9 +490,9 @@ watch /apis/ebs/v1/runners/{runner}/jobs?watch=true&resourceVersion={rv}
 标准恢复流程如下：
 
 1. Runner 启动或 resourceVersion 失效后先 list 自身已分配 Job，处理其中非终态对象并记录列表版本。
-2. 使用该 resourceVersion 建立 watch，设置 `allowWatchBookmarks=true` 和有限的 `timeoutSeconds`，建议 300 秒。
+2. 使用该 resourceVersion 建立 watch，设置 `allowWatchBookmarks=true` 和服务端 `timeoutSeconds=300`。
 3. `ADDED`、`MODIFIED`、`DELETED` 事件推进本地状态；`BOOKMARK` 只更新 resourceVersion，不触发执行。
-4. watch 正常超时或网络中断时，从最后收到的 resourceVersion 重连；服务端返回 410 时重新执行完整 list-watch。
+4. watch 正常结束、请求超时或网络中断后，下一轮重新 List 并从列表版本建立 watch。服务端返回 410 时立即重新执行 list-watch。
 5. 429 按 `Retry-After` 等待，网络错误使用带随机抖动的指数退避；401 按 3.1 节执行一次强制刷新和重试，重试仍失败时按身份配置错误处理；403 直接按权限或身份配置错误处理。
 
 gateway 和 apiserver必须共同校验路径中的 Runner 身份。apiserver负责可信过滤，不能依赖 Runner 客户端收到事件后自行隐藏其他 Runner 的 Job。

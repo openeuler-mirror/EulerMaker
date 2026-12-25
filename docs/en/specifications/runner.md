@@ -547,7 +547,8 @@ Defaults and fixed deadlines follow. Deployments can override startup settings. 
 | --- | --- |
 | Node and storage | Hostname by default and root `/var/lib/ebs-runner`. Only one active Agent per name and directory. |
 | containerd | Default address `/run/containerd/containerd.sock`, namespace `eulermaker` and snapshotter `overlayfs` |
-| Heartbeat | Every 30 seconds by default plus up to 10 seconds for offline reporting at normal exit |
+| Control-plane requests | Up to 30 seconds per ordinary call including 401 replay, 10 seconds per Token exchange. Watch waits up to 30 seconds for headers and requests a 300-second server timeout. |
+| Heartbeat | Every 30 seconds by default. Each Online, heartbeat or Offline report shares 10 seconds across the status read and update. |
 | Build user UID | Inclusive positive range through 2147483647 excluding 65534. Wait up to 30 seconds subject to cancellation and remaining Job time. |
 | Memory sampling | Every 2 seconds with a 3-second read deadline |
 | Logs | 256 KiB chunks, 500 ms flush, 4 GiB spool per Job and 30 seconds to drain container logs |

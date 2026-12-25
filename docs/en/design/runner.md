@@ -154,6 +154,15 @@ Dependencies: runner â†’ service/executor/artifact/gateway/container; service â†
 
 Runner accesses ebs-gateway, which forwards unchanged ebs-apiserver resource paths.
 
+Control-plane requests use the following fixed timeouts. Caller cancellation and earlier deadlines take precedence.
+
+| Operation | Timeout and recovery |
+| --- | --- |
+| Ordinary GET, List, POST and PATCH | Up to 30 seconds per call, including Token lookup, one refresh and replay after a 401, and response body reads. Replay does not restart the timer. |
+| Token exchange | Up to 10 seconds per exchange. A timeout wakes waiters; the Token reuse and refresh rules below still apply. |
+| Runner status report | Up to 10 seconds per Online, heartbeat or Offline report, shared by the GET and PATCH. After a failed heartbeat, reread the Runner on the next tick. |
+| Job Watch | Wait up to 30 seconds for response headers after sending the request. For non-2xx responses, allow another 30 seconds to read the error body and preserve the status code and `Retry-After`. The shared HTTP client has no overall timeout, so the ordinary request deadline does not truncate established streams. |
+
 ### 3.1 Obtaining a Runner Token
 
 Use /auth/machine-token with a type=runner MachineAccount; service accounts cannot gain Runner identity. See [Gateway authentication](ebs-gateway.md#machine-token). Do not store a long-lived Runner JWT; exchange provisioned client ID/secret:
@@ -432,9 +441,9 @@ watch /apis/ebs/v1/runners/{runner}/jobs?watch=true&resourceVersion={rv}
 ```
 
 1. Startup/expired resourceVersion: list assigned Jobs, process nonterminal work, retain list version.
-2. Watch from that version with allowWatchBookmarks=true and finite timeoutSeconds, recommended 300.
+2. Watch from that version with `allowWatchBookmarks=true` and a server-side `timeoutSeconds=300`.
 3. ADDED/MODIFIED/DELETED update local state; BOOKMARK advances resourceVersion only.
-4. Normal timeout/network break reconnects from the latest version; 410 requires a full list-watch restart.
+4. After normal stream closure, request timeout or network interruption, list again and watch from the returned version. A 410 restarts list-watch immediately.
 5. 429 respects Retry-After; network errors use jittered exponential backoff; 401 gets one refresh/retry, then identity diagnostics; 403 is authorization/identity failure.
 
 Gateway and apiserver must verify Runner path identity. Server-side filtering is authoritative; hiding other Jobs in the client is insufficient.
