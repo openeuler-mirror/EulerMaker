@@ -74,7 +74,7 @@ func (d *Docker) Pull(ctx context.Context, image string) error {
 
 func (d *Docker) Remove(ctx context.Context, id string) error {
 	_, err := d.client.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true})
-	return err
+	return ignoreContainerNotFound(err)
 }
 
 func (d *Docker) Create(ctx context.Context, spec Spec) (string, error) {
@@ -169,12 +169,12 @@ func (d *Docker) Wait(ctx context.Context, id string) (int, error) {
 func (d *Docker) Stop(ctx context.Context, id string, gracePeriod time.Duration) error {
 	seconds := max(1, int(gracePeriod.Seconds()))
 	_, err := d.client.ContainerStop(ctx, id, client.ContainerStopOptions{Timeout: &seconds})
-	return err
+	return ignoreContainerNotFound(err)
 }
 
 func (d *Docker) Kill(ctx context.Context, id string) error {
 	_, err := d.client.ContainerKill(ctx, id, client.ContainerKillOptions{Signal: "SIGKILL"})
-	return err
+	return ignoreContainerNotFound(err)
 }
 
 // List returns container IDs matching every label, including stopped containers.

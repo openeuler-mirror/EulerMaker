@@ -4,6 +4,8 @@ import (
 	"context"
 	"io"
 	"time"
+
+	"github.com/containerd/errdefs"
 )
 
 type Spec struct {
@@ -43,4 +45,12 @@ type ManagedRuntime interface {
 	List(ctx context.Context, labels map[string]string) ([]string, error)
 	Labels(ctx context.Context, id string) (map[string]string, error)
 	Close() error
+}
+
+// Only cleanup operations can treat a missing container as the desired state.
+func ignoreContainerNotFound(err error) error {
+	if errdefs.IsNotFound(err) {
+		return nil
+	}
+	return err
 }

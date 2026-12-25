@@ -875,6 +875,7 @@ Runner 不需要在 Artifact Manager 已可靠接管普通产物正文后继续�
 
 - Aborted 事件取消执行和普通产物上传（包含 PostRun），CT 执行器依次 Stop、等待既有宽限期、必要时 Kill；shell 执行器需终止整个任务进程组，不能只终止启动 shell 而遗留子进程。
 - 运行时停止/清理使用独立、有上限的 context；Stop/Kill/Wait 都必须有退出边界，不能因后台 Wait 永不返回而永久阻塞。停止失败记录结构化告警，并保留可重试的本地任务/容器记录；实际进程未退出前不释放本地执行占用。
+- Docker 的 `Stop`、`Kill`、`Remove` 收到运行时明确返回的 `NotFound` 时视为幂等成功，不再重试停止已消失的容器。删除前恢复内存统计时，若读取容器标签也返回 `NotFound`，同样视为已删除。其他错误仍按原流程处理；容器不存在不代表构建成功。
 - 日志采集按 `--log-drain-timeout` 尽力排空，随后取消并等待上传 worker 退出；不启动新的日志封账或普通产物扫描/上传。已经提交的远端上传无法保证撤销，已完成 Manifest 不删除；RpmRepo Controller 按 Job phase 排除 Aborted 输入，不能只凭 Manifest Completed 纳入新批次。对已经冻结/发布的批次不承诺回滚。
 - Runner 的 PostRun 与最终状态写入统一携带 resourceVersion；Conflict 或 Unknown 后 GET 确认，发现任一终态即停止全部业务 status 写入，不能将 Aborted 覆盖为 Failed/Succeeded，也不改 endTime/message/产物字段。终态之后的日志清理只更新本地状态或 Artifact Manager，不更新 Job status。
 - 超时引发的执行失败仍按原执行失败流程写 Failed；用户中止以服务端 Aborted 为准，取消异常本身不决定 Job 必须为 Failed。最终写入与 `/abort` 并发时接受服务端先持久化的终态。

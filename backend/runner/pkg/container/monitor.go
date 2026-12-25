@@ -167,7 +167,8 @@ func (m *Monitored) Finalize(ctx context.Context, id string) error {
 
 func (m *Monitored) Remove(ctx context.Context, id string) error {
 	if err := m.Finalize(ctx, id); err != nil {
-		return err
+		// A recovered container can disappear before its labels are read.
+		return ignoreContainerNotFound(err)
 	}
 	if err := m.ManagedRuntime.Remove(ctx, id); err != nil {
 		return err
