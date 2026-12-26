@@ -604,10 +604,11 @@ Artifact 元数据持久化 `idempotencyKey` 和上传元数据，所在目录�
 | 现场状态 | 恢复动作 |
 |----------|----------|
 | Pending Artifact + 临时正文 | 删除临时正文，将 Artifact 标记为 Failed，允许上传元数据相同的请求整文件重传 |
-| Pending Artifact + 最终正文 | 流式复核大小和 SHA-256；匹配则补写 Completed，不匹配则隔离正文，写 `state=Failed`、`failure.code=Corrupted` |
+| Pending Artifact + 最终正文 | 完整读取后复核大小和 SHA-256；匹配则补写 Completed，确认不匹配才隔离正文并写入 Failed/Corrupted |
+| 最终正文暂时不可读或隔离操作失败 | 保留 Pending 和临时正文，返回可重试的 `503 StorageError`，下次访问重新恢复 |
 | 只有临时正文 | 超过 `--temporary-upload-ttl` 后删除 |
 
-已完成上传的幂等重放仍须校验最终正文，不得仅凭 Completed 状态返回成功。全面历史完整性检查不阻塞启动；隔离目录中的正文只能由后台审计或管理员处理。
+已完成上传的幂等重放仍须校验最终正文。打开或读取失败（如权限不足、I/O 中断）不等于文件缺失或摘要不符。提交结果无法确认时登记该 Artifact ID 待恢复；重放遇到读取异常时保留原状态，不覆盖正文。全面历史完整性检查不阻塞启动；隔离目录中的正文只能由后台审计或管理员处理。
 
 <a id="62-提交并完成-job-上传清单"></a>
 
@@ -927,7 +928,7 @@ Content-Type: application/json
 - 正文长度大于索引得出的 `committedBytes` 时，截断未提交尾部并 `fdatasync`。
 - 正文长度小于索引得出的 `committedBytes` 时，将日志流标记为 `Failed/Corrupted`，禁止继续追加和封账。
 - `.combined.json` 与索引汇总不一致且日志仍为 Open 时，以索引为准原子重建汇总字段；终态和失败信息仍以 `.combined.json` 为准。
-- `Finalizing` 状态根据最终 Artifact 元数据和正文是否存在幂等完成或回退到可重试状态。
+- `Finalizing` 的最终 Artifact 校验通过后补写 Completed。确认最终元数据或正文缺失、正文不匹配时，有活动正文则回退 Open，否则写入 Failed/Corrupted。读取元数据、校验正文或检查活动正文时遇到存储异常，保留 Finalizing 和原 Artifact ID，返回可重试的 `503 StorageError`，下次访问继续恢复。
 
 活动日志无自动过期清理参数；Job/OldJob 生命周期通过 10.3 的显式删除处理，不能把 TTL 当成仍在运行的 Job 的安全删除依据。
 
@@ -1538,7 +1539,7 @@ GET /repositories/{project}/builds/{buildName}/{repositoryUID}/{path...}
 |------|------|
 | 清单不存在或未 Completed | 标记 `Failed / ManifestNotReady / retryable=false`，记录对应 `jobName`，不发布目录 |
 | 清单 JSON 损坏或归属不匹配 | 标记 `Failed / ManifestInvalid / retryable=false`，记录对应 `jobName` |
-| 清单读取发生 I/O 错误 | 标记 `Failed / StorageError / retryable=true`，记录对应 `jobName`，允许重试 |
+| 读取清单、产物元数据或 RPM 正文发生 I/O 错误 | 标记 `Failed / StorageError / retryable=true`，记录对应 `jobName`；按原批次重试，不跳过 Job |
 | 基础仓不存在或不是 Ready | `422 BaseRepositoryNotReady` |
 | 同 UID 不同请求 | `409 RepositoryIdentityConflict` |
 | RPM 非法或 spec 无法识别 | 标记 `Failed / PackageMetadataInvalid / retryable=false`，记录对应 `jobName` |
@@ -1548,7 +1549,7 @@ GET /repositories/{project}/builds/{buildName}/{repositoryUID}/{path...}
 | 输入清单或基础仓签名指纹不匹配 | `ManifestSigningMismatch` 或 `BaseRepositorySigningMismatch`，`retryable=false`；清单错误记录来源 `jobName`，不发布目录 |
 | 未完成物化记录的指纹与当前配置不一致 | 标记 `Failed / SigningConfigurationChanged / retryable=true`，保留原指纹，不发布目录 |
 | 磁盘空间不足 | 标记 `Failed / InsufficientStorage / retryable=true`，不发布目录 |
-| 输入 Manifest、Artifact 或基础仓在物化期间到期删除 | 标记 `Failed / MaterializationInputExpired / retryable=false`，不发布目录 |
+| 输入被删除，或完整读取 RPM 后确认大小或 SHA-256 不符 | 标记 `Failed / MaterializationInputExpired / retryable=false`，不发布目录 |
 | 停机或崩溃中断 | 不保证写入统一的中断状态；下次启动按持久化的 Creating 记录恢复 |
 | 提交响应丢失 | 调用方使用相同 UID 查询；禁止生成新 UID 盲目重试 |
 | 状态查询暂时失败 | RpmRepo Controller 指数退避，不重复提交不同请求 |

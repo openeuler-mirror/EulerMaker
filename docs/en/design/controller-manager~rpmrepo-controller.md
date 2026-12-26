@@ -368,7 +368,8 @@ Paths/types are in A.3. See [RPM materialization](artifact-manager.md#8-rpm-repo
 | 200 Failed retryable=false | Nonretryable closure, subject to identified-input handling |
 | 409 RepositoryIdentityConflict | Same UID, different digest; permanent closure and RepositoryCreationFailed warning |
 | 409 RepositoryDeleting | Record deleting; permanent closure, not retry-until-deleted |
-| 410 MaterializationInputExpired | Expired manifest/artifact/base. A persisted failure identifying a current-batch Job permits skipping/rebatching; otherwise close failure |
+| 200 Failed/StorageError | A retryable Manifest, Artifact metadata or RPM read error uses the original checkpoint and retry budget. Never add the Job to skippedJobNames, even when failure.jobName is present |
+| 410 MaterializationInputExpired | Expired input or confirmed RPM size/digest mismatch after a complete read. A persisted failure identifying a current-batch Job permits skipping/rebatching; otherwise close failure |
 | 422 | InvalidRepositoryRequest, RepositoryUIDMismatch, InvalidManifestReference, ManifestNotReady, BaseRepositoryNotReady, ManifestInvalid, ManifestContainsNoPackages, PackageMetadataInvalid, PackageArchitectureMismatch. Only persisted manifest/RPM input failures identifying a current-batch Job may skip it; others close failure |
 | 429 RepositoryQueueFull | Keep checkpoint and wait Retry-After; no accepted new execution, no budget consumed |
 | 503 RepositoryStorageUnavailable | Keep checkpoint; Retry-After or exponential backoff, without budget consumption |

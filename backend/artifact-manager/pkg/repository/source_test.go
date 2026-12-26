@@ -129,6 +129,44 @@ func TestRepositoryArtifactsReadFromInterface(t *testing.T) {
 	}
 }
 
+func TestRepositoryInputVerification(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "package.rpm")
+	if err := os.WriteFile(path, []byte("rpm"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	file := upload.ManifestFile{
+		ArtifactID:   "id",
+		Category:     upload.CategoryArtifact,
+		RelativePath: "packages/package.rpm",
+		Size:         3,
+		SHA256:       "wrong",
+	}
+	manifest := &upload.JobUploadManifest{
+		Project: "project", JobName: "job", State: upload.ManifestCompleted, Files: []upload.ManifestFile{file},
+	}
+	manifest.Digest = upload.ManifestDigest(manifest.Files)
+	artifact := &upload.Artifact{ID: file.ArtifactID, State: upload.Completed, Size: file.Size, SHA256: file.SHA256}
+	for _, tc := range []struct {
+		name, path, code string
+		status           int
+		retryable        bool
+	}{
+		{"read failure", dir, "StorageError", 503, true},
+		{"missing", path + ".missing", "MaterializationInputExpired", 410, false},
+		{"mismatch", path, "MaterializationInputExpired", 410, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := &memoryArtifactReader{manifest: manifest, artifact: artifact, path: tc.path}
+			_, err := repositoryArtifacts(reader, "project", []ManifestReference{{JobName: "job"}}, "")
+			var got *Error
+			if !errors.As(err, &got) || got.Code != tc.code || got.Status != tc.status || got.Retryable != tc.retryable || got.JobName != "job" {
+				t.Fatalf("input verification: %#v", err)
+			}
+		})
+	}
+}
+
 func TestRepositoryArtifactsIdentifyBadManifest(t *testing.T) {
 	const project, job = "project", "job"
 	ref := []ManifestReference{{JobName: job}}

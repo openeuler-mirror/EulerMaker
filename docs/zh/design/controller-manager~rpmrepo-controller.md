@@ -449,7 +449,8 @@ Manager context 已取消时返回零值 + `ctx.Err()`，停止后续请求，�
 | `200` + `Failed{retryable=false}` | 相同请求处于不可重试 `Failed` | 不可重试失败收口 |
 | `409 RepositoryIdentityConflict` | 同 `repositoryUID` 不同请求摘要 | 不可重试失败收口，并记录 `reason=RepositoryCreationFailed` 告警（程序错误或需人工介入） |
 | `409 RepositoryDeleting` | 该 `repositoryUID` 的记录正在删除（`Deleting`） | 不可重试失败收口（`FailureInfo.retryable=false`）；删除完成后重放会新建记录，但本设计不用重放等待删除收尾 |
-| `410 MaterializationInputExpired` | Manifest、Artifact 或基础仓已过期 | 物化记录带本批 `failure.jobName` 时跳过对应 Job 并重新组批；否则失败收口 |
+| `200` + `Failed/StorageError` | 清单、产物元数据或 RPM 正文读取异常，`retryable=true` | 即使带有本批 `failure.jobName`，也按原检查点和重试预算重试，不写入 `skippedJobNames` |
+| `410 MaterializationInputExpired` | 输入已失效，或完整读取 RPM 后确认大小、摘要不符 | 物化记录带本批 `failure.jobName` 时跳过对应 Job 并重新组批；否则失败收口 |
 | `422` | `InvalidRepositoryRequest` / `RepositoryUIDMismatch` / `InvalidManifestReference`（请求字段非法、UID 计算不一致、Manifest 引用重复）、`ManifestNotReady`、`BaseRepositoryNotReady`、`ManifestInvalid`、`ManifestContainsNoPackages`、`PackageMetadataInvalid`、`PackageArchitectureMismatch` | 已落盘的物化记录带本批 `failure.jobName` 且错误码属于清单或 RPM 输入错误时跳过对应 Job；其它情况失败收口 |
 | `429 RepositoryQueueFull` | 服务端队列已满 | 保留 `repository.transition`，按 `Retry-After` 重入；服务端未接受新执行尝试，因此**不消耗**重试预算 |
 | `503 RepositoryStorageUnavailable` | 服务不可用或停机中 | 保留 `repository.transition`，按 `Retry-After` 或指数退避重入；服务端未接受新执行尝试，因此**不消耗**重试预算 |

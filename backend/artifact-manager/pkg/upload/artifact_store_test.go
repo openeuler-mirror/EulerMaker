@@ -31,6 +31,88 @@ func pendingJob(t *testing.T, s *Store, job string) *Artifact {
 	return a
 }
 
+// A directory at the file path makes reads fail even when tests run as root.
+func blockFileRead(t *testing.T, path string) func() {
+	t.Helper()
+	if err := os.Rename(path, path+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		t.Helper()
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(path+".saved", path); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestPendingArtifactReadFailure(t *testing.T) {
+	for _, scenario := range []string{"restart", "uncertain commit"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			s, err := NewStore(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := pendingJob(t, s, "job")
+			restore := blockFileRead(t, s.ArtifactPath(a))
+			if scenario == "restart" {
+				s, err = NewStore(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if !s.DeferUploadRecovery("project", "job", a) {
+				t.Fatal("unreadable commit treated as uncommitted")
+			}
+			if _, err := s.GetJobArtifact("project", "job", a.ID); !errors.Is(err, ErrJobRecovery) {
+				t.Fatalf("expected retryable recovery error: %v", err)
+			}
+			got, err := s.readArtifact("project", "job", a.ID)
+			if err != nil || got.State != Pending || got.Failure != nil {
+				t.Fatalf("pending artifact changed: %+v, %v", got, err)
+			}
+			if _, err := os.Stat(filepath.Join(filepath.Dir(s.ArtifactPath(a)), ".quarantine")); !os.IsNotExist(err) {
+				t.Fatalf("unexpected quarantine: %v", err)
+			}
+			restore()
+			got, err = s.GetJobArtifact("project", "job", a.ID)
+			if err != nil || got.State != Completed || got.Failure != nil {
+				t.Fatalf("recovery after storage repair: %+v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestUploadReplayReadFailure(t *testing.T) {
+	s, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := pendingJob(t, s, "job")
+	if err := s.completeArtifact("project", "job", a); err != nil {
+		t.Fatal(err)
+	}
+	meta := UploadMetadata{Category: a.Category, FileName: a.FileName, RelativePath: a.RelativePath, Size: a.Size, SHA256: a.SHA256}
+	restore := blockFileRead(t, s.ArtifactPath(a))
+	if _, _, err := s.BeginUpload("project", "job", "key", meta, 1024); !errors.Is(err, ErrJobRecovery) {
+		t.Fatalf("expected retryable replay error: %v", err)
+	}
+	got, err := s.readArtifact("project", "job", a.ID)
+	if err != nil || got.State != Completed {
+		t.Fatalf("replay reset completed artifact: %+v, %v", got, err)
+	}
+	restore()
+	got, replay, err := s.BeginUpload("project", "job", "key", meta, 1024)
+	if err != nil || !replay || got.ID != a.ID {
+		t.Fatalf("replay after storage repair: %+v, %t, %v", got, replay, err)
+	}
+}
+
 func TestFailedUploadPersistenceRecovery(t *testing.T) {
 	s, err := NewStore(t.TempDir())
 	if err != nil {

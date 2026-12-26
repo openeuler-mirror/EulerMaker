@@ -934,7 +934,13 @@ func TestReconcileBuildReplaysRetryableFailureWithinBudget(t *testing.T) {
 	artifacts := NewFakeArtifactManager()
 	updatedAt := time.Date(2026, 9, 21, 9, 59, 0, 0, time.UTC)
 	artifacts.GetRepositoryFunc = func(_ context.Context, _, _ string, repositoryUID string) (RepositoryResponse, error) {
-		return RepositoryResponse{RepositoryUID: repositoryUID, State: RepositoryFailed, Attempt: 1, Failure: &FailureInfo{Retryable: true}, UpdatedAt: updatedAt}, nil
+		return RepositoryResponse{
+			RepositoryUID: repositoryUID,
+			State:         RepositoryFailed,
+			Attempt:       1,
+			Failure:       &FailureInfo{Code: "StorageError", JobName: "job-a", Retryable: true},
+			UpdatedAt:     updatedAt,
+		}, nil
 	}
 	artifacts.SubmitRepositoryFunc = func(_ context.Context, req CreateRepositoryRequest) (RepositoryResponse, error) {
 		return RepositoryResponse{RepositoryUID: req.RepositoryUID, State: RepositoryCreating, Attempt: 2, PollAfterSeconds: 5, UpdatedAt: time.Now()}, nil

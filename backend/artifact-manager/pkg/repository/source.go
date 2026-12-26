@@ -69,6 +69,9 @@ func repositoryArtifacts(s ArtifactReader, project string, refs []ManifestRefere
 	}
 	for _, artifact := range result {
 		if err := fileutil.VerifyFile(artifact.Path, artifact.Metadata.Size, artifact.Metadata.SHA256); err != nil {
+			if fileutil.IsVerificationIOError(err) {
+				return nil, &Error{Code: "StorageError", Status: 503, Retryable: true, JobName: artifact.JobName}
+			}
 			return nil, &Error{Code: "MaterializationInputExpired", Status: 410, JobName: artifact.JobName}
 		}
 	}
