@@ -23,7 +23,7 @@ func TestLogOperationsUseJobLock(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.AppendLog("project", "job", "runner", 0, []byte("log"), hashText("log")); err != nil {
+			if _, err := s.AppendLog("project", "job", "runner", 0, []byte("log"), hashText("log"), 1<<20); err != nil {
 				t.Fatal(err)
 			}
 			var manifest CompleteManifestRequest
@@ -47,7 +47,7 @@ func TestLogOperationsUseJobLock(t *testing.T) {
 				var err error
 				switch operation {
 				case "append":
-					_, err = s.AppendLog("project", "job", "runner", 1, []byte("more"), hashText("more"))
+					_, err = s.AppendLog("project", "job", "runner", 1, []byte("more"), hashText("more"), 1<<20)
 				case "query":
 					_, err = s.GetLog("project", "job")
 				case "content":
@@ -78,7 +78,7 @@ func TestLogOperationsUseJobLock(t *testing.T) {
 			// The same Job name in a different Project must remain independent.
 			other := make(chan error, 1)
 			go func() {
-				_, err := s.AppendLog("other-project", "job", "runner", 0, []byte("log"), hashText("log"))
+				_, err := s.AppendLog("other-project", "job", "runner", 0, []byte("log"), hashText("log"), 1<<20)
 				if err == nil {
 					_, err = s.CompleteLog("other-project", "job", "runner", CompleteLogRequest{
 						Stream: "combined", LastSequence: 0, Size: 3, SHA256: hashText("log"),
@@ -104,7 +104,7 @@ func TestOpenLogSnapshotSurvivesAppendCompletionAndDeletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.AppendLog("project", "job", "runner", 0, []byte("first"), hashText("first")); err != nil {
+	if _, err := s.AppendLog("project", "job", "runner", 0, []byte("first"), hashText("first"), 1<<20); err != nil {
 		t.Fatal(err)
 	}
 	f, snapshot, err := s.OpenLog("project", "job")
@@ -112,7 +112,7 @@ func TestOpenLogSnapshotSurvivesAppendCompletionAndDeletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	if _, err := s.AppendLog("project", "job", "runner", 1, []byte("next"), hashText("next")); err != nil {
+	if _, err := s.AppendLog("project", "job", "runner", 1, []byte("next"), hashText("next"), 1<<20); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.CompleteLog("project", "job", "runner", CompleteLogRequest{
@@ -143,13 +143,13 @@ func TestReplayLogDuringAppendAndCompletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.AppendLog("project", "job", "runner", 0, []byte("log"), hashText("log")); err != nil {
+	if _, err := s.AppendLog("project", "job", "runner", 0, []byte("log"), hashText("log"), 1<<20); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
 	go func() {
 		for seq := int64(1); seq < 16; seq++ {
-			if _, err := s.AppendLog("project", "job", "runner", seq, []byte("log"), hashText("log")); err != nil {
+			if _, err := s.AppendLog("project", "job", "runner", seq, []byte("log"), hashText("log"), 1<<20); err != nil {
 				done <- err
 				return
 			}
@@ -218,6 +218,53 @@ func waitLogOperation(t *testing.T, done <-chan error) {
 	}
 }
 
+func TestAppendLogDeduplicationWindow(t *testing.T) {
+	s, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed a full index without syncing each test chunk individually.
+	const count = logDedupeWindow + 1
+	body, index, meta := s.LogPaths("project", "job")
+	l := LogStream{
+		SchemaVersion: 1, Project: "project", JobName: "job", RunnerName: "runner",
+		Stream: "combined", State: LogOpen, NextSequence: count, CommittedBytes: count,
+	}
+	if err := fileutil.AtomicJSON(meta, l); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(body, bytes.Repeat([]byte("x"), count), 0640); err != nil {
+		t.Fatal(err)
+	}
+	var records bytes.Buffer
+	enc := json.NewEncoder(&records)
+	for seq := range int64(count) {
+		if err := enc.Encode(LogChunkRecord{Sequence: seq, StartOffset: seq, Size: 1, SHA256: hashText("x")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(index, records.Bytes(), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.AppendLog("project", "job", "runner", 1, []byte("x"), hashText("x"), count); err != nil || got.NextSequence != count {
+		t.Fatalf("oldest replay in window: %+v, %v", got, err)
+	}
+	for _, test := range []struct {
+		runner string
+		seq    int64
+		want   string
+	}{
+		{"runner", 0, "SequenceConflict"},
+		{"other", 1, "JobIdentityConflict"},
+		{"runner", count, "LogQuotaExceeded"},
+	} {
+		_, err := s.AppendLog("project", "job", test.runner, test.seq, []byte("x"), hashText("x"), count)
+		if err == nil || err.Error() != test.want {
+			t.Fatalf("runner=%s seq=%d error=%v, want %s", test.runner, test.seq, err, test.want)
+		}
+	}
+}
+
 func TestConcurrentLogRetriesAndSubscriptions(t *testing.T) {
 	s, err := NewStore(t.TempDir())
 	if err != nil {
@@ -235,7 +282,7 @@ func TestConcurrentLogRetriesAndSubscriptions(t *testing.T) {
 				attempts := make(chan error, 4)
 				for range 4 {
 					go func() {
-						_, err := s.AppendLog("project", job, "runner", seq, []byte("log"), hashText("log"))
+						_, err := s.AppendLog("project", job, "runner", seq, []byte("log"), hashText("log"), 9)
 						attempts <- err
 					}()
 				}
@@ -279,7 +326,7 @@ func TestJobLogLayoutSurvivesRestartAndCompletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	data := []byte("hello")
-	if _, err := s.AppendLog("project", "job", "runner", 0, data, hashText(string(data))); err != nil {
+	if _, err := s.AppendLog("project", "job", "runner", 0, data, hashText(string(data)), 1<<20); err != nil {
 		t.Fatal(err)
 	}
 	jobDir := filepath.Join(root, "artifacts/project/jobs/job")
@@ -306,7 +353,7 @@ func TestJobLogLayoutSurvivesRestartAndCompletion(t *testing.T) {
 	if content, err := os.ReadFile(body); err != nil || !bytes.Equal(content, data) {
 		t.Fatalf("recovered log body: %q, %v", content, err)
 	}
-	if _, err := s.AppendLog("project", "job", "runner", 1, data, hashText(string(data))); err != nil {
+	if _, err := s.AppendLog("project", "job", "runner", 1, data, hashText(string(data)), 1<<20); err != nil {
 		t.Fatal(err)
 	}
 	a, err := s.CompleteLog("project", "job", "runner", CompleteLogRequest{
@@ -368,7 +415,7 @@ func TestLogMetadataReadOnDemand(t *testing.T) {
 		t.Fatal(err)
 	}
 	chunk := []byte("hello")
-	l, err := s.AppendLog("project", "job", "runner", 0, chunk, hashText(string(chunk)))
+	l, err := s.AppendLog("project", "job", "runner", 0, chunk, hashText(string(chunk)), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -381,7 +428,7 @@ func TestLogMetadataReadOnDemand(t *testing.T) {
 	if err != nil || loaded.RunnerName != l.RunnerName {
 		t.Fatalf("disk metadata: %+v", loaded)
 	}
-	if _, err := s.AppendLog("project", "job", l.RunnerName, 1, chunk, hashText(string(chunk))); err != nil {
+	if _, err := s.AppendLog("project", "job", l.RunnerName, 1, chunk, hashText(string(chunk)), 1<<20); err != nil {
 		t.Fatal(err)
 	}
 	complete := CompleteLogRequest{Stream: "combined", LastSequence: 1, Size: 10, SHA256: hashText("hellohello")}
@@ -414,7 +461,7 @@ func TestFinalizingLogVerification(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.AppendLog("project", "job", "runner", 0, []byte("log"), hashText("log")); err != nil {
+			if _, err := s.AppendLog("project", "job", "runner", 0, []byte("log"), hashText("log"), 1<<20); err != nil {
 				t.Fatal(err)
 			}
 			request := CompleteLogRequest{Stream: "combined", LastSequence: 0, Size: 3, SHA256: hashText("log")}
@@ -499,7 +546,7 @@ func TestRestartSkipsCompletedLogVerification(t *testing.T) {
 				t.Fatal(err)
 			}
 			data := []byte("completed log")
-			if _, err := store.AppendLog("project", "job", "runner", 0, data, hashText(string(data))); err != nil {
+			if _, err := store.AppendLog("project", "job", "runner", 0, data, hashText(string(data)), 1<<20); err != nil {
 				t.Fatal(err)
 			}
 			artifact, err := store.CompleteLog("project", "job", "runner", CompleteLogRequest{
@@ -552,7 +599,7 @@ func TestRestartWithMissingOpenLogBody(t *testing.T) {
 		t.Fatal(err)
 	}
 	data := []byte("open log")
-	if _, err := store.AppendLog("project", "job", "runner", 0, data, hashText(string(data))); err != nil {
+	if _, err := store.AppendLog("project", "job", "runner", 0, data, hashText(string(data)), 1<<20); err != nil {
 		t.Fatal(err)
 	}
 	body, _, _ := store.LogPaths("project", "job")
@@ -582,7 +629,7 @@ func TestLogAppendRecoversInterruptedWrite(t *testing.T) {
 			if stage == "empty-index" {
 				next = nil
 			}
-			l, err := s.AppendLog("project", "job", "runner", 0, first, hashText(string(first)))
+			l, err := s.AppendLog("project", "job", "runner", 0, first, hashText(string(first)), 1<<20)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -605,7 +652,7 @@ func TestLogAppendRecoversInterruptedWrite(t *testing.T) {
 			}
 			// The request failed after writing the body/index but before committing metadata.
 			s.logRecovery[logKey("project", "job", "combined")] = struct{}{}
-			l, err = s.AppendLog("project", "job", "runner", 1, next, hashText(string(next)))
+			l, err = s.AppendLog("project", "job", "runner", 1, next, hashText(string(next)), int64(len(first)+len(next)))
 			if err != nil || l.NextSequence != 2 || l.CommittedBytes != int64(len(first)+len(next)) {
 				t.Fatalf("retry: %+v, %v", l, err)
 			}
@@ -631,13 +678,13 @@ func TestLogAppendRetriesAfterIndexWriteFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	data := []byte("first chunk")
-	if _, err := s.AppendLog("project", "job", "runner", 0, data, hashText(string(data))); err == nil {
+	if _, err := s.AppendLog("project", "job", "runner", 0, data, hashText(string(data)), 1<<20); err == nil {
 		t.Fatal("expected index write failure")
 	}
 	if err := os.Remove(index); err != nil {
 		t.Fatal(err)
 	}
-	l, err := s.AppendLog("project", "job", "runner", 0, data, hashText(string(data)))
+	l, err := s.AppendLog("project", "job", "runner", 0, data, hashText(string(data)), 1<<20)
 	if err != nil || l.NextSequence != 1 {
 		t.Fatalf("retry first chunk: %+v, %v", l, err)
 	}

@@ -746,16 +746,19 @@ A request contains raw bytes for one sequence, optionally gzip-compressed. Seque
 }
 ```
 
+HTTP handles authentication, headers, decompression, chunk size and digest checks without pre-reading log status. Under one Job lock, the Store loads and recovers the stream as needed, checks Runner ownership, stream state, sequence and replay eligibility, then checks total capacity only for new chunks and commits the append. A rejected first append does not create a stream.
+
 | Condition | Result |
 |---|---|
-| sequence == nextSequence | Verify, append, persist, return 200 |
-| Earlier sequence, matching recorded digest | Idempotent 200, no duplicate append |
-| Earlier sequence, different digest | 409 SequenceConflict |
+| sequence == nextSequence and the resulting size is within `--max-log-size` | Append, persist, return 200 |
+| A new chunk, including the first, would exceed the decompressed byte limit | 413 LogQuotaExceeded, no progress change |
+| Matching sequence, size and SHA-256 within the last 1024 committed chunks | 200 with current progress even at capacity; no duplicate write or SSE event |
+| Older than the window or size/digest mismatch | 409 SequenceConflict with nextSequence |
 | Later sequence | 409 SequenceGap with expected nextSequence |
 | Already Completed | 409 LogAlreadyFinalized |
-| URL/request/stored Job identity differs | 409 JobIdentityConflict |
+| Request Runner differs from the stored Runner | 409 JobIdentityConflict |
 
-Do not buffer out-of-order chunks. On SequenceGap, Runner retransmits from returned nextSequence. Keep sequence, size and SHA-256 for the last 1024 chunks for duplicate checks; older duplicates return 409, requiring status query and continuation from nextSequence.
+Do not buffer out-of-order chunks. The deduplication window limits replay eligibility, not the persistent index. On a sequence conflict or gap, clients should query status and resume from nextSequence and committedBytes.
 
 Submit serially per stream and retain unacknowledged bytes. Unknown outcomes retry identical sequence/body. Handle 429/503 with Retry-After and exponential backoff. Runner defines flushing, buffering and spill-to-disk policy in its [design](runner.md).
 
@@ -1767,7 +1770,7 @@ These are required checks, not evidence that every scenario has automated covera
 | Upload crash | 5.1.2: inject failures around temporary sync, rename and metadata; no duplication/discard of committed content |
 | Sealing versus active uploads | 5.2: freeze, original/final digest separation, identical retry/conflict, no seal on signing failure, log-only manifests |
 | Signing recovery | 5.2.1: crash around signed-copy persistence, lost response, restart/fingerprint change, global limits/full queue, final downloads and cleanup races |
-| Log acknowledgement loss | 6.2: same-sequence replay and recovery from durable index before summary update |
+| Log acknowledgement loss | 6.2: enforce quota from the first chunk, replay within the window even at capacity, recover from durable index before summary update |
 | Job lock lifetime | 10.1: same-Job serialization, cross-Project same-name independence, waiter references, idle-lock removal and race checks |
 | Concurrent log reads/SSE | Snapshot-limited replay/open handles through append/seal/delete; single chunk event under retries; remove empty subscriptions |
 | Log corruption/finalization crash | 6.2.5–6.2.6: incomplete index, short body, empty log and post-move interruption recover or mark corrupt |
@@ -2061,8 +2064,8 @@ type ReleaseResponse struct {
 | Different Manifest after freeze/completion | 409 ManifestConflict; preserve original input/manifest |
 | Unknown sealing outcome | GET unique Manifest; confirm Completed/uploadDigest; 5.2 governs signing/retry |
 | Log sequence gap | 409 with nextSequence; retransmit there |
-| Duplicate log sequence/matching digest | Existing acknowledgement, no append |
-| Duplicate sequence/different digest | 409, no mutation |
+| Duplicate log sequence | Acknowledge identical chunks within the window per 6.2.1; otherwise 409, no mutation |
+| New log bytes exceed total capacity | 413, no mutation |
 | Final log size/digest mismatch | 422, retain active content for query/retry |
 | SSE replay window exceeded | 409; fill via active-log Range |
 | SSE network interruption | Browser Last-Event-ID reconnect, next sequence |
