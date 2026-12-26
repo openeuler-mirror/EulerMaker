@@ -35,6 +35,25 @@ func (c cleanupPages) GetWithFields(_ context.Context, gvr schema.GroupVersionRe
 	return c.get(gvr, project, name, fields)
 }
 
+func TestGetScriptReadsOnlyMetadata(t *testing.T) {
+	script := &ebsv1.Script{ObjectMeta: metav1.ObjectMeta{Name: "rpmbuild", UID: "script-uid", ResourceVersion: "42"}}
+	client := &apiClient{client: cleanupPages{get: func(gvr schema.GroupVersionResource,
+		project, name, fields string) (runtime.Object, error) {
+		if gvr != source.ScriptsGVR || project != "" || name != script.Name || fields != "metadata" {
+			t.Fatalf("unexpected Script read: %v %s/%s fields=%q", gvr, project, name, fields)
+		}
+		return script, nil
+	}}}
+	ctx := context.Background()
+	if got, err := client.GetScript(ctx, script.Name); err != nil || got.UID != script.UID || got.ResourceVersion != "42" {
+		t.Fatalf("GetScript = %+v, %v", got, err)
+	}
+	script.ResourceVersion = ""
+	if _, err := client.GetScript(ctx, script.Name); err == nil {
+		t.Fatal("accepted Script without resourceVersion")
+	}
+}
+
 func TestCleanupTypedReads(t *testing.T) {
 	for _, resource := range []string{"jobs", "buildgraphs", "rpmrepos"} {
 		t.Run(resource, func(t *testing.T) {

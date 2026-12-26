@@ -215,6 +215,7 @@ func TestUnparsableSpecConfigValidation(t *testing.T) {
 			bi := testBuildInfoObj(ebsv1.BuildInfoPending)
 			bi.Spec.BuildPayload = tt.payload
 			round := &reconcileRound{key: testNS + "/" + testBuild, current: bi}
+			mustParseBuildPayload(t, round)
 			a := dependEntry("a")
 			a.BuildRequires = map[string]ebsv1.VersionConstraint{"dependency": {}}
 			b := dependEntry("b")

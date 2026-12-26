@@ -9,8 +9,6 @@ import (
 	"strings"
 	"sync"
 
-	yaml "gopkg.in/yaml.v2"
-
 	"controller-manager/pkg/clients/gitserver"
 	"controller-manager/pkg/controller"
 	"controller-manager/pkg/controllers/buildinfo/rpmver"
@@ -99,6 +97,18 @@ func (c *Controller) currentSnapshot(
 	return nil, true, controller.ReconcileResult{}, err
 }
 
+// Cached spec dependencies can skip assembly, so dispatch may be the first lookup.
+func (r *reconcileRound) packageRepo(snapshot *ebsv1.Snapshot, name string) *ebsv1.PackageRepo {
+	if r.reposByName == nil {
+		repos := snapshot.Spec.PackageRepos
+		r.reposByName = make(map[string]*ebsv1.PackageRepo, len(repos))
+		for i := range repos {
+			r.reposByName[repos[i].Name] = &repos[i]
+		}
+	}
+	return r.reposByName[name]
+}
+
 // assembleSpecDepends runs the full assembly. Pending rounds re-assemble and overwrite the cache; Processing rounds
 // reuse a cache hit without any download. The caller has already obtained the current Snapshot for the round.
 func (c *Controller) assembleSpecDepends(
@@ -118,22 +128,18 @@ func (c *Controller) assembleSpecDepends(
 
 	asm.selected = packageSelections(round.build.Spec.Packages)
 	repos := enumerateRepos(round, snapshot, asm.selected)
-	originURLs := make(map[string]string, len(snapshot.Spec.PackageRepos))
-	for _, repo := range snapshot.Spec.PackageRepos {
-		originURLs[repo.Name] = repo.URL
-	}
 	arch := round.build.Spec.Arch
-	macros := payloadMacros(round.current.Spec.BuildPayload)
+	macros := stringList(round.payload["macros"])
 	merged := map[string]specparse.SpecDepend{}
 	var commitMissing []string
 	var readyRepos []repoParseInput
 
 	for _, repo := range repos {
-		originURL, declared := originURLs[repo]
+		declared := round.packageRepo(snapshot, repo)
 		entry, ok := snapshot.Status.PackageRepoStatuses[repo]
 		if !ok {
 			// An undeclared seed is invalid; a declared repo without status may still be resolving.
-			if !declared {
+			if declared == nil {
 				asm.prepareFailed(repo, "", "repository not in packageRepos")
 				commitMissing = append(commitMissing, repo+" (not in packageRepos)")
 				continue
@@ -157,14 +163,14 @@ func (c *Controller) assembleSpecDepends(
 			asm.incomplete = true
 			continue
 		}
-		if originURL == "" {
+		if declared == nil || declared.URL == "" {
 			asm.prepareFailed(repo, "", "origin URL missing from packageRepos")
 			commitMissing = append(commitMissing, repo+" (origin URL missing from packageRepos)")
 			continue
 		}
 		readyRepos = append(readyRepos, repoParseInput{
 			name:      repo,
-			originURL: originURL,
+			originURL: declared.URL,
 			status:    entry,
 			files:     asm.selected[repo],
 		})
@@ -258,7 +264,7 @@ func (c *Controller) assembleSpecDepends(
 // ignoreBuildRequires applies the BuildInfo's frozen spec-name list to the assembled view, not to the raw spec-file
 // cache. Parsing still happens for every spec; only the controller's build-dependency decisions change.
 func (c *Controller) ignoreBuildRequires(round *reconcileRound, depends map[string]specparse.SpecDepend) {
-	value, exists := c.parseBuildPayload(round.key, round.current.Spec.BuildPayload)["unparsable_spec"]
+	value, exists := round.payload["unparsable_spec"]
 	if !exists {
 		return
 	}
@@ -454,33 +460,6 @@ func (c *Controller) handleGitFailure(
 	// Deterministic failures never make the round incomplete.
 	return true
 }
-
-// parseBuildPayload decodes BuildInfo.spec.buildPayload:
-// YAML to map; a parse failure or a non-map root yields {} plus a warning
-// (prefer silently disabled would skew edge building — keep a trace).
-func (c *Controller) parseBuildPayload(key, raw string) map[string]any {
-	if strings.TrimSpace(raw) == "" {
-		return map[string]any{}
-	}
-	var decoded map[string]any
-	if err := yaml.Unmarshal([]byte(raw), &decoded); err != nil || decoded == nil {
-		c.logf(key, "BuildPayloadParseFailed", "buildPayload decode failed, using empty base: %v", err)
-		return map[string]any{}
-	}
-	return decoded
-}
-
-// payloadMacros extracts the buildPayload macros list for specparse --load; a non-list macros key yields nil.
-func payloadMacros(raw string) []string {
-	var decoded map[string]any
-	if err := yaml.Unmarshal([]byte(raw), &decoded); err != nil || decoded == nil {
-		return nil
-	}
-	return stringList(decoded["macros"])
-}
-
-// payloadPrefer extracts the buildPayload prefer list; a non-list prefer key yields nil.
-func payloadPrefer(base map[string]any) []string { return stringList(base["prefer"]) }
 
 func stringList(value any) []string {
 	items, ok := value.([]any)

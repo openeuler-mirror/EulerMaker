@@ -877,7 +877,7 @@ Access ebs-apiserver through A.1's typed Client. This matrix defines paths, perm
 | Project | GetProject | `/apis/ebs/v1/projects/{project}` | Read-only metadata,status.phase once per round for guards/Artifact instance (B.6) |
 | Config/build-resource | GetBuildResourceContent | `/apis/ebs/v1/configs/build-resource` | Read-only shared batch resource rules; [Config matching](data-models~config.md#32-matching-and-validation), E-27 recovery |
 | Config/services | Shared provider | `GET /apis/ebs/v1/configs/services` | Read-only, shared Git/Artifact resolution per round |
-| Script | GetScript | `GET /apis/ebs/v1/scripts/{name}` (cluster-scoped) | Read-only before first new Job in round; copy observed name/UID/resourceVersion to one scriptRefs element; failure blocks creation |
+| Script | GetScript | `GET /apis/ebs/v1/scripts/{name}?includeFields=metadata` (cluster-scoped) | Read-only before first new Job in round; copy observed name/UID/resourceVersion to one scriptRefs element; failure blocks creation |
 
 ### B.2 BuildInfo (read/write main resource)
 
@@ -898,7 +898,9 @@ specDepends is an in-memory parsed view, never written to BuildInfo.spec (6.2.2/
 - **Image string:** required, immutable, resolved/frozen by Build Controller. Use directly without Config/build-target reread. [Config design](data-models~config.md) defines tag/digest immutability limits.
 - **BuildPayload string:** copied at creation and unaffected by later Project edits. YAML supplies prefer (graph/per-Job calculation), macros (parsing), unparsable_spec (dependency override), and recognized Job settings. preinstall passes unchanged for default-script processing before dnf builddep. Repository-name lists use_root/use_xz/unuse_gcc_secure become optional per-Job booleans. Unknown keys are not forwarded; resources come from Config/build-resource, not this payload. Invalid YAML/non-map stops under E-31, never an empty-map fallback. Empty string means unconfigured.
 
-rpmbuild_script selects a global Script, defaulting to rpmbuild when absent/empty. Validate string type and DNS subdomain name in the entry guard, not at first dispatch; invalid values use E-31. Read Script only before the first new Job in each round, sharing name/UID/resourceVersion across the batch; reread next round. Existing-Job confirmation does not read Script. Transient Script GET errors retry as reads, not payload validation failures. Do not pass rpmbuild_script into payload. Observed references do not freeze the body Runner later executes.
+After parent and stop guards pass, decode `BuildInfo.spec.buildPayload` once per round. Spec parsing, graph construction and Job dispatch share the read-only map and the ordered `prefer` list. Invalid YAML, a non-map root or an invalid script selection stops dispatch under E-31.
+
+`rpmbuild_script` must be a string. Default to `rpmbuild` when absent or blank; otherwise require a DNS subdomain name. Read only Script `metadata` before the first new Job in a round. Share the observed name, UID and resourceVersion across that batch and reread as needed next round. Confirming an existing Job requires no Script read. Retry transient GET failures as read errors, not configuration errors. Do not forward `rpmbuild_script` in the Job payload. The reference does not freeze the script body Runner executes.
 
 SpecDepend is a controller-internal specparse/cache type, not public API:
 
@@ -1008,7 +1010,7 @@ status:                                            # apiserver forces initial Pe
 
 **Payload construction:**
 
-1. Decode validated frozen buildPayload YAML as a map; invalid input stops under E-31, never `{}` fallback. Start an empty Job payload. Read only macros, preinstall, skip_check, prefer, use_root, use_xz, unuse_gcc_secure, and repo. Copy macros/preinstall unchanged when present; the script validates types and loads macros for root/non-root users ([environment parameters](data-models~script.md#build-environment-parameters)). On each dispatch, including retries, set `skip_check: true` only if the frozen list is `["*"]` or contains the exact, case-sensitive `specName`. Otherwise omit the field. Compute prefer rather than forwarding it. Convert the three repository-name lists to optional booleans; normalize repo. Do not forward unparsable_spec, rpmbuild_script, cpu, memory, or unknown keys.
+1. Start an empty Job payload using the map decoded at round entry (B.2.2). Read only macros, preinstall, skip_check, prefer, use_root, use_xz, unuse_gcc_secure, and repo. Copy macros/preinstall unchanged when present; the script validates types and loads macros for root/non-root users ([environment parameters](data-models~script.md#build-environment-parameters)). On each dispatch, including retries, set `skip_check: true` only if the frozen list is `["*"]` or contains the exact, case-sensitive `specName`. Otherwise omit the field. Compute prefer rather than forwarding it. Convert the three repository-name lists to optional booleans; normalize repo. Do not forward unparsable_spec, rpmbuild_script, cpu, memory, or unknown keys.
 2. Derive fields from this round's in-memory specDepends and fixed Snapshot:
    - spec_name is the map key, not the redundant entry field; package_name is repoName (always present); spec_file_name is the basename.
    - origin_url is the matched Snapshot repository's original URL, for all types. origin_ref is its ref or Snapshot.defaultRef, or empty if both empty. Preserve full branch/tag/PR references; user payload cannot override them. The reference is context only; commit_id pins sources ([source contract](data-models~script.md#source-inputs-and-retrieval)).
@@ -1045,6 +1047,8 @@ status:                                            # apiserver forces initial Pe
 #### Multi-source dispatch
 
 Parse, graph, and dispatch only package entries satisfying SourcesReady(). Source preparation failure is PrepareFailed with source diagnostics, not ArchUnsupported.
+
+Index `Snapshot.spec.packageRepos` by repository name on demand, at most once per round. Spec dependency assembly and Job dispatch share this index. If a Processing round skips assembly on a `specDepends` cache hit, dispatch builds the index from the current Snapshot, never from a previous round.
 
 Consume complete successful package Snapshots without rereading Project/manifests or resolving refs. Query `includeFields=metadata,spec.defaultRef,spec.packageRepos,status.packageRepoStatuses`, retaining sourceManifest/sources. [Data models](data-models.md#multi-source-snapshots-and-execution-plans) defines immutable source_plan and same-package multi-spec rules. Put main first, associated sources sorted by name, exports/exclude normalized, without mutating Snapshot. Confirmed no-manifest input omits source_plan and uses top-level clone_url/commit_id. A manifest, including empty/main-only manifests, emits the plan with manifest_present=true.
 
@@ -1291,7 +1295,7 @@ If the selected provider specName belongs to this build set, add `outDep[provide
 3. A provider in the build set adds `installInDep[S][provider] = versionConst` and appends S to the shared outDep. Filter self-install edges: subpackages from one spec can depend on one another within one build. This differs from build-time self-provision. Missing install providers add neither edges nor dispatch gates; runtime install validation supplies the fallback (6.4.6).
 4. RpmMeta.requires comes from standard repository XML (B.10). The two-stage static/runtime treatment of remaining dependencies, newly formed cycles, and convergence is defined in 6.4.6.
 
-**buildPayload decoding:** YAML must decode to a map. Failure or a non-map value sets BuildPayloadInvalid and stops dispatch under E-31; never silently substitute `{}` and lose prefer semantics. This algorithm consumes prefer; C.3 consumes macros. Existing tolerance for a non-list prefer value, treated as `[]`, remains.
+**Provider preferences:** Use the `prefer` list extracted at round entry. Treat a non-list value as `[]`.
 
 **Two-stage RPM availability matching:**
 

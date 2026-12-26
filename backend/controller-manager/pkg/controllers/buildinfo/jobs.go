@@ -156,27 +156,16 @@ func (c *Controller) dispatchSpec(
 		}
 	}
 
-	if round.scriptRef == nil {
-		scriptName, err := scriptNameFromPayload(round.current.Spec.BuildPayload)
+	if round.scriptRef.UID == "" {
+		script, err := c.client.GetScript(ctx, round.scriptRef.Name)
 		if err != nil {
-			return controller.ReconcileResult{}, controller.NewPermanentError(
-				fmt.Errorf("select Script for Job %s: %w", name, err),
-			)
+			return controller.ReconcileResult{}, fmt.Errorf("get Script %q for Job %s: %w", round.scriptRef.Name, name, err)
 		}
-		script, err := c.client.GetScript(ctx, scriptName)
-		if err != nil {
-			return controller.ReconcileResult{}, fmt.Errorf("get Script %q for Job %s: %w", scriptName, name, err)
-		}
-		round.scriptRef = &ebsv1.ScriptRef{
-			Name:            script.Name,
-			UID:             string(script.UID),
-			ResourceVersion: script.ResourceVersion,
-		}
+		round.scriptRef.UID = string(script.UID)
+		round.scriptRef.ResourceVersion = script.ResourceVersion
 	}
-	// A Job owns its observation; the round only shares the fetched value.
-	scriptRef := *round.scriptRef
 
-	if len(payloadPrefer(c.parseBuildPayload(round.key, round.current.Spec.BuildPayload))) > 0 && sources == nil {
+	if len(round.prefer) > 0 && sources == nil {
 		if !round.isSingle() {
 			return controller.ReconcileResult{}, fmt.Errorf(
 				"RPM metadata unavailable for Job %s prefer selection",
@@ -207,7 +196,7 @@ func (c *Controller) dispatchSpec(
 		image,
 		contentURL,
 		resource,
-		scriptRef,
+		round.scriptRef,
 		name,
 		generation,
 		sources,
@@ -396,32 +385,34 @@ func verifyJobIdentity(job *ebsv1.Job, buildInfo *ebsv1.BuildInfo, specName stri
 
 // --- Job construction ---
 
-// scriptNameFromPayload selects the script to observe before creating a Job. A malformed selection must not silently
-// fall back to the default.
-func scriptNameFromPayload(raw string) (string, error) {
+// Validate before dispatch; only fetch the selected Script when a Job is needed.
+func (r *reconcileRound) parseBuildPayload() error {
+	var payload map[string]any
 	name := "rpmbuild"
-	if strings.TrimSpace(raw) != "" {
-		var payload map[string]any
+	if raw := r.current.Spec.BuildPayload; strings.TrimSpace(raw) != "" {
 		if err := yaml.Unmarshal([]byte(raw), &payload); err != nil {
-			return "", fmt.Errorf("decode buildPayload: %w", err)
+			return fmt.Errorf("decode buildPayload: %w", err)
 		}
 		if payload == nil {
-			return "", fmt.Errorf("buildPayload must be a map")
+			return fmt.Errorf("buildPayload must be a map")
 		}
-		if value, exists := payload["rpmbuild_script"]; exists {
-			selected, ok := value.(string)
-			if !ok {
-				return "", fmt.Errorf("buildPayload.rpmbuild_script must be a string")
-			}
-			if strings.TrimSpace(selected) != "" {
-				name = selected
-			}
+	}
+	if value, exists := payload["rpmbuild_script"]; exists {
+		selected, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("buildPayload.rpmbuild_script must be a string")
+		}
+		if strings.TrimSpace(selected) != "" {
+			name = selected
 		}
 	}
 	if reasons := kvalidation.IsDNS1123Subdomain(name); len(reasons) > 0 {
-		return "", fmt.Errorf("invalid buildPayload.rpmbuild_script %q: %s", name, strings.Join(reasons, ", "))
+		return fmt.Errorf("invalid buildPayload.rpmbuild_script %q: %s", name, strings.Join(reasons, ", "))
 	}
-	return name, nil
+	r.payload = payload
+	r.prefer = stringList(payload["prefer"])
+	r.scriptRef = ebsv1.ScriptRef{Name: name}
+	return nil
 }
 
 // jobForSpec builds the Job object with every controller-filled field.
@@ -439,10 +430,9 @@ func (c *Controller) jobForSpec(
 ) *ebsv1.Job {
 	buildInfo := round.current
 	arch := round.build.Spec.Arch
-	configured := c.parseBuildPayload(round.key, buildInfo.Spec.BuildPayload)
 	timeout := ebsv1.DefaultJobTimeoutSeconds
 	// Older BuildInfos may contain unchecked values; never let them disable the Runner deadline.
-	if seconds, ok := configured["timeout_seconds"].(int); ok && seconds > 0 {
+	if seconds, ok := round.payload["timeout_seconds"].(int); ok && seconds > 0 {
 		timeout = seconds
 	}
 	artifactInstance := "default"
@@ -475,7 +465,7 @@ func (c *Controller) jobForSpec(
 			TimeoutSeconds: int64(timeout),
 			Resources:      resolveResources(resource, depend.RepoName, arch),
 			NodeSelector:   map[string]string{runnerArchSelector: arch},
-			Payload:        c.jobPayload(round, configured, specName, depend, snapshot, contentURL, sources),
+			Payload:        c.jobPayload(round, specName, depend, snapshot, contentURL, sources),
 		},
 	}
 	if round.project != nil {
@@ -501,7 +491,6 @@ func (c *Controller) jobForSpec(
 // inputs.
 func (c *Controller) jobPayload(
 	round *reconcileRound,
-	configured map[string]any,
 	specName string,
 	depend *specparse.SpecDepend,
 	snapshot *ebsv1.Snapshot,
@@ -513,18 +502,16 @@ func (c *Controller) jobPayload(
 		"spec_file_name": depend.SpecFileName,
 		"package_name":   depend.RepoName,
 	}
+	configured := round.payload
 	var originURL string
-	for _, repo := range snapshot.Spec.PackageRepos {
-		if repo.Name == depend.RepoName {
-			originURL = repo.URL
-			payload["origin_url"] = repo.URL
-			ref := repo.Ref
-			if ref == "" {
-				ref = snapshot.Spec.DefaultRef
-			}
-			payload["origin_ref"] = ref
-			break
+	if repo := round.packageRepo(snapshot, depend.RepoName); repo != nil {
+		originURL = repo.URL
+		payload["origin_url"] = originURL
+		ref := repo.Ref
+		if ref == "" {
+			ref = snapshot.Spec.DefaultRef
 		}
+		payload["origin_ref"] = ref
 	}
 	if preinstall, exists := configured["preinstall"]; exists {
 		// Keep the declared value so the script can reject malformed input.
@@ -533,23 +520,19 @@ func (c *Controller) jobPayload(
 	if macros, exists := configured["macros"]; exists {
 		payload["macros"] = macros
 	}
-	skipCheck := stringList(configured["skip_check"])
-	if slices.Contains(skipCheck, "*") || slices.Contains(skipCheck, specName) {
+	skipCheck, _ := configured["skip_check"].([]any)
+	if slices.Contains(skipCheck, "*") || slices.Contains(skipCheck, any(specName)) {
 		payload["skip_check"] = true
 	}
-	configuredPrefer := payloadPrefer(configured)
-	if matched := jobPrefer(depend, sources, configuredPrefer); len(matched) > 0 {
+	if matched := jobPrefer(depend, sources, round.prefer); len(matched) > 0 {
 		payload["prefer"] = strings.Join(matched, " ")
 	}
 	// Project flags match repository names, not spec filenames.
-	if packageRepoListed(configured["use_root"], depend.RepoName) {
-		payload["use_root"] = true
-	}
-	if packageRepoListed(configured["use_xz"], depend.RepoName) {
-		payload["use_xz"] = true
-	}
-	if packageRepoListed(configured["unuse_gcc_secure"], depend.RepoName) {
-		payload["unuse_gcc_secure"] = true
+	for _, flag := range []string{"use_root", "use_xz", "unuse_gcc_secure"} {
+		repos, _ := configured[flag].([]any)
+		if slices.Contains(repos, any(depend.RepoName)) {
+			payload[flag] = true
+		}
 	}
 	// dispatchSpec checks readiness even when spec parsing used a cached result.
 	entry := snapshot.Status.PackageRepoStatuses[depend.RepoName]
@@ -618,15 +601,6 @@ func jobRepositoryReference(round *reconcileRound, resolvedURL string) string {
 type payloadRepo struct {
 	URL      string `json:"url"`
 	Priority int    `json:"priority"`
-}
-
-func packageRepoListed(value any, repoName string) bool {
-	for _, configuredName := range stringList(value) {
-		if configuredName == repoName {
-			return true
-		}
-	}
-	return false
 }
 
 // jobPrefer uses the same layered provider choice as dependency graph construction, but records only choices made by
