@@ -70,26 +70,25 @@ func (m *Manager) recoverRecord(record *ReleaseRecord, now time.Time) error {
 		}
 		return nil
 	}
-	digest := index.ReleaseDigest
 	if record.State == ReleaseReady {
-		// Ready releases need only an index check, not a full RPM digest calculation.
-		if !validHash(digest) || record.ReleaseDigest != digest {
+		if !validHash(index.ReleaseDigest) || record.ReleaseDigest != index.ReleaseDigest {
 			record.State, record.UpdatedAt = ReleaseFailed, now
 			record.Failure = &FailureInfo{Code: "ReleaseContentInvalid", Message: "ReleaseContentInvalid", Time: now}
 			return m.persist(record)
 		}
-	} else {
-		digest, err = digestReleaseDirectory(m.Path(record))
-		if isReleaseStorageError(err) {
-			return diagnostics.Wrap("compute release directory digest", err)
+		// A matching current pointer is not a new activation.
+		return nil
+	}
+	digest, err := digestReleaseDirectory(m.Path(record))
+	if isReleaseStorageError(err) {
+		return diagnostics.Wrap("compute release directory digest", err)
+	}
+	if err != nil || digest != index.ReleaseDigest ||
+		(record.State == ReleasePrepared && digest != record.ReleaseDigest) {
+		if record.State == ReleasePrepared {
+			return m.failPreparedRecovery(record, now)
 		}
-		if err != nil || digest != index.ReleaseDigest ||
-			(record.State == ReleasePrepared && digest != record.ReleaseDigest) {
-			if record.State == ReleasePrepared {
-				return m.failPreparedRecovery(record, now)
-			}
-			return nil
-		}
+		return nil
 	}
 	if record.State == ReleaseCreating {
 		record.State, record.ReleaseDigest, record.UpdatedAt = ReleasePrepared, digest, now
@@ -98,10 +97,7 @@ func (m *Manager) recoverRecord(record *ReleaseRecord, now time.Time) error {
 		}
 	}
 	current := filepath.Join(m.releaseTargetDir(record), "current")
-	if target, err := os.Readlink(
-		current,
-	); err == nil &&
-		target == filepath.ToSlash(filepath.Join("releases", record.BuildName)) {
+	if target, err := os.Readlink(current); err == nil && target == filepath.ToSlash(filepath.Join("releases", record.BuildName)) {
 		record.State, record.UpdatedAt, record.CompletedAt = ReleaseReady, now, &now
 		return m.persist(record)
 	}

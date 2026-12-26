@@ -1567,8 +1567,8 @@ Step 13 is the sole activation point. Earlier failure serves the old version; la
 Before HTTP listens:
 
 1. Scan release records, build path indexes and keep full Creating/Prepared/Deleting entries only.
-2. Validate current identity/.release.json; Ready checks record/index digests, incomplete versions full directory digests.
-3. If current points to valid Creating/Prepared content, repair Ready.
+2. For Ready releases, check the record's identity and digests against `.release.json`. Leave valid records unchanged, preserving `completedAt` and `updatedAt` even when `current` still points to that version.
+3. Recompute the full directory digest only for Creating or Prepared releases pending recovery. If the content is valid and `current` points to that version, persist Ready.
 4. Requeue valid unactivated Prepared for activation only; committed Creating becomes Prepared first. Invalid Prepared becomes Failed/ReleaseContentInvalid without switching. Stopped Prepared stays for cleanup, not activation.
 5. Invalid current does not select a latest historical version; reads can fail while readyz still succeeds, requiring administrator repair.
 6. Clean expired release work directories not owned by active workers.
