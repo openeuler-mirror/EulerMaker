@@ -401,12 +401,15 @@ func digestDirectoryWithRPMMetadata(root string, rpms map[string]RepositoryRPMMe
 			return err
 		}
 		if entry.Type()&os.ModeSymlink != 0 {
-			return errors.New("symbolic links are not allowed")
+			return errInvalidRepositoryContent
 		}
 		if !entry.IsDir() {
 			info, err := entry.Info()
-			if err != nil || !info.Mode().IsRegular() {
-				return errors.New("invalid repository file")
+			if err != nil {
+				return err
+			}
+			if !info.Mode().IsRegular() {
+				return errInvalidRepositoryContent
 			}
 			relative, _ := filepath.Rel(root, path)
 			relative = filepath.ToSlash(relative)

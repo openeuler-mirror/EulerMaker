@@ -26,6 +26,7 @@ type Manager struct {
 	materializer    Materializer
 	mu              sync.RWMutex
 	records         map[string]*ReleaseRecord
+	completions     map[string]*ReleaseRecord
 	cleaningBuilds  map[string]bool
 	metadataPaths   map[string]string
 	queued, running map[string]bool
@@ -248,12 +249,19 @@ func (m *Manager) finish(completed *ReleaseRecord, result Result, createErr erro
 			"code", diagnostics.Code(typed.Code))
 		record.State = ReleaseFailed
 		record.Failure = &FailureInfo{Code: typed.Code, Message: typed.Code, Retryable: typed.Retryable, Time: now}
-		_ = m.persist(record)
+	} else {
+		record.State, record.ReleaseDigest = ReleasePrepared, result.Digest
+	}
+	if err := m.persist(record); err != nil {
+		// Keep Creating visible until the result is durable. The final directory may already exist.
+		if m.completions == nil {
+			m.completions = make(map[string]*ReleaseRecord)
+		}
+		m.completions[record.BuildName] = record
 		m.mu.Unlock()
 		return
 	}
-	record.State, record.ReleaseDigest = ReleasePrepared, result.Digest
-	if err := m.persist(record); err != nil {
+	if record.State != ReleasePrepared {
 		m.mu.Unlock()
 		return
 	}
@@ -441,6 +449,13 @@ func (m *Manager) retryPending() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for name, record := range m.records {
+		if pending := m.completions[name]; pending != nil {
+			if err := m.persist(pending); err != nil {
+				continue
+			}
+			delete(m.completions, name)
+			record = pending
+		}
 		if record.State == ReleasePrepared {
 			// A persisted stop marker also fences recovered and queued activation attempts.
 			if err := repository.CheckBuildActive(m.root, record.Project, name); err != nil {

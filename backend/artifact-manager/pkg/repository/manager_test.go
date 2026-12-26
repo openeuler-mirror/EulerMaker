@@ -101,7 +101,8 @@ func TestRepositoryCompletionWaitsForDurableResult(t *testing.T) {
 	}
 }
 
-func TestRepositoryRecoveryRestoresReadyResponse(t *testing.T) {
+func writeCommittedRepository(t *testing.T) (*Manager, *RepositoryRecord, Index) {
+	t.Helper()
 	m := &Manager{root: t.TempDir(), records: map[string]*RepositoryRecord{}}
 	record := &RepositoryRecord{
 		RepositoryUID: "repo", Project: "project", TargetArch: "arch", BuildName: "build",
@@ -113,7 +114,10 @@ func TestRepositoryRecoveryRestoresReadyResponse(t *testing.T) {
 	indexPath := filepath.Join(m.RepositoryPath(record), ".repository.json")
 	index := Index{RepositoryUID: record.RepositoryUID, RequestDigest: record.RequestDigest}
 	index.Warnings = []RepositoryWarning{{Code: "PackageConflict", JobName: "job", Message: "RPM NEVRA conflict: x.rpm"}}
-	if err := fileutil.AtomicJSON(indexPath, index); err != nil {
+	if err := os.MkdirAll(m.RepositoryPath(record), 0750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(m.RepositoryPath(record), "metadata"), []byte("content"), 0640); err != nil {
 		t.Fatal(err)
 	}
 	var err error
@@ -124,6 +128,11 @@ func TestRepositoryRecoveryRestoresReadyResponse(t *testing.T) {
 	if err := fileutil.AtomicJSON(indexPath, index); err != nil {
 		t.Fatal(err)
 	}
+	return m, record, index
+}
+
+func TestRepositoryRecoveryRestoresReadyResponse(t *testing.T) {
+	m, record, index := writeCommittedRepository(t)
 	if err := m.load(); err != nil {
 		t.Fatal(err)
 	}
@@ -136,6 +145,98 @@ func TestRepositoryRecoveryRestoresReadyResponse(t *testing.T) {
 	}
 	if !slices.Equal(ResponseFor(got).Warnings, index.Warnings) {
 		t.Fatalf("recovered warnings = %+v", got.Warnings)
+	}
+}
+
+func TestRepositoryRecoveryClassifiesReadErrors(t *testing.T) {
+	for _, cause := range []error{syscall.EIO, syscall.ESTALE, os.ErrPermission} {
+		if !isRepositoryStorageError(&os.PathError{Op: "read", Path: ".repository.json", Err: cause}) {
+			t.Errorf("classified %v as invalid content", cause)
+		}
+	}
+}
+
+func TestRepositoryRecoveryStopsOnReadFailure(t *testing.T) {
+	for _, file := range []string{".repository.json", "metadata"} {
+		t.Run(file, func(t *testing.T) {
+			m, record, index := writeCommittedRepository(t)
+			path := filepath.Join(m.RepositoryPath(record), file)
+			if err := os.Chmod(path, 0); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.ReadFile(path); err == nil {
+				t.Skip("test process can bypass file permissions")
+			} else if !errors.Is(err, os.ErrPermission) {
+				t.Fatal(err)
+			}
+			meta := m.metaPath(record.RepositoryUID)
+			before, err := os.ReadFile(meta)
+			if err != nil {
+				t.Fatal(err)
+			}
+			config := Config{QueueCapacity: 1, WorkTTL: time.Hour}
+			restarted, err := NewManager(m.root, config, nil, "")
+			if restarted != nil {
+				restarted.Stop()
+				t.Fatal("started workers despite an unreadable repository")
+			}
+			if !errors.Is(err, os.ErrPermission) {
+				t.Fatalf("expected storage error, got %v", err)
+			}
+			after, err := os.ReadFile(meta)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("recovery changed the repository record: %s, %v", after, err)
+			}
+			if err := os.Chmod(path, 0640); err != nil {
+				t.Fatal(err)
+			}
+			restarted, err = NewManager(m.root, config, nil, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer restarted.Stop()
+			got, ok, err := restarted.Get(record.RepositoryUID)
+			if err != nil || !ok || got.State != RepositoryReady || got.RepositoryDigest != index.RepositoryDigest || len(restarted.queue) != 0 {
+				t.Fatalf("recovery after storage repair: %+v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestRepositoryRecoveryRequeuesMissingOrInvalidContent(t *testing.T) {
+	for _, failure := range []string{"missing-index", "malformed-index", "invalid-index-type", "symlink", "digest-mismatch"} {
+		t.Run(failure, func(t *testing.T) {
+			m, record, _ := writeCommittedRepository(t)
+			dir := m.RepositoryPath(record)
+			index := filepath.Join(dir, ".repository.json")
+			var err error
+			switch failure {
+			case "missing-index":
+				err = os.Remove(index)
+			case "malformed-index":
+				err = os.WriteFile(index, []byte("{"), 0640)
+			case "invalid-index-type":
+				if err = os.Remove(index); err == nil {
+					err = os.Mkdir(index, 0750)
+				}
+			case "symlink":
+				err = os.Symlink("metadata", filepath.Join(dir, "link"))
+			case "digest-mismatch":
+				err = os.WriteFile(filepath.Join(dir, "metadata"), []byte("corrupt"), 0640)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			restarted, err := NewManager(m.root, Config{QueueCapacity: 1, WorkTTL: time.Hour}, nil, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer restarted.Stop()
+			got, ok, err := restarted.Get(record.RepositoryUID)
+			if err != nil || !ok || got.State != RepositoryCreating || len(restarted.queue) != 1 {
+				t.Fatalf("expected Creating and queued: %+v, %v", got, err)
+			}
+		})
 	}
 }
 

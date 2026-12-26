@@ -53,6 +53,97 @@ func waitReleaseState(t *testing.T, m *Manager, name string, state ReleaseState)
 	t.Fatalf("release %s did not reach %s", name, state)
 }
 
+func TestReleaseCompletionRetriesOnlyPersistence(t *testing.T) {
+	for _, scenario := range []string{"prepared", "stopped", "failed"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			m := &Manager{
+				root: t.TempDir(), records: map[string]*ReleaseRecord{}, ctx: ctx,
+				queued: map[string]bool{}, running: map[string]bool{}, queue: make(chan string, 1),
+			}
+			record := &ReleaseRecord{Project: "project", TargetArch: "arch", BuildName: "build", State: ReleaseCreating}
+			if err := m.persist(record); err != nil {
+				t.Fatal(err)
+			}
+			var createErr error
+			if scenario == "failed" {
+				createErr = &Error{Code: "SourceRepositoryInvalid"}
+			} else {
+				writePreparedRelease(t, m, record)
+			}
+			// Block atomic replacement of the record even when running as root.
+			path := m.metaPath(record.BuildName)
+			if err := os.Rename(path, path+"-saved"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(path, 0750); err != nil {
+				t.Fatal(err)
+			}
+			m.running[record.BuildName] = true
+			m.finish(record, Result{Digest: record.ReleaseDigest}, createErr)
+			m.retryPending()
+			m.retryPending()
+			got, ok, err := m.Get(record.BuildName)
+			if err != nil || !ok || got.State != ReleaseCreating || got.ReleaseDigest != "" || got.Failure != nil {
+				t.Fatalf("exposed unpersisted completion: %+v, %v", got, err)
+			}
+			if len(m.queue) != 0 || m.running[record.BuildName] {
+				t.Fatal("materialization requeued or still running")
+			}
+			if done, err := m.beginBuildCleanup(record.Project, record.BuildName); err != nil || done {
+				t.Fatalf("cleanup allowed before persistence: %t, %v", done, err)
+			}
+			current := filepath.Join(m.releaseTargetDir(record), "current")
+			if _, err := os.Lstat(current); !os.IsNotExist(err) {
+				t.Fatalf("activated before persistence: %v", err)
+			}
+			if scenario == "stopped" {
+				if err := os.MkdirAll(filepath.Join(m.root, "repositories/project/.stopped/build"), 0750); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(path+"-saved", path); err != nil {
+				t.Fatal(err)
+			}
+			m.retryPending()
+			m.retryPending()
+			got, err = m.readRecord(record.BuildName)
+			if err != nil || got == nil || len(m.completions) != 0 {
+				t.Fatalf("completion not persisted: %+v, %v", got, err)
+			}
+			if scenario == "failed" {
+				if got.State != ReleaseFailed || got.Failure == nil || got.Failure.Code != "SourceRepositoryInvalid" || len(m.queue) != 0 {
+					t.Fatalf("unexpected failure recovery: %+v", got)
+				}
+				return
+			}
+			if got.State != ReleasePrepared || got.ReleaseDigest != record.ReleaseDigest {
+				t.Fatalf("unexpected checkpoint: %+v", got)
+			}
+			if scenario == "stopped" {
+				if len(m.queue) != 0 {
+					t.Fatal("stopped release queued for activation")
+				}
+				return
+			}
+			if len(m.queue) != 1 {
+				t.Fatal("expected one activation")
+			}
+			done := make(chan struct{})
+			go func() { defer close(done); m.worker() }()
+			defer func() { cancel(); <-done }()
+			waitReleaseState(t, m, record.BuildName, ReleaseReady)
+			if target, err := os.Readlink(current); err != nil || target != "releases/build" {
+				t.Fatalf("current after checkpoint recovery: %q, %v", target, err)
+			}
+		})
+	}
+}
+
 func TestReleaseActivationRetriesAtRuntime(t *testing.T) {
 	for _, failure := range []string{"switch-current", "persist-ready"} {
 		t.Run(failure, func(t *testing.T) {
