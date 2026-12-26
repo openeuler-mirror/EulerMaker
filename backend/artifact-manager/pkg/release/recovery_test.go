@@ -79,6 +79,45 @@ func TestReleaseRecoveryPreservesRecordOnReadFailure(t *testing.T) {
 	}
 }
 
+func TestReleaseRecoveryPreservesCurrentReadyRecord(t *testing.T) {
+	m := &Manager{root: t.TempDir(), records: map[string]*ReleaseRecord{}}
+	completed := time.Unix(1700000000, 0).UTC()
+	record := &ReleaseRecord{
+		Project:     "project",
+		TargetArch:  "arch",
+		BuildName:   "build",
+		State:       ReleaseReady,
+		UpdatedAt:   completed,
+		CompletedAt: &completed,
+	}
+	writePreparedRelease(t, m, record)
+	if err := m.persist(record); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("releases/build", filepath.Join(m.releaseTargetDir(record), "current")); err != nil {
+		t.Fatal(err)
+	}
+	path := m.recordMetaPath(record)
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	restarted := &Manager{root: m.root, records: map[string]*ReleaseRecord{}}
+	if err := restarted.recover(time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := restarted.Get(record.BuildName)
+	if err != nil || !ok || got.State != ReleaseReady || got.CompletedAt == nil ||
+		!got.CompletedAt.Equal(completed) || !got.UpdatedAt.Equal(record.UpdatedAt) {
+		t.Fatalf("recovery changed Ready release: %+v, %v", got, err)
+	}
+	after, err := os.Stat(path)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatalf("recovery replaced Ready metadata: %v", err)
+	}
+}
+
 func TestReleaseRecoveryRejectsMissingOrInvalidContent(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

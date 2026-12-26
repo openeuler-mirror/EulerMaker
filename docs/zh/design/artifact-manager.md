@@ -1768,8 +1768,8 @@ single 传给 Job 的地址为 `artifact://{instance}/repositories/{project}/{ar
 启动时在 HTTP 监听前执行：
 
 1. 逐条扫描各目标仓 `releases/.records/` 中的记录并恢复，建立路径索引，只将 Creating、Prepared、Deleting 完整活动记录保留在内存；
-2. 校验 `current` 指向的 release 身份与 `.release.json`；已 Ready 的发布核对记录与索引摘要，Creating、Prepared 的发布完整复核目录摘要；
-3. `current` 已指向 Creating 或 Prepared 记录且正文有效时补写 Ready；
+2. 对已 Ready 的发布，核对发布记录与 `.release.json` 的身份和摘要。校验通过后不重写记录，即使 `current` 仍指向该版本，也保留原有的 `completedAt` 和 `updatedAt`；
+3. 仅对待恢复的 Creating、Prepared 发布完整复核目录摘要。正文有效且 `current` 已指向该版本时补写 Ready；
 4. 正文有效且尚未切换的 Prepared 自动入队，仅恢复激活；Creating 若已完成目录提交则先恢复为 Prepared。Prepared 正文缺失、身份或摘要不一致时记录 `Failed/ReleaseContentInvalid`，不切换 current；已持久化停止标记的 Prepared 不入队，保留给清理流程。
 5. 指针无效时不自动选择目录中“最新”的版本；相关内容读取可能失败，但不会使 `/readyz` 失败，需要管理员修复；
 6. 清理超过 `--release-work-ttl` 且不属于活动 worker 的工作目录；
