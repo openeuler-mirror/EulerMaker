@@ -22,6 +22,20 @@ type DcgNode struct {
 // InDegree returns the merged build/install in-degree.
 func (n *DcgNode) InDegree() int { return len(n.InDep) + len(n.InstallInDep) }
 
+// upstreams visits each provider once for order-independent gates. InDegree still counts both kinds of edges.
+func (n *DcgNode) upstreams(yield func(string) bool) {
+	for name := range n.InDep {
+		if !yield(name) {
+			return
+		}
+	}
+	for name := range n.InstallInDep {
+		if _, duplicate := n.InDep[name]; !duplicate && !yield(name) {
+			return
+		}
+	}
+}
+
 // DcgDict is the in-memory spec dependency graph. cycleNodes is derived state: a pure function of the edge set,
 // recomputed lazily via ensureCycleDetection and after runtime edge appends; bootstrap break points are persisted on
 // the nodes (BootstrapBreak) and never re-selected on load.
@@ -158,10 +172,16 @@ func (d *DcgDict) SortedNodes() []string {
 	}
 	out := make([]string, 0, len(d.nodes))
 	emitted := make(map[string]bool, len(d.nodes))
+	var remaining []string
 	for len(out) < len(d.nodes) {
 		if ready.Len() == 0 {
 			// Cycle remainder: force-emit the dictionary-smallest unvisited node.
-			for _, name := range d.Names() {
+			if remaining == nil {
+				remaining = d.Names()
+			}
+			for len(remaining) > 0 {
+				name := remaining[0]
+				remaining = remaining[1:]
 				if !emitted[name] {
 					heap.Push(ready, name)
 					break
@@ -399,7 +419,9 @@ func (d *DcgDict) triggerWaitCycles(round *reconcileRound) map[string]int {
 	for name, n := range waits.nodes {
 		node := d.Node(name)
 		if !node.BootstrapBreak {
-			n.OutDep = upstreamNames(node)
+			for up := range node.upstreams {
+				n.OutDep = append(n.OutDep, up)
+			}
 		}
 		n.OutDep = append(n.OutDep, node.TriggerSeeds...)
 	}

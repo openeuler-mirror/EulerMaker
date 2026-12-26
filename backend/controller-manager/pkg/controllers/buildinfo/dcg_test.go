@@ -124,24 +124,15 @@ func TestMultipleSCCsDeterministic(t *testing.T) {
 }
 
 func TestSortedNodesWithCycle(t *testing.T) {
-	// a<->b cycle, c depends on a: the traversal covers every node exactly once and is deterministic.
+	// Exhaust each ready set before choosing the next unvisited name from a cycle.
 	d := NewDcgDict(graphWith(
-		edge{"a", "b"}, edge{"b", "a"}, edge{"a", "c"},
+		edge{"a", "b"}, edge{"b", "a"}, edge{"a", "z"},
+		edge{"c", "d"}, edge{"d", "c"}, edge{"e", "e"},
 	))
-	first := d.SortedNodes()
-	if len(first) != 3 {
-		t.Fatalf("SortedNodes len = %d, want 3", len(first))
-	}
-	seen := map[string]bool{}
-	for _, name := range first {
-		if seen[name] {
-			t.Fatalf("SortedNodes duplicate %s: %v", name, first)
-		}
-		seen[name] = true
-	}
+	want := []string{"a", "b", "z", "c", "d", "e"}
 	for i := 0; i < 20; i++ {
-		if got := d.SortedNodes(); !reflect.DeepEqual(got, first) {
-			t.Fatalf("SortedNodes not deterministic: %v vs %v", got, first)
+		if got := d.SortedNodes(); !reflect.DeepEqual(got, want) {
+			t.Fatalf("SortedNodes() = %v, want %v", got, want)
 		}
 	}
 }

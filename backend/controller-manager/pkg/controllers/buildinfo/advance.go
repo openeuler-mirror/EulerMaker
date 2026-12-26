@@ -8,6 +8,7 @@ import (
 
 	"controller-manager/pkg/controller"
 	"controller-manager/pkg/controllers/buildinfo/rpmver"
+	"controller-manager/pkg/labelcodec"
 	ebsv1 "ebs-api/ebs/v1"
 )
 
@@ -33,7 +34,7 @@ func (c *Controller) advanceBuildInfo(ctx context.Context, round *reconcileRound
 		return controller.ReconcileResult{}, err
 	}
 	next := round.current.DeepCopy()
-	bySpec := c.backfillJobs(round, next, jobs, specResultsScope(round.current))
+	bySpec := c.backfillJobs(round, next, jobs, nil)
 	if result, err := c.writeStatusIfChanged(ctx, round, next); err != nil || result != (controller.ReconcileResult{}) {
 		return result, err
 	}
@@ -75,13 +76,16 @@ func (c *Controller) advanceBuildInfo(ctx context.Context, round *reconcileRound
 		if err != nil || result != (controller.ReconcileResult{}) || dcg == nil {
 			return result, err
 		}
-		if result, err = c.advanceDownstream(ctx, round, dcg, asm, snapshot, sources, bySpec); err != nil ||
+	}
+	required := dcg.DispatchRequirements()
+	if dispatchReady {
+		if result, err = c.advanceDownstream(ctx, round, dcg, asm, snapshot, sources, bySpec, required); err != nil ||
 			result != (controller.ReconcileResult{}) {
 			return result, err
 		}
 	}
 
-	return c.checkCompletion(ctx, round, dcg)
+	return c.checkCompletion(ctx, round, dcg, required)
 }
 
 // advanceDcg loads the persisted graph. Processing never creates a new graph.
@@ -106,11 +110,15 @@ func (c *Controller) appendInstallEdges(
 ) (*DcgDict, controller.ReconcileResult, error) {
 	var candidate *DcgDict
 	changed := 0
-	for _, spec := range sortedSpecNames(round.current.Status.SpecResults.Entries()) {
-		ss := round.specResult(spec)
-		if ss.Status != ebsv1.SpecInstallFailed {
-			continue
+	var failed []string
+	for name, key := range round.specKeys() {
+		if round.current.Status.SpecResults[key].Status == ebsv1.SpecInstallFailed {
+			failed = append(failed, name)
 		}
+	}
+	sort.Strings(failed)
+	for _, spec := range failed {
+		ss := round.specResult(spec)
 		if dcg.IsCycleNode(spec) && ss.DispatchCount >= 2 {
 			continue // terminal cycle node; the second-layer fallback owns the residue
 		}
@@ -224,7 +232,7 @@ func (c *Controller) checkTriggerSeeds(
 		}
 		result.Status = ebsv1.SpecSkipped
 		setSpecMessage(&result, "UpstreamBuildFailed: "+strings.Join(node.TriggerSeeds, ", "))
-		next.Status.SpecResults[round.specKey(name)] = result
+		next.Status.SpecResults[round.specKeys()[name]] = result
 	}
 	if next != nil {
 		result, err := c.writeStatus(ctx, round, next)
@@ -242,9 +250,9 @@ func (c *Controller) advanceDownstream(
 	asm *specAssembly,
 	snapshot *ebsv1.Snapshot,
 	sources *rpmver.RpmMetaSources,
-	bySpec map[string][]ebsv1.Job,
+	bySpec map[string]*jobSummary,
+	required map[string]int64,
 ) (controller.ReconcileResult, error) {
-	required := dcg.DispatchRequirements()
 	contentURL, err := c.resolveContentURL(ctx, round, heldContentURL(round))
 	if err != nil {
 		return c.handleArtifactURLFailure(ctx, round, err)
@@ -279,21 +287,9 @@ func (c *Controller) advanceDownstream(
 			)
 			continue
 		}
-		if !(node.BootstrapBreak && ss.DispatchCount == 0) {
-			// Wait until every direct upstream is terminal.
-			if !upstreamsTerminal(dcg, round, name) {
-				continue
-			}
-			if !hasFailedUpstream(dcg, round, name) {
-				// A failed upstream cancels the rebuild consistency requirement.
-				if !rebuildConsistencySatisfied(dcg, round, name, ss, required) {
-					continue
-				}
-			}
-			// Successful upstream outputs must be published before dispatch.
-			if !outputsPublished(round, upstreamNames(node), published) {
-				continue
-			}
+		if !(node.BootstrapBreak && ss.DispatchCount == 0) &&
+			!upstreamsReady(dcg, round, name, ss, required, published) {
+			continue
 		}
 		// Unsupported architectures fail without creating a Job.
 		if result, err := c.checkArchSupported(ctx, round, name, &depend, dispatch.arch); err != nil ||
@@ -321,80 +317,41 @@ func (c *Controller) advanceDownstream(
 	return controller.ReconcileResult{}, nil
 }
 
-// upstreamNames returns the merged direct-upstream set (inDep ∪ installInDep) in dictionary order.
-func upstreamNames(node *DcgNode) []string {
-	names := make([]string, 0, len(node.InDep)+len(node.InstallInDep))
-	for name := range node.InDep {
-		names = append(names, name)
-	}
-	for name := range node.InstallInDep {
-		if _, dup := node.InDep[name]; !dup {
-			names = append(names, name)
-		}
-	}
-	sort.Strings(names)
-	return names
-}
-
-// upstreamsTerminal reports whether every direct upstream has succeeded or failed.
-func upstreamsTerminal(dcg *DcgDict, round *reconcileRound, spec string) bool {
-	for _, up := range upstreamNames(dcg.Node(spec)) {
-		st := round.specResult(up).Status
-		if !st.IsTerminal() {
-			return false
-		}
-	}
-	return true
-}
-
-// hasFailedUpstream reports whether any direct upstream failed.
-func hasFailedUpstream(dcg *DcgDict, round *reconcileRound, spec string) bool {
-	for _, up := range upstreamNames(dcg.Node(spec)) {
-		if specWithoutOutput(round.specResult(up).Status) {
-			return true
-		}
-	}
-	return false
-}
-
-// rebuildConsistencySatisfied checks whether a non-break-point node may be dispatched again. An off-cycle node's first
-// dispatch with cycle upstreams waits for those cycle upstreams to be Succeeded at their effective required (off-cycle
-// upstreams follow the normal terminal + publish gates). The break point's own rebuild is exempt.
-func rebuildConsistencySatisfied(
+// upstreamsReady requires terminal upstreams and published successful outputs. A failure waives
+// rebuild consistency, but never bypasses the terminal or publication gates for other upstreams.
+func upstreamsReady(
 	dcg *DcgDict,
 	round *reconcileRound,
 	spec string,
 	ss ebsv1.SpecResult,
 	required map[string]int64,
+	published map[string]bool,
 ) bool {
 	node := dcg.Node(spec)
-	if ss.DispatchCount >= 1 && !node.BootstrapBreak {
-		for _, up := range upstreamNames(node) {
-			upSS := round.specResult(up)
-			if !upSS.Status.BuildSucceeded() ||
-				upSS.DispatchCount < effectiveRequired(dcg, round, up, required) {
-				return false
-			}
+	rebuild := ss.DispatchCount >= 1 && !node.BootstrapBreak
+	firstOffCycle := ss.DispatchCount == 0 && required[spec] == 1
+	failed, consistent := false, true
+	for up := range node.upstreams {
+		result := round.specResult(up)
+		if !result.Status.IsTerminal() {
+			return false
 		}
-		return true
-	}
-	if ss.DispatchCount == 0 && !dcg.IsCycleNode(spec) {
-		for _, up := range upstreamNames(node) {
-			if !dcg.IsCycleNode(up) {
-				continue
-			}
-			upSS := round.specResult(up)
-			if !upSS.Status.BuildSucceeded() ||
-				upSS.DispatchCount < effectiveRequired(dcg, round, up, required) {
-				return false
-			}
+		if !result.Status.BuildSucceeded() {
+			failed = true
+			continue
+		}
+		if !published[up] {
+			return false
+		}
+		if !failed && consistent && (rebuild || firstOffCycle && required[up] == 2) {
+			consistent = result.DispatchCount >= effectiveRequired(dcg, round, up, required)
 		}
 	}
-	return true
+	return failed || consistent
 }
 
 // Only the latest Job of each spec can confirm publication for this round.
-func publishedSpecs(round *reconcileRound, bySpec map[string][]ebsv1.Job) map[string]bool {
+func publishedSpecs(round *reconcileRound, bySpec map[string]*jobSummary) map[string]bool {
 	if !round.rpmRepoHeld || round.rpmRepo.Status.Repository == nil {
 		return nil
 	}
@@ -404,7 +361,7 @@ func publishedSpecs(round *reconcileRound, bySpec map[string][]ebsv1.Job) map[st
 	}
 	published := map[string]bool{}
 	for name, group := range bySpec {
-		if latest := latestJob(group); latest != nil && jobs[latest.Name] {
+		if group.job != nil && jobs[group.job.Name] {
 			published[name] = true
 		}
 	}
@@ -425,17 +382,12 @@ func outputsPublished(round *reconcileRound, upstreams []string, published map[s
 // otherwise the DispatchRequirements value (cycle 2 / normal 1, 0 defaults to 1 for graph-less single paths).
 func effectiveRequired(dcg *DcgDict, round *reconcileRound, spec string, required map[string]int64) int64 {
 	req := required[spec]
-	if req == 0 {
-		req = 1
+	if req <= 1 {
+		return 1
 	}
-	if dcg == nil {
-		return req
-	}
-	if node := dcg.Node(spec); node != nil {
-		for _, up := range upstreamNames(node) {
-			if specWithoutOutput(round.specResult(up).Status) {
-				return 1
-			}
+	for up := range dcg.Node(spec).upstreams {
+		if specWithoutOutput(round.specResult(up).Status) {
+			return 1
 		}
 	}
 	return req
@@ -447,11 +399,8 @@ func (c *Controller) checkCompletion(
 	ctx context.Context,
 	round *reconcileRound,
 	dcg *DcgDict,
+	required map[string]int64,
 ) (controller.ReconcileResult, error) {
-	var required map[string]int64
-	if dcg != nil {
-		required = dcg.DispatchRequirements()
-	}
 	failed := 0
 	for _, result := range round.current.Status.SpecResults {
 		if !result.Status.IsTerminal() {
@@ -498,11 +447,11 @@ func (c *Controller) advanceSingle(ctx context.Context, round *reconcileRound) (
 		return controller.ReconcileResult{}, err
 	}
 	next := round.current.DeepCopy()
-	c.backfillJobs(round, next, jobs, specResultsScope(round.current))
+	c.backfillJobs(round, next, jobs, nil)
 	if result, err := c.writeStatusIfChanged(ctx, round, next); err != nil || result != (controller.ReconcileResult{}) {
 		return result, err
 	}
-	return c.checkCompletion(ctx, round, nil)
+	return c.checkCompletion(ctx, round, nil, nil)
 }
 
 // closeStoppedResults records undispatched work as failed before the stop-dispatch closeout.
@@ -560,7 +509,7 @@ func (c *Controller) convergeToCompleted(
 		return controller.ReconcileResult{}, err
 	}
 	next := round.current.DeepCopy()
-	c.backfillJobs(round, next, jobs, specResultsScope(round.current))
+	c.backfillJobs(round, next, jobs, nil)
 	if result, err := c.writeStatusIfChanged(ctx, round, next); err != nil || result != (controller.ReconcileResult{}) {
 		return result, err
 	}
@@ -601,14 +550,17 @@ func (c *Controller) convergeToCompleted(
 // and unknown phases keep it waiting; Jobs of an older incarnation do not block convergence.
 func (c *Controller) jobsAwaitingTerminal(round *reconcileRound, jobs []ebsv1.Job) bool {
 	waiting := false
-	scan := func(job *ebsv1.Job) {
-		switch job.Status.Phase {
-		case ebsv1.JobSucceeded, ebsv1.JobFailed, ebsv1.JobAborted:
-			// terminal
-		case ebsv1.JobPending, ebsv1.JobRunning:
-			waiting = true
-		default:
-			waiting = true
+	for i := range jobs {
+		job := &jobs[i]
+		if job.Status.Phase.IsTerminal() {
+			continue
+		}
+		spec, valid := labelcodec.Decode(job.Labels[ebsv1.JobSpecNameLabel])
+		if !valid || jobGeneration(job, string(round.current.UID), spec) == 0 {
+			continue
+		}
+		waiting = true
+		if job.Status.Phase != ebsv1.JobPending && job.Status.Phase != ebsv1.JobRunning {
 			c.logf(
 				round.key,
 				"UnknownJobPhase",
@@ -618,18 +570,5 @@ func (c *Controller) jobsAwaitingTerminal(round *reconcileRound, jobs []ebsv1.Jo
 			)
 		}
 	}
-	own := filterJobsByIdentity(jobs, string(round.current.UID))
-	for i := range own {
-		scan(&own[i])
-	}
 	return waiting
-}
-
-// specResultsScope returns the spec names eligible for Job result backfill.
-func specResultsScope(buildInfo *ebsv1.BuildInfo) map[string]bool {
-	scope := make(map[string]bool, buildInfo.Status.SpecResults.Len())
-	for name := range buildInfo.Status.SpecResults.Entries() {
-		scope[name] = true
-	}
-	return scope
 }

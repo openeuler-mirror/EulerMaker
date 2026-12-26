@@ -221,7 +221,7 @@ E-31 不进入上述等待路径：前置校验失败后停止本轮新 Job 创�
 
 #### 5.5.1 批量创建确认与重启恢复 <a id="651-批量创建确认与重启恢复"></a>
 
-派发使用确定性 Job 名称。每轮最多发起 20 次 CreateJob；已确认创建的 Job 在本轮内存态中立即更新 `dispatchCount` 与 build 状态，供后续门禁判断。不在每次 CREATE 前写父对象；整批结束后统一写入一次确认。本轮中途如需写入其他状态，该次写入合并已创建 Job 的确认。写入失败或进程崩溃时，下轮完整 List Job，按身份与代次回填；同名创建返回 409 时 GET 核验，Unknown 时 GET 命中则确认、404 则返回可重试错误，下轮按原确定性名称和代次重试。E-28/E-29/E-30 停止派发后仍通过完整 Job List 等待已有 Job 终态；E-31 仅扫描并尽力中止，不等待终态。
+派发使用确定性 Job 名称。每轮最多发起 20 次 CreateJob；每批首次确认创建时深拷贝当前 BuildInfo，同批后续 Job 复用工作副本，立即更新 `dispatchCount` 与构建状态供后续门禁判断。保留已核验的来源 key，合并确认时不重复解析 payload。不在每次 CREATE 前写父对象；整批结束后统一写入一次确认。本轮中途如需写入其他状态，该次写入合并已创建 Job 的确认。写入失败或进程崩溃时，下轮完整 List Job，按身份与代次回填；同名创建返回 409 时 GET 核验，Unknown 时 GET 命中则确认、404 则返回可重试错误，下轮按原确定性名称和代次重试。E-28/E-29/E-30 停止派发后仍通过完整 Job List 等待已有 Job 终态；E-31 仅扫描并尽力中止，不等待终态。
 
 创建请求结果未知时，404 不能证明原请求最终失败。停止派发后只处理当前可见 Job，不补发创建请求；迟到创建的残留风险见第 3 节删除协作。
 
@@ -310,7 +310,7 @@ ebs-apiserver (REST API)
 1. **读取既有 Job**：按 build-name 完整 List，供首次建图判定及后续回填共用。List 失败结束本轮。
 1.5. **确定目标架构**：复用 parentAbortGuard 持有的 Build；arch 为空时的防御行为见 E-19。
 2. **取得并持久化 DCG**：按 B.9 核对或创建 BuildGraph；首次建图要求本轮持有 RpmRepo 且所需元数据就绪。建边算法见 C.1、选点见 6.2.1。构图异常记录 DcgBuildFailed 并等待；持久化失败不更新缓存、不创建 Job。获取成功清除 DcgBuildFailed；图对象不可用按 B.9 记录 BuildGraphUnavailable。single 跳过此步。
-3. **预建、回填并派发无上游 spec**：DCG 落盘后按图节点确定构建集；先持久化 Prepared 条目，再按 Job 的 payload 来源 key 回填，不覆盖已确认状态和派发计数。写入失败不派发。对无上游候选执行架构、依赖和资源校验后派发，每轮最多 20 次 CreateJob 请求，使用 BuildInfo.spec.image。
+3. **预建、回填并派发无上游 spec**：DCG 落盘后仅计算一次 `SortedNodes()`，构建集确定与无上游派发共用该顺序；先持久化 Prepared 条目，再按 Job 的 payload 来源 key 回填，不覆盖已确认状态和派发计数。写入失败不派发。对无上游候选执行架构、依赖和资源校验后派发，每轮最多 20 次 CreateJob 请求，使用 BuildInfo.spec.image。
 4. **派发 bootstrap**：按 6.2.1 的破环点和 6.4.5 第 3 条门禁执行首次下发；已下发的不重复 bootstrap。破环异常记录 DcgBuildFailed 并等待。
 5. **完成初始化**：构建集为空且未被步骤 0 的确定性失败分支截获时，直接 Completed。构建集非空时，只有步骤 3、4 的派发遍历完成后才置 Processing；未派发条目已在步骤 3 预建，作为 5.4 完成判定的遍历基准。
 6. **写入**：仅实际状态变化才 PUT（见 6.3 回写约定），成功后由后续 Processing 调谐推进。
@@ -474,10 +474,10 @@ buildSet = buildSet ∪ direct                                                # 
 2.2. **准备派发数据**：读取当前 Snapshot（失败计数见 4.4/E-30），按 B.11 获取完整 specDepends；复用前置守卫的 RpmRepo，按 B.10 刷新 RPM 元数据。缺失与下载失败分别按 E-16/E-29 处理，达到停止条件转 5.5；不基于不完整视图继续派发。
 3. **取得 DCG**：按 4.4/B.9 获取持久化图；失败不推进。
 3.1. **处理 install 补边**：按 6.4.6 生成候选图、追加新环破环点并持久化；写入成功后才替换内存图。无边变更不写入，写入失败不得基于候选图派发。
-4. **推进下游**：按 SortedNodes 加 remaining 遍历全部图节点。跳过已达有效 required 或已有进行中 Job 的 spec；按 6.4.2 处理失败上游，执行 E-19 架构校验、6.4.5 门禁及 6.4.1 依赖裁决，再按 B.3.1 创建 Job。本轮新 Job 复用 BuildInfo.spec.image；初始或运行期追加的未派发破环点均走 bootstrap 豁免。
+4. **推进下游**：按 `SortedNodes()` 遍历。就绪队列为空时，按字典序选取尚未访问的最小节点；同一次遍历复用有序候选列表。派发与完成检查共用补边确认后计算的派发次数要求。上游门禁合并遍历构建和安装依赖，对同一上游只判断一次，读取本轮最新状态，不缓存判定结果。跳过已达有效 required 或已有进行中 Job 的 spec；按 6.4.2 处理失败上游，执行 E-19 架构校验、6.4.5 门禁及 6.4.1 依赖裁决，再按 B.3.1 创建 Job。本轮新 Job 复用 BuildInfo.spec.image；初始或运行期追加的未派发破环点均走 bootstrap 豁免。
 5. **完成检查**：按 5.4 判定；未完成只回写进展，完成则置 Completed，保留各条目的统一结果；父 Build 据此汇总结果。等待由下一轮 PollingSource Update 驱动。
 
-**回写约定（init/advance 共用）**：保存 status 深拷贝，以 reflect.DeepEqual 做脏检查，无变化不 PUT；写入失败不输出成功日志。Conflict 与 Unknown 分别按 8.2.2/8.2.3 处理。
+**回写约定（init/advance 共用）**：按 phase、conditions 和 specResults 做语义比较，无变化不 PUT；提交前独立保存写入意图，确认后以服务端返回对象作为下一批的基准；写入失败不输出成功日志。Conflict 与 Unknown 分别按 8.2.2/8.2.3 处理。
 
 ### 6.4 关键语义 <a id="74-关键语义"></a>
 
@@ -517,7 +517,7 @@ buildSet = buildSet ∪ direct                                                # 
 
 #### 6.4.3 "多 Job 取最新"的精确语义 <a id="744-多-job-取最新的精确语义"></a>
 
-当同一 spec 对应多个 Job 时（多代 Job 共存，如 bootstrap + 重建），回填逻辑按 **`metadata.creationTimestamp` 最新**者取值（并列时取 `metadata.name` 字典序最大者）：
+完整分页成功后单次扫描 Job，依次核验范围、BuildInfo UID 对应的确定性名称、派发代次与 payload 来源。每个 spec 仅保留最新有效 Job 的引用、来源 key 和最大有效代次，不复制各代 Job 列表。状态回填与过程仓发布判断使用同一个最新 Job；`dispatchCount` 取原值与最大有效代次的较大值，独立于最新 Job 的选择。
 
 1. 排序键为 `(CreationTimestamp.Time, Name)`，取最大者为目标 Job——`creationTimestamp` 为 RFC3339（可能带小数秒），反序列化为 `metav1.Time` 后直接比较（解析失败/零值按最早处理），name 字典序为次键兜底；
 2. 按目标 Job 的 `status.phase` 经 6.4.4 映射回写 `specResults[key].status`；目标 Job 为 `Pending`时强制置 `Running`——最新一代 Job 尚未开始，spec 处于进行中，**不得沿用上一代终态**，否则完成度误判。

@@ -197,7 +197,7 @@ The following applies only to E-28/E-29/E-30:
 
 #### 5.5.1 Batched creation confirmation and restart recovery
 
-Dispatch uses deterministic Job names and at most 20 CreateJob requests per round. Immediately update dispatchCount and build state in this round's memory after confirmed creation for subsequent gates. Do not write the parent before each CREATE; persist one batch confirmation afterward. Any intermediate status write merges already confirmed creations. After failed persistence/crash, fully list Jobs next round and recover by identity/generation. Creation 409 requires GET identity verification. Unknown with a GET hit confirms; GET 404 returns a retryable error, then retries the original name/generation next round. E-28/E-29/E-30 wait through complete Job listings; E-31 only scans and attempts abort.
+Dispatch uses deterministic Job names and at most 20 CreateJob requests per round. Deep-copy the current BuildInfo on the first confirmed creation in each batch. Reuse this working copy for subsequent Jobs, updating dispatchCount and build state immediately for later gates. Retain the verified source key so merging confirmations does not decode the payload again. Do not write the parent before each CREATE; persist one batch confirmation afterward. Any intermediate status write merges already confirmed creations. After failed persistence/crash, fully list Jobs next round and recover by identity/generation. Creation 409 requires GET identity verification. Unknown with a GET hit confirms; GET 404 returns a retryable error, then retries the original name/generation next round. E-28/E-29/E-30 wait through complete Job listings; E-31 only scans and attempts abort.
 
 A confirmation 404 cannot prove an unknown CREATE ultimately failed. After stopping, handle only visible Jobs without new CREATE; Section 7.1 defines the late-creation remnant risk.
 
@@ -256,7 +256,7 @@ This section defines order; classify failures under 6.5 and writes under 8.2.2/8
 1. **Read Jobs:** fully list by build-name for initial-graph eligibility and backfill; failure ends the round.
 1.5. **Architecture:** reuse the parent-guard Build; E-19 defines empty-arch defense.
 2. **Acquire/persist DCG:** verify/create BuildGraph under B.9. Initial creation requires a held RpmRepo and ready required metadata. C.1 defines edges and 6.2.1 selection. Graph construction errors record DcgBuildFailed and wait; persistence failure permits neither cache update nor Job creation. Clear DcgBuildFailed on acquisition success; unavailable graph objects record BuildGraphUnavailable. Single skips this step.
-3. **Precreate/backfill/dispatch upstream-free specs:** derive the build set from persisted graph nodes, persist Prepared entries, then backfill by Job payload source key without overwriting confirmed states/counts. No dispatch after write failure. Validate architecture/dependencies/resources and create at most 20 Jobs per round using BuildInfo.spec.image.
+3. **Precreate/backfill/dispatch upstream-free specs:** compute `SortedNodes()` once on the persisted graph and reuse the order for build-set selection and initial dispatch, persist Prepared entries, then backfill by Job payload source key without overwriting confirmed states/counts. No dispatch after write failure. Validate architecture/dependencies/resources and create at most 20 Jobs per round using BuildInfo.spec.image.
 4. **Bootstrap:** apply selected breaks and gate 3 of 6.4.5 for first dispatch; do not repeat bootstrap. Cycle-breaking errors record DcgBuildFailed and wait.
 5. **Finish initialization:** an empty set not intercepted by step 0's deterministic failures becomes Completed. A nonempty set becomes Processing only after dispatch traversal in steps 3/4 finishes. Prepared entries created in step 3 define the completion baseline (5.4).
 6. **Write:** PUT only real changes (6.3); subsequent Processing rounds advance the build.
@@ -375,10 +375,10 @@ Entry guards are in 6.1; stopped objects use only 5.5. Single executes steps 1/2
 2.2. Read current Snapshot (4.4/E-30), obtain complete specDepends (B.11), reuse held RpmRepo, and refresh RPM metadata (B.10). Apply E-16/E-29 and stop under 5.5 at escalation; never dispatch from an incomplete view.
 3. Acquire the persisted DCG under 4.4/B.9; failure blocks progression.
 3.1. Create a candidate install-edge expansion, append new break nodes, and persist under 6.4.6. Replace memory only after success; no write for unchanged graph and no dispatch from an unconfirmed candidate.
-4. Traverse SortedNodes plus remaining nodes. Skip specs that reached effective required or have a running Job. Handle failed upstreams, E-19 architecture, 6.4.5 gates, and 6.4.1 availability before B.3.1 creation, using frozen spec.image. Undispatched initial/new break nodes use the bootstrap exemption.
+4. Traverse `SortedNodes()`. When the ready queue is empty, take the smallest unvisited name from a sorted list reused throughout the traversal. Dispatch and completion share the dispatch requirements computed after graph updates are confirmed. Evaluate direct build and install upstreams together, once per distinct provider, using current results rather than cached decisions. Skip specs that reached effective required or have a running Job. Handle failed upstreams, E-19 architecture, 6.4.5 gates, and 6.4.1 availability before B.3.1 creation, using frozen spec.image. Undispatched initial/new break nodes use the bootstrap exemption.
 5. Check 5.4: write progress if incomplete, otherwise Completed while retaining results for parent aggregation. Periodic Update drives waiting.
 
-Shared init/advance writes deep-copy the old status and use reflect.DeepEqual for dirty checking; no changes means no PUT. Never log success for failed writes. Apply conflict/Unknown rules in 8.2.2/8.2.3.
+Initialization and advancement compare phase, conditions, and specResults semantically and skip unchanged writes. Save an independent copy of the write intent before sending. The confirmed server object is the base for the next batch. Never log success for failed writes. Apply conflict/Unknown rules in 8.2.2/8.2.3.
 
 ### 6.4 Key semantics
 
@@ -405,6 +405,8 @@ Two failure relaxations apply:
 backfillJobs raises DispatchCount to max(current count, highest verified generation for this spec), recovering lost status writes. Jobs without generation annotation do not contribute.
 
 #### 6.4.3 Selecting the latest of multiple Jobs
+
+After full pagination, scan Jobs once, checking scope, deterministic name for the BuildInfo UID and generation, and payload source identity. Keep only the latest verified Job reference, its source key, and the maximum verified generation per spec. Backfill and repository publication use the same latest Job; dispatchCount is the greater of its persisted value and the maximum verified generation.
 
 Choose the maximum `(metadata.creationTimestamp, metadata.name)`, with lexicographically greatest name breaking timestamp ties. Parse RFC3339 (including fractional seconds) into metav1.Time; invalid/zero timestamps sort first. Map the selected Job under 6.4.4; Pending must give Running, never the prior generation's terminal result.
 

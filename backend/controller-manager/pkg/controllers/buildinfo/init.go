@@ -73,7 +73,8 @@ func (c *Controller) initBuildInfo(ctx context.Context, round *reconcileRound) (
 	}
 	// Once persisted, the graph defines the build set even if current repository metadata has changed.
 	buildSet = make(map[string]specparse.SpecDepend, dcg.Len())
-	for _, name := range dcg.SortedNodes() {
+	order := dcg.SortedNodes()
+	for _, name := range order {
 		dep, ok := asm.depends[name]
 		if !ok {
 			return controller.ReconcileResult{}, fmt.Errorf("BuildGraph node %s has no parsed spec", name)
@@ -89,7 +90,7 @@ func (c *Controller) initBuildInfo(ctx context.Context, round *reconcileRound) (
 	}
 	next := round.current.DeepCopy()
 	applyDegradedConditions(&next.Status.Conditions, asm.degraded)
-	c.backfillJobs(round, next, jobs, specNameSet(buildSet))
+	c.backfillJobs(round, next, jobs, buildSet)
 	if result, err = c.writeStatusIfChanged(ctx, round, next); err != nil || result != (controller.ReconcileResult{}) {
 		return result, err
 	}
@@ -100,7 +101,7 @@ func (c *Controller) initBuildInfo(ctx context.Context, round *reconcileRound) (
 		return c.handleArtifactURLFailure(ctx, round, err)
 	}
 	dispatch := &roundDispatch{arch: arch, contentURL: contentURL}
-	for _, name := range dcg.SortedNodes() {
+	for _, name := range order {
 		// Processing evaluates trigger seeds, including matches without a graph edge.
 		if dcg.Node(name).InDegree() != 0 || len(dcg.Node(name).TriggerSeeds) != 0 {
 			continue
@@ -523,15 +524,6 @@ func (c *Controller) completeInitEmpty(
 	return result, err
 }
 
-// specNameSet flattens a build set to its spec-name scope (Job grouping).
-func specNameSet(buildSet map[string]specparse.SpecDepend) map[string]bool {
-	scope := make(map[string]bool, len(buildSet))
-	for name := range buildSet {
-		scope[name] = true
-	}
-	return scope
-}
-
 // sortedSpecNames returns the specResults keys in dictionary order.
 func sortedSpecNames[V any](m map[string]V) []string {
 	names := make([]string, 0, len(m))
@@ -584,7 +576,7 @@ func (c *Controller) initSingle(ctx context.Context, round *reconcileRound) (con
 	}
 	next := round.current.DeepCopy()
 	applyDegradedConditions(&next.Status.Conditions, asm.degraded)
-	c.backfillJobs(round, next, jobs, specNameSet(buildSet))
+	c.backfillJobs(round, next, jobs, buildSet)
 	if result, err = c.writeStatusIfChanged(ctx, round, next); err != nil || result != (controller.ReconcileResult{}) {
 		return result, err
 	}

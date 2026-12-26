@@ -51,7 +51,7 @@ type reconcileRound struct {
 	singleRepoURL       string
 	singlePreferSources *rpmver.RpmMetaSources
 	jobCreateRequests   int
-	createdJobs         map[string]createdJob
+	createdJobs         map[string]jobResult
 
 	failures *roundFailures
 }
@@ -60,8 +60,8 @@ type reconcileRound struct {
 // type.
 func (r *reconcileRound) isSingle() bool { return r.build.Spec.BuildType == ebsv1.BuildTypeSingle }
 
-// specKey builds a round-local index; repository ownership remains in the persisted source key.
-func (r *reconcileRound) specKey(name string) string {
+// specKeys indexes the current status; repository ownership remains in the persisted source key.
+func (r *reconcileRound) specKeys() map[string]string {
 	if r.resultKeys == nil {
 		r.resultKeys = make(map[string]string, len(r.current.Status.SpecResults))
 		for key, result := range r.current.Status.SpecResults {
@@ -70,11 +70,11 @@ func (r *reconcileRound) specKey(name string) string {
 			}
 		}
 	}
-	return r.resultKeys[name]
+	return r.resultKeys
 }
 
 func (r *reconcileRound) specResult(name string) ebsv1.SpecResult {
-	return r.current.Status.SpecResults[r.specKey(name)]
+	return r.current.Status.SpecResults[r.specKeys()[name]]
 }
 
 // sync is the BaseController SyncFunc. It guards against invalid results so a programming error is counted before the
@@ -542,8 +542,10 @@ func (c *Controller) writeStatus(
 	round *reconcileRound,
 	next *ebsv1.BuildInfo,
 ) (controller.ReconcileResult, error) {
-	if len(round.createdJobs) > 0 {
-		applyCreatedJobs(next, round.createdJobs)
+	for name, created := range round.createdJobs {
+		if ss, ok := next.Status.SpecResults[created.key]; ok && ss.SpecName == name && ss.Status != ebsv1.SpecPrepareFailed {
+			created.apply(next)
+		}
 	}
 	// Save the full target status before sending for unknown-result confirmation.
 	intent := next.DeepCopy()
