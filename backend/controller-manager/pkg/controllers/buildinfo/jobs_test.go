@@ -340,6 +340,13 @@ func TestJobForSpecPriority(t *testing.T) {
 	}
 }
 
+func mustParseBuildPayload(t *testing.T, round *reconcileRound) {
+	t.Helper()
+	if err := round.parseBuildPayload(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestJobForSpecTimeout(t *testing.T) {
 	c, _, _, _ := newTestController(t)
 	depend := dependEntry("a")
@@ -360,6 +367,7 @@ func TestJobForSpecTimeout(t *testing.T) {
 				project: &ebsv1.Project{Spec: ebsv1.ProjectSpec{BuildPayload: "timeout_seconds: 600"}},
 			}
 			round.current.Spec.BuildPayload = tc.payload
+			mustParseBuildPayload(t, round)
 			for _, generation := range []int64{1, 2} {
 				job := c.jobForSpec(round, "a", &depend, readyJobSnapshot(), testImage, testRepoURL,
 					testBuildResourceContent(), testScriptRef(), "job-timeout", generation, nil)
@@ -450,6 +458,7 @@ func TestJobForSpecConstruction(t *testing.T) {
 	bi.Spec.BootstrapRepos = []ebsv1.BootstrapRepo{{Name: "base", URL: "http://bootstrap.local/base"}}
 	seeded := client.SeedBuildInfo(bi)
 	round := &reconcileRound{key: key, current: seeded, build: testBuildObj("full"), failures: c.newRoundFailures(key)}
+	mustParseBuildPayload(t, round)
 	round.project = &ebsv1.Project{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
 		ebsv1.ProjectArtifactsAnnotation:          "art-01",
 		ebsv1.ProjectJobRetentionPeriodAnnotation: "30d",
@@ -567,8 +576,8 @@ func TestJobPayloadOriginURL(t *testing.T) {
 				repoEntry{name: "repo1", originURL: originURL, cloneURL: cloneURL, commitID: "1111111111111111111111111111111111111111", declare: true},
 			)
 			depend := dependEntry("a")
-			configured := c.parseBuildPayload(round.key, bi.Spec.BuildPayload)
-			payload := payloadFields(t, c.jobPayload(round, configured, "a", &depend, snapshot, "", nil))
+			mustParseBuildPayload(t, round)
+			payload := payloadFields(t, c.jobPayload(round, "a", &depend, snapshot, "", nil))
 			if _, ok := payload["use_git_lfs"]; ok {
 				t.Fatal("obsolete LFS flag must not be forwarded")
 			}
@@ -609,8 +618,8 @@ func TestJobPayloadOriginRef(t *testing.T) {
 				snapshot.Spec.PackageRepos[1].CommitID = test.pinnedCommit
 				before := snapshot.DeepCopy()
 				depend := dependEntry("a")
-				configured := c.parseBuildPayload(round.key, bi.Spec.BuildPayload)
-				payload := payloadFields(t, c.jobPayload(round, configured, "a", &depend, snapshot, "", nil))
+				mustParseBuildPayload(t, round)
+				payload := payloadFields(t, c.jobPayload(round, "a", &depend, snapshot, "", nil))
 				if payload["origin_ref"] != test.want || payload["commit_id"] != "1111111111111111111111111111111111111111" || payload["clone_url"] != gitURL1 {
 					t.Fatalf("payload = %v, want origin_ref=%q and fixed commit/clone URL", payload, test.want)
 				}
@@ -687,6 +696,7 @@ func TestJobPayloadSkipCheck(t *testing.T) {
 			{"skip_check: true", "kernel", false},
 		} {
 			round.current.Spec.BuildPayload = tc.payload
+			mustParseBuildPayload(t, round)
 			depend := dependEntry(tc.specName)
 			depend.SpecFileName = "file-" + tc.specName + ".spec"
 			for _, generation := range []int64{1, 2} {
@@ -732,6 +742,7 @@ func TestJobPayloadPackageFlagsMatchRepository(t *testing.T) {
 						bi.Spec.BuildPayload = flag + ":\n" + tt.config + "\n"
 					}
 					round := &reconcileRound{current: client.SeedBuildInfo(bi), build: testBuildObj("full")}
+					mustParseBuildPayload(t, round)
 					depend := dependEntry("a")
 					depend.RepoName = tt.repoName
 					snapshot := readyJobSnapshot()
@@ -796,7 +807,8 @@ func TestJobPayloadPreferIsPerSpec(t *testing.T) {
 		"spec-b": dependEntry("spec-b"),
 		"spec-c": dependEntry("spec-c"),
 	}
-	nodes := BuildDcgNodes(buildSet, sources, payloadPrefer(c.parseBuildPayload(round.key, bi.Spec.BuildPayload)))
+	mustParseBuildPayload(t, round)
+	nodes := BuildDcgNodes(buildSet, sources, round.prefer)
 	if deps := nodes["a"].InDep; len(deps) != 2 || deps["spec-b"].GE != "1.0" ||
 		!reflect.DeepEqual(nodes["spec-b"].OutDep, []string{"a"}) {
 		t.Fatalf("expected the preferred subpackage build dependency on spec-b, got %v", deps)
@@ -904,6 +916,7 @@ func TestJobPayloadSourcePlan(t *testing.T) {
 				before := snapshot.DeepCopy()
 				round := &reconcileRound{current: testBuildInfoObj(ebsv1.BuildInfoProcessing), build: testBuildObj(buildType)}
 				round.current.Spec.BuildPayload = "source_plan: {version: 99}\norigin_url: https://wrong.example/repo\n"
+				mustParseBuildPayload(t, round)
 				var first ebsv1.SourcePlan
 				for generation, name := range []string{"a", "b", "a"} {
 					depend := dependEntry(name)
@@ -1015,6 +1028,7 @@ func dispatchRound(
 	seeded := client.SeedBuildInfo(bi)
 	client.SetBuildResourceContent(testBuildResourceContent())
 	round := &reconcileRound{key: key, current: seeded, build: testBuildObj("full"), failures: c.newRoundFailures(key)}
+	mustParseBuildPayload(t, round)
 	return round, seeded
 }
 
@@ -1050,6 +1064,7 @@ func TestSingleDispatchMetadataRetryCondition(t *testing.T) {
 					singleRepoChecked: true,
 					singleRepoURL:     repoURL,
 				}
+				mustParseBuildPayload(t, round)
 				depend := dependEntry("a")
 				result, err := c.dispatchSpec(context.Background(), round, "a", &depend, readyJobSnapshot(), testImage, "", nil)
 				if result != (controller.ReconcileResult{}) {
@@ -1100,6 +1115,7 @@ func TestSingleDispatchMetadataConditionWriteFailure(t *testing.T) {
 				c, client, _, _ := newTestController(t)
 				round, _ := dispatchRound(t, c, client, "single-metadata-write", "a")
 				round.current.Spec.BuildPayload = "prefer:\n- rpm-a\n"
+				mustParseBuildPayload(t, round)
 				round.build = testBuildObj("single")
 				round.singleRepoChecked, round.singleRepoURL = true, testRepoURL
 				oldFetch := rpmMetaFetch
@@ -1133,6 +1149,7 @@ func TestDispatchBatchWritesStatusOnce(t *testing.T) {
 	client.SetBuildResourceContent(testBuildResourceContent())
 	key := testNS + "/" + testBuild
 	round := &reconcileRound{key: key, current: seeded, build: testBuildObj("full"), failures: c.newRoundFailures(key)}
+	mustParseBuildPayload(t, round)
 	for _, name := range []string{"a", "b"} {
 		depend := dependEntry(name)
 		if _, err := c.dispatchSpec(
@@ -1255,6 +1272,7 @@ func TestDispatchSpecRecordsScriptObservation(t *testing.T) {
 	c, client, _, _ := newTestController(t)
 	round, _ := dispatchRound(t, c, client, "bi-script", "a")
 	round.current.Spec.BuildPayload = "rpmbuild_script: custom-script\n"
+	mustParseBuildPayload(t, round)
 	client.buildinfos[testNS+"/"+testBuild].Spec.BuildPayload = round.current.Spec.BuildPayload
 	client.scripts["custom-script"] = &ebsv1.Script{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1299,7 +1317,7 @@ func TestDispatchSpecDefaultsScriptName(t *testing.T) {
 	}
 }
 
-func TestDispatchSpecSharesScriptObservationWithinRound(t *testing.T) {
+func TestDispatchSpecReusesRoundInputs(t *testing.T) {
 	c, client, _, _ := newTestController(t)
 	round, _ := dispatchRound(t, c, client, "bi-script-shared", "a")
 	client.buildinfos[testNS+"/"+testBuild].Status.SpecResults["repo1/b.spec"] = ebsv1.SpecResult{SpecName: "b", Status: ebsv1.SpecPrepared}
@@ -1314,12 +1332,24 @@ func TestDispatchSpecSharesScriptObservationWithinRound(t *testing.T) {
 		}
 		if specName == "a" {
 			client.scripts["rpmbuild"].ResourceVersion = "2"
+			// Replace the inputs to detect any re-decoding or repository scans on the second dispatch.
+			round.current.Spec.BuildPayload = "timeout_seconds: 123"
+			snapshot = snapshot.DeepCopy()
+			snapshot.Spec.PackageRepos[0].URL = "https://example.test/next.git"
 		}
 	}
 	if client.scriptReads != 1 {
 		t.Fatalf("Script reads in one round = %d, want 1", client.scriptReads)
 	}
-	for _, job := range listJobs(t, client) {
+	jobs := listJobs(t, client)
+	if len(jobs) != 2 {
+		t.Fatalf("first round created %d Jobs, want 2", len(jobs))
+	}
+	for _, job := range jobs {
+		origin := payloadFields(t, job.Spec.Payload)["origin_url"]
+		if job.Spec.TimeoutSeconds != ebsv1.DefaultJobTimeoutSeconds || origin != "https://example.test/repo1.git" {
+			t.Fatalf("Job %s did not reuse the round payload and repository index", job.Name)
+		}
 		if len(job.Spec.ScriptRefs) != 1 || job.Spec.ScriptRefs[0].ResourceVersion != "1" {
 			t.Fatalf("Job %s ScriptRefs = %+v, want first round observation", job.Name, job.Spec.ScriptRefs)
 		}
@@ -1330,6 +1360,8 @@ func TestDispatchSpecSharesScriptObservationWithinRound(t *testing.T) {
 		key: round.key, current: getBuildInfo(t, client), build: round.build,
 		failures: c.newRoundFailures(round.key),
 	}
+	newRound.current.Spec.BuildPayload = "timeout_seconds: 123"
+	mustParseBuildPayload(t, newRound)
 	depend := dependEntry("c")
 	if _, err := c.dispatchSpec(
 		context.Background(), newRound, "c", &depend, snapshot, testImage, testRepoURL, nil,
@@ -1340,17 +1372,25 @@ func TestDispatchSpecSharesScriptObservationWithinRound(t *testing.T) {
 		t.Fatalf("Script reads across rounds = %d, want 2", client.scriptReads)
 	}
 	for _, job := range listJobs(t, client) {
-		if job.Labels[ebsv1.JobSpecNameLabel] == labelcodec.Encode("c") &&
-			(len(job.Spec.ScriptRefs) != 1 || job.Spec.ScriptRefs[0].ResourceVersion != "2") {
+		if job.Labels[ebsv1.JobSpecNameLabel] != labelcodec.Encode("c") {
+			continue
+		}
+		if job.Spec.TimeoutSeconds != 123 || payloadFields(t, job.Spec.Payload)["origin_url"] != "https://example.test/next.git" {
+			t.Fatalf("Job %s reused inputs from the previous round", job.Name)
+		}
+		if len(job.Spec.ScriptRefs) != 1 || job.Spec.ScriptRefs[0].ResourceVersion != "2" {
 			t.Fatalf("new round Job ScriptRefs = %+v, want current observation", job.Spec.ScriptRefs)
 		}
+		return
 	}
+	t.Fatal("new round did not create a Job for c")
 }
 
 func TestDispatchSpecMissingScriptDoesNotCreateJob(t *testing.T) {
 	c, client, _, _ := newTestController(t)
 	round, _ := dispatchRound(t, c, client, "bi-script-missing", "a")
 	round.current.Spec.BuildPayload = "rpmbuild_script: missing-script\n"
+	mustParseBuildPayload(t, round)
 	client.buildinfos[testNS+"/"+testBuild].Spec.BuildPayload = round.current.Spec.BuildPayload
 	depend := dependEntry("a")
 	if _, err := c.dispatchSpec(
@@ -1366,7 +1406,7 @@ func TestDispatchSpecMissingScriptDoesNotCreateJob(t *testing.T) {
 	}
 }
 
-func TestScriptNameFromPayload(t *testing.T) {
+func TestParseBuildPayloadScriptName(t *testing.T) {
 	for _, tc := range []struct {
 		payload string
 		want    string
@@ -1379,9 +1419,12 @@ func TestScriptNameFromPayload(t *testing.T) {
 		{payload: "rpmbuild_script: ../bad\n", bad: true},
 		{payload: "rpmbuild_script: [\n", bad: true},
 	} {
-		got, err := scriptNameFromPayload(tc.payload)
+		round := &reconcileRound{current: testBuildInfoObj(ebsv1.BuildInfoPending)}
+		round.current.Spec.BuildPayload = tc.payload
+		err := round.parseBuildPayload()
+		got := round.scriptRef.Name
 		if (err != nil) != tc.bad || (!tc.bad && got != tc.want) {
-			t.Errorf("scriptNameFromPayload(%q) = %q, %v; want %q, bad=%v", tc.payload, got, err, tc.want, tc.bad)
+			t.Errorf("script for %q = %q, %v; want %q, bad=%v", tc.payload, got, err, tc.want, tc.bad)
 		}
 	}
 }

@@ -40,7 +40,10 @@ type reconcileRound struct {
 	build               *ebsv1.Build
 	rpmRepo             *ebsv1.RpmRepo
 	rpmRepoHeld         bool
-	scriptRef           *ebsv1.ScriptRef
+	payload             map[string]any
+	prefer              []string
+	scriptRef           ebsv1.ScriptRef
+	reposByName         map[string]*ebsv1.PackageRepo
 	resourceContent     *ebsv1.BuildResourceContent
 	services            *serviceconfig.Round
 	singleRepoChecked   bool
@@ -125,7 +128,7 @@ func (c *Controller) reconcile(ctx context.Context, key string) (controller.Reco
 	if marker := stopCondition(round.current.Status.Conditions); marker != nil {
 		return c.convergeToCompleted(ctx, round)
 	}
-	if _, err := scriptNameFromPayload(round.current.Spec.BuildPayload); err != nil {
+	if err := round.parseBuildPayload(); err != nil {
 		return c.failBuildPayload(ctx, round, err.Error())
 	}
 

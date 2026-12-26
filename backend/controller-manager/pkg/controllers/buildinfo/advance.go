@@ -104,7 +104,6 @@ func (c *Controller) appendInstallEdges(
 	dcg *DcgDict,
 	sources *rpmver.RpmMetaSources,
 ) (*DcgDict, controller.ReconcileResult, error) {
-	prefer := payloadPrefer(c.parseBuildPayload(round.key, round.current.Spec.BuildPayload))
 	var candidate *DcgDict
 	changed := 0
 	for _, spec := range sortedSpecNames(round.current.Status.SpecResults.Entries()) {
@@ -121,7 +120,7 @@ func (c *Controller) appendInstallEdges(
 		}
 		for _, depName := range sortedSpecNames(ss.MissingDeps) {
 			vc := ss.MissingDeps[depName].VersionRequests
-			selection, ok := sources.FindProvider(depName, vc, prefer)
+			selection, ok := sources.FindProvider(depName, vc, round.prefer)
 			if !ok {
 				continue // unresolved provider: no edge
 			}

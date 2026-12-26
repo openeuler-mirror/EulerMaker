@@ -1053,7 +1053,7 @@ BuildInfo 的 `checkReleasePublished(ctx context.Context, baseURL string) (bool,
 | `Project` | `GetProject` | `/apis/ebs/v1/projects/{project}` | **只读** | 以 `includeFields=metadata,status.phase` 每轮读取一次，用于终止守卫和 Artifact Manager 实例选择；字段消费见 B.6 |
 | `Config/build-resource` | `GetBuildResourceContent` | `/apis/ebs/v1/configs/build-resource` | **只读** | 本轮 Job 批次共享资源规则；合并规则见 [Config 设计](data-models~config.md) 3.2，读取失败与恢复见 E-27 |
 | `Config/services` | 公共服务配置提供者 | `GET /apis/ebs/v1/configs/services` | **只读** | 同轮 Git Server 与 Artifact Manager 请求共用一次配置读取，见 A.2 |
-| `Script` | `GetScript` | `GET /apis/ebs/v1/scripts/{name}`（集群级） | **只读** | 本轮首次创建 Job 前读取所选脚本，将响应的 name/UID/resourceVersion 写入新 Job 的单元素 `spec.scriptRefs`；读取失败不创建 Job |
+| `Script` | `GetScript` | `GET /apis/ebs/v1/scripts/{name}?includeFields=metadata`（集群级） | **只读** | 本轮首次创建 Job 前读取所选脚本，将响应的 name/UID/resourceVersion 写入新 Job 的单元素 `spec.scriptRefs`；读取失败不创建 Job |
 
 ### B.2 BuildInfo（读写，主资源） <a id="152-buildinfo读写主资源"></a>
 
@@ -1076,7 +1076,9 @@ specDepends 作为内存解析视图，不写 BuildInfo.spec；组装与缓存�
 
 `BuildInfoSpec.BuildPayload: string`：Build Controller 创建 BuildInfo 时从 `Project.spec.buildPayload` 深拷贝写入，已有 BuildInfo 不覆盖（与 BootstrapRepo 同一固化语义，data-models.md「BuildInfoSpec」）；本 controller **只读**，BuildInfo 生命周期内不随 Project 后续变更。其 YAML 输入用于 `prefer` 建边选择与逐 Job 计算（C.1/B.3.1）、`macros` spec 解析（C.3）、`unparsable_spec` 依赖覆盖（6.2.2），并提供 Job payload 的已识别配置（B.3.1）；`preinstall` 原样下发，由默认构建脚本在 `dnf builddep` 前处理；`use_root`、`use_xz` 和 `unuse_gcc_secure` 列表按包仓库名匹配后转为单 Job 的可选布尔标记。未识别字段不下发，Job `spec.resources` 不取自本字段（由 Config/build-resource 解析，见 B.3.1）。YAML 解析失败或顶层不是 map 不得按空配置继续，按 E-31 写停止标记；空字符串仍表示未配置。
 
-`BuildInfo.spec.buildPayload.rpmbuild_script` 可选择全局 Script；未配置或为空时固定选用 `rpmbuild`。BuildInfo Controller 在每轮前置校验此字段的字符串类型和 DNS subdomain 名称，不等到首个可派发 spec；错误按 E-31 停止派发。校验通过后，本轮首次需要创建 Job 时读取 Script；同一轮创建的 Job 共用观察到的 name、UID、resourceVersion，下一轮重新读取。确认已存在 Job 时不读取 Script。Script GET 的暂时失败仍按读取错误重试，不视为 buildPayload 配置错误。`rpmbuild_script` 不下发到 Job payload。观测值不锁定 Runner 执行时的脚本正文。
+通过父对象和停止派发检查后，每轮只解码一次 `BuildInfo.spec.buildPayload`。Spec 解析、依赖图计算和 Job 派发共用只读配置及按原顺序提取的 `prefer` 列表。YAML 解析失败、顶层非 map 或脚本选择非法时按 E-31 停止派发。
+
+`rpmbuild_script` 必须是字符串，未配置或为空时选用 `rpmbuild`，非空时必须是合法的 DNS 子域名。首次需要创建 Job 时仅读取 Script 的 `metadata`，同轮新 Job 共用观察到的 name、UID 和 resourceVersion；下一轮按需重新读取。确认已有 Job 不读取 Script。临时读取错误按读取失败重试，不计为配置错误。`rpmbuild_script` 不下发到 Job payload，观测值不锁定 Runner 执行时的脚本正文。
 
 `SpecDepend` 字段（控制器内部类型，不属于公共 API：`*.spec` 解析产物与 per-BuildInfo 缓存条目类型，C.3/B.11；下表"消费点"同时标注了组装时的来源；条目取自缓存命中的 specDepends 内存视图）：
 
@@ -1191,7 +1193,7 @@ status:                                             # 创建时恒 Pending/Pendi
 
 **payload 构造契约**：
 
-1. **输入与白名单**：`BuildInfo.spec.buildPayload`（Build Controller 创建时从 `Project.spec.buildPayload` 固化，见 B.2.2）经前置校验并 YAML 解码 → map；解析失败或非 map 按 E-31 停止派发，不回退 `{}`。从空 Job payload 开始，只读取 `macros`、`preinstall`、`skip_check`、`prefer`、`use_root`、`use_xz`、`unuse_gcc_secure` 和 `repo`；`macros`、`preinstall` 存在时原值写入，由脚本校验类型。`macros` 在默认脚本中供 root 和非 root 构建用户统一加载，具体规则见 [Script 构建环境参数](data-models~script.md#构建环境参数)。每次派发（含重试）仅当固化的 `skip_check` 为 `["*"]` 或列表中有与当前 `specName` 大小写完全一致的条目时，才写入 `skip_check: true`；否则省略该字段。`prefer` 按当前 spec 计算，不原样下发；三个包仓库名列表按下述规则转为单 Job 可选布尔值；`repo` 按下述规则归一。`unparsable_spec`、`rpmbuild_script`、`cpu`、`memory` 等其他键不进入 Job payload，未知自定义键也不透传。
+1. **输入与白名单**：复用本轮已解码的 `BuildInfo.spec.buildPayload`（见 B.2.2）。从空 Job payload 开始，只读取 `macros`、`preinstall`、`skip_check`、`prefer`、`use_root`、`use_xz`、`unuse_gcc_secure` 和 `repo`；`macros`、`preinstall` 存在时原值写入，由脚本校验类型。`macros` 在默认脚本中供 root 和非 root 构建用户统一加载，具体规则见 [Script 构建环境参数](data-models~script.md#构建环境参数)。每次派发（含重试）仅当固化的 `skip_check` 为 `["*"]` 或列表中有与当前 `specName` 大小写完全一致的条目时，才写入 `skip_check: true`；否则省略该字段。`prefer` 按当前 spec 计算，不原样下发；三个包仓库名列表按下述规则转为单 Job 可选布尔值；`repo` 按下述规则归一。`unparsable_spec`、`rpmbuild_script`、`cpu`、`memory` 等其他键不进入 Job payload，未知自定义键也不透传。
 2. **字段组装**：
    - per-spec 字段（`specDepends` 统一为本轮组装的内存视图，B.11，不读主资源字段）：
      - `spec_name` = 本轮组装的 specDepends **map key**（条目内 `specName` 字段以 key 为准，不直读）；
@@ -1246,6 +1248,8 @@ status:                                             # 创建时恒 Pending/Pendi
 #### 多源码任务下发
 
 BuildInfo 仅对 SourcesReady() 判定完整就绪的条目解析 spec、建立依赖关系并下发 Job。源准备失败不混入架构不支持；该包按现有 PrepareFailed 收敛，诊断指明来源。
+
+每轮按需对 `Snapshot.spec.packageRepos` 建立一次仓库名索引，供 Spec 依赖组装和 Job 派发共用。Processing 命中 `specDepends` 缓存并跳过组装时，派发阶段仍使用本轮 Snapshot 建立索引，不跨轮复用。
 
 只消费完整成功的包级 Snapshot，不重读 Project 或仓库清单、不重新解析引用。每轮查询使用 `includeFields=metadata,spec.defaultRef,spec.packageRepos,status.packageRepoStatuses`；其中必须保留 sourceManifest 和 sources。Job 的 `source_plan` 字段、不可变计划和同包多 spec 规则见[数据模型](data-models.md#多源码快照与任务计划)。main 固定排在首位，关联源按名称排序，exports 及 exclude 使用规范化顺序，构造计划不修改 Snapshot。确认无清单的包不下发 source_plan，使用顶层 clone_url、commit_id 走原有拉取路径；有清单时下发计划并设置 `manifest_present=true`，包括空清单和仅导出 main 的清单。Runner 仅转换本地 payload 的访问地址，rpmbuild 脚本在同一业务容器中完成拉取、固定提交检出和 exports。默认 RPM/声明消费协议的 CT 路径使用计划，自定义命令 Job 不自动启用。Runner 地址转换及默认 rpmbuild 消费已实现；启用时须同步升级 Runner 和 Script，不能仅升级 Controller。
 
@@ -1511,7 +1515,7 @@ for rpmName, meta := range source.RpmByName {
 4. **数据来源**：RpmMeta.requires 来自本控制器对标准仓库 XML 的解析（B.10）。
 5. **残余与收敛**：见 6.4.6 引言（残余来源、可补残余经运行期动态补边修正图、补边成环/不成环残余的两段收敛闭环）。
 
-**buildPayload 解析**：`BuildInfo.spec.buildPayload` 经 YAML 解码 → map；解析失败或非 map 按 E-31 写 `BuildPayloadInvalid` 并停止派发，不回退 `{}`（避免 prefer 静默失效导致建边偏差）；本节仅消费 `prefer` 键（`macros` 键由 C.3 spec 解析消费，见 C.3），`prefer` 非 list → `[]` 的既有宽容规则不属于本次校验范围。
+**偏好配置**：建边使用本轮提取的 `prefer` 列表，非列表按 `[]` 处理。
 
 **RPM 可用性两阶段匹配**（构建依赖统一存在性裁决复用）：
 

@@ -67,8 +67,7 @@ func (c *Controller) initBuildInfo(ctx context.Context, round *reconcileRound) (
 	arch := round.build.Spec.Arch
 
 	// Persist the graph before caching it or creating graph-based Jobs.
-	prefer := payloadPrefer(c.parseBuildPayload(round.key, round.current.Spec.BuildPayload))
-	dcg, result, err := c.obtainDcg(ctx, round, buildSet, triggers, sources, prefer)
+	dcg, result, err := c.obtainDcg(ctx, round, buildSet, triggers, sources)
 	if err != nil || result != (controller.ReconcileResult{}) || dcg == nil {
 		return result, err
 	}
@@ -253,13 +252,12 @@ func (c *Controller) obtainDcg(
 	buildSet map[string]specparse.SpecDepend,
 	triggers map[string][]string,
 	sources *rpmver.RpmMetaSources,
-	prefer []string,
 ) (*DcgDict, controller.ReconcileResult, error) {
 	if d, stop, result, err := c.loadGraph(ctx, round); stop {
 		return d, result, err
 	}
 	// First build requires the held RpmRepo and ready metadata (the caller refreshed the sources this round).
-	nodes := BuildDcgNodes(buildSet, sources, prefer)
+	nodes := BuildDcgNodes(buildSet, sources, round.prefer)
 	for name, seeds := range triggers {
 		nodes[name].TriggerSeeds = seeds
 	}

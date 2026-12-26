@@ -355,7 +355,7 @@ func (c *apiClient) GetScript(ctx context.Context, name string) (*ebsv1.Script, 
 	if reasons := kvalidation.IsDNS1123Subdomain(name); len(reasons) > 0 {
 		return nil, contractErrorf("invalid Script name %q: %s", name, strings.Join(reasons, ", "))
 	}
-	obj, err := c.readGet(ctx, source.ScriptsGVR, "", name)
+	obj, err := c.readGet(ctx, source.ScriptsGVR, "", name, "metadata")
 	if err != nil {
 		return nil, err
 	}
