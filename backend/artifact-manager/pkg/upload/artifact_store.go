@@ -215,18 +215,25 @@ func (s *Store) recoverArtifact(project, job string, a *Artifact) error {
 	}
 	tmp := s.TemporaryUploadPath(project, job, a.ID)
 	final := s.ArtifactPath(a)
-	finalOK := fileutil.VerifyFile(final, a.Size, a.SHA256) == nil
-	if finalOK {
+	err := fileutil.VerifyFile(final, a.Size, a.SHA256)
+	if fileutil.IsVerificationIOError(err) {
+		return err
+	}
+	if err == nil {
 		if err := s.completeArtifact(project, job, a); err != nil {
 			return err
 		}
 		_ = os.Remove(tmp)
 		return nil
 	}
-	if _, err := os.Stat(final); err == nil {
+	if errors.Is(err, fileutil.ErrContentMismatch) {
 		quarantine := filepath.Join(s.root, "artifacts", project, "jobs", job, ".quarantine")
-		_ = os.MkdirAll(quarantine, 0750)
-		_ = os.Rename(final, filepath.Join(quarantine, a.ID+".corrupted"))
+		if err := os.MkdirAll(quarantine, 0750); err != nil {
+			return err
+		}
+		if err := os.Rename(final, filepath.Join(quarantine, a.ID+".corrupted")); err != nil {
+			return err
+		}
 	}
 	_ = os.Remove(tmp)
 	if err := s.failArtifact(project, job, a, "Corrupted", "committed content is missing or invalid"); err != nil {
@@ -264,19 +271,23 @@ func (s *Store) artifactMeta(project, job, id string) string {
 func (s *Store) persistArtifact(project, job string, a *Artifact) error {
 	err := fileutil.AtomicJSON(s.artifactMeta(project, job, a.ID), a)
 	if err != nil && a.IdempotencyKey != "" {
-		// AtomicJSON can fail before or after rename. An uncached Job already
-		// gets a full recovery on its next access.
-		key := logKey(project, job, "")
-		s.mu.Lock()
-		if _, recovered := s.recovered[key]; recovered {
-			if s.uploadRecovery[key] == nil {
-				s.uploadRecovery[key] = make(map[string]struct{})
-			}
-			s.uploadRecovery[key][a.ID] = struct{}{}
-		}
-		s.mu.Unlock()
+		s.markUploadRecovery(project, job, a.ID)
 	}
 	return err
+}
+
+// Uncached Jobs already get a full recovery on their next access.
+func (s *Store) markUploadRecovery(project, job, id string) {
+	key := logKey(project, job, "")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, recovered := s.recovered[key]; !recovered {
+		return
+	}
+	if s.uploadRecovery[key] == nil {
+		s.uploadRecovery[key] = make(map[string]struct{})
+	}
+	s.uploadRecovery[key][id] = struct{}{}
 }
 
 // readArtifact and readJobArtifacts require the Job lock.
@@ -397,10 +408,23 @@ func (s *Store) BeginUpload(project, job, key string, m UploadMetadata, maxJobSi
 	if err != nil && !os.IsNotExist(err) {
 		return nil, false, err
 	}
-	if manifest != nil || seal != nil {
-		if old != nil && sameUploadMetadata(old, m) && old.State == Completed && fileutil.VerifyFile(s.ArtifactPath(old), old.Size, old.SHA256) == nil {
+	sealed := manifest != nil || seal != nil
+	same := old != nil && sameUploadMetadata(old, m)
+	if same && (!sealed || old.State == Completed) {
+		err := fileutil.VerifyFile(s.ArtifactPath(old), old.Size, old.SHA256)
+		if fileutil.IsVerificationIOError(err) {
+			return nil, false, fmt.Errorf("%w: verify upload: %w", ErrJobRecovery, err)
+		}
+		if err == nil {
+			if old.State != Completed {
+				if err := s.completeArtifact(project, job, old); err != nil {
+					return nil, false, err
+				}
+			}
 			return old, true, nil
 		}
+	}
+	if sealed {
 		if manifest != nil {
 			return nil, false, errors.New("ManifestAlreadyCompleted")
 		}
@@ -410,14 +434,8 @@ func (s *Store) BeginUpload(project, job, key string, m UploadMetadata, maxJobSi
 		return nil, false, err
 	}
 	if old != nil {
-		if !sameUploadMetadata(old, m) {
+		if !same {
 			return nil, false, fmt.Errorf("IdempotencyConflict")
-		}
-		if fileutil.VerifyFile(s.ArtifactPath(old), old.Size, old.SHA256) == nil {
-			if err := s.completeArtifact(project, job, old); err != nil {
-				return nil, false, err
-			}
-			return old, true, nil
 		}
 		if old.State == Pending {
 			return nil, false, fmt.Errorf("UploadInProgress")
@@ -507,10 +525,16 @@ func (s *Store) CompleteUpload(project, job string, a *Artifact, tmp string) err
 	return s.completeArtifact(project, job, a)
 }
 
-func (s *Store) UploadCommitted(project, job string, a *Artifact) bool {
+// After a failed commit, only a confirmed missing or mismatched body permits recording failure.
+func (s *Store) DeferUploadRecovery(project, job string, a *Artifact) bool {
 	unlock := s.lockJob(project, job)
 	defer unlock()
-	return fileutil.VerifyFile(s.ArtifactPath(a), a.Size, a.SHA256) == nil
+	err := fileutil.VerifyFile(s.ArtifactPath(a), a.Size, a.SHA256)
+	if err != nil && !fileutil.IsVerificationIOError(err) {
+		return false
+	}
+	s.markUploadRecovery(project, job, a.ID)
+	return true
 }
 
 // FailUpload ends an attempt already admitted by BeginUpload. An unrelated

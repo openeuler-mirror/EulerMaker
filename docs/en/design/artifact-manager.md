@@ -578,10 +578,11 @@ During first-access Job recovery (4.1), read that Job's artifact records and che
 | Recovery state | Action |
 |---|---|
 | Pending + temporary content | Remove temporary content, mark Failed, allow identical-metadata retry |
-| Pending + final content | Stream-verify size/digest; repair Completed if valid, otherwise quarantine content and persist Failed/Corrupted |
+| Pending + final content | After a complete read, verify size and SHA-256. Repair Completed if valid; quarantine and persist Failed/Corrupted only on a confirmed mismatch |
+| Final content unreadable or quarantine operation failed | Preserve Pending and temporary content, return retryable 503 StorageError and retry recovery on the next access |
 | Temporary content only | Delete after temporary-upload-ttl |
 
-Completed replay must still validate final content rather than trust the state alone. Full historical auditing does not block startup; quarantined content is handled by background audit or administrators.
+Completed replay must still validate final content. An open or read error such as permission denial or interrupted I/O does not prove absence or a digest mismatch. Track an uncertain commit by Artifact ID for recovery. During replay, preserve the existing state and content on read errors. Full historical auditing does not block startup; quarantined content is handled by background audit or administrators.
 
 <a id="62-提交并完成-job-上传清单"></a>
 
@@ -878,7 +879,7 @@ For incomplete streams:
 - Derive committedBytes from the last valid offset+size and nextSequence from last sequence+1; both zero for an empty index.
 - Truncate excess body bytes and fdatasync. Shorter-than-index content is Failed/Corrupted; forbid append/finalization.
 - For Open, rebuild inconsistent summary progress atomically from the index; terminal state/failure remains authoritative in `.combined.json`.
-- Complete or revert Finalizing idempotently according to final Artifact metadata/content availability.
+- Complete Finalizing when the final Artifact verifies. If metadata or content is missing or the content mismatches, reopen an existing active body or persist Failed/Corrupted if none remains. Storage errors reading metadata, verifying content or checking the active body preserve Finalizing and the original Artifact ID. Return retryable 503 StorageError and resume recovery on the next access.
 
 No automatic active-log expiry parameter exists. Explicit Job/OldJob deletion follows 10.3; TTL is not safe evidence for deleting running Jobs.
 
@@ -1355,7 +1356,7 @@ Resume incomplete same-UID work only with matching deployment/frozen fingerprint
 |---|---|
 | Missing/noncompleted Manifest | Failed/ManifestNotReady, nonretryable, Job name, no publication |
 | Corrupt/misowned Manifest | Failed/ManifestInvalid, nonretryable, Job name |
-| Manifest read I/O failure | Failed/StorageError, retryable, Job name |
+| I/O error reading the Manifest, Artifact metadata or RPM content | Failed/StorageError, retryable, Job name; retry the same batch without skipping the Job |
 | Missing/not-Ready base | 422 BaseRepositoryNotReady |
 | UID/request conflict | 409 RepositoryIdentityConflict |
 | Invalid RPM/unknown spec | Failed/PackageMetadataInvalid, nonretryable, Job name |
@@ -1365,7 +1366,7 @@ Resume incomplete same-UID work only with matching deployment/frozen fingerprint
 | Manifest/base fingerprint mismatch | ManifestSigningMismatch/BaseRepositorySigningMismatch, nonretryable; attribute Manifest errors, no publication |
 | Changed fingerprint for incomplete task | Failed/SigningConfigurationChanged, retryable; retain fingerprint, no publication |
 | Disk shortage | Failed/InsufficientStorage, retryable, no publication |
-| Input/base removed during work | Failed/MaterializationInputExpired, nonretryable, no publication |
+| Input/base removed or RPM size or SHA-256 mismatch after a complete read | Failed/MaterializationInputExpired, nonretryable, no publication |
 | Shutdown/crash | No guaranteed uniform interrupted state; recover durable Creating |
 | Lost submission response | Query same UID, never blindly choose another |
 | Temporary GET failure | Controller backs off without submitting changed input |

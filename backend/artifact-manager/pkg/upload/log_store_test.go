@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -402,6 +403,90 @@ func TestLogMetadataReadOnDemand(t *testing.T) {
 	}
 	if len(s.logRecovery) != 0 {
 		t.Fatalf("successful operations retained recovery markers: %v", s.logRecovery)
+	}
+}
+
+func TestFinalizingLogVerification(t *testing.T) {
+	for _, scenario := range []string{"restart", "runtime", "metadata", "missing", "corrupted", "before rename"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			s, err := NewStore(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.AppendLog("project", "job", "runner", 0, []byte("log"), hashText("log")); err != nil {
+				t.Fatal(err)
+			}
+			request := CompleteLogRequest{Stream: "combined", LastSequence: 0, Size: 3, SHA256: hashText("log")}
+			a, err := s.CompleteLog("project", "job", "runner", request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			l, err := s.GetLog("project", "job")
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _, meta := s.LogPaths("project", "job")
+			a.State, a.CompletedAt = Pending, nil
+			if err := s.persistArtifact("project", "job", a); err != nil {
+				t.Fatal(err)
+			}
+			l.State, l.CompletedAt = LogFinalizing, nil
+			if err := fileutil.AtomicJSON(meta, l); err != nil {
+				t.Fatal(err)
+			}
+			final := s.ArtifactPath(a)
+			if scenario != "runtime" && scenario != "metadata" {
+				s, err = NewStore(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch scenario {
+			case "missing":
+				err = os.Remove(final)
+			case "corrupted":
+				err = os.WriteFile(final, []byte("bad"), 0600)
+			case "before rename":
+				err = os.Rename(final, body)
+			default:
+				path := final
+				if scenario == "metadata" {
+					path = s.artifactMeta("project", "job", a.ID)
+				}
+				restore := blockFileRead(t, path)
+				if _, err := s.GetLog("project", "job"); !errors.Is(err, ErrJobRecovery) {
+					t.Fatalf("expected retryable log recovery error: %v", err)
+				}
+				got, err := s.readLog("project", "job")
+				if err != nil || got.State != LogFinalizing || got.ArtifactID != a.ID || got.Failure != nil {
+					t.Fatalf("finalizing checkpoint changed: %+v, %v", got, err)
+				}
+				restore()
+				replayed, err := s.CompleteLog("project", "job", "runner", request)
+				if err != nil || replayed.ID != a.ID || replayed.State != Completed {
+					t.Fatalf("completion after storage repair: %+v, %v", replayed, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := s.GetLog("project", "job")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "before rename" {
+				if got.State != LogOpen || got.ArtifactID != "" {
+					t.Fatalf("active body not reopened: %+v", got)
+				}
+				if _, err := s.CompleteLog("project", "job", "runner", request); err != nil {
+					t.Fatalf("retry before rename: %v", err)
+				}
+			} else if got.State != LogFailed || got.Failure == nil || got.Failure.Code != "Corrupted" {
+				t.Fatalf("expected confirmed content failure: %+v", got)
+			}
+		})
 	}
 }
 

@@ -13,6 +13,13 @@ import (
 	"strings"
 )
 
+var ErrContentMismatch = errors.New("content mismatch")
+
+// Only a missing file or a completed read with a mismatch proves the expected content is unavailable.
+func IsVerificationIOError(err error) bool {
+	return err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, ErrContentMismatch)
+}
+
 func VerifyFile(path string, size int64, sum string) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -21,8 +28,11 @@ func VerifyFile(path string, size int64, sum string) error {
 	defer f.Close()
 	h := sha256.New()
 	n, err := io.Copy(h, f)
-	if err != nil || n != size || hex.EncodeToString(h.Sum(nil)) != sum {
-		return errors.New("content mismatch")
+	if err != nil {
+		return err
+	}
+	if n != size || hex.EncodeToString(h.Sum(nil)) != sum {
+		return ErrContentMismatch
 	}
 	return nil
 }

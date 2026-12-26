@@ -3,11 +3,9 @@ package upload
 import (
 	"bufio"
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,7 +35,7 @@ func (s *Store) loadLog(p, j string) (*LogStream, error) {
 	s.mu.RUnlock()
 	if interrupted || l.State == LogFinalizing {
 		if err := s.recoverLog(l); err != nil {
-			return l, err
+			return l, fmt.Errorf("%w: recover Job log: %w", ErrJobRecovery, err)
 		}
 		s.markLogRecovery(k, false)
 	}
@@ -99,8 +97,18 @@ func (s *Store) recoverLog(l *LogStream) error {
 	if l.State == LogFailed {
 		return nil
 	}
-	if l.State == LogFinalizing && l.ArtifactID != "" {
-		if a, err := s.readArtifact(l.Project, l.JobName, l.ArtifactID); err == nil && fileutil.VerifyFile(s.ArtifactPath(a), a.Size, a.SHA256) == nil {
+	if (l.State == LogFinalizing || l.State == LogCompleted) && l.ArtifactID != "" {
+		a, err := s.readArtifact(l.Project, l.JobName, l.ArtifactID)
+		if err == nil {
+			err = fileutil.VerifyFile(s.ArtifactPath(a), a.Size, a.SHA256)
+		}
+		if fileutil.IsVerificationIOError(err) {
+			return err
+		}
+		if err == nil {
+			if l.State == LogCompleted {
+				return nil
+			}
 			now := time.Now().UTC()
 			a.State, a.UpdatedAt, a.CompletedAt = Completed, now, &now
 			l.State, l.UpdatedAt, l.CompletedAt = LogCompleted, now, &now
@@ -109,14 +117,13 @@ func (s *Store) recoverLog(l *LogStream) error {
 			}
 			return fileutil.AtomicJSON(meta, l)
 		}
-		if _, err := os.Stat(body); err == nil {
-			l.State, l.ArtifactID, l.FinalSize, l.FinalSHA256 = LogOpen, "", nil, ""
-			return fileutil.AtomicJSON(meta, l)
-		}
-	}
-	if l.State == LogCompleted && l.ArtifactID != "" {
-		if a, err := s.readArtifact(l.Project, l.JobName, l.ArtifactID); err == nil && fileutil.VerifyFile(s.ArtifactPath(a), a.Size, a.SHA256) == nil {
-			return nil
+		if l.State == LogFinalizing {
+			if _, err := os.Stat(body); err == nil {
+				l.State, l.ArtifactID, l.FinalSize, l.FinalSHA256 = LogOpen, "", nil, ""
+				return fileutil.AtomicJSON(meta, l)
+			} else if !os.IsNotExist(err) {
+				return err
+			}
 		}
 		l.State = LogFailed
 		l.Failure = &FailureInfo{
@@ -460,23 +467,20 @@ func (s *Store) CompleteLog(p, j, runner string, r CompleteLogRequest) (*Artifac
 		return nil, errors.New("log mismatch")
 	}
 	body, _, meta := s.LogPaths(p, j)
-	h := sha256.New()
-	f, e := os.Open(body)
+	e := fileutil.VerifyFile(body, r.Size, r.SHA256)
 	if os.IsNotExist(e) && r.Size == 0 {
 		if e = os.MkdirAll(filepath.Dir(body), 0750); e == nil {
 			e = os.WriteFile(body, nil, 0640)
 		}
 		if e == nil {
-			f, e = os.Open(body)
+			e = fileutil.VerifyFile(body, r.Size, r.SHA256)
 		}
+	}
+	if errors.Is(e, fileutil.ErrContentMismatch) {
+		return nil, errors.New("log digest mismatch")
 	}
 	if e != nil {
 		return nil, e
-	}
-	_, e = io.Copy(h, f)
-	f.Close()
-	if e != nil || hex.EncodeToString(h.Sum(nil)) != r.SHA256 {
-		return nil, errors.New("log digest mismatch")
 	}
 	artifacts, err := s.readJobArtifacts(p, j)
 	if err != nil {
