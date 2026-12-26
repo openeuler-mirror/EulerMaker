@@ -220,16 +220,10 @@ func (c *SchedulerCache) Snapshot(jobKey string, uid types.UID) (*framework.Snap
 		Job:       job.job.DeepCopy(),
 		Requests:  job.requests.DeepCopy(),
 		Invalid:   job.invalid,
-		Runners:   map[string]*framework.RunnerSnapshot{},
+		Runners:   make(map[string]*framework.RunnerSnapshot, len(c.runners)),
 		CreatedAt: c.now(),
 	}
-	names := make([]string, 0, len(c.runners))
-	for name := range c.runners {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		runner := c.runners[name]
+	for name, runner := range c.runners {
 		assumedUsage := framework.Resource{}
 		for _, assumed := range c.assumedByRunner[name] {
 			assumedUsage = assumedUsage.Add(assumed.Requests)

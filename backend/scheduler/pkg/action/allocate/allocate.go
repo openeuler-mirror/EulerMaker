@@ -3,7 +3,6 @@ package allocate
 import (
 	"context"
 	"errors"
-	"sort"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
@@ -35,16 +34,10 @@ func (a *Action) Execute(ctx context.Context, s *framework.Session) *framework.C
 		base.QueueAction = framework.QueueDone
 		return base
 	}
-	names := make([]string, 0, len(s.Runners))
-	for name := range s.Runners {
-		names = append(names, name)
-	}
-	sort.Strings(names)
 	best := ""
 	bestScore := int64(-1)
 	hadError := false
-	for _, name := range names {
-		runner := s.Runners[name]
+	for name, runner := range s.Runners {
 		accepted := true
 		for _, p := range s.FilterPlugins {
 			status := p.Filter(ctx, s, runner)
@@ -79,7 +72,7 @@ func (a *Action) Execute(ctx context.Context, s *framework.Session) *framework.C
 		if total > 0 {
 			score = weighted / total
 		}
-		if score > bestScore {
+		if score > bestScore || (score == bestScore && name < best) {
 			best, bestScore = name, score
 		}
 	}
