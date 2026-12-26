@@ -212,23 +212,6 @@ func (m *filesystemMaterializer) Materialize(ctx context.Context, record Reposit
 }
 
 func (m *filesystemMaterializer) inspectRPM(ctx context.Context, path string, artifact upload.Artifact) (RepositoryRPMMeta, error) {
-	meta, err := m.inspectRPMFile(ctx, path)
-	if err != nil {
-		return meta, err
-	}
-	// Signed storage uses artifact IDs; source/binary identity comes from the original logical filename.
-	name := strings.ToLower(artifact.RelativePath)
-	if strings.HasSuffix(name, ".src.rpm") || strings.HasSuffix(name, ".nosrc.rpm") {
-		if meta.Source != "(none)" {
-			return meta, &Error{Code: "PackageMetadataInvalid", Status: 422}
-		}
-		meta.Arch = "src"
-	}
-	meta.FileName, meta.SHA256, meta.Size = filepath.Base(artifact.RelativePath), artifact.SHA256, artifact.Size
-	return meta, nil
-}
-
-func (m *filesystemMaterializer) inspectRPMFile(ctx context.Context, path string) (RepositoryRPMMeta, error) {
 	const query = `%{NAME}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\t%{SOURCERPM}`
 	output, err := exec.CommandContext(ctx, m.rpmQueryCommand, "-qp", "--qf", query, path).Output()
 	if err != nil {
@@ -238,14 +221,6 @@ func (m *filesystemMaterializer) inspectRPMFile(ctx context.Context, path string
 	if len(fields) != 6 || fields[0] == "" || fields[2] == "" || fields[3] == "" || fields[4] == "" {
 		return RepositoryRPMMeta{}, &Error{Code: "PackageMetadataInvalid", Status: 422}
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return RepositoryRPMMeta{}, retryableRepositoryError(err)
-	}
-	sum, err := fileutil.FileSHA256(path)
-	if err != nil {
-		return RepositoryRPMMeta{}, retryableRepositoryError(err)
-	}
 	spec := fields[0]
 	if fields[5] != "(none)" && fields[5] != "" {
 		spec, err = sourceRPMSpecName(fields[5])
@@ -253,10 +228,10 @@ func (m *filesystemMaterializer) inspectRPMFile(ctx context.Context, path string
 			return RepositoryRPMMeta{}, &Error{Code: "PackageMetadataInvalid", Status: 422}
 		}
 	}
-	// Source RPM headers may report the build architecture rather than "src".
-	// Keep their identity distinct from a binary RPM with the same NEVRA.
+	// Signed files use artifact IDs on disk, and source headers may report the build architecture.
+	name := strings.ToLower(artifact.RelativePath)
 	arch := fields[4]
-	if strings.HasSuffix(path, ".src.rpm") || strings.HasSuffix(path, ".nosrc.rpm") {
+	if strings.HasSuffix(name, ".src.rpm") || strings.HasSuffix(name, ".nosrc.rpm") {
 		if fields[5] != "(none)" {
 			return RepositoryRPMMeta{}, &Error{Code: "PackageMetadataInvalid", Status: 422}
 		}
@@ -274,9 +249,9 @@ func (m *filesystemMaterializer) inspectRPMFile(ctx context.Context, path string
 		return RepositoryRPMMeta{}, err
 	}
 	return RepositoryRPMMeta{
-		FileName: filepath.Base(path),
-		SHA256:   sum,
-		Size:     info.Size(),
+		FileName: filepath.Base(artifact.RelativePath),
+		SHA256:   artifact.SHA256,
+		Size:     artifact.Size,
 		Name:     fields[0],
 		Epoch:    fields[1],
 		Version:  fields[2],

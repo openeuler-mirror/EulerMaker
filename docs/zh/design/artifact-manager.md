@@ -1504,8 +1504,8 @@ GET /repositories/{project}/builds/{buildName}/{repositoryUID}/{path...}
 1. 在 Repository Manager 锁内校验或创建并持久化 `Creating` 的 `RepositoryRecord`，通过队列和运行标记保证同一 UID 至多一个物化任务；正文生成在锁外执行，见 10.1。
 2. 校验基础仓存在且为 `Ready`，并且 Project 和架构与请求一致。
 3. 按 Job 名称逐个读取唯一的 Job 上传清单，要求状态为 `Completed`，并在 Artifact Manager 内部重新计算清单摘要以验证本地元数据完整性。
-4. 每个输入 Job 至少包含一个 `relativePath` 位于 `packages/` 下且以 `.rpm` 结尾的 Artifact（二进制 RPM 或源码 RPM 均可，不要求必须有二进制 RPM）。完全没有 RPM 时返回 `422 ManifestContainsNoPackages`，即使构建脚本已报告成功也不例外；通过产物读取接口取得 Manifest 指定的最终文件，流式计算 SHA-256 并与最终清单比对，不与原始上传摘要混用。缺少 RPM、清单损坏或输入产物过期时在失败记录中标明该 Job 名称。
-5. 使用 RPM 解析工具读取头信息，确定 `specName`。二进制 RPM 从 `SOURCERPM` 文件名末尾的版本、发行号分隔符推导源包名，不要求它与子包版本一致；source RPM 使用自身名称推导，并按 `src` 架构建立仓库身份，即使 RPM 头中报告了构建目标架构。无法确定归属时记录出错的 Job 名称并使本次请求失败。
+4. 每个输入 Job 在 `packages/` 下至少要有一个二进制或源码 RPM，否则返回 `422 ManifestContainsNoPackages`。每次物化尝试对本批每个输入 RPM 流式校验一次大小和 SHA-256，以最终 Manifest 为准，不使用签名前的上传摘要。缺少 RPM、清单损坏或输入产物过期时，在失败记录中标明 Job 名称。
+5. 解析 RPM 头和依赖关系时复用已校验的大小和 SHA-256，不再为计算摘要读取正文。文件名取自 Artifact 的 `relativePath`，签名副本的磁盘文件名不参与源码包识别。二进制 RPM 从 `SOURCERPM` 末尾的版本和发行号分隔符推导 `specName`，不要求与子包版本一致；源码 RPM 使用自身名称和 `src` 架构，即使头信息报告的是构建架构。无法确定归属时记录出错的 Job 名称并使本次请求失败。
 6. 每个 RPM 都必须匹配目标架构、`noarch` 或 `src`，否则返回 `PackageArchitectureMismatch`。源码包与同名同版本的二进制包使用不同的 NEVRA。
 7. 在对应 `repositories/{project}/{arch}/history/{buildName}/.work/{repositoryUID}-{random}` 创建工作目录，与最终 `steps/{repositoryUID}/` 位于同一文件系统。
 8. 基础仓存在时，读取其不可变 `.repository.json` 中的 RPM 元数据，只将非本批输入 spec 的旧 RPM 硬链接到工作目录，并复制 `repodata` 供 `--update` 复用；校验目录项与元数据一致，但不重新解析或哈希旧 RPM。基础仓和工作目录必须位于同一文件系统；硬链接失败不静默退化为完整复制。

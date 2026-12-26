@@ -129,38 +129,38 @@ esac
 		t.Fatal(err)
 	}
 	materializer := &filesystemMaterializer{rpmQueryCommand: rpmCommand}
-	inspect := func(name string) RepositoryRPMMeta {
+	inspect := func(storedName, fileName string) RepositoryRPMMeta {
 		t.Helper()
-		path := filepath.Join(dir, name)
-		if err := os.WriteFile(path, []byte(name), 0644); err != nil {
-			t.Fatal(err)
+		// Only the fake RPM query knows this path. Inspection must not reopen the verified body.
+		artifact := upload.Artifact{
+			RelativePath: "packages/" + fileName,
+			Size:         int64(len(storedName)),
+			SHA256:       fmt.Sprintf("%x", sha256.Sum256([]byte(storedName))),
 		}
-		meta, err := materializer.inspectRPMFile(context.Background(), path)
+		meta, err := materializer.inspectRPM(context.Background(), filepath.Join(dir, storedName), artifact)
 		if err != nil {
-			t.Fatalf("inspectRPMFile(%s): %v", name, err)
+			t.Fatalf("inspectRPM(%s): %v", storedName, err)
+		}
+		if meta.FileName != fileName || meta.Size != artifact.Size || meta.SHA256 != artifact.SHA256 {
+			t.Fatalf("did not reuse verified artifact metadata: %+v, want %+v", meta, artifact)
 		}
 		return meta
 	}
 
-	binary := inspect("chrpath-0.16-14.aarch64.rpm")
-	source := inspect("chrpath-0.16-14.src.rpm")
+	binary := inspect("chrpath-0.16-14.aarch64.rpm", "chrpath-0.16-14.aarch64.rpm")
+	source := inspect("chrpath-0.16-14.src.rpm", "chrpath-0.16-14.src.rpm")
 	if binary.SpecName != "chrpath" || source.SpecName != "chrpath" || binary.Arch != "aarch64" || source.Arch != "src" {
 		t.Fatalf("unexpected chrpath metadata: binary=%+v source=%+v", binary, source)
 	}
 	if rpmIdentity(binary) == rpmIdentity(source) {
 		t.Fatalf("binary and source RPM share identity: %q", rpmIdentity(binary))
 	}
-	inspect("artifact-id.rpm")
-	signedSource, err := materializer.inspectRPM(context.Background(), filepath.Join(dir, "artifact-id.rpm"), upload.Artifact{
-		RelativePath: "packages/chrpath-0.16-14.src.rpm",
-		Size:         source.Size,
-		SHA256:       source.SHA256,
-	})
-	if err != nil || signedSource.Arch != "src" || signedSource.SpecName != source.SpecName {
-		t.Fatalf("signed source identity = %+v, %v", signedSource, err)
+	signedSource := inspect("artifact-id.rpm", source.FileName)
+	if signedSource.Arch != "src" || signedSource.SpecName != source.SpecName {
+		t.Fatalf("signed source identity = %+v", signedSource)
 	}
 
-	subpackage := inspect("texlive-dhua-svn24035.0.11-2.noarch.rpm")
+	subpackage := inspect("texlive-dhua-svn24035.0.11-2.noarch.rpm", "texlive-dhua-svn24035.0.11-2.noarch.rpm")
 	if subpackage.SpecName != "texlive-split-g" || subpackage.Version != "svn24035.0.11" {
 		t.Fatalf("subpackage origin = %+v", subpackage)
 	}
