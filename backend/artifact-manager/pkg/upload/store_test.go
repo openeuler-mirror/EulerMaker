@@ -420,7 +420,7 @@ func TestFinalizingLogLoadsArtifactFromDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	data := []byte("log")
-	if _, err := store.AppendLog("project", "job", "runner", 0, data, sum(data)); err != nil {
+	if _, err := store.AppendLog("project", "job", "runner", 0, data, sum(data), 1<<20); err != nil {
 		t.Fatal(err)
 	}
 	request := upload.CompleteLogRequest{Stream: "combined", LastSequence: 0, Size: int64(len(data)), SHA256: sum(data)}
@@ -481,7 +481,7 @@ func TestJobMetadataLayoutSurvivesRestart(t *testing.T) {
 		if err := store.CompleteUpload(job.project, job.job, job.artifact, temporary); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := store.AppendLog(job.project, job.job, "runner", 0, data, sum(data)); err != nil {
+		if _, err := store.AppendLog(job.project, job.job, "runner", 0, data, sum(data), 1<<20); err != nil {
 			t.Fatal(err)
 		}
 		body, index, meta := store.LogPaths(job.project, job.job)
@@ -718,7 +718,7 @@ func TestStoreRecoversPendingCommittedUploadAndLogTail(t *testing.T) {
 	}
 
 	chunk := []byte("committed")
-	if _, err := s.AppendLog("project", "another-job", "runner", 0, chunk, sum(chunk)); err != nil {
+	if _, err := s.AppendLog("project", "another-job", "runner", 0, chunk, sum(chunk), 1<<20); err != nil {
 		t.Fatal(err)
 	}
 	body, _, _ := s.LogPaths("project", "another-job")

@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,7 +19,6 @@ import (
 const (
 	logSSEHeartbeat = 15 * time.Second
 	logReplayWindow = 1024
-	logDedupeWindow = 1024
 )
 
 func (s *Server) appendLog(w http.ResponseWriter, r *http.Request, p, j string) {
@@ -59,35 +57,9 @@ func (s *Server) appendLog(w http.ResponseWriter, r *http.Request, p, j string) 
 		writeErr(w, r, 422, "LogChunkMismatch", "log chunk mismatch", true, nil)
 		return
 	}
-	current, err := s.store.GetLog(p, j)
-	if err != nil && !os.IsNotExist(err) {
-		s.mapErr(w, r, err)
-		return
-	}
-	if current != nil && seq < current.NextSequence-int64(logDedupeWindow) {
-		writeErr(w, r, 409, "SequenceConflict", "sequence is outside the deduplication window", false, map[string]any{"nextSequence": current.NextSequence})
-		return
-	}
-	if current != nil && current.CommittedBytes+int64(len(data)) > s.cfg.Upload.MaxLogSize {
-		writeErr(w, r, 413, "LogQuotaExceeded", "log size limit exceeded", false, nil)
-		return
-	}
-	l, e := s.store.AppendLog(p, j, id.Name, seq, data, sum)
+	l, e := s.store.AppendLog(p, j, id.Name, seq, data, sum, s.cfg.Upload.MaxLogSize)
 	if e != nil {
-		if errors.Is(e, upload.ErrJobRecovery) {
-			s.mapErr(w, r, e)
-			return
-		}
-		recordFailure(r, "", e)
-		details := map[string]any{}
-		if l != nil {
-			details["nextSequence"] = l.NextSequence
-		}
-		status := 422
-		if e.Error() == "SequenceGap" || e.Error() == "SequenceConflict" || e.Error() == "LogAlreadyFinalized" {
-			status = 409
-		}
-		writeErr(w, r, status, e.Error(), e.Error(), false, details)
+		s.mapErr(w, r, e)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"stream": "combined", "acceptedSequence": seq, "nextSequence": l.NextSequence, "committedBytes": l.CommittedBytes})

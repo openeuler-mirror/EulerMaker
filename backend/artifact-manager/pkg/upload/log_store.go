@@ -14,6 +14,15 @@ import (
 	"artifact-manager/pkg/fileutil"
 )
 
+const logDedupeWindow = 1024
+
+type LogSequenceError struct {
+	Code         string
+	NextSequence int64
+}
+
+func (e *LogSequenceError) Error() string { return e.Code }
+
 func (s *Store) LogPaths(p, j string) (string, string, string) {
 	dir := filepath.Join(s.root, "artifacts", p, "jobs", j, "logs")
 	return filepath.Join(dir, "combined.log"),
@@ -64,16 +73,13 @@ func (s *Store) readLog(p, j string) (*LogStream, error) {
 	return &l, nil
 }
 
-func (s *Store) loadOrCreateLog(p, j, runner string) (*LogStream, error) {
+func (s *Store) loadOrNewLog(p, j, runner string) (*LogStream, bool, error) {
 	l, err := s.loadLog(p, j)
-	if err == nil {
-		return l, nil
-	}
 	if l != nil || !os.IsNotExist(err) {
-		return nil, err
+		return l, false, err
 	}
 	now := time.Now().UTC()
-	l = &LogStream{
+	return &LogStream{
 		SchemaVersion: 1,
 		Project:       p,
 		JobName:       j,
@@ -82,14 +88,17 @@ func (s *Store) loadOrCreateLog(p, j, runner string) (*LogStream, error) {
 		State:         LogOpen,
 		CreatedAt:     now,
 		UpdatedAt:     now,
-	}
-	_, _, meta := s.LogPaths(p, j)
-	// Persist identity before touching the body or index, including the first chunk.
+	}, true, nil
+}
+
+// Persist the first accepted request's identity before touching the body or index.
+func (s *Store) persistNewLog(l *LogStream) error {
+	_, _, meta := s.LogPaths(l.Project, l.JobName)
 	if err := fileutil.AtomicJSON(meta, l); err != nil {
-		return nil, err
+		return err
 	}
-	s.markJobRecovered(p, j)
-	return l, nil
+	s.markJobRecovered(l.Project, l.JobName)
+	return nil
 }
 
 func (s *Store) recoverLog(l *LogStream) error {
@@ -215,36 +224,46 @@ func bytesLines(data []byte) [][]byte {
 	return lines
 }
 
-func (s *Store) AppendLog(p, j, runner string, seq int64, data []byte, sum string) (*LogStream, error) {
+func (s *Store) AppendLog(p, j, runner string, seq int64, data []byte, sum string, maxLogSize int64) (*LogStream, error) {
 	unlock := s.lockJob(p, j)
 	defer unlock()
-	k := logKey(p, j, "combined")
-	l, err := s.loadOrCreateLog(p, j, runner)
+	l, fresh, err := s.loadOrNewLog(p, j, runner)
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now().UTC()
-	if l.Project != p || l.JobName != j || l.RunnerName != runner {
-		return l, errors.New("JobIdentityConflict")
+	if l.RunnerName != runner {
+		return nil, errors.New("JobIdentityConflict")
 	}
 	if l.State != LogOpen {
 		return nil, errors.New("LogAlreadyFinalized")
 	}
 	body, index, meta := s.LogPaths(p, j)
-	if err := os.MkdirAll(filepath.Dir(body), 0750); err != nil {
-		return nil, err
+	if seq > l.NextSequence {
+		return nil, &LogSequenceError{Code: "SequenceGap", NextSequence: l.NextSequence}
 	}
 	if seq < l.NextSequence {
-		rec, e := findLogRecord(index, seq)
-		if e == nil && rec.SHA256 == sum {
-			return l, nil
+		if seq >= 0 && seq >= l.NextSequence-logDedupeWindow {
+			rec, err := findLogRecord(index, seq)
+			if err != nil {
+				return nil, err
+			}
+			if rec.Size == int64(len(data)) && rec.SHA256 == sum {
+				return l, nil
+			}
 		}
-		return nil, errors.New("SequenceConflict")
+		return nil, &LogSequenceError{Code: "SequenceConflict", NextSequence: l.NextSequence}
 	}
-	if seq > l.NextSequence {
-		return nil, errors.New("SequenceGap")
+	// A replay consumes no space, even when the stream has reached its limit.
+	if l.CommittedBytes > maxLogSize || int64(len(data)) > maxLogSize-l.CommittedBytes {
+		return nil, errors.New("LogQuotaExceeded")
+	}
+	if fresh {
+		if err := s.persistNewLog(l); err != nil {
+			return nil, err
+		}
 	}
 	// Keep only a recovery marker on failure, never the LogStream metadata.
+	k := logKey(p, j, "combined")
 	s.markLogRecovery(k, true)
 	f, e := os.OpenFile(body, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0640)
 	if e != nil {
@@ -273,7 +292,7 @@ func (s *Store) AppendLog(p, j, runner string, seq int64, data []byte, sum strin
 	}
 	l.NextSequence++
 	l.CommittedBytes += int64(n)
-	l.UpdatedAt = now
+	l.UpdatedAt = time.Now().UTC()
 	if e = fileutil.AtomicJSON(meta, l); e != nil {
 		return nil, e
 	}
@@ -295,7 +314,10 @@ func findLogRecord(path string, seq int64) (LogChunkRecord, error) {
 			return r, nil
 		}
 	}
-	return LogChunkRecord{}, errors.New("not found")
+	if err := sc.Err(); err != nil {
+		return LogChunkRecord{}, err
+	}
+	return LogChunkRecord{}, fmt.Errorf("%w: missing committed log record", ErrJobRecovery)
 }
 
 func (s *Store) ReplayLog(p, j string, after int64, limit int) ([]LogEvent, int64, error) {
@@ -436,7 +458,7 @@ func (s *Store) CompleteLog(p, j, runner string, r CompleteLogRequest) (*Artifac
 	unlock := s.lockJob(p, j)
 	defer unlock()
 	k := logKey(p, j, "combined")
-	l, err := s.loadOrCreateLog(p, j, runner)
+	l, fresh, err := s.loadOrNewLog(p, j, runner)
 	if err != nil {
 		return nil, err
 	}
@@ -465,6 +487,11 @@ func (s *Store) CompleteLog(p, j, runner string, r CompleteLogRequest) (*Artifac
 	}
 	if r.Stream != "combined" || l.NextSequence != r.LastSequence+1 || l.CommittedBytes != r.Size {
 		return nil, errors.New("log mismatch")
+	}
+	if fresh {
+		if err := s.persistNewLog(l); err != nil {
+			return nil, err
+		}
 	}
 	body, _, meta := s.LogPaths(p, j)
 	e := fileutil.VerifyFile(body, r.Size, r.SHA256)

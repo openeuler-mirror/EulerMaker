@@ -256,6 +256,11 @@ func (s *Server) mapErr(w http.ResponseWriter, r *http.Request, e error) {
 		writeErr(w, r, http.StatusServiceUnavailable, "StorageError", "job recovery failed", true, nil)
 		return
 	}
+	var sequence *upload.LogSequenceError
+	if errors.As(e, &sequence) {
+		writeErr(w, r, http.StatusConflict, sequence.Code, sequence.Code, false, map[string]any{"nextSequence": sequence.NextSequence})
+		return
+	}
 	var seal *upload.SealError
 	if errors.As(e, &seal) {
 		if seal.Retryable {
@@ -273,10 +278,10 @@ func (s *Server) mapErr(w http.ResponseWriter, r *http.Request, e error) {
 	}
 	code := e.Error()
 	status := 422
-	if code == "JobQuotaExceeded" {
+	if code == "JobQuotaExceeded" || code == "LogQuotaExceeded" {
 		status = 413
 	}
-	if code == "IdempotencyConflict" || code == "ArtifactPathConflict" || code == "UploadInProgress" || code == "SequenceGap" || code == "SequenceConflict" || code == "LogAlreadyFinalized" || code == "ManifestAlreadyCompleted" || strings.Contains(strings.ToLower(code), "conflict") {
+	if code == "IdempotencyConflict" || code == "ArtifactPathConflict" || code == "UploadInProgress" || code == "LogAlreadyFinalized" || code == "ManifestAlreadyCompleted" || strings.Contains(strings.ToLower(code), "conflict") {
 		status = 409
 	}
 	writeErr(w, r, status, code, code, status >= 500, nil)

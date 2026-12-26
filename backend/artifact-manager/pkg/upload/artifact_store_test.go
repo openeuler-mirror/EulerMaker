@@ -23,7 +23,7 @@ func pendingJob(t *testing.T, s *Store, job string) *Artifact {
 	if err := os.WriteFile(s.ArtifactPath(a), []byte("rpm"), 0640); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.AppendLog("project", job, "runner", 0, []byte("log"), hashText("log")); err != nil {
+	if _, err := s.AppendLog("project", job, "runner", 0, []byte("log"), hashText("log"), 1<<20); err != nil {
 		t.Fatal(err)
 	}
 	body, _, _ := s.LogPaths("project", job)
@@ -215,7 +215,7 @@ func TestJobRecoveryOnFirstAccess(t *testing.T) {
 			case "replay":
 				_, _, err = s.ReplayLog("project", "job", -1, 10)
 			case "append":
-				_, err = s.AppendLog("project", "job", "runner", 1, []byte("log"), hashText("log"))
+				_, err = s.AppendLog("project", "job", "runner", 1, []byte("log"), hashText("log"), 1<<20)
 			case "complete":
 				_, err = s.CompleteLog("project", "job", "runner", CompleteLogRequest{
 					Stream: "combined", LastSequence: 0, Size: 3, SHA256: hashText("log"),
@@ -277,7 +277,7 @@ func TestJobRecoveryFailureRetriesAndAllowsDeletion(t *testing.T) {
 			t.Fatalf("recovery failure hidden/cached: %v", err)
 		}
 	}
-	if _, err := s.AppendLog("project", "other", "runner", 0, []byte("ok"), hashText("ok")); err != nil {
+	if _, err := s.AppendLog("project", "other", "runner", 0, []byte("ok"), hashText("ok"), 1<<20); err != nil {
 		t.Fatalf("broken Job blocked another Job: %v", err)
 	}
 	if err := os.WriteFile(meta, original, 0640); err != nil {
@@ -339,7 +339,7 @@ func TestConcurrentRecoveryDoesNotResetActiveUpload(t *testing.T) {
 		}()
 	}
 	waitJobLockRefs(t, s, "project", "job", cap(results)+1)
-	if _, err := s.AppendLog("project", "other", "runner", 0, []byte("ok"), hashText("ok")); err != nil {
+	if _, err := s.AppendLog("project", "other", "runner", 0, []byte("ok"), hashText("ok"), 1<<20); err != nil {
 		t.Fatal(err)
 	}
 	release()

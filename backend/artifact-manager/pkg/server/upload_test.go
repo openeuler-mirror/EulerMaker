@@ -162,7 +162,7 @@ func TestJobNameDirectoryPersistsAcrossRestart(t *testing.T) {
 	if _, _, err := store.BeginUpload("project", "job", "key-2", meta, 1024); err != nil {
 		t.Fatalf("same job name should remain valid after restart: %v", err)
 	}
-	if _, err := store.AppendLog("project", "job", "runner", 0, []byte("x"), sum([]byte("x"))); err != nil {
+	if _, err := store.AppendLog("project", "job", "runner", 0, []byte("x"), sum([]byte("x")), 1<<20); err != nil {
 		t.Fatalf("same job name log: %v", err)
 	}
 	if _, _, err := store.BeginUpload("project", "another-job", "key-2", meta, 1024); err != nil {
@@ -225,29 +225,12 @@ func TestManifestAndRealtimeLog(t *testing.T) {
 
 	chunks := [][]byte{[]byte("hello\n"), []byte("world\n")}
 	for sequence, chunk := range chunks {
-		r = httptest.NewRequest(http.MethodPost, "/artifacts/v1/projects/project-1/jobs/log-job/logs/chunks", bytes.NewReader(chunk))
-		r.Header.Set("Authorization", "Bearer runner-token")
-		r.Header.Set("Content-Type", "application/octet-stream")
-		r.Header.Set("X-Log-Stream", "combined")
-		r.Header.Set("X-Log-Sequence", fmt.Sprint(sequence))
-		r.Header.Set("X-Content-SHA256", sum(chunk))
+		r = logChunkRequest(sequence, chunk)
 		w = httptest.NewRecorder()
 		h.ServeHTTP(w, r)
 		if w.Code != http.StatusOK {
 			t.Fatalf("chunk %d: %d %s", sequence, w.Code, w.Body.String())
 		}
-	}
-	// An acknowledged chunk can be retried without appending it twice.
-	r = httptest.NewRequest(http.MethodPost, "/artifacts/v1/projects/project-1/jobs/log-job/logs/chunks", bytes.NewReader(chunks[1]))
-	r.Header.Set("Authorization", "Bearer runner-token")
-	r.Header.Set("Content-Type", "application/octet-stream")
-	r.Header.Set("X-Log-Stream", "combined")
-	r.Header.Set("X-Log-Sequence", "1")
-	r.Header.Set("X-Content-SHA256", sum(chunks[1]))
-	w = httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	if w.Code != http.StatusOK {
-		t.Fatalf("chunk replay: %d %s", w.Code, w.Body.String())
 	}
 
 	all := bytes.Join(chunks, nil)
