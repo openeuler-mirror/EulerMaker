@@ -67,6 +67,39 @@ func NewManager(root string, c Config, materializer Materializer, signingFingerp
 	return m, nil
 }
 
+var errInvalidRepositoryContent = errors.New("invalid repository content")
+
+func isRepositoryStorageError(err error) bool {
+	return err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, errInvalidRepositoryContent)
+}
+
+func readRecoveryIndex(directory string) (Index, error) {
+	var index Index
+	root, err := os.Lstat(directory)
+	if err != nil {
+		return index, err
+	}
+	if !root.IsDir() {
+		return index, errInvalidRepositoryContent
+	}
+	path := filepath.Join(directory, ".repository.json")
+	info, err := os.Lstat(path)
+	if err != nil {
+		return index, err
+	}
+	if !info.Mode().IsRegular() {
+		return index, errInvalidRepositoryContent
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return index, err
+	}
+	if json.Unmarshal(data, &index) != nil {
+		return index, errInvalidRepositoryContent
+	}
+	return index, nil
+}
+
 func (m *Manager) recover(workTTL time.Duration) error {
 	now := time.Now().UTC()
 	for uid, record := range m.records {
@@ -77,12 +110,18 @@ func (m *Manager) recover(workTTL time.Duration) error {
 		if record.SigningFingerprint != m.signingFingerprint {
 			continue
 		}
-		var index Index
-		data, err := os.ReadFile(filepath.Join(final, ".repository.json"))
-		if err != nil || json.Unmarshal(data, &index) != nil || index.RepositoryUID != uid || index.RequestDigest != record.RequestDigest || index.SigningFingerprint != record.SigningFingerprint {
+		index, err := readRecoveryIndex(final)
+		if isRepositoryStorageError(err) {
+			return diagnostics.Wrap("read repository index", err)
+		}
+		if err != nil || index.RepositoryUID != uid || index.RequestDigest != record.RequestDigest ||
+			index.SigningFingerprint != record.SigningFingerprint {
 			continue
 		}
 		digest, err := digestDirectory(final)
+		if isRepositoryStorageError(err) {
+			return diagnostics.Wrap("compute repository directory digest", err)
+		}
 		if err != nil || digest != index.RepositoryDigest {
 			continue
 		}

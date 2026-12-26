@@ -1313,7 +1313,7 @@ Same-UID automatic retry is disallowed for request/identity conflicts, invalid M
 
 Shutdown waits for active HTTP requests up to shutdown-timeout, closes service and cancels Manager contexts. It neither waits for every background worker nor guarantees an interrupted terminal record before exit. Restart recovers durable work; see health boundaries.
 
-A crash may leave Creating. Valid complete final directories repair Ready; otherwise requeue Creating. Expired work directories follow recovery grace periods. Scans/initialization precede HTTP listening, but do not wait for requeued work to finish.
+A crash may leave Creating. Startup validates the final directory as described in 8.9. Scans/initialization precede HTTP listening, but do not wait for requeued work to finish.
 
 #### 8.7 Materialization algorithm
 
@@ -1376,7 +1376,13 @@ Startup scans history records and retains full Creating/Deleting entries for rec
 
 Build Ready/Failed from a record copy and persist before removing active Creating. On persistence failure retain Creating plus a small in-memory result; the five-second compensation loop retries only result writes, not materialization. Release pending result after durable completion or Deleting; DELETE cannot confirm drain early. After restart loses pending memory, recover from durable records/final directories.
 
-For Creating, validate final .repository.json, request and directory digests: repair Ready if valid, otherwise keep Creating/requeue. Continue Deleting. Remove expired .work directories after grace. Do not rehash every historical Ready directory at startup; load its RPM index when needed by publication. Recovery scan precedes listening; probe behavior is defined above.
+For Creating records, startup recovery distinguishes three outcomes:
+
+- If the final `.repository.json`, repository identity, request digest, signing fingerprint and directory digest all match, persist Ready without repeating materialization.
+- If content is missing, the format or file type is invalid, or identity or digests do not match, retain Creating and requeue the task.
+- If an I/O or permission error prevents reading the index, walking the directory, inspecting a file or computing the digest, abort startup without rewriting the affected record or requeuing the task. Restart after storage access is restored to validate the final directory again.
+
+Continue Deleting. Remove expired .work directories after grace. Do not rehash every historical Ready directory at startup; load its RPM index when needed by publication. Recovery scan precedes listening; probe behavior is defined above.
 
 #### 8.10 Cleanup and retention
 
@@ -1547,7 +1553,8 @@ Step 13 is the sole activation point. Earlier failure serves the old version; la
 
 - Global Release Manager mutex protects deduplication/activation, serializing activation even across targets. Same Build uses requestDigest; content generation can run with worker concurrency.
 - Controller serializes each target and retains its checkpoint until GET Ready before advancing. POST authorizes full automatic activation; the service does not infer business order.
-- createrepo_c, disk or key-read failures cannot switch current; persist retryability with Failed.
+- During content generation, createrepo_c, disk or key-read failures cannot switch current; persist retryability with Failed.
+- If persisting Prepared or Failed fails, retain Creating and the pending result in memory. Retry only the write every five seconds. Do not repeat materialization, switch `current` or acknowledge drain. Activation requires a durable Prepared record and still respects stop markers. After restart, recover from the durable record and final directory as described in 9.6.
 - Submission timeout means unknown outcome: GET same Build before retry, never blindly pick another.
 - Ready replay/recovery confirms existing results without switching current back. Rollback requires an explicit request from the accepted Build deletion flow.
 - Current protection/retention follows 9.6.
@@ -1766,6 +1773,7 @@ These are required checks, not evidence that every scenario has automated covera
 | Log corruption/finalization crash | 6.2.5–6.2.6: incomplete index, short body, empty log and post-move interruption recover or mark corrupt |
 | Auth/expiry | Valid Runner uploads; cache cannot extend Token expiry; Gateway outage cannot fabricate success |
 | Queue/restart/delete races | 8.6/8.9/8.10: result-write failure retains Creating, no early drain; retry Deleting, deduplicate queues, wait same-ID task, fixed trash recovery |
+| Process repository recovery | Unreadable index or content aborts startup without changing the record. Restored access allows Ready repair; confirmed missing or invalid content still triggers requeue. |
 | Stable-entry confirmation | 9.3: dedicated unpublished code; corruption, permissions/recovery errors are not unpublished; no writes/full scan |
 | Job deletion | Exact scope, retries, complete directories, preserved hard links, symlink checks, restart remnants/SSE release; archive does not delete data; remove finalizer only after OldJob cleanup |
 | Build deletion | Architectures/versions, Prepared and inherited bases, current protection, exact temporary-name matching, partial/restart recovery; slow deletion outside global lock, same-Build exclusion, others progress, release reservation on failure |
@@ -1807,7 +1815,7 @@ These are required checks, not evidence that every scenario has automated covera
 |---|---|
 | Content/exclusions | DNF-usable Ready source, excluded specs absent, optional key/index digest matches, no-key release remains usable |
 | Idempotency/activation | Same request once, changed input conflicts, failure preserves old version, per-request consistency and cross-request retry |
-| Crash/activation retry | Fail around content/current rename, directory sync and Ready; auto-retry Prepared, recognize current on restart, no historical auto-selection or old-Ready rollback |
+| Crash/activation retry | Retry only the result write on Prepared/Failed persistence errors; never activate a stopped release. Fail around content/current rename, directory sync and Ready; recognize current on restart, no historical auto-selection or old-Ready rollback. |
 | Recovery read failures | Temporarily deny index or content reads. Startup must fail without rewriting the record and recover on restart after access is restored. Confirmed missing or invalid content still follows the state-specific rules. |
 | Retention/cleanup | Preserve older releases across restart, roll back and delete successive Builds, withdraw the last version, protect current and recover persisted Deleting records |
 
