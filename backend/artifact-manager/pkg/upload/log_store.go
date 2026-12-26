@@ -31,7 +31,7 @@ func (s *Store) LogPaths(p, j string) (string, string, string) {
 
 // loadLog requires the Job lock: interrupted writes may need recovery before use.
 func (s *Store) loadLog(p, j string) (*LogStream, error) {
-	if err := s.recoverJob(p, j); err != nil {
+	if _, err := s.recoverJob(p, j); err != nil {
 		return nil, err
 	}
 	l, err := s.readLog(p, j)
@@ -43,7 +43,7 @@ func (s *Store) loadLog(p, j string) (*LogStream, error) {
 	_, interrupted := s.logRecovery[k]
 	s.mu.RUnlock()
 	if interrupted || l.State == LogFinalizing {
-		if err := s.recoverLog(l); err != nil {
+		if err := s.recoverLog(l, nil); err != nil {
 			return l, fmt.Errorf("%w: recover Job log: %w", ErrJobRecovery, err)
 		}
 		s.markLogRecovery(k, false)
@@ -101,13 +101,18 @@ func (s *Store) persistNewLog(l *LogStream) error {
 	return nil
 }
 
-func (s *Store) recoverLog(l *LogStream) error {
+func (s *Store) recoverLog(l *LogStream, artifacts map[string]*Artifact) error {
 	body, index, meta := s.LogPaths(l.Project, l.JobName)
 	if l.State == LogFailed {
 		return nil
 	}
 	if (l.State == LogFinalizing || l.State == LogCompleted) && l.ArtifactID != "" {
-		a, err := s.readArtifact(l.Project, l.JobName, l.ArtifactID)
+		// Update the first-access scan in place so sealing sees the recovered log.
+		a := artifacts[l.ArtifactID]
+		var err error
+		if a == nil {
+			a, err = s.readArtifact(l.Project, l.JobName, l.ArtifactID)
+		}
 		if err == nil {
 			err = fileutil.VerifyFile(s.ArtifactPath(a), a.Size, a.SHA256)
 		}

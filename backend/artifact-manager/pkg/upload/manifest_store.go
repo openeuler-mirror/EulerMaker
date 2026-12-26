@@ -15,7 +15,12 @@ import (
 	"artifact-manager/pkg/fileutil"
 )
 
-var ErrInvalidManifest = errors.New("invalid manifest metadata")
+var (
+	ErrInvalidManifest         = errors.New("invalid manifest metadata")
+	ErrManifestNotReady        = errors.New("manifest not ready")
+	ErrManifestSigningMismatch = errors.New("manifest signing fingerprint mismatch")
+	ErrSealedArtifactMissing   = errors.New("sealed artifact missing or incomplete")
+)
 
 func ManifestDigest(files []ManifestFile) string {
 	files = append([]ManifestFile(nil), files...)
@@ -75,7 +80,8 @@ func (s *Store) CompleteManifest(ctx context.Context, project, job, runner strin
 	guard, release := s.retainJob(project, job)
 	defer release()
 	guard.Lock()
-	if err := s.recoverJob(project, job); err != nil {
+	uploads, err := s.recoverJob(project, job)
+	if err != nil {
 		guard.Unlock()
 		return nil, err
 	}
@@ -108,7 +114,18 @@ func (s *Store) CompleteManifest(ctx context.Context, project, job, runner strin
 		guard.Unlock()
 		return nil, &SealError{"ManifestInProgress", 409, true}
 	}
-	artifacts, err := s.validateSealInput(project, job, r.Files)
+	if len(r.Files) == 0 {
+		guard.Unlock()
+		return nil, errors.New("invalid manifest")
+	}
+	if uploads == nil {
+		uploads, err = s.readJobArtifacts(project, job)
+		if err != nil {
+			guard.Unlock()
+			return nil, err
+		}
+	}
+	artifacts, err := validateSealInput(uploads, r.Files)
 	if err != nil {
 		guard.Unlock()
 		return nil, err
@@ -178,37 +195,26 @@ func (s *Store) CompleteManifest(ctx context.Context, project, job, runner strin
 	return m, nil
 }
 
-// validateSealInput holds the Job lock and checks original upload receipts, never signed projections.
-func (s *Store) validateSealInput(project, job string, files []ManifestFile) ([]Artifact, error) {
-	if len(files) == 0 {
-		return nil, errors.New("invalid manifest")
-	}
-	all, err := s.readJobArtifacts(project, job)
-	if err != nil {
-		return nil, err
-	}
-	for _, a := range all {
+// Consume the request-local receipts in the order of the path-sorted manifest.
+func validateSealInput(uploads map[string]*Artifact, files []ManifestFile) ([]Artifact, error) {
+	for _, a := range uploads {
 		if a.State == Pending {
 			return nil, &SealError{"ManifestInProgress", 409, true}
 		}
 	}
-	seenP, seenA := map[string]bool{}, map[string]bool{}
 	artifacts := make([]Artifact, 0, len(files))
-	for _, f := range files {
-		if seenP[f.RelativePath] || seenA[f.ArtifactID] {
+	for i, f := range files {
+		a, found := uploads[f.ArtifactID]
+		if (i > 0 && files[i-1].RelativePath == f.RelativePath) || (found && a == nil) {
 			return nil, errors.New("duplicate manifest entry")
 		}
-		seenP[f.RelativePath], seenA[f.ArtifactID] = true, true
-		a, err := s.readArtifact(project, job, f.ArtifactID)
-		if os.IsNotExist(err) {
+		if invalidArtifactPart(f.ArtifactID) {
+			return nil, errors.New("invalid artifact location")
+		}
+		if !found || a.State != Completed || a.RelativePath != f.RelativePath || a.Category != f.Category || a.Size != f.Size || a.SHA256 != f.SHA256 {
 			return nil, &SealError{"ArtifactMismatch", 422, false}
 		}
-		if err != nil {
-			return nil, err
-		}
-		if a.State != Completed || a.RelativePath != f.RelativePath || a.Category != f.Category || a.Size != f.Size || a.SHA256 != f.SHA256 {
-			return nil, &SealError{"ArtifactMismatch", 422, false}
-		}
+		uploads[f.ArtifactID] = nil // Distinguish a repeated ID from a missing receipt.
 		artifacts = append(artifacts, *a)
 	}
 	return artifacts, nil
@@ -280,7 +286,7 @@ func (s *Store) prepareFiles(ctx context.Context, project, job string, record *s
 func (s *Store) GetManifest(p, j string) (*JobUploadManifest, error) {
 	unlock := s.lockJob(p, j)
 	defer unlock()
-	if err := s.recoverJob(p, j); err != nil {
+	if _, err := s.recoverJob(p, j); err != nil {
 		return nil, err
 	}
 	return s.readManifest(p, j)
@@ -290,12 +296,29 @@ func (s *Store) manifestPath(project, job string) string {
 	return filepath.Join(s.root, "artifacts", project, "jobs", job, ".manifest.json")
 }
 
+// readVerifiedManifest requires the Job lock. An absent manifest is valid for
+// public artifact reads, but cannot supply RPMs for a repository.
+func (s *Store) readVerifiedManifest(project, job string) (*JobUploadManifest, error) {
+	m, err := s.readManifest(project, job)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if m.State != ManifestCompleted {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidManifest, ErrManifestNotReady)
+	}
+	if m.Digest != ManifestDigest(m.Files) {
+		return nil, ErrInvalidManifest
+	}
+	return m, nil
+}
+
 // readManifest requires the Job lock; only a missing file means the Job is unsealed.
 func (s *Store) readManifest(project, job string) (*JobUploadManifest, error) {
-	for _, part := range []string{project, job} {
-		if part == "" || part == "." || part == ".." || strings.ContainsAny(part, "/\\\x00") {
-			return nil, ErrInvalidManifest
-		}
+	if err := validateScope(project, job); err != nil {
+		return nil, err
 	}
 	data, err := os.ReadFile(s.manifestPath(project, job))
 	if err != nil {

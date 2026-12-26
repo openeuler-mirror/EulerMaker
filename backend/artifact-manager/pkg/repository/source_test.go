@@ -11,121 +11,68 @@ import (
 )
 
 type memoryArtifactReader struct {
-	manifest      *upload.JobUploadManifest
-	manifestError error
-	artifact      *upload.Artifact
-	artifactError error
-	path          string
+	rpms  []upload.Artifact
+	err   error
+	calls int
 }
 
-func (r *memoryArtifactReader) GetManifest(project, jobName string) (*upload.JobUploadManifest, error) {
-	if r.manifestError != nil {
-		return nil, r.manifestError
-	}
-	if r.manifest == nil || r.manifest.Project != project || r.manifest.JobName != jobName {
-		return nil, os.ErrNotExist
-	}
-	return r.manifest, nil
+func (r *memoryArtifactReader) GetSealedRPMs(project, jobName, fingerprint string) ([]upload.Artifact, error) {
+	r.calls++
+	return r.rpms, r.err
 }
 
-func TestRepositoryManifestReadErrors(t *testing.T) {
-	for _, test := range []struct {
+func (r *memoryArtifactReader) ArtifactPath(a *upload.Artifact) string {
+	return a.StorageKey
+}
+
+func TestRepositoryReadErrors(t *testing.T) {
+	for _, tc := range []struct {
 		name      string
 		err       error
 		code      string
 		status    int
 		retryable bool
 	}{
-		{name: "missing", err: os.ErrNotExist, code: "ManifestNotReady", status: 422},
-		{name: "corrupted", err: upload.ErrInvalidManifest, code: "ManifestInvalid", status: 422},
-		{
-			name:      "storage unavailable",
-			err:       &os.PathError{Op: "read", Path: ".manifest.json", Err: os.ErrPermission},
-			code:      "StorageError",
-			status:    503,
-			retryable: true,
-		},
+		{"manifest not ready", upload.ErrManifestNotReady, "ManifestNotReady", 422, false},
+		{"invalid manifest", upload.ErrInvalidManifest, "ManifestInvalid", 422, false},
+		{"fingerprint", upload.ErrManifestSigningMismatch, "ManifestSigningMismatch", 422, false},
+		{"missing RPM", upload.ErrSealedArtifactMissing, "MaterializationInputExpired", 410, false},
+		{"storage", &os.PathError{Op: "read", Path: ".manifest.json", Err: os.ErrPermission}, "StorageError", 503, true},
+		{"recovery", upload.ErrJobRecovery, "StorageError", 503, true},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			reader := &memoryArtifactReader{manifestError: test.err}
+		t.Run(tc.name, func(t *testing.T) {
+			reader := &memoryArtifactReader{err: tc.err}
 			_, err := repositoryArtifacts(reader, "project", []ManifestReference{{JobName: "job"}}, "")
-			var typed *Error
-			if !errors.As(err, &typed) || typed.Code != test.code || typed.Status != test.status || typed.Retryable != test.retryable || typed.JobName != "job" {
-				t.Fatalf("manifest read error: %+v", err)
+			var got *Error
+			if !errors.As(err, &got) || got.Code != tc.code || got.Status != tc.status || got.Retryable != tc.retryable || got.JobName != "job" {
+				t.Fatalf("read sealed RPMs: %#v", err)
 			}
 		})
 	}
 }
 
-func (r *memoryArtifactReader) GetJobArtifact(project, jobName, id string) (*upload.Artifact, error) {
-	if r.artifactError != nil {
-		return nil, r.artifactError
+func TestRepositoryReadsOneBatchPerJob(t *testing.T) {
+	root := t.TempDir()
+	reader := &memoryArtifactReader{}
+	for _, name := range []string{"a.rpm", "b.rpm"} {
+		path := filepath.Join(root, name)
+		if err := os.WriteFile(path, []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+		digest, err := fileutil.FileSHA256(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader.rpms = append(reader.rpms, upload.Artifact{ID: name, StorageKey: path, Size: int64(len(name)), SHA256: digest})
 	}
-	if r.artifact == nil || r.artifact.ID != id || r.manifest.Project != project || r.manifest.JobName != jobName {
-		return nil, os.ErrNotExist
-	}
-	return r.artifact, nil
-}
-
-func TestRepositoryArtifactReadErrors(t *testing.T) {
-	manifest := &upload.JobUploadManifest{
-		Project: "project", JobName: "job", State: upload.ManifestCompleted,
-		Files: []upload.ManifestFile{{ArtifactID: "artifact", RelativePath: "packages/test.rpm", Category: upload.CategoryArtifact}},
-	}
-	manifest.Digest = upload.ManifestDigest(manifest.Files)
-	for _, test := range []struct {
-		name, code string
-		err        error
-		retryable  bool
-	}{
-		{"missing", "MaterializationInputExpired", os.ErrNotExist, false},
-		{"storage", "StorageError", os.ErrPermission, true},
-		{"recovery", "StorageError", upload.ErrJobRecovery, true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			reader := &memoryArtifactReader{manifest: manifest, artifactError: test.err}
-			_, err := repositoryArtifacts(reader, "project", []ManifestReference{{JobName: "job"}}, "")
-			var typed *Error
-			if !errors.As(err, &typed) || typed.Code != test.code || typed.Retryable != test.retryable {
-				t.Fatalf("artifact read error: %+v", err)
-			}
-		})
-	}
-}
-
-func (r *memoryArtifactReader) ArtifactPath(_ *upload.Artifact) string {
-	return r.path
-}
-
-func TestRepositoryArtifactsReadFromInterface(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "package.rpm")
-	data := []byte("package contents")
-	if err := os.WriteFile(path, data, 0600); err != nil {
-		t.Fatal(err)
-	}
-	digest, err := fileutil.FileSHA256(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	artifact := &upload.Artifact{
-		ID: "artifact", State: upload.Completed,
-		Size: int64(len(data)), SHA256: digest,
-	}
-	manifest := &upload.JobUploadManifest{
-		Project: "project", JobName: "job", State: upload.ManifestCompleted,
-		Files: []upload.ManifestFile{{
-			ArtifactID: artifact.ID, RelativePath: "packages/package.rpm", Category: upload.CategoryArtifact,
-			Size: artifact.Size, SHA256: digest,
-		}},
-	}
-	manifest.Digest = upload.ManifestDigest(manifest.Files)
-	reader := &memoryArtifactReader{manifest: manifest, artifact: artifact, path: path}
 	result, err := repositoryArtifacts(reader, "project", []ManifestReference{{JobName: "job"}}, "")
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || reader.calls != 1 || len(result) != len(reader.rpms) {
+		t.Fatalf("reads = %d, result = %+v, error = %v", reader.calls, result, err)
 	}
-	if len(result) != 1 || result[0].Metadata.ID != artifact.ID || result[0].Path != path || result[0].JobName != "job" {
-		t.Fatalf("unexpected artifacts: %+v", result)
+	for i, rpm := range reader.rpms {
+		if result[i].Metadata.ID != rpm.ID || result[i].Path != rpm.StorageKey || result[i].JobName != "job" {
+			t.Fatalf("unexpected artifact: %+v", result[i])
+		}
 	}
 }
 
@@ -135,18 +82,6 @@ func TestRepositoryInputVerification(t *testing.T) {
 	if err := os.WriteFile(path, []byte("rpm"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	file := upload.ManifestFile{
-		ArtifactID:   "id",
-		Category:     upload.CategoryArtifact,
-		RelativePath: "packages/package.rpm",
-		Size:         3,
-		SHA256:       "wrong",
-	}
-	manifest := &upload.JobUploadManifest{
-		Project: "project", JobName: "job", State: upload.ManifestCompleted, Files: []upload.ManifestFile{file},
-	}
-	manifest.Digest = upload.ManifestDigest(manifest.Files)
-	artifact := &upload.Artifact{ID: file.ArtifactID, State: upload.Completed, Size: file.Size, SHA256: file.SHA256}
 	for _, tc := range []struct {
 		name, path, code string
 		status           int
@@ -157,7 +92,7 @@ func TestRepositoryInputVerification(t *testing.T) {
 		{"mismatch", path, "MaterializationInputExpired", 410, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			reader := &memoryArtifactReader{manifest: manifest, artifact: artifact, path: tc.path}
+			reader := &memoryArtifactReader{rpms: []upload.Artifact{{StorageKey: tc.path, Size: 3, SHA256: "wrong"}}}
 			_, err := repositoryArtifacts(reader, "project", []ManifestReference{{JobName: "job"}}, "")
 			var got *Error
 			if !errors.As(err, &got) || got.Code != tc.code || got.Status != tc.status || got.Retryable != tc.retryable || got.JobName != "job" {
@@ -176,6 +111,7 @@ func TestRepositoryArtifactsIdentifyBadManifest(t *testing.T) {
 		code     string
 	}{
 		{name: "missing", code: "ManifestNotReady"},
+		{name: "incomplete", manifest: &upload.JobUploadManifest{State: "Pending"}, code: "ManifestNotReady"},
 		{
 			name:     "invalid digest",
 			manifest: &upload.JobUploadManifest{State: upload.ManifestCompleted, Digest: "bad"},
@@ -236,8 +172,15 @@ func TestRepositoryManifestSigningPolicy(t *testing.T) {
 			Digest:             upload.ManifestDigest(nil),
 			SigningFingerprint: test.manifestKey,
 		}
-		reader := &memoryArtifactReader{manifest: manifest}
-		_, err := repositoryArtifacts(reader, "project", []ManifestReference{{JobName: "job"}}, test.repositoryKey)
+		root := t.TempDir()
+		if err := fileutil.AtomicJSON(filepath.Join(root, "artifacts/project/jobs/job/.manifest.json"), manifest); err != nil {
+			t.Fatal(err)
+		}
+		reader, err := upload.NewStore(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = repositoryArtifacts(reader, "project", []ManifestReference{{JobName: "job"}}, test.repositoryKey)
 		var typed *Error
 		if !errors.As(err, &typed) || typed.Code != "ManifestSigningMismatch" || typed.JobName != "job" {
 			t.Fatalf("policy %+v: %v", test, err)

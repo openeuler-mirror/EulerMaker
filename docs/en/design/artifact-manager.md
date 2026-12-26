@@ -614,9 +614,9 @@ Content-Type: application/json
 Sizes/digests always come from original upload receipts; Runner does not predict signed digests. Under the Job lock, validate:
 
 1. Runner Token remains valid; URL Project/Job select the directory, and any existing Manifest belongs to it.
-2. Paths are unique and each Artifact ID resolves in this Job's `.artifacts/`; Artifact itself has no project/jobName fields.
-3. Every listed Artifact is Completed; no upload is still committing.
-4. Paths, sizes and SHA-256 match records.
+2. Index receipts by Artifact ID as they are read from `.artifacts/`. Reuse the first-access recovery result so each sealing attempt scans the directory at most once and never rebuilds the index.
+3. Return `409 ManifestInProgress` if any artifact in the Job is still `Pending`, even if omitted from the manifest.
+4. Check adjacent paths after sorting and match each Artifact ID at most once. Verify path, category, size and SHA-256 against each `Completed` original receipt. Preserve this order for signing and final content verification.
 5. No different Manifest has completed this Job.
 
 Compute uploadDigest under 4.3, freeze input and signing fingerprint, then sign/commit under 5.2.1. The request waits synchronously and returns 200 only after Completed is persisted. There is no early sealing success, independent signing endpoint or Runner signing switch. Without RPMs or enabled signing, perform ordinary sealing directly.
@@ -680,7 +680,9 @@ Return the unique Manifest's state, final files, uploadDigest, digest and finger
 GET /artifacts/v1/projects/{project}/jobs/{job}/artifacts
 ```
 
-List all Completed Artifacts, optionally filtered by category; ordering and structure are in B.1. For sealed Jobs, project the Manifest: signed RPMs retain IDs/logical paths but use final size/SHA-256; other files remain unchanged. Before sealing, original Completed uploads remain readable but are not yet sealed inputs. Upload replay always returns the original receipt, unlike the final download projection.
+List all Completed Artifacts, optionally filtered by category; see B.1 for ordering and structure. Listing, individual reads and repository materialization each read the Manifest once per Job under the Job lock, verify its Completed state and digest, and never cache results across requests. Lists reuse the receipt index from the scan; individual reads match only the requested ID. After checking category and logical path, use the signed copy and its final size and SHA-256 for signed RPMs without changing their IDs or logical paths.
+
+Completed uploads before sealing or outside the Manifest remain listed and downloadable as originals, but are not materialization inputs. Upload replay always returns the original receipt.
 
 #### 5.5 Download files
 
@@ -1322,7 +1324,7 @@ A crash may leave Creating. Startup validates the final directory as described i
 
 1. Under Repository Manager lock, validate/create/persist Creating. Queue/running markers allow at most one task per UID; generate content outside the lock (10.1).
 2. Require a Ready base with matching Project/architecture.
-3. Read each Job's unique Completed Manifest and recompute its digest.
+3. Verify each Job's Completed Manifest and signing fingerprint (5.4, 8.7.1). Select RPMs under `packages/` in Manifest order. Reuse receipts scanned during first-access recovery; on subsequent calls read only the selected RPM receipts. Require each to be Completed. Release the Job lock before verifying file contents.
 4. Each Job must contain at least one binary or source RPM under `packages/`; otherwise return 422 ManifestContainsNoPackages. On each materialization attempt, stream each input RPM once to verify its size and SHA-256 against the final Manifest, not the original pre-signing upload. Attribute missing, corrupt or expired inputs to the Job.
 5. Reuse the verified size and SHA-256 when querying RPM headers and dependencies; do not reread the body for hashing. Use the filename from the Artifact's `relativePath`, not the signed copy's storage name, to identify source RPMs. Derive binary specName from SOURCERPM's trailing version/release separators without requiring subpackage versions to match. A source RPM uses its own name and the src architecture regardless of the build architecture in its header. Fail with Job attribution if the spec cannot be identified.
 6. Require the target architecture, `noarch` or `src` for every RPM. Other architectures return `PackageArchitectureMismatch`. Source and same-name/version binary RPMs have distinct NEVRA identities.

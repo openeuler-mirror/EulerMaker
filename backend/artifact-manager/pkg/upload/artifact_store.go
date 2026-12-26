@@ -140,11 +140,11 @@ func (s *Store) CleanupTemporary(ctx context.Context, ttl time.Duration) error {
 
 var ErrJobRecovery = errors.New("Job recovery failed")
 
-// recoverJob requires the Job lock. Only successful recovery is remembered: retry
-// failures on the next request, but never recover an upload already streaming in this process.
-func (s *Store) recoverJob(project, job string) (err error) {
+// recoverJob returns the first-access receipts by ID, or nil if already recovered.
+// The receipts are valid only while holding the Job lock.
+func (s *Store) recoverJob(project, job string) (_ map[string]*Artifact, err error) {
 	if err := validateScope(project, job); err != nil {
-		return err
+		return nil, err
 	}
 	defer func() {
 		if err != nil {
@@ -165,10 +165,10 @@ func (s *Store) recoverJob(project, job string) (err error) {
 				continue
 			}
 			if err != nil {
-				return fmt.Errorf("recover upload metadata: %w", err)
+				return nil, fmt.Errorf("recover upload metadata: %w", err)
 			}
 			if err := s.recoverArtifact(project, job, a); err != nil {
-				return fmt.Errorf("recover upload: %w", err)
+				return nil, fmt.Errorf("recover upload: %w", err)
 			}
 		}
 		if len(uncertain) != 0 {
@@ -176,31 +176,31 @@ func (s *Store) recoverJob(project, job string) (err error) {
 			delete(s.uploadRecovery, key)
 			s.mu.Unlock()
 		}
-		return nil
+		return nil, nil
 	}
 	artifacts, err := s.readJobArtifacts(project, job)
 	if err != nil {
-		return fmt.Errorf("recover Job artifacts: %w", err)
+		return nil, fmt.Errorf("recover Job artifacts: %w", err)
 	}
-	for i := range artifacts {
-		if err := s.recoverArtifact(project, job, &artifacts[i]); err != nil {
-			return fmt.Errorf("recover Job artifact: %w", err)
+	for _, a := range artifacts {
+		if err := s.recoverArtifact(project, job, a); err != nil {
+			return nil, fmt.Errorf("recover Job artifact: %w", err)
 		}
 	}
 	log, err := s.readLog(project, job)
 	if err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("recover Job log metadata: %w", err)
+		return nil, fmt.Errorf("recover Job log metadata: %w", err)
 	}
 	if log != nil && log.State != LogCompleted {
-		if err := s.recoverLog(log); err != nil {
-			return fmt.Errorf("recover Job log: %w", err)
+		if err := s.recoverLog(log, artifacts); err != nil {
+			return nil, fmt.Errorf("recover Job log: %w", err)
 		}
 	}
 	// Do not retain markers for arbitrary missing Jobs requested by readers.
 	if len(artifacts) != 0 || log != nil {
 		s.markJobRecovered(project, job)
 	}
-	return nil
+	return artifacts, nil
 }
 
 func (s *Store) markJobRecovered(project, job string) {
@@ -290,10 +290,14 @@ func (s *Store) markUploadRecovery(project, job, id string) {
 	s.uploadRecovery[key][id] = struct{}{}
 }
 
+func invalidArtifactPart(part string) bool {
+	return part == "" || part == "." || part == ".." || strings.ContainsAny(part, `/\`+"\x00")
+}
+
 // readArtifact and readJobArtifacts require the Job lock.
 func (s *Store) readArtifact(project, job, id string) (*Artifact, error) {
 	for _, part := range []string{project, job, id} {
-		if part == "" || part == "." || part == ".." || strings.ContainsAny(part, `/\`+"\x00") {
+		if invalidArtifactPart(part) {
 			return nil, errors.New("invalid artifact location")
 		}
 	}
@@ -311,16 +315,16 @@ func (s *Store) readArtifact(project, job, id string) (*Artifact, error) {
 	return &a, nil
 }
 
-func (s *Store) readJobArtifacts(project, job string) ([]Artifact, error) {
+func (s *Store) readJobArtifacts(project, job string) (map[string]*Artifact, error) {
 	dir := filepath.Dir(s.artifactMeta(project, job, ""))
 	entries, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
-		return nil, nil
+		return map[string]*Artifact{}, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	var artifacts []Artifact
+	artifacts := make(map[string]*Artifact, len(entries))
 	for _, entry := range entries {
 		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
 			continue
@@ -329,7 +333,7 @@ func (s *Store) readJobArtifacts(project, job string) ([]Artifact, error) {
 		if err != nil {
 			return nil, err
 		}
-		artifacts = append(artifacts, *a)
+		artifacts[a.ID] = a
 	}
 	return artifacts, nil
 }
@@ -351,7 +355,8 @@ func sameUploadMetadata(a *Artifact, m UploadMetadata) bool {
 func (s *Store) BeginUpload(project, job, key string, m UploadMetadata, maxJobSize int64) (*Artifact, bool, error) {
 	unlock := s.lockJob(project, job)
 	defer unlock()
-	if err := s.recoverJob(project, job); err != nil {
+	artifacts, err := s.recoverJob(project, job)
+	if err != nil {
 		return nil, false, err
 	}
 	rel, e := fileutil.SafeRelative(m.RelativePath)
@@ -387,17 +392,19 @@ func (s *Store) BeginUpload(project, job, key string, m UploadMetadata, maxJobSi
 		}
 	}
 	m.RelativePath = rel
-	artifacts, err := s.readJobArtifacts(project, job)
-	if err != nil {
-		return nil, false, err
+	if artifacts == nil {
+		artifacts, err = s.readJobArtifacts(project, job)
+		if err != nil {
+			return nil, false, err
+		}
 	}
 	var old *Artifact
-	for i := range artifacts {
-		if artifacts[i].IdempotencyKey == key && key != "" {
+	for _, a := range artifacts {
+		if a.IdempotencyKey == key && key != "" {
 			if old != nil {
 				return nil, false, errors.New("duplicate idempotency key")
 			}
-			old = &artifacts[i]
+			old = a
 		}
 	}
 	manifest, err := s.readManifest(project, job)
@@ -494,7 +501,7 @@ func (s *Store) BeginUpload(project, job, key string, m UploadMetadata, maxJobSi
 func (s *Store) CompleteUpload(project, job string, a *Artifact, tmp string) error {
 	unlock := s.lockJob(project, job)
 	defer unlock()
-	if err := s.recoverJob(project, job); err != nil {
+	if _, err := s.recoverJob(project, job); err != nil {
 		return err
 	}
 	manifest, err := s.readManifest(project, job)
@@ -549,19 +556,29 @@ func (s *Store) FailUpload(project, job string, a *Artifact, code, msg string) e
 func (s *Store) GetJobArtifact(project, job, id string) (*Artifact, error) {
 	unlock := s.lockJob(project, job)
 	defer unlock()
-	if err := s.recoverJob(project, job); err != nil {
-		return nil, err
+	artifacts, err := s.recoverJob(project, job)
+	a := artifacts[id]
+	if err == nil && a == nil {
+		a, err = s.readArtifact(project, job, id)
 	}
-	a, err := s.readArtifact(project, job, id)
 	if err != nil {
 		return nil, err
 	}
-	manifest, err := s.readManifest(project, job)
-	if err != nil && !os.IsNotExist(err) {
+	manifest, err := s.readVerifiedManifest(project, job)
+	if err != nil {
 		return nil, err
 	}
-	if err := projectArtifact(a, project, job, manifest); err != nil {
-		return nil, err
+	if manifest == nil {
+		return a, nil
+	}
+	for _, f := range manifest.Files {
+		if f.ArtifactID != id {
+			continue
+		}
+		if !manifest.projectArtifact(a, f) {
+			return nil, ErrInvalidManifest
+		}
+		break
 	}
 	return a, nil
 }
@@ -569,61 +586,90 @@ func (s *Store) GetJobArtifact(project, job, id string) (*Artifact, error) {
 func (s *Store) ListArtifacts(project, job string, cat Category) ([]Artifact, error) {
 	unlock := s.lockJob(project, job)
 	defer unlock()
-	if err := s.recoverJob(project, job); err != nil {
-		return nil, err
+	artifacts, err := s.recoverJob(project, job)
+	if err == nil && artifacts == nil {
+		artifacts, err = s.readJobArtifacts(project, job)
 	}
-	var out []Artifact
-	artifacts, err := s.readJobArtifacts(project, job)
 	if err != nil {
 		return nil, err
 	}
-	manifest, err := s.readManifest(project, job)
-	if err != nil && !os.IsNotExist(err) {
+	manifest, err := s.readVerifiedManifest(project, job)
+	if err != nil {
 		return nil, err
 	}
-	for _, a := range artifacts {
-		if err := projectArtifact(&a, project, job, manifest); err != nil {
-			return nil, err
+	if manifest != nil {
+		for _, f := range manifest.Files {
+			if a := artifacts[f.ArtifactID]; a != nil && !manifest.projectArtifact(a, f) {
+				return nil, ErrInvalidManifest
+			}
 		}
+	}
+	var out []Artifact
+	for _, a := range artifacts {
 		if a.State == Completed && (cat == "" || a.Category == cat) {
-			out = append(out, a)
+			out = append(out, *a)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
-		if out[i].CompletedAt == nil {
-			return true
-		}
-		if out[j].CompletedAt == nil {
-			return false
-		}
-		if out[i].CompletedAt.Equal(*out[j].CompletedAt) {
+		left, right := out[i].CompletedAt, out[j].CompletedAt
+		if left == right || (left != nil && right != nil && left.Equal(*right)) {
 			return out[i].ID < out[j].ID
 		}
-		return out[i].CompletedAt.Before(*out[j].CompletedAt)
+		return left == nil || (right != nil && left.Before(*right))
 	})
 	return out, nil
 }
 
-// projectArtifact selects immutable sealed content without mutating original upload metadata.
-func projectArtifact(a *Artifact, project, job string, manifest *JobUploadManifest) error {
+// Only request-local copies receive the final size, digest and storage key.
+func (m *JobUploadManifest) projectArtifact(a *Artifact, f ManifestFile) bool {
+	if f.RelativePath != a.RelativePath || f.Category != a.Category {
+		return false
+	}
+	a.Size, a.SHA256 = f.Size, f.SHA256
+	if m.SigningFingerprint != "" && isRPM(f) {
+		a.StorageKey = signedStorageKey(m.Project, m.JobName, a.ID)
+	}
+	return true
+}
+
+// GetSealedRPMs resolves one Job's RPMs in manifest order. Callers verify the
+// selected bodies after releasing the Job lock.
+func (s *Store) GetSealedRPMs(project, job, fingerprint string) ([]Artifact, error) {
+	unlock := s.lockJob(project, job)
+	defer unlock()
+	artifacts, err := s.recoverJob(project, job)
+	if err != nil {
+		return nil, err
+	}
+	manifest, err := s.readVerifiedManifest(project, job)
+	if err != nil {
+		return nil, err
+	}
 	if manifest == nil {
-		return nil
+		return nil, ErrManifestNotReady
 	}
-	if manifest.State != ManifestCompleted || manifest.Digest != ManifestDigest(manifest.Files) {
-		return ErrInvalidManifest
+	if manifest.SigningFingerprint != fingerprint {
+		return nil, ErrManifestSigningMismatch
 	}
+	var rpms []Artifact
 	for _, f := range manifest.Files {
-		if f.ArtifactID != a.ID {
+		if !isRPM(f) {
 			continue
 		}
-		if f.RelativePath != a.RelativePath || f.Category != a.Category {
-			return ErrInvalidManifest
+		a := artifacts[f.ArtifactID]
+		if artifacts == nil {
+			a, err = s.readArtifact(project, job, f.ArtifactID)
+			if err != nil && !os.IsNotExist(err) {
+				return nil, err
+			}
 		}
-		a.Size, a.SHA256 = f.Size, f.SHA256
-		if manifest.SigningFingerprint != "" && isRPM(f) {
-			a.StorageKey = signedStorageKey(project, job, a.ID)
+		if a == nil || a.State != Completed {
+			return nil, ErrSealedArtifactMissing
 		}
-		return nil
+		if !manifest.projectArtifact(a, f) {
+			return nil, errors.New("artifact metadata does not match manifest")
+		}
+		rpms = append(rpms, *a)
 	}
-	return nil
+	return rpms, nil
 }
