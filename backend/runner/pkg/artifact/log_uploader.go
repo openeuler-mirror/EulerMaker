@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -44,25 +43,6 @@ type LogFactory struct {
 	RetryMaxBackoff time.Duration
 }
 
-type logChunkRecord struct {
-	Sequence int64  `json:"sequence"`
-	Offset   int64  `json:"offset"`
-	Size     int64  `json:"size"`
-	SHA256   string `json:"sha256"`
-}
-
-type logUploadCheckpoint struct {
-	SchemaVersion   int       `json:"schemaVersion"`
-	Project         string    `json:"project"`
-	JobName         string    `json:"jobName"`
-	Stream          string    `json:"stream"`
-	NextSequence    int64     `json:"nextSequence"`
-	ConfirmedOffset int64     `json:"confirmedOffset"`
-	ProducedBytes   int64     `json:"producedBytes"`
-	State           string    `json:"state"`
-	UpdatedAt       time.Time `json:"updatedAt"`
-}
-
 type logSpoolFile interface {
 	io.Writer
 	io.ReaderAt
@@ -78,12 +58,9 @@ type artifactLogSink struct {
 	dir                            string
 
 	mu           sync.Mutex
-	checkpointMu sync.Mutex
 	file         logSpoolFile
-	index        *os.File
 	produced     int64
 	durable      int64
-	uploaded     int64
 	nextSequence int64
 	closing      bool
 	closed       bool
@@ -121,15 +98,10 @@ func (f *LogFactory) Open(job gateway.JobResource) (JobLogSink, error) {
 		file.Close()
 		return nil, fmt.Errorf("sync log spool: %w", err)
 	}
-	index, err := os.OpenFile(filepath.Join(dir, "chunks.jsonl"), os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
-	if err != nil {
-		file.Close()
-		return nil, fmt.Errorf("open log index: %w", err)
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &artifactLogSink{remote: f.Remote, project: project, job: job.Metadata.Name,
 		chunkSize: f.ChunkSize, spoolLimit: f.SpoolLimit, flushInterval: f.FlushInterval,
-		retryMaxBackoff: f.RetryMaxBackoff, dir: dir, file: file, index: index, produced: info.Size(), durable: info.Size(),
+		retryMaxBackoff: f.RetryMaxBackoff, dir: dir, file: file, produced: info.Size(), durable: info.Size(),
 		wake: make(chan struct{}, 1), done: make(chan struct{}), cancel: cancel}
 	if s.chunkSize <= 0 {
 		s.chunkSize = 256 << 10
@@ -143,7 +115,7 @@ func (f *LogFactory) Open(job gateway.JobResource) (JobLogSink, error) {
 	if s.retryMaxBackoff <= 0 {
 		s.retryMaxBackoff = 30 * time.Second
 	}
-	go s.run(ctx)
+	go s.run(ctx, info.Size())
 	return s, nil
 }
 
@@ -196,89 +168,62 @@ func (s *artifactLogSink) Complete(ctx context.Context) (CompletedLog, error) {
 		s.Abort()
 		return CompletedLog{}, ctx.Err()
 	}
-	s.mu.Lock()
-	err := s.workerErr
-	s.mu.Unlock()
-	if err != nil {
-		return CompletedLog{}, err
+	if s.workerErr != nil {
+		return CompletedLog{}, s.workerErr
 	}
 
 	sum, size, err := hashFile(filepath.Join(s.dir, "combined.log"))
 	if err != nil {
 		return CompletedLog{}, err
 	}
-	s.mu.Lock()
 	last := s.nextSequence - 1
-	s.mu.Unlock()
 	key := s.job + "-log-complete"
 	result, err := s.completeWithRetry(ctx, key, CompleteLogInput{Stream: "combined", LastSequence: last, Size: size, SHA256: sum})
 	if err != nil {
 		return CompletedLog{}, err
 	}
-	s.closeFiles()
-	if err := s.writeCheckpointState("Completed"); err != nil {
-		return result, err
+	if result.State != "Completed" || result.ArtifactID == "" || result.Size != size || result.SHA256 != sum {
+		return CompletedLog{}, errors.New("completed log receipt does not match local spool")
 	}
-	receipt, err := json.Marshal(result)
-	if err != nil {
-		return result, err
-	}
-	if err := writeAtomicFile(filepath.Join(s.dir, "completed.json"), receipt); err != nil {
-		return result, fmt.Errorf("write completed log receipt: %w", err)
-	}
+	s.closeSpool()
 	return result, nil
-}
-
-func (f *LogFactory) Cleanup(job gateway.JobResource) error {
-	if !ValidLocalPathSegment(job.Metadata.Name) {
-		return nil
-	}
-	project := job.Metadata.Namespace
-	if project == "" {
-		project = "default"
-	}
-	dir := filepath.Join(f.RootDir, "logs", filepath.Clean(project), filepath.Clean(job.Metadata.Name))
-	if _, err := os.Stat(filepath.Join(dir, "completed.json")); err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	return os.RemoveAll(dir)
 }
 
 func (s *artifactLogSink) Abort() {
 	s.cancel()
 	<-s.done
-	s.closeFiles()
+	s.closeSpool()
 }
 
-func (s *artifactLogSink) run(ctx context.Context) {
+func (s *artifactLogSink) run(ctx context.Context, initialSize int64) {
 	defer close(s.done)
 	status, err := s.statusWithRetry(ctx)
 	if err != nil {
 		s.setWorkerErr(fmt.Errorf("query log status: %w", err))
 		return
 	}
+	if status.State != "Open" && status.State != "Completed" {
+		s.setWorkerErr(fmt.Errorf("cannot resume log in state %q", status.State))
+		return
+	}
+	// Bytes collected after Open cannot replace a missing prefix from the previous run.
+	if status.CommittedBytes < 0 || status.CommittedBytes > initialSize || status.NextSequence < 0 ||
+		status.NextSequence > status.CommittedBytes || (status.NextSequence == 0 && status.CommittedBytes != 0) {
+		s.setWorkerErr(fmt.Errorf("invalid remote log progress: sequence %d, offset %d, local spool %d", status.NextSequence, status.CommittedBytes, initialSize))
+		return
+	}
+	s.nextSequence = status.NextSequence
 	if status.State == "Completed" {
+		s.mu.Lock()
+		s.closing = true
+		s.mu.Unlock()
 		sum, size, err := hashFile(filepath.Join(s.dir, "combined.log"))
 		if err != nil || status.FinalSize == nil || *status.FinalSize != size || status.FinalSHA256 != sum || status.CommittedBytes != size {
 			s.setWorkerErr(errors.New("completed remote log does not match local spool"))
-			return
 		}
-	}
-	s.mu.Lock()
-	if status.CommittedBytes > s.produced {
-		s.workerErr = fmt.Errorf("remote log offset %d exceeds local spool %d", status.CommittedBytes, s.produced)
-		s.mu.Unlock()
 		return
 	}
-	s.uploaded, s.nextSequence = status.CommittedBytes, status.NextSequence
-	s.mu.Unlock()
-	if err := s.writeCheckpoint(); err != nil {
-		s.setWorkerErr(err)
-		return
-	}
+	offset := status.CommittedBytes
 
 	ticker := time.NewTicker(s.flushInterval)
 	defer ticker.Stop()
@@ -294,9 +239,8 @@ func (s *artifactLogSink) run(ctx context.Context) {
 		}
 		for {
 			s.mu.Lock()
-			available := s.produced - s.uploaded
+			available := s.produced - offset
 			closing := s.closing
-			offset, seq := s.uploaded, s.nextSequence
 			s.mu.Unlock()
 			if available == 0 {
 				if closing {
@@ -322,37 +266,31 @@ func (s *artifactLogSink) run(ctx context.Context) {
 				s.setWorkerErr(err)
 				return
 			}
-			record := logChunkRecord{Sequence: seq, Offset: offset, Size: size, SHA256: sum}
-			encoded, _ := json.Marshal(record)
-			if _, err := s.index.Write(append(encoded, '\n')); err != nil {
+			if err := s.appendWithRetry(ctx, s.nextSequence, offset+size, sum, data); err != nil {
 				s.setWorkerErr(err)
 				return
 			}
-			if err := s.index.Sync(); err != nil {
-				s.setWorkerErr(err)
-				return
-			}
-			if err := s.appendWithRetry(ctx, seq, sum, data); err != nil {
-				s.setWorkerErr(err)
-				return
-			}
-			s.mu.Lock()
-			s.uploaded += size
+			offset += size
 			s.nextSequence++
-			s.mu.Unlock()
-			if err := s.writeCheckpoint(); err != nil {
-				s.setWorkerErr(err)
-				return
-			}
 		}
 	}
 }
 
-func (s *artifactLogSink) appendWithRetry(ctx context.Context, seq int64, sum string, data []byte) error {
+func (s *artifactLogSink) appendWithRetry(ctx context.Context, seq, end int64, sum string, data []byte) error {
 	backoff := 200 * time.Millisecond
 	for {
-		_, err := s.remote.AppendLog(ctx, s.project, s.job, seq, sum, data)
+		ack, err := s.remote.AppendLog(ctx, s.project, s.job, seq, sum, data)
 		if err == nil {
+			if ack.AcceptedSequence == seq && ack.NextSequence == seq+1 && ack.CommittedBytes == end {
+				return nil
+			}
+			status, err := s.statusWithRetry(ctx)
+			if err != nil {
+				return fmt.Errorf("confirm log progress: %w", err)
+			}
+			if status.State != "Open" || status.NextSequence != seq+1 || status.CommittedBytes != end {
+				return fmt.Errorf("unconfirmed log chunk %d at offset %d", seq, end)
+			}
 			return nil
 		}
 		if !retryableArtifactError(err) {
@@ -471,7 +409,7 @@ func (s *artifactLogSink) setWorkerErr(err error) {
 	s.mu.Unlock()
 }
 
-func (s *artifactLogSink) closeFiles() {
+func (s *artifactLogSink) closeSpool() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -479,35 +417,6 @@ func (s *artifactLogSink) closeFiles() {
 	}
 	s.closed = true
 	_ = s.file.Close()
-	_ = s.index.Close()
-}
-
-func (s *artifactLogSink) writeCheckpoint() error {
-	return s.writeCheckpointState("")
-}
-
-func (s *artifactLogSink) writeCheckpointState(forcedState string) error {
-	s.checkpointMu.Lock()
-	defer s.checkpointMu.Unlock()
-	s.mu.Lock()
-	state := "Open"
-	if s.closing {
-		state = "Draining"
-	}
-	if s.workerErr != nil {
-		state = "Failed"
-	}
-	if forcedState != "" {
-		state = forcedState
-	}
-	checkpoint := logUploadCheckpoint{SchemaVersion: 1, Project: s.project, JobName: s.job, Stream: "combined", NextSequence: s.nextSequence, ConfirmedOffset: s.uploaded, ProducedBytes: s.durable, State: state, UpdatedAt: time.Now().UTC()}
-	s.mu.Unlock()
-	data, err := json.Marshal(checkpoint)
-	if err != nil {
-		return err
-	}
-	final := filepath.Join(s.dir, "upload.json")
-	return writeAtomicFile(final, data)
 }
 
 func writeAtomicFile(final string, data []byte) error {

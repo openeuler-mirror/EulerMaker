@@ -61,7 +61,7 @@ flowchart TD
 | Job phase / stage | 表示任务进度；后处理期间保持 `Running/PostRun` |
 | Job result | 保存脚本报告的构建或安装结果，与上传结果分开 |
 | 本地执行完成记录 | 保存已结束执行的结果，支持重启后继续上传或补写状态 |
-| 日志 spool、上传回执 | 保存可恢复进度，避免响应丢失导致重复上传 |
+| 日志正文、普通产物回执 | 日志按服务端进度续传，普通产物复用已确认的上传回执 |
 | Artifact Manager Manifest | 保存最终产物清单及封账结果，不在 Job 中重复存储 |
 
 只有必要后处理完成且最终状态写入后，任务才完成整个执行链路。`InstallFailed` 不阻止上传，封账成功后 Job phase 仍可为 `Succeeded`；上传失败不覆盖脚本 result。默认脚本如何生成 result，见 [Script 契约](data-models~script.md)。
@@ -77,7 +77,7 @@ flowchart TD
 | Runner.spec.instanceID | 本地持久化 ID 用于注册身份一致性，不替代 UID 或 Token |
 | Runner phase / heartbeat | Agent 上报本地状态，Runner Controller 判定超时；Evicted 由显式管理操作控制，Agent 保留它 |
 | Job 执行状态 | Agent 写自身任务的执行进度与结果；遇到中止、删除或他方终态时不能用旧结果覆盖 |
-| 本地 spool / checkpoint / 回执 | Runner 维护，只有确认服务端进度后才推进或清理 |
+| 本地日志正文与普通产物回执 | Runner 维护，按 Job 终态及保留策略统一清理 |
 | 日志、Artifact、Manifest | Artifact Manager 的查询与封账结果是远端交付事实，本地成功发送不能替代确认 |
 
 ## 一致性与故障恢复
@@ -111,7 +111,7 @@ Job 中止、删除与执行取消按 8.7 的停止确认规则处理；进程�
 
 同一 Runner 名称与 rootDir 只能由一个活动 Agent 使用。保留 instance ID、执行完成记录、spool 和上传回执，不能通过删除工作目录解决注册冲突；多个不同 Runner 应使用独立名称和数据目录。
 
-升级前核对 Gateway 机器账号契约、Job result/stage、日志 checkpoint、产物回执、Manifest 和源码计划的兼容性。构建阶段签名须同步核对 Runner、Script 与 Artifact Manager；更新 Agent 镜像不会更新已经存在的 Script 内容。机器凭据文件仅在启动时读取，轮换后需重启。
+升级前核对 Gateway 机器账号契约、Job result/stage、日志续传协议、产物回执、Manifest 和源码计划的兼容性。构建阶段签名须同步核对 Runner、Script 与 Artifact Manager；更新 Agent 镜像不会更新已经存在的 Script 内容。机器凭据文件仅在启动时读取，轮换后需重启。
 
 切换 Docker/containerd 或回滚版本前，先停止分配新任务并核对在途 Job 的执行与 PostRun 状态；新后端不能直接接管旧后端的容器。回滚不得丢弃未知结果对应的恢复文件，也不能以重新运行脚本代替确认。已创建 Job 的固定输入和远端封账结果不会因 Agent 镜像回滚而撤销。
 
@@ -695,44 +695,15 @@ durable local spool -> chunk assembler -> one in-flight request -> artifact-mana
 
 #### 8.3.1 本地状态
 
-Runner 必须先把日志写入 `${rootDir}/logs/{project}/{jobName}/combined.log`，再从该文件生成上传 chunk。该文件既是网络故障时的有界溢写区，也是 Runner 重启后的恢复来源。不得只把未确认日志保存在进程内存中。
+Runner 每个 Job 的日志目录只维护 `${rootDir}/logs/{project}/{jobName}/combined.log`，用于网络故障时暂存日志、重启续传和计算完整 SHA-256。上传进度以 Artifact Manager 为准，不另存本地分片索引、上传进度或日志封账回执。
 
-每次确定一个 chunk 边界时，Runner 还必须向 `${rootDir}/logs/{project}/{jobName}/chunks.jsonl` 追加一条完整 JSON Lines 记录并同步落盘：
-
-```go
-type LocalLogChunk struct {
-    Sequence    int64  `json:"sequence"`
-    StartOffset int64  `json:"startOffset"`
-    Size        int64  `json:"size"`
-    SHA256      string `json:"sha256"`
-}
-```
-
-索引从 sequence 0 连续，offset 也必须连续。正文和索引采用与服务端相同的提交原则：先同步正文，再追加并同步完整索引行，随后上传，服务端确认后更新 checkpoint。日志采集的每次 Write 只追加正文，不逐次同步文件或写 checkpoint；上传 worker 按 chunk 批量同步，已落盘范围无需重复同步。正文同步失败时，不写入本块索引，也不发送本块。启动时截断不完整索引尾行；正文长于最后一条索引结束位置的部分是尚未组块的已生产日志，可以继续聚合；正文短于索引边界表示本地损坏，不能继续上传。
-
-同目录原子保存 `upload.json`，至少包含：
-
-```go
-type LogUploadCheckpoint struct {
-    SchemaVersion   int       `json:"schemaVersion"`
-    Project         string    `json:"project"`
-    JobName         string    `json:"jobName"`
-    Stream          string    `json:"stream"`
-    NextSequence    int64     `json:"nextSequence"`
-    ConfirmedOffset int64     `json:"confirmedOffset"`
-    ProducedBytes   int64     `json:"producedBytes"`
-    State           string    `json:"state"` // Open, Draining, Completed, Failed
-    UpdatedAt       time.Time `json:"updatedAt"`
-}
-```
-
-`NextSequence` 是下一个待发送 sequence，`ConfirmedOffset` 是服务端已确认的连续字节边界，`ProducedBytes` 是本地日志文件已同步落盘的字节数，不包含同步后新追加的正文。同步和已落盘边界更新与 Write 使用同一把锁；checkpoint 只读取该边界，满足 `ConfirmedOffset <= ProducedBytes <= 当前正文长度`。恢复时先同步已有正文，再建立初始 checkpoint。checkpoint 使用临时文件、文件同步和原子 rename 更新。只有服务端确认 chunk 后才能同时推进 `NextSequence` 和 `ConfirmedOffset`。未同步、未上传的尾部日志在节点掉电时可能丢失；网络阻塞时不能将 500 ms 聚合间隔视为落盘时限。最终日志的完整 SHA-256 可以在采集时增量计算，但重启后必须能够从本地正文重新计算，不能把不可恢复的哈希内存状态作为唯一来源。
+`Write` 只追加正文。打开文件时先同步已有正文，记录初始长度；每次上传前批量同步新增正文，不重复同步已落盘范围。同步与写入共用同一把锁，确保上传的字节已落盘。同步失败时停止发送，不推进序号。未同步的尾部可能因断电丢失，500 ms 聚合间隔不是落盘时限。
 
 #### 8.3.2 聚合和发送
 
 - 解压后的目标 chunk 大小默认为 256 KiB；未达到大小时最多等待 500 ms，日志 EOF 时立即刷新剩余字节。空 chunk 不发送。
 - 一个日志流同一时间最多存在一个未确认请求。请求失败或结果未知时，使用相同 sequence、相同字节和相同 SHA-256 重试。
-- `X-Content-SHA256` 对原始日志字节计算；启用 gzip 时只改变传输编码，不改变 sequence、size、摘要或本地 checkpoint。
+- `X-Content-SHA256` 对原始日志字节计算；启用 gzip 时只改变传输编码，不改变 sequence、size、摘要或恢复偏移量。
 - 上传器使用有界内存队列；未确认正文始终可从本地 spool 重新读取。单 Job 的 spool 总大小达到 `--log-spool-limit` 时暂停读取容器日志，让容器运行时或其日志文件承担背压，不能静默丢弃、跳过或伪造日志。服务端确认不会立即释放本地正文，因为封账和崩溃恢复仍需要完整文件；只有 8.3.5 节的终态清理才能回收。
 - 采集 goroutine、chunk 上传 goroutine和容器等待 goroutine由同一 Job context 管理。业务超时取消容器执行，但日志读取使用独立的排空期限；必须先等待运行时日志 EOF，再关闭 chunk 输入，不能在 `Wait` 返回时立即取消日志读取。
 
@@ -743,13 +714,9 @@ type LogUploadCheckpoint struct {
 开始或恢复 Job 日志前，Runner 调用 `/logs/status?stream=combined`：
 
 1. 服务端不存在日志流时，以 `nextSequence=0`、`committedBytes=0` 开始。
-2. 服务端 `state=Open` 时，以服务端值为事实来源；校验本地 spool 至少包含 `committedBytes`，将 checkpoint 回退或前进到该边界，并从对应 sequence 继续。
-3. 服务端 `state=Completed` 时，不再追加；记录其 `artifactID`。如果本地仍认为容器正在运行，这是不可继续写入的状态冲突，停止该 Job 并报告错误。
-4. 服务端 `state=Failed` 时停止上传，Job 的 Artifact 状态标记为 Failed。
-
-本地文件短于服务端 `committedBytes`、无法从本地索引确定 `nextSequence` 对应 offset，或未确认区间已经被删除时，日志不可恢复。Runner 必须保留已有数据、停止封账并将 Job 标记为失败，不能从新的 sequence 继续制造一份不连续日志。
-
-本地 `chunks.jsonl` 必须保留至日志封账完成。Runner 使用服务端 `nextSequence` 查找相同 sequence 的本地记录，并验证此前所有本地记录的结束 offset 恰好等于服务端 `committedBytes`；不匹配时不能通过猜测固定 chunk 大小恢复，因为按时间刷新的 chunk 长度并不固定。
+2. `Open`：校验 `committedBytes` 不超过打开时的正文长度，从这个字节偏移量读取剩余正文，以 `nextSequence` 作为下一块序号。定时刷新产生的分片长度可变，不能根据序号推算偏移量。
+3. `Completed`：核对已提交字节数、最终大小和完整 SHA-256 后幂等确认封账，不再追加。
+4. `Failed`、未知状态、负数、序号与字节数矛盾或本地正文过短：停止本次上传和封账，保留正文，按上传失败流程处理。打开文件后新采集的字节不能补足缺失的历史正文。
 
 #### 8.3.4 错误处理
 
@@ -766,7 +733,7 @@ type LogUploadCheckpoint struct {
 | 403 | 不刷新 Token，标记身份/权限配置错误 |
 | 429 | 即使响应未标记 `retryable=true` 也保留当前 chunk，按公共退避规则重试 |
 | 409 `SequenceGap` | 读取响应 `details.nextSequence`，再查询 status；按服务端连续边界恢复 |
-| 409 `SequenceConflict` | 查询 status 和本地 chunk 索引；摘要无法证明一致时将日志标记为不可恢复 |
+| 409 `SequenceConflict` | 停止当前上传，保留正文；不得跳过冲突分片 |
 | 409 `LogAlreadyFinalized` | 查询 status；Completed 视为可能的重复完成，其他状态按冲突失败 |
 | 409 `JobIdentityConflict` | 不重试，标记本地 Job 身份错误 |
 | 413/422 `LogChunkMismatch` | 校验本地 chunk 大小和摘要；实现错误或正文改变时停止上传，不能跳过该 sequence |
@@ -780,7 +747,7 @@ PostRun 从本地 spool 和服务端已确认位置恢复，刷新最后一个�
 
 不可重试错误或上传总期限耗尽后进入失败终态，并按失败保留期保留本地现场；业务执行错误不因重试成功而消失。Runner 停机取消时保留完成记录和 spool，恢复后重新进入 PostRun；Job 中止时取消后处理并按 8.7 节清理，不等待封账成功。
 
-完成请求使用稳定的 `Idempotency-Key={jobName}-log-complete`。网络错误或结果未知时先查询 status；已 Completed 且返回的最终 size、SHA-256 与本地一致时视为成功。重复完成必须得到同一个 Artifact。封账摘要不匹配时保留 spool 和 checkpoint 供诊断，不重新从 sequence 0 上传，也不删除服务端活动日志。
+完成请求使用稳定的 `Idempotency-Key={jobName}-log-complete`。可重试错误使用相同请求重试，重启后先查询服务端状态。只有回执为 `Completed`、`artifactID` 非空且大小及 SHA-256 与本地一致时才视为成功。重复完成必须得到同一个 Artifact。摘要不匹配时保留正文，不从序号 0 重新上传，也不删除服务端日志。
 
 首版所有 `ct` Job 都把封账后的 `logs/container.log` 作为 JobUploadManifest 的必需文件。业务执行失败时，日志封账成功不会把 Job 改为 Succeeded；Runner 保留业务失败原因，并提交只包含日志的清单。业务执行成功但日志无法封账时，Job 必须 Failed，不能先发布 Succeeded 再后台补日志。
 
@@ -833,7 +800,7 @@ Runner 不需要在 Artifact Manager 已可靠接管普通产物正文后继续�
 | 正文和回执都缺失、Manifest 未完成 | 标记本地结果不可恢复，Job 不能进入 Succeeded |
 | Manifest 已完成但本地回执残留 | 对照 Manifest 和最终 Job Status；成功终态立即清理，失败终态恢复失败清理标记 |
 
-实时日志的 `combined.log`、`chunks.jsonl` 和 `upload.json` 同时承担追加恢复和最终摘要校验，不能在单个 chunk 确认后删除。日志完成接口返回匹配的 Completed Artifact 后先持久化日志完成回执；随后等待 Manifest Completed 和最终 Job Status 成功写回，成功后与普通产物一起立即清理。日志封账或上传最终失败时使用失败保留期，不在错误路径立即删除。
+日志分片确认后仍保留完整 `combined.log`，用于续传和封账校验。Manifest 完成且 Job 终态写回成功后，按普通产物的清理规则统一回收日志目录；上传失败时按失败保留期处理。
 
 `${rootDir}/work/{project}/{jobName}` 中的 payload 和临时执行文件在容器退出、`job-result.json` 已读取且 PostRun 状态写入成功后立即清理；重启恢复 PostRun 时也清理，不受 Artifact 保留期影响。上传成功后立即统一删除 `${rootDir}/results/{project}/{jobName}`、`${rootDir}/logs/{project}/{jobName}` 和 `${rootDir}/uploads/{project}/{jobName}`。上传失败并成功写回终态后默认保留 24 小时；到期或磁盘压力清理时统一删除上述目录及失败清理标记，不按单文件提前删除。
 
@@ -1057,7 +1024,7 @@ Runner 和 Script 可独立升级。`EBS_BUILD_UID` 缺失或为空时，默认�
 | gateway 不可达或 watch 中断 | watch 按第七章的 list-watch 恢复流程处理；心跳使用带抖动的指数退避重试 |
 | artifact-manager 暂时不可达 | 继续写入本地日志 spool，在上限内重试；不得阻塞心跳和 Job watch |
 | 心跳超时 | 控制器将 Runner 标记为 `Offline`，scheduler 不再选择该 Runner |
-| Runner 重启 | 重新注册 Runner，恢复心跳，根据 Job、容器 label、本地 spool/checkpoint 和服务端日志 status 恢复或明确失败 |
+| Runner 重启 | 重新注册 Runner，恢复心跳，根据 Job、容器 label、本地日志正文 和服务端日志 status 恢复或明确失败 |
 | 同名 Runner 注册 | `instanceID` 相同才允许恢复；不同则终止注册并报告冲突 |
 | 本地 instance ID 丢失 | 不接管已有同名 Runner；恢复 ID 文件或由管理员删除旧对象后重新注册 |
 | Script 读取网络失败、超时、429 或 5xx | 在 Job 剩余期限内指数退避重试；初始 1 秒、上限 30 秒并加抖动，429 遵循较长的 Retry-After；取消时停止 |
@@ -1066,7 +1033,7 @@ Runner 和 Script 可独立升级。`EBS_BUILD_UID` 缺失或为空时，默认�
 | Job 执行失败 | 先排空并封账已有日志，再更新 `Job.status.phase=Failed` 和 `message` |
 | Job 超时 | 终止执行进程并尝试封账已有日志，再更新 Job 为 Failed 或 Aborted |
 | 本地日志不可恢复 | 保留诊断文件，Job 写入 Failed 并记录原因，不得进入 Succeeded |
-| 日志已封账但 Job 状态更新失败 | 保留日志完成回执和 spool，按 resourceVersion 重新读取并幂等更新 Job，不重复创建日志 Artifact |
+| 日志已封账但 Job 状态更新失败 | 保留日志正文和 Job 完成记录，按 resourceVersion 重新读取并幂等更新 Job，不重复创建日志 Artifact |
 | 上传成功但立即清理失败 | 记录告警并异步重试，不改变 Job/Artifact 成功状态 |
 | 失败清理标记尚未到期 | 默认保留 results、日志和上传回执；磁盘使用率超过 85% 时按标记创建时间从早到晚提前回收 |
 | 清理标记已到期但本地删除失败 | 保留清理标记并异步重试删除，不重复上传或改变 Job/Artifact 状态 |
@@ -1142,7 +1109,7 @@ secrets:
 - 长期 MachineAccount 凭据用于换取最长 24 小时的 Runner token；每个 Runner 或受控站点应使用独立账号以便独立审计和吊销，不应在镜像中内置全局共享 secret。
 - `runner-instance-id` 必须与 `--root-dir` 一起持久化且只允许 Runner 运行用户读写；UUID 可出现在对象和诊断日志中，但它不是秘密或认证因子，任何授权判断仍以 token 为准。
 - CT 类型 Runner 如需挂载 socket，应将运行环境视为高权限执行环境，并通过隔离网络、只读挂载、临时工作目录清理等方式降低风险。
-- 日志 spool 和上传 checkpoint 可能包含敏感构建输出，只允许 Runner 运行用户访问；不得把日志正文、Bearer Token 或 MachineAccount secret 写入结构化运行日志。
+- 本地日志正文 可能包含敏感构建输出，只允许 Runner 运行用户访问；不得把日志正文、Bearer Token 或 MachineAccount secret 写入结构化运行日志。
 - 普通产物回执不得包含 Token 或文件内容。Manifest 和最终 Job Status 成功后立即删除 results、日志 spool 和上传回执；上传失败且终态写入成功的现场按 24 小时失败保留期保存，结果未知且可恢复时保留。已确认中止或删除的 Job 按 8.5 的停止确认规则清理，不因取消异常单独启动保留期。
 - 生产环境中 Runner 到 Artifact Manager 必须使用 TLS；使用 HTTP 的 Compose 地址只适用于受控测试网络。
 
@@ -1158,9 +1125,9 @@ secrets:
 | Script 执行 | 空 `scriptRefs` 使用镜像入口；单脚本和多脚本均写入 `/workspace/scripts/{name}`，第一项作为入口；重复名称、路径逃逸、遮蔽挂载及与 `runtimeSpec.command/args` 冲突时拒绝 |
 | Script 缓存与失败 | 同 name/UID/resourceVersion 命中缓存，UID 或 resourceVersion 变化时重新 GET；响应元数据变化、无效正文、404、401/403、429/5xx、超时和取消分别按契约处理，不执行未完整拉取的脚本集合 |
 | Chunk | 256 KiB 聚合、500 ms 刷新、EOF 刷新、空日志不发送 chunk、SHA-256 针对原始字节、可选 gzip |
-| 顺序与确认 | 单请求在途、200 响应字段校验、相同 sequence/正文重试不重复推进、checkpoint 只在确认后更新 |
-| 本地持久化 | 正文先于索引、JSON Lines 残缺尾行恢复、正文未组块尾部继续聚合、正文短于索引时拒绝恢复 |
-| 断线恢复 | status 为 Open/Completed/Failed；服务端领先、客户端 checkpoint 落后、结果未知、Runner 进程在各提交点崩溃 |
+| 顺序与确认 | 单请求在途、回执异常时查询服务端进度、相同分片重试不重复推进 |
+| 本地持久化 | 仅保存正文、发送前同步、同步失败不上传、并发追加不改变已同步边界 |
+| 断线恢复 | 非固定长度分片续传、正文过短或进度异常时拒绝恢复、已封账摘要校验、失败状态处理 |
 | 协议错误 | SequenceGap、SequenceConflict、LogAlreadyFinalized、JobIdentityConflict、LogChunkMismatch |
 | 认证和退避 | 401 单次刷新重放、403 不刷新、429 未标记 retryable 时仍重试并遵循 Retry-After、503/网络错误指数退避；Token 请求失败按同类规则处理；本地文件错误、无效响应和取消停止重试；日志故障不阻塞心跳和 watch |
 | 背压 | 慢服务端、内存队列满、本地 spool 达上限时不丢日志；Job 取消后仍能在 drain timeout 内排空 |
