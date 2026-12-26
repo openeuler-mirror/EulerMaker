@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"math/big"
-	"sort"
 
 	"k8s.io/apimachinery/pkg/api/resource"
 
@@ -73,13 +72,8 @@ func Runtime() framework.FilterPlugin {
 
 func NodeSelector() framework.FilterPlugin {
 	return filter{"NodeSelectorFilter", func(s *framework.Session, r *framework.RunnerSnapshot) *framework.Status {
-		keys := make([]string, 0, len(s.Job.Spec.NodeSelector))
-		for k := range s.Job.Spec.NodeSelector {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			if r.Runner.Labels[k] != s.Job.Spec.NodeSelector[k] {
+		for key, value := range s.Job.Spec.NodeSelector {
+			if r.Runner.Labels[key] != value {
 				return reject("NodeSelectorFilter", "node selector does not match")
 			}
 		}

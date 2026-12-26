@@ -530,12 +530,11 @@ type CycleResult struct {
 Allocate 顺序：
 
 1. 按 5.2 节校验 Job 调度输入；非法输入返回 `UnschedulableError/QueueDone`。
-2. 按 Runner 名称升序构造候选列表。
-3. 依次运行 Filter Plugin。
-4. 对通过过滤的 Runner 运行 Score Plugin。
-5. 选择总分最高的 Runner；同分时名称升序。
-6. 创建 Statement 并尝试 Commit。
-7. 将调度结果归一为 `CycleResult` 并返回。
+2. 直接遍历快照中的 Runner。快照构造和分配均不预排 Runner 名称。
+3. 对每个 Runner 按顺序运行 Filter Plugin，通过后运行 Score Plugin。
+4. 遍历时保留总分最高的 Runner；同分时保留名称字典序最小的 Runner，选择结果不依赖遍历顺序。
+5. 创建 Statement 并尝试 Commit。
+6. 将调度结果归一为 `CycleResult` 并返回。
 
 ### 4.4 Plugin
 
@@ -697,7 +696,7 @@ assumed 向 Running 占用的转移按 4.1 节 Job event handler 的原子更新
 | 1 | PhaseFilter | Runner phase 必须为 `Online`，`Evicted` 不可调度 |
 | 2 | UnschedulableFilter | `spec.unschedulable` 必须为 false |
 | 3 | RuntimeFilter | Job `spec.runtime` 必须等于 Runner `spec.type` |
-| 4 | NodeSelectorFilter | Job selector 的每个键值必须精确匹配 Runner labels |
+| 4 | NodeSelectorFilter | 直接遍历 Job selector，任一键值不匹配 Runner labels 即拒绝，不对键排序 |
 | 5 | TaintFilter | Runner 的硬性 taint 必须被 Job tolerations 容忍 |
 | 6 | CapacityFilter | CPU、Memory available 必须满足 requests |
 
@@ -1130,7 +1129,7 @@ framework 不得导入 scheduler 内的任何其他包。plugin 和 queue 不得
 
 - `go list ./...` 能完成所有包加载，framework 的直接 import 集合只包含标准库、公共 API module 和 Kubernetes 基础类型，不包含 scheduler 内的 cache/client/statement/plugin/scheduler 包。
 - 每个 Filter 的成功、拒绝和非法输入。
-- 每个 Score 的边界值、权重和同分排序。
+- 每个 Score 的边界值、权重，以及不同候选遍历顺序下的同分选择。
 - `resource.Quantity` 的 CPU、Memory 解析与减法。
 - LeastAllocated 使用相同十进制 scale 和 `math/big.Int` 计算逐资源向下取整分数及最终平均分，不发生浮点精度损失或整数溢出。
 - activeQ 优先级、FIFO、去重、dirty 和 shutdown。

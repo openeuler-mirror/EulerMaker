@@ -7,6 +7,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	ebsv1 "ebs-api/ebs/v1"
 	"scheduler/pkg/action/allocate"
@@ -28,6 +29,47 @@ func (j *bindingJobs) Get(context.Context, string, string, metav1.GetOptions) (*
 func (j *bindingJobs) UpdateStatus(_ context.Context, _, _ string, job *ebsv1.Job, _ metav1.UpdateOptions) (*ebsv1.Job, error) {
 	j.writes = append(j.writes, job)
 	return job.DeepCopy(), nil
+}
+
+func TestWorkerSelectsHighestScoreThenSmallestRunnerName(t *testing.T) {
+	for _, order := range [][]string{{"a", "b", "c", "d"}, {"d", "c", "b", "a"}} {
+		synctest.Test(t, func(t *testing.T) {
+			job := &ebsv1.Job{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "p", Name: "j", UID: "u", ResourceVersion: "1"},
+				Spec: ebsv1.JobSpec{
+					NodeSelector: map[string]string{"arch": "aarch64", "pool": "build"},
+					Resources:    ebsv1.ResourceRequirements{Requests: map[string]string{"cpu": "1"}},
+				},
+				Status: ebsv1.JobStatus{Phase: ebsv1.JobPending},
+			}
+			jobs := &bindingJobs{current: job}
+			s := &Scheduler{cache: cache.New(), queue: queue.New(time.Second, time.Second), metrics: newMetrics()}
+			s.action = allocate.New(s.cache, jobs)
+			defer s.queue.ShutDown()
+			// a scores lower, b and c tie, and d has more capacity but fails the selector.
+			cpu := map[string]string{"a": "1", "b": "4", "c": "4", "d": "8"}
+			for _, name := range order {
+				labels := map[string]string{"arch": "aarch64", "pool": "build"}
+				if name == "d" {
+					labels["pool"] = "other"
+				}
+				s.onRunnerAdd(&ebsv1.Runner{
+					ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name), Labels: labels},
+					Status:     ebsv1.RunnerStatus{Phase: ebsv1.RunnerOnline, Allocatable: map[string]string{"cpu": cpu[name]}},
+				})
+			}
+			s.onJobAdd(job)
+			go func() {
+				if err := s.worker(t.Context()); err != nil {
+					t.Errorf("worker: %v", err)
+				}
+			}()
+			synctest.Wait()
+			if len(jobs.writes) != 1 || jobs.writes[0].Status.Runner != "b" {
+				t.Fatalf("order %v: expected one binding to b, got %+v", order, jobs.writes)
+			}
+		})
+	}
 }
 
 func TestWorkerRetriesAfterMetadataOnlyUpdate(t *testing.T) {

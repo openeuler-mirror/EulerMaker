@@ -495,12 +495,11 @@ JobUID and QueueAction are required. QueueAction is only QueueDone or QueueAddBa
 Allocate proceeds as follows:
 
 1. Validate scheduling input under 5.2; invalid input returns UnschedulableError/QueueDone.
-2. Build candidates in ascending Runner-name order.
-3. Run Filter plugins in order.
-4. Score surviving Runners.
-5. Choose highest total score, breaking ties by ascending name.
-6. Create a Statement and attempt Commit.
-7. Normalize and return CycleResult.
+2. Iterate over the Runner snapshot directly. Neither snapshot creation nor allocation sorts Runner names.
+3. For each Runner, run Filter plugins in order and score it only if it passes.
+4. Keep the highest-scoring Runner seen so far. On ties, keep the lexicographically smallest name so the result is independent of iteration order.
+5. Create a Statement and attempt Commit.
+6. Normalize and return CycleResult.
 
 ### 4.4 Plugin
 
@@ -658,7 +657,7 @@ Run in this order. Stop filtering a Runner on the first non-Success:
 | 1 | PhaseFilter | Runner must be Online; Evicted is unschedulable |
 | 2 | UnschedulableFilter | spec.unschedulable must be false |
 | 3 | RuntimeFilter | Job spec.runtime equals Runner spec.type |
-| 4 | NodeSelectorFilter | Every Job selector key/value exactly matches Runner labels |
+| 4 | NodeSelectorFilter | Iterate over Job selectors without sorting keys and reject on the first Runner label mismatch |
 | 5 | TaintFilter | Job tolerations tolerate all hard taints |
 | 6 | CapacityFilter | CPU/memory available satisfies requests |
 
