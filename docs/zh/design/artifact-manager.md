@@ -640,9 +640,9 @@ Content-Type: application/json
 请求中的大小和 SHA-256 始终来自原始上传回执，Runner 不负责生成或预测签名后的摘要。服务先在 Job 锁内对 `(project, jobName)` 执行输入校验，锁模型见 10.1：
 
 1. Runner Token 仍然有效；使用 URL 的 Project 和 Job 定位元数据目录，已有 Manifest 的归属与该作用域一致。
-2. 清单内路径唯一，每个 Artifact ID 均在该 Job 的 `.artifacts/` 目录中解析；Artifact 本身不包含 project、jobName 字段。
-3. 所有列入清单的 Artifact 均为 `Completed`，没有仍在提交的上传。
-4. Artifact 的路径、大小和 SHA-256 与清单一致。
+2. 扫描 `.artifacts/` 时直接按 Artifact ID 组织回执。首次访问时复用恢复结果，每次封账校验最多扫描一次，不重建索引。
+3. 该 Job 的任一产物仍为 `Pending` 时，即使未列入清单，也返回 `409 ManifestInProgress`。
+4. 按路径排序后检查相邻路径是否重复，每个 Artifact ID 只能匹配一次。按此顺序核对 `Completed` 原始回执的路径、类别、大小和 SHA-256，并关联后续签名和正文校验。
 5. 该 Job 尚未由不同内容完成 Manifest。
 
 验证成功后按 4.3 计算 `uploadDigest`，冻结输入与当前签名指纹，再按 5.2.1 完成签名和最终清单提交。请求同步等待，只有 `Completed` 落盘后返回 HTTP 200；不返回表示已封账的提前成功响应，也不增加独立签名接口或 Runner 签名开关。无 RPM 或关闭签名时直接完成普通封账。
@@ -708,7 +708,9 @@ GET /artifacts/v1/projects/{project}/jobs/{job}/artifacts
 
 返回该 Job 的全部 Completed Artifact，支持按 `category` 过滤；排序和列表结构见 B.1。
 
-已封账 Job 的列表按 Manifest 投影：签名 RPM 保持 Artifact ID 和逻辑路径，大小、SHA-256 使用最终值；非签名文件不变。未封账时仍可查询、下载已上传的原始文件，但这些文件尚不具备封账可用性。普通上传接口的重复请求始终返回原始上传回执，与封账后的下载投影区分。
+产物列表、单件读取与过程仓物化在 Job 锁内各读取一次 Manifest，校验封账状态和摘要，不跨请求缓存。列表复用扫描得到的回执索引，单件读取只匹配目标 ID。核对类别和逻辑路径后，签名 RPM 使用签名副本及其最终大小和 SHA-256，ID 和逻辑路径不变。
+
+未封账或未列入清单的已完成上传仍按原始文件展示和下载，不能作为物化输入。重复上传始终返回原始回执。
 
 #### 5.5 下载文件
 
@@ -1503,7 +1505,7 @@ GET /repositories/{project}/builds/{buildName}/{repositoryUID}/{path...}
 
 1. 在 Repository Manager 锁内校验或创建并持久化 `Creating` 的 `RepositoryRecord`，通过队列和运行标记保证同一 UID 至多一个物化任务；正文生成在锁外执行，见 10.1。
 2. 校验基础仓存在且为 `Ready`，并且 Project 和架构与请求一致。
-3. 按 Job 名称逐个读取唯一的 Job 上传清单，要求状态为 `Completed`，并在 Artifact Manager 内部重新计算清单摘要以验证本地元数据完整性。
+3. 按 Job 逐个校验 `Completed` 清单及签名指纹（见 5.4、8.7.1），按清单顺序提取 `packages/` 下的 RPM。首次访问复用恢复时扫描的回执，后续只读取清单中这些 RPM 的回执，要求均为 `Completed`。释放 Job 锁后再校验文件正文。
 4. 每个输入 Job 在 `packages/` 下至少要有一个二进制或源码 RPM，否则返回 `422 ManifestContainsNoPackages`。每次物化尝试对本批每个输入 RPM 流式校验一次大小和 SHA-256，以最终 Manifest 为准，不使用签名前的上传摘要。缺少 RPM、清单损坏或输入产物过期时，在失败记录中标明 Job 名称。
 5. 解析 RPM 头和依赖关系时复用已校验的大小和 SHA-256，不再为计算摘要读取正文。文件名取自 Artifact 的 `relativePath`，签名副本的磁盘文件名不参与源码包识别。二进制 RPM 从 `SOURCERPM` 末尾的版本和发行号分隔符推导 `specName`，不要求与子包版本一致；源码 RPM 使用自身名称和 `src` 架构，即使头信息报告的是构建架构。无法确定归属时记录出错的 Job 名称并使本次请求失败。
 6. 每个 RPM 都必须匹配目标架构、`noarch` 或 `src`，否则返回 `PackageArchitectureMismatch`。源码包与同名同版本的二进制包使用不同的 NEVRA。

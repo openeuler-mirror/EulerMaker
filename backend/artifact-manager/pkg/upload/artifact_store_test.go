@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 
@@ -48,6 +49,94 @@ func blockFileRead(t *testing.T, path string) func() {
 		if err := os.Rename(path+".saved", path); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestArtifactListAndSealedRPMsUseFinalManifest(t *testing.T) {
+	root := t.TempDir()
+	s, pool := newSealTestStore(t, root, &sealTestSigner{key: "key"}, 2)
+	_, b := sealUpload(t, s, "job", "packages/b.rpm")
+	_, log := sealUpload(t, s, "job", "logs/build.log")
+	_, a := sealUpload(t, s, "job", "packages/a.src.rpm")
+	extra, _ := sealUpload(t, s, "job", "packages/extra.rpm")
+	if _, err := s.GetSealedRPMs("project", "job", "key"); !errors.Is(err, ErrManifestNotReady) {
+		t.Fatalf("unsealed Job: %v", err)
+	}
+	manifest, err := s.CompleteManifest(context.Background(), "project", "job", "runner", CompleteManifestRequest{
+		Files: []ManifestFile{b, log, a},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.Close()
+	s, err = NewStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// First access reuses recovery's scan. Subsequent calls read only the listed RPM receipts.
+	for range 2 {
+		rpms, err := s.GetSealedRPMs("project", "job", "key")
+		if err != nil || len(rpms) != 2 || rpms[0].ID != a.ArtifactID || rpms[1].ID != b.ArtifactID {
+			t.Fatalf("sealed RPMs: %+v, %v", rpms, err)
+		}
+		list, err := s.ListArtifacts("project", "job", CategoryArtifact)
+		if err != nil || len(list) != 3 {
+			t.Fatalf("artifact list: %+v, %v", list, err)
+		}
+		want := map[string]Artifact{extra.ID: extra, rpms[0].ID: rpms[0], rpms[1].ID: rpms[1]}
+		for _, got := range list {
+			single, err := s.GetJobArtifact("project", "job", got.ID)
+			if err != nil || !reflect.DeepEqual(single, &got) || !reflect.DeepEqual(got, want[got.ID]) {
+				t.Fatalf("single=%+v list=%+v want=%+v err=%v", single, got, want[got.ID], err)
+			}
+		}
+		for _, rpm := range rpms {
+			if rpm.StorageKey != signedStorageKey("project", "job", rpm.ID) {
+				t.Fatalf("expected signed copy: %+v", rpm)
+			}
+			if err := fileutil.VerifyFile(s.ArtifactPath(&rpm), rpm.Size, rpm.SHA256); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	manifest.Digest = "invalid"
+	if err := fileutil.AtomicJSON(s.manifestPath("project", "job"), manifest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetJobArtifact("project", "job", extra.ID); !errors.Is(err, ErrInvalidManifest) {
+		t.Fatalf("single read accepted corrupt manifest: %v", err)
+	}
+	if _, err := s.ListArtifacts("project", "job", ""); !errors.Is(err, ErrInvalidManifest) {
+		t.Fatalf("list accepted corrupt manifest: %v", err)
+	}
+	if _, err := s.GetSealedRPMs("project", "job", "key"); !errors.Is(err, ErrInvalidManifest) {
+		t.Fatalf("repository accepted corrupt manifest: %v", err)
+	}
+}
+
+func TestSealedRPMsRequireCompletedReceipts(t *testing.T) {
+	s, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, f := sealUpload(t, s, "job", "packages/a.rpm")
+	if _, err := s.CompleteManifest(context.Background(), "project", "job", "runner", CompleteManifestRequest{
+		Files: []ManifestFile{f},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.State = Failed
+	if err := s.persistArtifact("project", "job", &a); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetSealedRPMs("project", "job", ""); !errors.Is(err, ErrSealedArtifactMissing) {
+		t.Fatalf("failed receipt: %v", err)
+	}
+	if err := os.Remove(s.artifactMeta("project", "job", a.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetSealedRPMs("project", "job", ""); !errors.Is(err, ErrSealedArtifactMissing) {
+		t.Fatalf("missing receipt: %v", err)
 	}
 }
 

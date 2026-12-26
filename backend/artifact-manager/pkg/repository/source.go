@@ -2,8 +2,6 @@ package repository
 
 import (
 	"errors"
-	"os"
-	"strings"
 
 	"artifact-manager/pkg/fileutil"
 	"artifact-manager/pkg/upload"
@@ -11,8 +9,7 @@ import (
 
 // ArtifactReader provides sealed upload metadata and local artifact paths.
 type ArtifactReader interface {
-	GetManifest(project, jobName string) (*upload.JobUploadManifest, error)
-	GetJobArtifact(project, jobName, id string) (*upload.Artifact, error)
+	GetSealedRPMs(project, jobName, fingerprint string) ([]upload.Artifact, error)
 	ArtifactPath(artifact *upload.Artifact) string
 }
 
@@ -25,43 +22,23 @@ type repositoryArtifact struct {
 func repositoryArtifacts(s ArtifactReader, project string, refs []ManifestReference, fingerprint string) ([]repositoryArtifact, error) {
 	var result []repositoryArtifact
 	for _, ref := range refs {
-		manifest, err := s.GetManifest(project, ref.JobName)
-		if os.IsNotExist(err) {
+		rpms, err := s.GetSealedRPMs(project, ref.JobName, fingerprint)
+		switch {
+		case errors.Is(err, upload.ErrManifestNotReady):
 			return nil, &Error{Code: "ManifestNotReady", Status: 422, JobName: ref.JobName}
-		}
-		if errors.Is(err, upload.ErrInvalidManifest) {
+		case errors.Is(err, upload.ErrInvalidManifest):
 			return nil, &Error{Code: "ManifestInvalid", Status: 422, JobName: ref.JobName}
-		}
-		if err != nil {
-			return nil, &Error{Code: "StorageError", Status: 503, Retryable: true, JobName: ref.JobName}
-		}
-		if manifest.State != upload.ManifestCompleted {
-			return nil, &Error{Code: "ManifestNotReady", Status: 422, JobName: ref.JobName}
-		}
-		if manifest.Digest != upload.ManifestDigest(append([]upload.ManifestFile(nil), manifest.Files...)) {
-			return nil, &Error{Code: "ManifestInvalid", Status: 422, JobName: ref.JobName}
-		}
-		if manifest.SigningFingerprint != fingerprint {
+		case errors.Is(err, upload.ErrManifestSigningMismatch):
 			return nil, &Error{Code: "ManifestSigningMismatch", Status: 422, JobName: ref.JobName}
-		}
-		packages := 0
-		for _, file := range manifest.Files {
-			if file.Category != upload.CategoryArtifact || !strings.HasPrefix(file.RelativePath, "packages/") || !strings.HasSuffix(strings.ToLower(file.RelativePath), ".rpm") {
-				continue
-			}
-			artifact, err := s.GetJobArtifact(project, ref.JobName, file.ArtifactID)
-			if err != nil && !os.IsNotExist(err) {
-				return nil, &Error{Code: "StorageError", Status: 503, Retryable: true, JobName: ref.JobName}
-			}
-			if err != nil || artifact.State != upload.Completed || artifact.Size != file.Size || artifact.SHA256 != file.SHA256 {
-				return nil, &Error{Code: "MaterializationInputExpired", Status: 410, JobName: ref.JobName}
-			}
-			copy := *artifact
-			result = append(result, repositoryArtifact{Metadata: copy, Path: s.ArtifactPath(&copy), JobName: ref.JobName})
-			packages++
-		}
-		if packages == 0 {
+		case errors.Is(err, upload.ErrSealedArtifactMissing):
+			return nil, &Error{Code: "MaterializationInputExpired", Status: 410, JobName: ref.JobName}
+		case err != nil:
+			return nil, &Error{Code: "StorageError", Status: 503, Retryable: true, JobName: ref.JobName}
+		case len(rpms) == 0:
 			return nil, &Error{Code: "ManifestContainsNoPackages", Status: 422, JobName: ref.JobName}
+		}
+		for _, rpm := range rpms {
+			result = append(result, repositoryArtifact{Metadata: rpm, Path: s.ArtifactPath(&rpm), JobName: ref.JobName})
 		}
 	}
 	if len(result) == 0 {
