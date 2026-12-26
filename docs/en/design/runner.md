@@ -61,7 +61,7 @@ Persist the business execution result before log/artifact post-processing. Uploa
 | Job phase/stage | Progress; remains Running/PostRun during post-processing |
 | Job result | Script-reported build/install result, independent of upload outcome |
 | Local execution-completion record | Persist ended execution for upload/status recovery |
-| Log spool and upload receipts | Recover confirmed progress after lost responses |
+| Log body and artifact receipts | Resume logs from server progress and reuse confirmed receipts for ordinary artifacts |
 | Artifact Manager Manifest | Final artifact list and completion; not duplicated in Job |
 
 The full chain completes only after required post-processing and final status persistence. InstallFailed does not block upload; after successful finalization, phase may still be Succeeded. Upload errors do not overwrite script result. See [Script contract](data-models~script.md).
@@ -77,7 +77,7 @@ Job UID distinguishes recreation; resourceVersion protects updates. Local Runner
 | Runner.spec.instanceID | Persisted local registration identity, not a substitute for UID/Token |
 | Runner phase/heartbeat | Agent reports; Runner Controller times out; explicit administration controls Evicted, which Agent preserves |
 | Execution status | Agent updates its own Job; cannot overwrite abort/deletion/another terminal result |
-| Spool/checkpoint/receipts | Runner advances or cleans only against confirmed remote progress |
+| Local log body and artifact receipts | Runner cleans these according to terminal Job status and retention policy |
 | Logs/Artifact/Manifest | Artifact Manager queries/finalization establish remote delivery; sending bytes alone does not |
 
 ## Consistency and Failure Recovery
@@ -109,7 +109,7 @@ Follow section 8.7 for abort/deletion/cancellation. Preserve recovery data after
 
 Only one active Agent may use a Runner name/rootDir. Preserve instance ID, completion records, spool, and receipts; deleting directories is not a registration-conflict remedy. Different Runners need separate names/directories.
 
-Check compatibility of Gateway machine authentication, Job result/stage, log checkpoints, receipts, Manifest, and source plans. Signing requires coordinated Runner/Script/Artifact Manager compatibility; Agent image updates do not update existing Scripts. Credentials are read only at startup, so rotation requires restart.
+Check compatibility of Gateway machine authentication, Job result/stage, log resumption, receipts, Manifest, and source plans. Signing requires coordinated Runner/Script/Artifact Manager compatibility; Agent image updates do not update existing Scripts. Credentials are read only at startup, so rotation requires restart.
 
 Before runtime switching or rollback, stop new assignment and inspect active execution/PostRun work. A new backend cannot adopt old-backend containers. Preserve unknown-outcome recovery files and confirm rather than rerunning scripts. Image rollback does not undo frozen Job input or remote finalization.
 
@@ -593,42 +593,15 @@ durable local spool -> chunk assembler -> one in-flight request -> artifact-mana
 
 #### 8.3.1 Local State
 
-Write ${rootDir}/logs/{project}/{jobName}/combined.log before generating chunks. It is bounded spill storage and restart input; unconfirmed bytes cannot exist only in memory. Every established chunk boundary appends and syncs a complete chunks.jsonl record:
+Runner keeps only `${rootDir}/logs/{project}/{jobName}/combined.log` in each Job log directory. It buffers logs during outages, supports restart recovery, and provides the complete input for SHA-256. Artifact Manager tracks confirmed progress. Runner does not persist a chunk index, upload cursor, or log completion receipt.
 
-```go
-type LocalLogChunk struct {
-    Sequence    int64  `json:"sequence"`
-    StartOffset int64  `json:"startOffset"`
-    Size        int64  `json:"size"`
-    SHA256      string `json:"sha256"`
-}
-```
-
-Sequences start at zero and offsets are contiguous. Sync body first, then append/sync index, upload, and update checkpoint after acknowledgment. Collection Write appends without per-write fsync/checkpoints; uploader syncs in batches without resyncing persisted ranges. Body-sync failure prevents indexing/sending that chunk. On restart truncate an incomplete index tail. Body beyond the final indexed offset is unchunked produced data; body shorter than index is corruption and cannot continue.
-
-Atomically store upload.json in the same directory:
-
-```go
-type LogUploadCheckpoint struct {
-    SchemaVersion   int       `json:"schemaVersion"`
-    Project         string    `json:"project"`
-    JobName         string    `json:"jobName"`
-    Stream          string    `json:"stream"`
-    NextSequence    int64     `json:"nextSequence"`
-    ConfirmedOffset int64     `json:"confirmedOffset"`
-    ProducedBytes   int64     `json:"producedBytes"`
-    State           string    `json:"state"` // Open, Draining, Completed, Failed
-    UpdatedAt       time.Time `json:"updatedAt"`
-}
-```
-
-NextSequence is next to send; ConfirmedOffset is the contiguous remote boundary; ProducedBytes is locally synced bytes, excluding subsequent appends. Body sync/boundary updates share the Write lock; checkpoint reads that boundary, satisfying ConfirmedOffset <= ProducedBytes <= body length. Sync existing body before initial recovery checkpoint. Update through temp file/fsync/atomic rename. Advance NextSequence and ConfirmedOffset together only after acknowledgment. Unsynced/unuploaded tail may be lost on power failure; 500 ms aggregation is not a persistence guarantee during network blockage. Incremental hashing is allowed, but restart must recompute full SHA-256 from body, not depend on unrecoverable hash memory.
+`Write` only appends bytes. On open, sync the existing body and record its initial length. Before sending a chunk, sync new data in batches under the same lock as writes. Skip already durable ranges. If sync fails, do not send the chunk or advance the sequence. A power loss may discard an unsynced tail; the 500 ms flush interval is not a durability guarantee.
 
 #### 8.3.2 Aggregation and Sending
 
 - Default target/max uncompressed chunk is 256 KiB, flushed within 500 ms or immediately at EOF. Never send empty chunks.
 - At most one unconfirmed request per stream. Retry identical sequence, bytes, and SHA-256 after failure/unknown result.
-- X-Content-SHA256 covers original bytes; gzip changes transport only, not sequence/size/digest/checkpoint.
+- X-Content-SHA256 covers original bytes; gzip changes transport only, not sequence/size/digest/resume offset.
 - Use bounded memory with spool rereads. At --log-spool-limit, pause runtime log reading and apply backpressure; never discard/skip/fabricate logs. Acknowledgments do not free body needed for finalization/recovery.
 - Collection, upload, and container wait follow the Job context. Execution timeout cancels the container, but log reading has an independent drain deadline. Wait for runtime log EOF before closing chunk input; Wait returning alone must not cancel collection.
 
@@ -639,11 +612,9 @@ Use the [append headers](artifact-manager.md#621-append-a-log-chunk). A 200 ackn
 Call /logs/status?stream=combined before starting/recovering:
 
 1. Absent stream starts nextSequence=0, committedBytes=0.
-2. Open uses server truth: verify spool contains committedBytes, move checkpoint backward/forward to that boundary, continue at its sequence.
-3. Completed prohibits append; retain artifactID. If local execution is still running, stop the Job and report state conflict.
-4. Failed stops uploading and follows delivery-failure handling; no artifact status field is added to Job.
-
-Spool shorter than committedBytes, an unresolvable sequence offset, or deleted unconfirmed bytes makes recovery impossible. Preserve data, stop finalization, and fail rather than produce discontinuous logs. Keep chunks.jsonl through completion. Locate the exact nextSequence entry and verify prior end offsets equal committedBytes; never assume fixed chunk length because time-based flushes vary.
+2. `Open`: check that `committedBytes` fits the initial spool length. Read from that byte offset and send the next chunk with `nextSequence`. Timed flushes produce variable lengths; never infer offsets from sequence numbers.
+3. `Completed`: verify the committed length, final size, and full SHA-256 before idempotently confirming completion. Do not append.
+4. For `Failed`, unknown states, negative or inconsistent progress, or a short spool, stop upload and finalization, retain the body and follow upload failure handling. New bytes written after opening cannot replace a missing prefix.
 
 #### 8.3.4 Error Handling
 
@@ -660,7 +631,7 @@ Log status/chunks/completion, ordinary artifacts, and Manifest share retry class
 | 403 | No refresh; identity/permission error |
 | 429 | Retry even without explicit retryable=true |
 | SequenceGap (409) | Read details.nextSequence, then query status and recover contiguous boundary |
-| SequenceConflict (409) | Query status/index; unprovable digest consistency is unrecoverable |
+| SequenceConflict (409) | Stop the upload and retain the body; never skip a conflicting chunk |
 | LogAlreadyFinalized (409) | Query status; Completed may be duplicate completion, others conflict |
 | JobIdentityConflict (409) | No retry; local identity error |
 | LogChunkMismatch (413/422) | Check size/digest; stop on implementation/body change, never skip sequence |
@@ -674,7 +645,7 @@ Recover from spool/server progress, flush final nonempty chunk, confirm every se
 
 Permanent failure/total deadline produces failed terminal state and retention; successful retry does not erase a business execution error. Shutdown cancellation preserves completion/spool for recovery; user abort cancels post-processing and follows 8.7 without waiting for finalization.
 
-Use stable Idempotency-Key={jobName}-log-complete. On unknown completion query status first; Completed counts as success only when final size/SHA-256 matches local data, and duplicates return the same Artifact. Digest mismatch preserves spool/checkpoint; never restart sequence zero or delete remote active logs.
+Retry with the same `Idempotency-Key={jobName}-log-complete`. Query server status on restart. Accept only a `Completed` receipt with a nonempty `artifactID` and matching size and SHA-256. Repeated completion must return the same Artifact. On digest mismatch retain the spool; never restart from sequence zero or delete remote logs.
 
 Every CT Job requires finalized logs/container.log in its Manifest. Failed business execution remains Failed even if logs finalize and yields a log-only Manifest. Successful execution without required log completion cannot become Succeeded before background log repair.
 
@@ -723,7 +694,7 @@ Never delete local files after errors/unknown outcomes. Retry per 8.3.4; UploadI
 | Neither body nor receipt, incomplete Manifest | Unrecoverable; cannot become Succeeded |
 | Manifest complete, receipts remain | Confirm final Job; clean success or restore failed marker |
 
-combined.log/chunks.jsonl/upload.json are needed for append recovery and final digest, so keep them after individual acknowledgments. Persist a matching log-completion receipt first; then await Manifest/final status before cleanup with ordinary artifacts. Final failure uses retention, not immediate deletion.
+Keep the entire `combined.log` after chunk acknowledgments for recovery and final verification. After Manifest completion and successful terminal status reporting, clean the log directory with ordinary artifacts. Apply failure retention if upload fails.
 
 Clean work/{project}/{jobName} after container exit, reading job-result.json, and successful PostRun status; also clean when recovering PostRun, independent of artifact retention. Successful uploads immediately remove results/logs/uploads. Confirmed failed uploads retain them for 24 hours by default and remove all together with the marker at expiry/pressure, not per file.
 
@@ -929,7 +900,7 @@ On both runtimes, verify distinct real host UIDs for concurrent builds, duplicat
 | Gateway unreachable/watch break | Section 7 list-watch recovery; heartbeat jittered backoff |
 | Artifact Manager unavailable | Spool/retry within limits without blocking heartbeat/watch |
 | Heartbeat timeout | Controller marks Offline; Scheduler stops selecting |
-| Restart | Register/heartbeat and recover or explicitly fail from Job/container/spool/checkpoint/remote log state |
+| Restart | Register/heartbeat and recover or explicitly fail from Job/container/spool/remote log state |
 | Same-name registration | Resume only matching instanceID; otherwise fail |
 | Lost instance ID | Restore file or admin deletes old object; no adoption |
 | Script network/timeout/429/5xx | Retry within Job deadline, 1-second initial/30-second cap plus jitter and longer Retry-After; cancel promptly |
@@ -938,7 +909,7 @@ On both runtimes, verify distinct real host UIDs for concurrent builds, duplicat
 | Execution failure | Drain/finalize available logs, then Failed with message |
 | Timeout | Stop process, attempt logs, then Failed or server-confirmed Aborted |
 | Unrecoverable local log | Preserve diagnostics, fail, never Succeeded |
-| Logs finalized, status write failed | Retain receipt/spool, reread/versioned idempotent status; no duplicate log Artifact |
+| Logs finalized, status write failed | Retain spool and Job completion record, reread/versioned idempotent status; no duplicate log Artifact |
 | Successful upload, cleanup failure | Warn/background retry without changing success |
 | Unexpired failed cleanup | Retain results/logs/receipts by default; >85% disk may reclaim oldest markers |
 | Expired marker, delete failure | Keep marker/retry without reupload/state change |
@@ -1010,7 +981,7 @@ secrets:
 - Long-lived MachineAccount credentials exchange Runner Tokens valid at most 24 hours. Use independent accounts per Runner/controlled site for audit/revocation, never a shared embedded secret.
 - Persist runner-instance-id with root-dir, restricted to the runtime user. UUID may appear in diagnostics but is not secret/authentication; Token remains authoritative.
 - Runtime sockets make CT a privileged execution environment; apply network isolation, read-only mounts, and workspace cleanup.
-- Spool/checkpoints may contain sensitive output; restrict access and never log body/Bearer/secret in structured service logs.
+- The log spool may contain sensitive output; restrict access and never log body/Bearer/secret in structured service logs.
 - Receipts contain neither Tokens nor file contents. Clean success after Manifest/final status. Confirmed failures retain 24 hours by default, unknown recoverable outcomes remain. Abort/deletion uses 8.5 stop confirmation, not a cancellation-triggered retention timer.
 - Production Runner→Artifact Manager requires TLS; HTTP Compose examples apply only to controlled test networks.
 
@@ -1026,9 +997,9 @@ Cover identity, execution, logs, artifacts, state, and cleanup, not only realtim
 | Scripts | Empty/image entrypoint; ordered scripts and primary; duplicates/escape/shadowing/command conflicts |
 | Script cache/errors | Exact metadata cache, refresh on change, differing response metadata, bad body, 404/401/403/429/5xx/timeout/cancel, no partial-set execution |
 | Chunks | 256 KiB/500 ms/EOF, no empty chunks, original-byte hash, gzip |
-| Ordering/confirmation | One in-flight request, validated 200, identical retry, confirmed-only checkpoint |
-| Persistence | Body before index, truncated JSONL recovery, unchunked tail, short-body rejection |
-| Reconnection | Open/Completed/Failed, server ahead/checkpoint behind, unknown outcomes/crash windows |
+| Ordering/confirmation | One in-flight request, status confirmation for inconsistent acknowledgments, identical chunk retries |
+| Persistence | Body only, sync before send, no upload on sync failure, durable boundary excludes concurrent writes |
+| Reconnection | Variable-length chunks, short spool or invalid progress, completed digest check, failed state |
 | Protocol errors | SequenceGap/SequenceConflict/LogAlreadyFinalized/JobIdentityConflict/LogChunkMismatch |
 | Auth/backoff | One 401 refresh, no 403 refresh, 429 even without retryable, Retry-After, network/503, Token errors, local/invalid/cancel stop, heartbeat/watch independent |
 | Backpressure | Slow server/full queues/spool without loss; canceled Job drain boundary |

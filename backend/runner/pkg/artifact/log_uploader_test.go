@@ -1,7 +1,6 @@
 package artifact
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -71,6 +70,9 @@ type fakeLogRemote struct {
 	completed      CompleteLogInput
 	status         *LogStatus
 	beforeAppend   func(int64)
+	committedBytes int64
+	invalidAck     bool
+	invalidReceipt bool
 }
 
 func (f *fakeLogRemote) LogStatus(context.Context, string, string) (LogStatus, error) {
@@ -100,7 +102,11 @@ func (f *fakeLogRemote) AppendLog(_ context.Context, _, _ string, sequence int64
 		default:
 		}
 	}
-	return AppendLogResult{AcceptedSequence: sequence, NextSequence: sequence + 1}, nil
+	if f.invalidAck {
+		return AppendLogResult{}, nil
+	}
+	f.committedBytes += int64(len(data))
+	return AppendLogResult{AcceptedSequence: sequence, NextSequence: sequence + 1, CommittedBytes: f.committedBytes}, nil
 }
 
 func TestArtifactRetryClassification(t *testing.T) {
@@ -158,7 +164,7 @@ func TestLogAppendRetriesRateLimitWithoutRetryableFlag(t *testing.T) {
 	sink := &artifactLogSink{remote: remote, project: "project", job: "job", retryMaxBackoff: time.Millisecond}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if err := sink.appendWithRetry(ctx, 3, "sum", []byte("log")); err != nil {
+	if err := sink.appendWithRetry(ctx, 3, 3, "sum", []byte("log")); err != nil {
 		t.Fatal(err)
 	}
 	if len(remote.chunks) != 1 || remote.chunks[0].sequence != 3 || string(remote.chunks[0].data) != "log" {
@@ -170,10 +176,13 @@ func (f *fakeLogRemote) CompleteLog(_ context.Context, _, _, _ string, input Com
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.completed = input
+	if f.invalidReceipt {
+		input.SHA256 = "mismatch"
+	}
 	return CompletedLog{State: "Completed", ArtifactID: "log-1", Size: input.Size, SHA256: input.SHA256}, nil
 }
 
-func TestArtifactLogSinkUploadsChunksAndRemovesSpool(t *testing.T) {
+func TestArtifactLogSinkUploadsChunksAndKeepsOnlyBody(t *testing.T) {
 	remote := &fakeLogRemote{appendFailures: 1}
 	factory := &LogFactory{Remote: remote, RootDir: t.TempDir(), ChunkSize: 4, FlushInterval: 10 * time.Millisecond, SpoolLimit: 1024, RetryMaxBackoff: 10 * time.Millisecond}
 	sink, err := factory.Open(gateway.JobResource{Metadata: gateway.ObjectMeta{Name: "build", Namespace: "project", UID: "uid-1"}})
@@ -208,14 +217,14 @@ func TestArtifactLogSinkUploadsChunksAndRemovesSpool(t *testing.T) {
 	if remote.completed.LastSequence != 2 || remote.completed.Size != 10 {
 		t.Fatalf("complete input = %#v", remote.completed)
 	}
-	if _, err := os.Stat(filepath.Join(factory.RootDir, "logs", "project", "build", "completed.json")); err != nil {
-		t.Fatalf("completed receipt is missing: %v", err)
+	dir := filepath.Join(factory.RootDir, "logs", "project", "build")
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "combined.log" {
+		t.Fatalf("unexpected spool files: %v, err=%v", entries, err)
 	}
-	if err := factory.Cleanup(gateway.JobResource{Metadata: gateway.ObjectMeta{Name: "build", Namespace: "project", UID: "uid-1"}}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(factory.RootDir, "logs", "project", "build")); !os.IsNotExist(err) {
-		t.Fatalf("completed spool was not cleaned: %v", err)
+	body, err := os.ReadFile(filepath.Join(dir, "combined.log"))
+	if err != nil || string(body) != "abcdefghij" {
+		t.Fatalf("spool body=%q, err=%v", body, err)
 	}
 }
 
@@ -319,30 +328,12 @@ func newTestLogSink(t *testing.T, remote LogRemote) (*artifactLogSink, *observed
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = file.Close() })
-	index, err := os.Create(filepath.Join(dir, "chunks.jsonl"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = index.Close() })
 	spool := &observedLogSpool{File: file}
 	return &artifactLogSink{
-		remote: remote, project: "project", job: "build", dir: dir, file: spool, index: index,
+		remote: remote, project: "project", job: "build", dir: dir, file: spool,
 		chunkSize: 4, spoolLimit: 1024, flushInterval: time.Hour,
 		wake: make(chan struct{}, 1), done: make(chan struct{}),
 	}, spool
-}
-
-func readLogCheckpoint(t *testing.T, dir string) logUploadCheckpoint {
-	t.Helper()
-	data, err := os.ReadFile(filepath.Join(dir, "upload.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var checkpoint logUploadCheckpoint
-	if err := json.Unmarshal(data, &checkpoint); err != nil {
-		t.Fatal(err)
-	}
-	return checkpoint
 }
 
 func TestArtifactLogSinkSyncPersistsUnuploadedTail(t *testing.T) {
@@ -367,31 +358,18 @@ func TestArtifactLogSinkSyncPersistsUnuploadedTail(t *testing.T) {
 	}
 }
 
-func TestArtifactLogSinkSyncsBeforeIndexAndUpload(t *testing.T) {
+func TestArtifactLogSinkSyncsBeforeUpload(t *testing.T) {
 	remote := &fakeLogRemote{}
 	sink, spool := newTestLogSink(t, remote)
 	var events []string
 	spool.onSync = func() error {
 		events = append(events, "sync")
-		info, err := sink.index.Stat()
-		if err != nil || info.Size() != 0 {
-			t.Errorf("index was written before spool sync: info=%v err=%v", info, err)
-		}
 		return nil
 	}
-	remote.beforeAppend = func(sequence int64) {
+	remote.beforeAppend = func(int64) {
 		events = append(events, "upload")
 		if sink.durable != 8 {
 			t.Errorf("durable boundary before upload = %d, want 8", sink.durable)
-		}
-		data, err := os.ReadFile(filepath.Join(sink.dir, "chunks.jsonl"))
-		if err != nil {
-			t.Error(err)
-		}
-		var record logChunkRecord
-		lines := bytes.Split(bytes.TrimSpace(data), []byte("\n"))
-		if err := json.Unmarshal(lines[len(lines)-1], &record); err != nil || record.Sequence != sequence {
-			t.Errorf("index not ready before upload: record=%+v err=%v", record, err)
 		}
 	}
 	for _, b := range []byte("abcdefgh") {
@@ -402,11 +380,8 @@ func TestArtifactLogSinkSyncsBeforeIndexAndUpload(t *testing.T) {
 	if spool.syncs != 0 {
 		t.Fatalf("Write synchronized the spool %d times", spool.syncs)
 	}
-	if _, err := os.Stat(filepath.Join(sink.dir, "upload.json")); !os.IsNotExist(err) {
-		t.Fatalf("Write created a checkpoint: %v", err)
-	}
 	sink.closing = true
-	sink.run(context.Background())
+	sink.run(context.Background(), 0)
 	if sink.workerErr != nil {
 		t.Fatal(sink.workerErr)
 	}
@@ -418,13 +393,12 @@ func TestArtifactLogSinkSyncsBeforeIndexAndUpload(t *testing.T) {
 	if _, err := sink.Complete(ctx); err != nil {
 		t.Fatal(err)
 	}
-	checkpoint := readLogCheckpoint(t, sink.dir)
-	if checkpoint.ProducedBytes != 8 || checkpoint.ConfirmedOffset != 8 || checkpoint.State != "Completed" {
-		t.Fatalf("checkpoint = %+v", checkpoint)
+	if remote.completed.Size != 8 || remote.completed.LastSequence != 1 {
+		t.Fatalf("completion = %+v", remote.completed)
 	}
 }
 
-func TestArtifactLogSinkSyncFailureStopsBeforeIndexAndUpload(t *testing.T) {
+func TestArtifactLogSinkSyncFailureStopsBeforeUpload(t *testing.T) {
 	remote := &fakeLogRemote{}
 	sink, spool := newTestLogSink(t, remote)
 	syncErr := errors.New("spool sync failed")
@@ -433,24 +407,16 @@ func TestArtifactLogSinkSyncFailureStopsBeforeIndexAndUpload(t *testing.T) {
 		t.Fatal(err)
 	}
 	sink.closing = true
-	sink.run(context.Background())
+	sink.run(context.Background(), 0)
 	if !errors.Is(sink.workerErr, syncErr) {
 		t.Fatalf("worker error = %v", sink.workerErr)
 	}
-	info, err := sink.index.Stat()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Size() != 0 || len(remote.chunks) != 0 || sink.durable != 0 {
-		t.Fatalf("advanced after sync failure: index=%d chunks=%d durable=%d", info.Size(), len(remote.chunks), sink.durable)
-	}
-	checkpoint := readLogCheckpoint(t, sink.dir)
-	if checkpoint.ProducedBytes != 0 || checkpoint.ConfirmedOffset != 0 {
-		t.Fatalf("checkpoint = %+v", checkpoint)
+	if len(remote.chunks) != 0 || sink.durable != 0 || sink.nextSequence != 0 {
+		t.Fatalf("advanced after sync failure: chunks=%d durable=%d sequence=%d", len(remote.chunks), sink.durable, sink.nextSequence)
 	}
 }
 
-func TestArtifactLogSinkCheckpointExcludesWritesDuringUpload(t *testing.T) {
+func TestArtifactLogSinkSyncExcludesWritesDuringUpload(t *testing.T) {
 	remote := &fakeLogRemote{}
 	sink, spool := newTestLogSink(t, remote)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -469,10 +435,9 @@ func TestArtifactLogSinkCheckpointExcludesWritesDuringUpload(t *testing.T) {
 	if _, err := sink.Write([]byte("abcd")); err != nil {
 		t.Fatal(err)
 	}
-	sink.run(ctx)
-	checkpoint := readLogCheckpoint(t, sink.dir)
-	if checkpoint.ProducedBytes != 4 || checkpoint.ConfirmedOffset != 4 || checkpoint.NextSequence != 1 {
-		t.Fatalf("checkpoint included unsynced data: %+v", checkpoint)
+	sink.run(ctx, 0)
+	if sink.durable != 4 || remote.committedBytes != 4 || sink.nextSequence != 1 {
+		t.Fatalf("included unsynced data: durable=%d committed=%d sequence=%d", sink.durable, remote.committedBytes, sink.nextSequence)
 	}
 	if sink.produced != 5 || spool.syncs != 1 {
 		t.Fatalf("produced=%d syncs=%d", sink.produced, spool.syncs)
@@ -480,7 +445,7 @@ func TestArtifactLogSinkCheckpointExcludesWritesDuringUpload(t *testing.T) {
 }
 
 func TestArtifactLogSinkResumesExistingSpool(t *testing.T) {
-	remote := &fakeLogRemote{status: &LogStatus{State: "Open", CommittedBytes: 4, NextSequence: 1}}
+	remote := &fakeLogRemote{status: &LogStatus{State: "Open", CommittedBytes: 5, NextSequence: 2}, committedBytes: 5}
 	root := t.TempDir()
 	dir := filepath.Join(root, "logs", "project", "build")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -500,11 +465,64 @@ func TestArtifactLogSinkResumesExistingSpool(t *testing.T) {
 	if _, err := sink.Complete(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if len(remote.chunks) != 1 || remote.chunks[0].sequence != 1 || string(remote.chunks[0].data) != "efgh" {
+	if len(remote.chunks) != 1 || remote.chunks[0].sequence != 2 || string(remote.chunks[0].data) != "fgh" {
 		t.Fatalf("resumed chunks = %+v", remote.chunks)
 	}
-	checkpoint := readLogCheckpoint(t, dir)
-	if checkpoint.ProducedBytes != 8 || checkpoint.ConfirmedOffset != 8 || checkpoint.NextSequence != 2 {
-		t.Fatalf("checkpoint = %+v", checkpoint)
+	if remote.completed.Size != 8 || remote.completed.LastSequence != 2 {
+		t.Fatalf("completion = %+v", remote.completed)
+	}
+}
+
+func TestArtifactLogSinkRejectsInvalidRecoveryProgress(t *testing.T) {
+	for name, status := range map[string]LogStatus{
+		"missing prefix":    {State: "Open", CommittedBytes: 4, NextSequence: 1},
+		"negative offset":   {State: "Open", CommittedBytes: -1},
+		"negative sequence": {State: "Open", NextSequence: -1},
+		"missing sequence":  {State: "Open", CommittedBytes: 2},
+		"missing bytes":     {State: "Open", NextSequence: 1},
+		"failed":            {State: "Failed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			remote := &fakeLogRemote{status: &status}
+			sink, _ := newTestLogSink(t, remote)
+			// Only the first two bytes existed when the spool was opened.
+			if _, err := sink.Write([]byte("abcdef")); err != nil {
+				t.Fatal(err)
+			}
+			sink.closing = true
+			sink.run(context.Background(), 2)
+			if _, err := sink.Complete(context.Background()); err == nil || len(remote.chunks) != 0 || remote.completed.Stream != "" {
+				t.Fatalf("err=%v chunks=%v completion=%+v", err, remote.chunks, remote.completed)
+			}
+		})
+	}
+}
+
+func TestLogAppendConfirmsInconsistentReceipt(t *testing.T) {
+	for _, confirmed := range []bool{true, false} {
+		status := LogStatus{State: "Open", NextSequence: 1, CommittedBytes: 3}
+		if confirmed {
+			status.NextSequence, status.CommittedBytes = 2, 7
+		}
+		remote := &fakeLogRemote{status: &status, invalidAck: true}
+		sink := &artifactLogSink{remote: remote}
+		err := sink.appendWithRetry(context.Background(), 1, 7, "sum", []byte("tail"))
+		if (err == nil) != confirmed || len(remote.chunks) != 1 {
+			t.Fatalf("confirmed=%v err=%v chunks=%v", confirmed, err, remote.chunks)
+		}
+	}
+}
+
+func TestArtifactLogSinkRejectsMismatchedCompletionReceipt(t *testing.T) {
+	remote := &fakeLogRemote{invalidReceipt: true}
+	sink, _ := newTestLogSink(t, remote)
+	sink.closing = true
+	sink.signal()
+	sink.run(context.Background(), 0)
+	if _, err := sink.Complete(context.Background()); err == nil {
+		t.Fatal("accepted a mismatched log digest")
+	}
+	if len(remote.chunks) != 0 || remote.completed.LastSequence != -1 || remote.completed.SHA256 == "" {
+		t.Fatalf("empty log completion = %+v", remote.completed)
 	}
 }
