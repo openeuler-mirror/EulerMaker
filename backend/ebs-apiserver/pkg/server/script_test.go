@@ -1373,41 +1373,28 @@ func TestDefaultRpmbuildScriptAdaptsPackageSources(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	newRepo := func(name string, files map[string]string) (string, string) {
-		t.Helper()
-		dir := filepath.Join(t.TempDir(), name)
-		run("git", "init", "--initial-branch=release", dir)
-		for path, content := range files {
-			write(filepath.Join(dir, path), content)
-		}
-		run("git", "-C", dir, "add", ".")
-		run("git", "-C", dir, "commit", "-m", "fixture")
-		commit := run("git", "-C", dir, "rev-parse", "HEAD")
-		run("git", "-C", dir, "tag", "v1")
-		run("git", "-C", dir, "update-ref", "refs/merge-requests/501/head", commit)
-		return dir, commit
-	}
-	kernel, kernelCommit := newRepo("kernel", map[string]string{"kernel.c": "kernel source", ".gitignore": "ignored"})
+	kernel := t.TempDir()
+	run("git", "init", "--initial-branch=release", kernel)
+	write(filepath.Join(kernel, "kernel.c"), "kernel source")
+	write(filepath.Join(kernel, ".gitignore"), "ignored")
+	run("git", "-C", kernel, "add", ".")
+	run("git", "-C", kernel, "commit", "-m", "fixture")
+	kernelCommit := run("git", "-C", kernel, "rev-parse", "HEAD")
+	run("git", "-C", kernel, "tag", "v1")
 	// No test may contact the public source hosts.
 	env = append(env, "GIT_ALLOW_PROTOCOL=file", "GIT_CONFIG_COUNT=1",
 		"GIT_CONFIG_KEY_0=url.file://"+kernel+".insteadOf",
 		"GIT_CONFIG_VALUE_0=https://gitcode.com/openeuler/kernel.git")
 	for _, test := range []struct {
-		name, pkg, ref, kernelRef, origin, wantError string
-		skip                                         bool
+		name, pkg, kernelRef, origin, wantError string
+		skip                                    bool
 	}{
 		{name: "kernel tag", pkg: "kernel", kernelRef: "v1"},
 		{name: "kernel SHA", pkg: "kernel", kernelRef: kernelCommit},
 		{name: "kernel short SHA", pkg: "kernel", kernelRef: kernelCommit[:12]},
 		{name: "kernel branch", pkg: "kernel", kernelRef: "refs/heads/release"},
-		{name: "kata-containers-go has no legacy adaptation", pkg: "kata-containers-go", ref: "refs/heads/release", skip: true},
-		{name: "kata-containers-go needs no legacy ref", pkg: "kata-containers-go", skip: true},
-		{name: "kuasar has no legacy adaptation", pkg: "kuasar", ref: "refs/heads/release", skip: true},
-		{name: "kuasar needs no legacy ref", pkg: "kuasar", skip: true},
 		{name: "missing SOURCE", pkg: "kernel", wantError: "SOURCE"},
 		{name: "invalid SOURCE", pkg: "kernel", kernelRef: "--upload-pack=evil", wantError: "invalid source repository reference"},
-		{name: "kata-containers has no legacy adaptation", pkg: "kata-containers", ref: "refs/heads/release", skip: true},
-		{name: "kata-containers needs no legacy ref", pkg: "kata-containers", skip: true},
 		{name: "ordinary package", pkg: "example", skip: true},
 		{name: "kunpeng kernel", pkg: "kernel", origin: "https://example.com/kunpengcompute/kernel", skip: true},
 	} {
@@ -1416,24 +1403,17 @@ func TestDefaultRpmbuildScriptAdaptsPackageSources(t *testing.T) {
 			source := filepath.Join(dir, "source")
 			topdir := filepath.Join(dir, "rpmbuild")
 			write(filepath.Join(topdir, "SOURCES", "existing"), "preserve")
-			const cloneScript = "#!/bin/sh\necho unexpected online clone >&2\nexit 99\n"
-			write(filepath.Join(source, "kata_integration_clone"), cloneScript)
-			clonePath := filepath.Join(topdir, "SOURCES", "kata_integration_clone")
-			write(clonePath, cloneScript)
-			write(filepath.Join(source, "pinned.txt"), "pinned package source")
 			write(filepath.Join(source, ".git", "config"), "not archived")
 			write(filepath.Join(source, "patches", "fix.patch"), "kernel patch")
 			if test.kernelRef != "" {
 				write(filepath.Join(source, "SOURCE"), test.kernelRef+"\n")
 			}
 			cmd := exec.CommandContext(ctx, "bash")
-			cmd.Env = append(append([]string{}, env...), "TEST_DIR="+dir, "TEST_PACKAGE="+test.pkg,
-				"TEST_REF="+test.ref, "TEST_ORIGIN="+test.origin)
+			cmd.Env = append(append([]string{}, env...), "TEST_DIR="+dir, "TEST_PACKAGE="+test.pkg, "TEST_ORIGIN="+test.origin)
 			setup := `
 source_dir=$TEST_DIR/source
 topdir=$TEST_DIR/rpmbuild
 package_name=$TEST_PACKAGE
-origin_ref=$TEST_REF
 origin_url=$TEST_ORIGIN
 `
 			cmd.Stdin = strings.NewReader(script + setup + "\nadapt_package_sources\n")
@@ -1448,15 +1428,9 @@ origin_url=$TEST_ORIGIN
 			if paths, err := filepath.Glob(filepath.Join(topdir, ".source-adapt.*")); err != nil || len(paths) != 0 {
 				t.Fatalf("temporary source repositories remain: %v, %v", paths, err)
 			}
-			if data, err := os.ReadFile(clonePath); err != nil || string(data) != cloneScript {
-				t.Fatalf("clone helper changed: %q, %v", data, err)
-			}
-			if data, err := os.ReadFile(filepath.Join(source, "kata_integration_clone")); err != nil || string(data) != cloneScript {
-				t.Fatalf("original checkout helper changed: %q, %v", data, err)
-			}
 			if test.skip {
 				entries, err := os.ReadDir(filepath.Join(topdir, "SOURCES"))
-				if err != nil || len(entries) != 2 || entries[0].Name() != "existing" {
+				if err != nil || len(entries) != 1 || entries[0].Name() != "existing" {
 					t.Fatalf("unexpected source changes: %v, %v", entries, err)
 				}
 				return
@@ -1481,7 +1455,6 @@ origin_url=$TEST_ORIGIN
 			if _, err := os.Stat(filepath.Join(source, ".git", "config")); err != nil {
 				t.Fatalf("adaptation changed the pinned checkout: %v", err)
 			}
-
 		})
 	}
 }

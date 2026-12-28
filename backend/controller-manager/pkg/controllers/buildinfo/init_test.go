@@ -351,22 +351,26 @@ func TestInitGitCommandsUseOriginURL(t *testing.T) {
 	}
 }
 
-func TestInitEmptySnapshotCompletesEmpty(t *testing.T) {
-	c, client, _, _ := newTestController(t)
-	seedHealthyBasics(client, "full")
-	client.SeedSnapshot(testSnapshotObj())
-	client.SeedRpmRepo(testRpmRepoObj(""))
+func TestInitEmptySnapshotCompletesWithoutJobs(t *testing.T) {
+	for _, buildType := range []string{"full", "incremental"} {
+		t.Run(buildType, func(t *testing.T) {
+			c, client, _, _ := newTestController(t)
+			seedHealthyBasics(client, buildType)
+			client.SeedSnapshot(testSnapshotObj())
+			client.SeedRpmRepo(testRpmRepoObj(""))
 
-	reconcileOnce(t, c)
+			reconcileOnce(t, c)
 
-	bi := getBuildInfo(t, client)
-	requirePhase(t, bi, ebsv1.BuildInfoCompleted)
-	requireSpecNames(t, bi)
-	if len(bi.Status.Conditions) != 0 {
-		t.Fatalf("conditions = %v, want none for an empty full build", bi.Status.Conditions)
-	}
-	if got := len(listJobs(t, client)); got != 0 {
-		t.Fatalf("jobs = %d, want 0", got)
+			bi := getBuildInfo(t, client)
+			requirePhase(t, bi, ebsv1.BuildInfoCompleted)
+			requireSpecNames(t, bi)
+			if len(bi.Status.Conditions) != 0 {
+				t.Fatalf("conditions = %v, want none for an empty Snapshot", bi.Status.Conditions)
+			}
+			if got := len(listJobs(t, client)); got != 0 {
+				t.Fatalf("jobs = %d, want 0", got)
+			}
+		})
 	}
 }
 
@@ -539,22 +543,6 @@ func TestInitIncrementalIncludesOnlyDirectDependents(t *testing.T) {
 	requireSpecNames(t, bi, "a", "b")
 	if got := jobSpecNames(t, client); len(got) != 1 || !got["a"] {
 		t.Fatalf("jobs = %v, want only {a}", got)
-	}
-}
-
-func TestInitIncrementalNoBaseCompletesEmpty(t *testing.T) {
-	c, client, _, _ := newTestController(t)
-	seedHealthyBasics(client, "incremental")
-	client.SeedSnapshot(testSnapshotObj())
-	client.SeedRpmRepo(testRpmRepoObj(""))
-
-	reconcileOnce(t, c)
-
-	bi := getBuildInfo(t, client)
-	requirePhase(t, bi, ebsv1.BuildInfoCompleted)
-	requireSpecNames(t, bi)
-	if len(bi.Status.Conditions) != 0 {
-		t.Fatalf("conditions = %v, want none for empty incremental seed set", bi.Status.Conditions)
 	}
 }
 

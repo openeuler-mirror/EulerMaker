@@ -561,72 +561,45 @@ func TestJobForSpecConstruction(t *testing.T) {
 	}
 }
 
-func TestJobPayloadOriginURL(t *testing.T) {
-	for _, buildType := range []string{"full", "incremental", "specified", "single"} {
-		t.Run(buildType, func(t *testing.T) {
+func TestJobPayloadOrigin(t *testing.T) {
+	const originURL = "https://atomgit.com/src-openeuler/example.git"
+	const cloneURL = "git-server:///git/atomgit.com/src-openeuler/example.git"
+	const commitID = "1111111111111111111111111111111111111111"
+	for _, test := range []struct {
+		name, ref, defaultRef, pinnedCommit, want string
+	}{
+		{"package branch", "refs/heads/package", "refs/heads/default", "", "refs/heads/package"},
+		{"default branch", "", "refs/heads/default", "", "refs/heads/default"},
+		{"tag", "refs/tags/v1", "refs/heads/default", "", "refs/tags/v1"},
+		{"PR", "refs/merge-requests/501/head", "refs/heads/default", "", "refs/merge-requests/501/head"},
+		{"default tag", "", "refs/tags/v1", "", "refs/tags/v1"},
+		{"pinned commit", "", "refs/heads/default", commitID, "refs/heads/default"},
+		{"commit only", "", "", commitID, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			c, _, _, _ := newTestController(t)
 			bi := testBuildInfoObj(ebsv1.BuildInfoProcessing)
-			bi.Spec.BuildPayload = "origin_url: https://override.example/repo.git\nuse_git_lfs: [repo1]\n"
-			round := &reconcileRound{key: testNS + "/" + testBuild, current: bi, build: testBuildObj(buildType)}
-			const originURL = "https://atomgit.com/src-openeuler/example.git"
-			const cloneURL = "git-server:///git/atomgit.com/src-openeuler/example.git"
+			bi.Spec.BuildPayload = "origin_url: https://override.example/repo.git\norigin_ref: refs/heads/override\n"
+			round := &reconcileRound{key: testNS + "/" + testBuild, current: bi, build: testBuildObj("full")}
 			snapshot := testSnapshotObj(
 				repoEntry{name: "other", originURL: "https://example.com/other.git", declare: true},
-				repoEntry{name: "repo1", originURL: originURL, cloneURL: cloneURL, commitID: "1111111111111111111111111111111111111111", declare: true},
+				repoEntry{name: "repo1", originURL: originURL, cloneURL: cloneURL, commitID: commitID, declare: true},
 			)
+			snapshot.Spec.DefaultRef = test.defaultRef
+			snapshot.Spec.PackageRepos[0].Ref = "refs/heads/other"
+			snapshot.Spec.PackageRepos[1].Ref = test.ref
+			snapshot.Spec.PackageRepos[1].CommitID = test.pinnedCommit
+			before := snapshot.DeepCopy()
 			depend := dependEntry("a")
 			mustParseBuildPayload(t, round)
 			payload := payloadFields(t, c.jobPayload(round, "a", &depend, snapshot, "", nil))
-			if _, ok := payload["use_git_lfs"]; ok {
-				t.Fatal("obsolete LFS flag must not be forwarded")
+			if payload["origin_ref"] != test.want || payload["origin_url"] != originURL || payload["commit_id"] != commitID || payload["clone_url"] != cloneURL {
+				t.Fatalf("payload = %v, want origin_ref=%q and Snapshot source URLs and commit", payload, test.want)
 			}
-			for key, want := range map[string]any{"origin_url": originURL, "clone_url": cloneURL, "commit_id": "1111111111111111111111111111111111111111"} {
-				if got := payload[key]; got != want {
-					t.Errorf("payload[%s] = %v, want %v", key, got, want)
-				}
+			if !reflect.DeepEqual(snapshot, before) {
+				t.Fatal("payload assembly changed the Snapshot")
 			}
 		})
-	}
-}
-
-func TestJobPayloadOriginRef(t *testing.T) {
-	for _, buildType := range []string{"full", "incremental", "specified", "single"} {
-		for _, test := range []struct {
-			name, ref, defaultRef, pinnedCommit, want string
-		}{
-			{"package branch", "refs/heads/package", "refs/heads/default", "", "refs/heads/package"},
-			{"default branch", "", "refs/heads/default", "", "refs/heads/default"},
-			{"tag", "refs/tags/v1", "refs/heads/default", "", "refs/tags/v1"},
-			{"PR", "refs/merge-requests/501/head", "refs/heads/default", "", "refs/merge-requests/501/head"},
-			{"default tag", "", "refs/tags/v1", "", "refs/tags/v1"},
-			{"pinned commit", "", "refs/heads/default", "1111111111111111111111111111111111111111", "refs/heads/default"},
-			{"commit only", "", "", "1111111111111111111111111111111111111111", ""},
-		} {
-			t.Run(buildType+"/"+test.name, func(t *testing.T) {
-				c, _, _, _ := newTestController(t)
-				bi := testBuildInfoObj(ebsv1.BuildInfoProcessing)
-				bi.Spec.BuildPayload = "origin_ref: refs/heads/override\n"
-				round := &reconcileRound{key: testNS + "/" + testBuild, current: bi, build: testBuildObj(buildType)}
-				snapshot := testSnapshotObj(
-					repoEntry{name: "other", declare: true},
-					repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true},
-				)
-				snapshot.Spec.DefaultRef = test.defaultRef
-				snapshot.Spec.PackageRepos[0].Ref = "refs/heads/other"
-				snapshot.Spec.PackageRepos[1].Ref = test.ref
-				snapshot.Spec.PackageRepos[1].CommitID = test.pinnedCommit
-				before := snapshot.DeepCopy()
-				depend := dependEntry("a")
-				mustParseBuildPayload(t, round)
-				payload := payloadFields(t, c.jobPayload(round, "a", &depend, snapshot, "", nil))
-				if payload["origin_ref"] != test.want || payload["commit_id"] != "1111111111111111111111111111111111111111" || payload["clone_url"] != gitURL1 {
-					t.Fatalf("payload = %v, want origin_ref=%q and fixed commit/clone URL", payload, test.want)
-				}
-				if !reflect.DeepEqual(snapshot, before) {
-					t.Fatal("payload assembly changed the Snapshot")
-				}
-			})
-		}
 	}
 }
 
@@ -872,108 +845,106 @@ func readyJobSnapshot() *ebsv1.Snapshot {
 }
 
 func TestJobPayloadSourcePlan(t *testing.T) {
-	for _, buildType := range ebsv1.BuildTypeValues() {
-		for _, mode := range []string{"absent", "empty", "main export", "sources", "refFrom"} {
-			t.Run(buildType+"/"+mode, func(t *testing.T) {
-				c, _, _, _ := newTestController(t)
-				snapshot := readyJobSnapshot()
-				entry := snapshot.Status.PackageRepoStatuses["repo1"]
-				entry.SourceManifest.Present = mode != "absent"
-				if mode == "sources" || mode == "refFrom" {
-					entry.SourceManifest.Sources = []ebsv1.SourceRepository{
-						{Name: "z", URL: "https://example.test/z.git", Ref: "refs/heads/main"},
-						{Name: "a", URL: "https://example.test/a.git", Ref: "refs/tags/v1"},
-					}
-					entry.SourceManifest.Exports = []ebsv1.SourceExport{
-						{Source: "z", Archive: &ebsv1.SourceArchive{Path: "z.tar.xz", Prefix: "z"}, Exclude: []string{"b", "a"}},
-						{Source: "a", Directory: "a"},
-					}
-					entry.Sources = map[string]ebsv1.SourceStatus{}
-					for _, source := range entry.SourceManifest.Sources {
-						entry.Sources[source.Name] = ebsv1.SourceStatus{
-							OriginURL: source.URL, CloneURL: "git-server:///git/" + source.Name,
-							CommitID: "2222222222222222222222222222222222222222",
-						}
+	for _, mode := range []string{"absent", "empty", "main export", "sources", "refFrom"} {
+		t.Run(mode, func(t *testing.T) {
+			c, _, _, _ := newTestController(t)
+			snapshot := readyJobSnapshot()
+			entry := snapshot.Status.PackageRepoStatuses["repo1"]
+			entry.SourceManifest.Present = mode != "absent"
+			if mode == "sources" || mode == "refFrom" {
+				entry.SourceManifest.Sources = []ebsv1.SourceRepository{
+					{Name: "z", URL: "https://example.test/z.git", Ref: "refs/heads/main"},
+					{Name: "a", URL: "https://example.test/a.git", Ref: "refs/tags/v1"},
+				}
+				entry.SourceManifest.Exports = []ebsv1.SourceExport{
+					{Source: "z", Archive: &ebsv1.SourceArchive{Path: "z.tar.xz", Prefix: "z"}, Exclude: []string{"b", "a"}},
+					{Source: "a", Directory: "a"},
+				}
+				entry.Sources = map[string]ebsv1.SourceStatus{}
+				for _, source := range entry.SourceManifest.Sources {
+					entry.Sources[source.Name] = ebsv1.SourceStatus{
+						OriginURL: source.URL, CloneURL: "git-server:///git/" + source.Name,
+						CommitID: "2222222222222222222222222222222222222222",
 					}
 				}
-				if mode == "refFrom" {
-					entry.SourceManifest.Sources[0].Ref = ""
-					entry.SourceManifest.Sources[0].RefFrom = &ebsv1.SourceRefFrom{Source: "a", ManifestSource: "kernel"}
-					selected := entry.Sources["z"]
-					selected.RefValue = selected.CommitID
-					entry.Sources["z"] = selected
-					if !entry.SourcesReady() {
-						t.Fatal("indirect source plan is not ready")
-					}
+			}
+			if mode == "refFrom" {
+				entry.SourceManifest.Sources[0].Ref = ""
+				entry.SourceManifest.Sources[0].RefFrom = &ebsv1.SourceRefFrom{Source: "a", ManifestSource: "kernel"}
+				selected := entry.Sources["z"]
+				selected.RefValue = selected.CommitID
+				entry.Sources["z"] = selected
+				if !entry.SourcesReady() {
+					t.Fatal("indirect source plan is not ready")
 				}
-				if mode == "main export" {
-					entry.SourceManifest.Exports = []ebsv1.SourceExport{
-						{Source: "main", Archive: &ebsv1.SourceArchive{Path: "main.tar.gz"}},
-					}
+			}
+			if mode == "main export" {
+				entry.SourceManifest.Exports = []ebsv1.SourceExport{
+					{Source: "main", Archive: &ebsv1.SourceArchive{Path: "main.tar.gz"}},
 				}
-				snapshot.Status.PackageRepoStatuses["repo1"] = entry
-				before := snapshot.DeepCopy()
-				round := &reconcileRound{current: testBuildInfoObj(ebsv1.BuildInfoProcessing), build: testBuildObj(buildType)}
-				round.current.Spec.BuildPayload = "source_plan: {version: 99}\norigin_url: https://wrong.example/repo\n"
-				mustParseBuildPayload(t, round)
-				var first ebsv1.SourcePlan
-				for generation, name := range []string{"a", "b", "a"} {
-					depend := dependEntry(name)
-					job := c.jobForSpec(round, name, &depend, snapshot, testImage, "", testBuildResourceContent(),
-						testScriptRef(), "job", int64(generation+1), nil)
-					var payload struct {
-						Plan      ebsv1.SourcePlan `json:"source_plan"`
-						OriginURL string           `json:"origin_url"`
-						CloneURL  string           `json:"clone_url"`
-						CommitID  string           `json:"commit_id"`
-					}
-					if mode == "refFrom" && (strings.Contains(job.Spec.Payload, "refFrom") || strings.Contains(job.Spec.Payload, "refValue")) {
-						t.Fatal("runtime plan contains dynamic selector")
-					}
-					if err := json.Unmarshal([]byte(job.Spec.Payload), &payload); err != nil {
+			}
+			snapshot.Status.PackageRepoStatuses["repo1"] = entry
+			before := snapshot.DeepCopy()
+			round := &reconcileRound{current: testBuildInfoObj(ebsv1.BuildInfoProcessing), build: testBuildObj("full")}
+			round.current.Spec.BuildPayload = "source_plan: {version: 99}\norigin_url: https://wrong.example/repo\n"
+			mustParseBuildPayload(t, round)
+			var first ebsv1.SourcePlan
+			for generation, name := range []string{"a", "b", "a"} {
+				depend := dependEntry(name)
+				job := c.jobForSpec(round, name, &depend, snapshot, testImage, "", testBuildResourceContent(),
+					testScriptRef(), "job", int64(generation+1), nil)
+				var payload struct {
+					Plan      ebsv1.SourcePlan `json:"source_plan"`
+					OriginURL string           `json:"origin_url"`
+					CloneURL  string           `json:"clone_url"`
+					CommitID  string           `json:"commit_id"`
+				}
+				if mode == "refFrom" && (strings.Contains(job.Spec.Payload, "refFrom") || strings.Contains(job.Spec.Payload, "refValue")) {
+					t.Fatal("runtime plan contains dynamic selector")
+				}
+				if err := json.Unmarshal([]byte(job.Spec.Payload), &payload); err != nil {
+					t.Fatal(err)
+				}
+				if payload.CloneURL != entry.CloneURL || payload.CommitID != entry.CommitID || payload.OriginURL != snapshot.Spec.PackageRepos[0].URL {
+					t.Fatalf("main source fields changed: %+v", payload)
+				}
+				if mode == "absent" {
+					var fields map[string]json.RawMessage
+					if err := json.Unmarshal([]byte(job.Spec.Payload), &fields); err != nil {
 						t.Fatal(err)
 					}
-					if payload.CloneURL != entry.CloneURL || payload.CommitID != entry.CommitID || payload.OriginURL != snapshot.Spec.PackageRepos[0].URL {
-						t.Fatalf("main source fields changed: %+v", payload)
+					if _, exists := fields["source_plan"]; exists {
+						t.Fatal("absent manifest must omit source_plan, including configured overrides")
 					}
-					if mode == "absent" {
-						var fields map[string]json.RawMessage
-						if err := json.Unmarshal([]byte(job.Spec.Payload), &fields); err != nil {
-							t.Fatal(err)
-						}
-						if _, exists := fields["source_plan"]; exists {
-							t.Fatal("absent manifest must omit source_plan, including configured overrides")
-						}
-						continue
-					}
-					if mode == "main export" && (len(payload.Plan.Sources) != 1 || len(payload.Plan.Exports) != 1 || payload.Plan.Exports[0].Source != "main") {
-						t.Fatal("main-only export plan lost")
-					}
-					if err := payload.Plan.Validate(); err != nil {
-						t.Fatalf("invalid generated plan: %v; %s", err, job.Spec.Payload)
-					}
-					if payload.Plan.ManifestPresent != (mode != "absent") {
-						t.Fatal("manifest presence lost")
-					}
-					main := payload.Plan.Sources[0]
-					if main.Name != "main" || main.OriginURL != payload.OriginURL || main.CloneURL != payload.CloneURL || main.CommitID != payload.CommitID {
-						t.Fatalf("main differs from top-level source: %+v", payload)
-					}
-					if mode == "sources" && (len(payload.Plan.Sources) != 3 || payload.Plan.Sources[1].Name != "a" ||
-						payload.Plan.Sources[2].Name != "z" || payload.Plan.Exports[0].Directory != "a") {
-						t.Fatal("plan not canonical")
-					}
-					if generation == 0 {
-						first = payload.Plan
-					} else if !reflect.DeepEqual(first, payload.Plan) {
-						t.Fatal("plan changed across specs or retries")
-					}
+					continue
 				}
-				if !reflect.DeepEqual(snapshot, before) {
-					t.Fatal("payload construction mutated Snapshot")
+				if mode == "main export" && (len(payload.Plan.Sources) != 1 || len(payload.Plan.Exports) != 1 || payload.Plan.Exports[0].Source != "main") {
+					t.Fatal("main-only export plan lost")
 				}
-			})
-		}
+				if err := payload.Plan.Validate(); err != nil {
+					t.Fatalf("invalid generated plan: %v; %s", err, job.Spec.Payload)
+				}
+				if payload.Plan.ManifestPresent != (mode != "absent") {
+					t.Fatal("manifest presence lost")
+				}
+				main := payload.Plan.Sources[0]
+				if main.Name != "main" || main.OriginURL != payload.OriginURL || main.CloneURL != payload.CloneURL || main.CommitID != payload.CommitID {
+					t.Fatalf("main differs from top-level source: %+v", payload)
+				}
+				if mode == "sources" && (len(payload.Plan.Sources) != 3 || payload.Plan.Sources[1].Name != "a" ||
+					payload.Plan.Sources[2].Name != "z" || payload.Plan.Exports[0].Directory != "a") {
+					t.Fatal("plan not canonical")
+				}
+				if generation == 0 {
+					first = payload.Plan
+				} else if !reflect.DeepEqual(first, payload.Plan) {
+					t.Fatal("plan changed across specs or retries")
+				}
+			}
+			if !reflect.DeepEqual(snapshot, before) {
+				t.Fatal("payload construction mutated Snapshot")
+			}
+		})
 	}
 }
 

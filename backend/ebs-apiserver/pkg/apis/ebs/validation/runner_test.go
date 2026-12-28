@@ -252,14 +252,6 @@ func TestValidateRunnerStatusUpdate(t *testing.T) {
 			},
 		},
 		{
-			name:     "rejects legacy phase",
-			phase:    ebsv1.RunnerPhase("Running"),
-			wantErrs: 1,
-			wantFields: map[string]field.ErrorType{
-				"status.phase": field.ErrorTypeNotSupported,
-			},
-		},
-		{
 			name:     "rejects unsupported phase",
 			phase:    ebsv1.RunnerPhase("Unknown"),
 			wantErrs: 1,

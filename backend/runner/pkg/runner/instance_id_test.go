@@ -67,23 +67,25 @@ func TestLoadOrCreateRunnerInstanceIDIsAtomic(t *testing.T) {
 }
 
 func TestLoadOrCreateRunnerInstanceIDRejectsInvalidFile(t *testing.T) {
-	root := t.TempDir()
-	path := filepath.Join(root, runnerInstanceIDFile)
-	if err := os.WriteFile(path, []byte("not-a-uuid\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := loadOrCreateRunnerInstanceID(root); err == nil {
-		t.Fatal("expected invalid instance ID to be rejected")
-	}
-}
-
-func TestLoadOrCreateRunnerInstanceIDRejectsBroadPermissions(t *testing.T) {
-	root := t.TempDir()
-	path := filepath.Join(root, runnerInstanceIDFile)
-	if err := os.WriteFile(path, []byte("01234567-89ab-4def-8123-456789abcdef\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := loadOrCreateRunnerInstanceID(root); err == nil {
-		t.Fatal("expected broad instance ID file permissions to be rejected")
+	for _, tc := range []struct {
+		name, id string
+		mode     os.FileMode
+	}{
+		{"invalid UUID", "not-a-uuid", 0o600},
+		{"broad permissions", "01234567-89ab-4def-8123-456789abcdef", 0o644},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, runnerInstanceIDFile)
+			if err := os.WriteFile(path, []byte(tc.id+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := loadOrCreateRunnerInstanceID(root); err == nil {
+				t.Fatal("accepted invalid instance ID file")
+			}
+		})
 	}
 }
