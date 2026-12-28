@@ -355,8 +355,39 @@ func TestMissingDependenciesCancelDownstreamRebuild(t *testing.T) {
 	if required["b"] != 2 || effectiveRequired(dcg, round, "b", required) != 1 {
 		t.Fatal("missing dependencies must cancel the downstream rebuild")
 	}
-	if !upstreamsTerminal(dcg, round, "b") || !hasFailedUpstream(dcg, round, "b") {
+	if !upstreamsReady(dcg, round, "b", round.specResult("b"), required, nil) {
 		t.Fatal("missing dependencies must count as a failed terminal upstream")
+	}
+}
+
+func TestUpstreamFailureOnlyRelaxesRebuildConsistency(t *testing.T) {
+	bi := testBuildInfoObj(ebsv1.BuildInfoProcessing)
+	bi.Status.SpecResults = testSpecResults(map[string]ebsv1.SpecResult{
+		"a": {Status: ebsv1.SpecSucceeded, DispatchCount: 1},
+		"b": {Status: ebsv1.SpecRunning, DispatchCount: 1},
+		"c": {},
+	})
+	round := &reconcileRound{current: bi}
+	dcg := NewDcgDict(graphWith(edge{"a", "a"}, edge{"a", "c"}, edge{"b", "c"}))
+	dcg.AddInstallEdge("c", "a", ebsv1.VersionConstraint{})
+	required := dcg.DispatchRequirements()
+	published := map[string]bool{"a": true}
+	ready := func() bool { return upstreamsReady(dcg, round, "c", round.specResult("c"), required, published) }
+	if ready() {
+		t.Fatal("running upstream must block dispatch")
+	}
+	bi.Status.SpecResults.Set("b", ebsv1.SpecResult{Status: ebsv1.SpecBuildFailed})
+	if !ready() {
+		t.Fatal("failed upstream must waive the wait for a second dispatch of a")
+	}
+	delete(published, "a")
+	if ready() {
+		t.Fatal("failure must not waive publication of successful upstreams")
+	}
+	published["a"], published["b"] = true, true
+	bi.Status.SpecResults.Set("b", ebsv1.SpecResult{Status: ebsv1.SpecSucceeded, DispatchCount: 1})
+	if ready() {
+		t.Fatal("without failure the cycle upstream must complete both dispatches")
 	}
 }
 
@@ -554,6 +585,27 @@ func TestConvergeBackfillsCompletedJob(t *testing.T) {
 		t.Fatalf("specResults[a].Status = %q, want Succeeded", got)
 	}
 	requireCondition(t, persisted.Status.Conditions, ConditionRpmRepoUnavailable, ReasonRpmRepoNotFound)
+}
+
+func TestJobsAwaitingTerminalChecksAllCurrentGenerations(t *testing.T) {
+	bi := testBuildInfoObj(ebsv1.BuildInfoProcessing)
+	bi.UID = "current"
+	bi.Status.SpecResults = testSpecResults(map[string]ebsv1.SpecResult{"a": {}})
+	round := &reconcileRound{current: bi}
+	older := testJobObj(bi, "a", 1, ebsv1.JobRunning)
+	latest := testJobObj(bi, "a", 2, ebsv1.JobSucceeded)
+	latest.CreationTimestamp = metav1.NewTime(testStart)
+	outside := testJobObj(bi, "outside", 1, ebsv1.JobPending)
+	foreign := testJobObj(bi, "a", 1, ebsv1.JobRunning)
+	foreign.Name = jobNameFor("previous", "a", 1)
+	c := &Controller{}
+	if !c.jobsAwaitingTerminal(round, []ebsv1.Job{*older, *latest}) ||
+		!c.jobsAwaitingTerminal(round, []ebsv1.Job{*outside, *latest}) {
+		t.Fatal("stop must wait for older generations and Jobs outside the backfill scope")
+	}
+	if c.jobsAwaitingTerminal(round, []ebsv1.Job{*foreign, *latest}) {
+		t.Fatal("a Job from a previous BuildInfo must not delay completion")
+	}
 }
 
 func TestConvergeUnknownPhaseJobWaits(t *testing.T) {

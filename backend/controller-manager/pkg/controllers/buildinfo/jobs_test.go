@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -126,36 +127,34 @@ func TestEncodedSpecJobIdentityAndBackfill(t *testing.T) {
 	if err := verifyJobIdentity(job, bi, raw, 1); err != nil {
 		t.Fatalf("encoded Job identity rejected: %v", err)
 	}
-	if got := filterJobsByIdentity([]ebsv1.Job{*job}, string(bi.UID)); len(got) != 1 {
-		t.Fatalf("identity filter returned %d Jobs, want 1", len(got))
-	}
-	controller := &Controller{}
-	bySpec := controller.groupJobsBySpec(&reconcileRound{key: "test"}, []ebsv1.Job{*job}, map[string]bool{raw: true})
-	if len(bySpec[raw]) != 1 {
-		t.Fatalf("decoded SPEC group = %v, want one Job", bySpec)
+	bi.Status.SpecResults = testSpecResults(map[string]ebsv1.SpecResult{raw: {}})
+	next := bi.DeepCopy()
+	(&Controller{}).backfillJobs(&reconcileRound{current: bi}, next, []ebsv1.Job{*job}, nil)
+	if got := next.Status.SpecResults.Entry(raw); got.DispatchCount != 1 || got.Status != ebsv1.SpecRunning {
+		t.Fatalf("encoded spec result = %+v", got)
 	}
 }
 
-func TestFilterJobsByIdentityRequiresBuildInfoUIDInName(t *testing.T) {
+func TestJobGenerationRequiresBuildInfoUIDInName(t *testing.T) {
 	bi := testBuildInfoObj(ebsv1.BuildInfoProcessing)
 	bi.UID = "current-buildinfo"
 	job := testJobObj(bi, "a", 1, ebsv1.JobRunning)
-	if got := filterJobsByIdentity([]ebsv1.Job{*job}, string(bi.UID)); len(got) != 1 {
-		t.Fatalf("matching Job count = %d, want 1", len(got))
+	if got := jobGeneration(job, string(bi.UID), "a"); got != 1 {
+		t.Fatalf("matching Job generation = %d, want 1", got)
 	}
 	job.Name = "a-1-unrelated"
 	if err := verifyJobIdentity(job, bi, "a", 1); err == nil {
 		t.Fatal("unrelated Job name accepted")
 	}
-	if got := filterJobsByIdentity([]ebsv1.Job{*job}, string(bi.UID)); len(got) != 0 {
-		t.Fatalf("unrelated Job count = %d, want 0", len(got))
+	if got := jobGeneration(job, string(bi.UID), "a"); got != 0 {
+		t.Fatalf("unrelated Job generation = %d, want 0", got)
 	}
 	job.Name = jobNameFor("previous-buildinfo", "a", 1)
 	if err := verifyJobIdentity(job, bi, "a", 1); err == nil {
 		t.Fatal("foreign Job name accepted")
 	}
-	if got := filterJobsByIdentity([]ebsv1.Job{*job}, string(bi.UID)); len(got) != 0 {
-		t.Fatalf("foreign Job count = %d, want 0", len(got))
+	if got := jobGeneration(job, string(bi.UID), "a"); got != 0 {
+		t.Fatalf("foreign Job generation = %d, want 0", got)
 	}
 }
 
@@ -1150,12 +1149,22 @@ func TestDispatchBatchWritesStatusOnce(t *testing.T) {
 	key := testNS + "/" + testBuild
 	round := &reconcileRound{key: key, current: seeded, build: testBuildObj("full"), failures: c.newRoundFailures(key)}
 	mustParseBuildPayload(t, round)
+	var batch *ebsv1.BuildInfo
 	for _, name := range []string{"a", "b"} {
 		depend := dependEntry(name)
 		if _, err := c.dispatchSpec(
 			context.Background(), round, name, &depend, readyJobSnapshot(), testImage, testRepoURL, nil,
 		); err != nil {
 			t.Fatalf("dispatch %s: %v", name, err)
+		}
+		if batch == nil {
+			batch = round.current
+		}
+		if round.current != batch || batch == seeded || seeded.Status.SpecResults.Entry(name).DispatchCount != 0 {
+			t.Fatal("dispatch must reuse a private working copy until the batch is confirmed")
+		}
+		if round.specResult(name).DispatchCount != 1 {
+			t.Fatalf("staged dispatch for %s not visible to later gates", name)
 		}
 	}
 	if client.statusWrites != 0 || client.resourceReads != 1 {
@@ -1175,6 +1184,32 @@ func TestDispatchBatchWritesStatusOnce(t *testing.T) {
 		if got := getBuildInfo(t, client).Status.SpecResults.Entry(name).DispatchCount; got != 1 {
 			t.Fatalf("spec %s dispatch count=%d, want 1", name, got)
 		}
+	}
+}
+
+func TestDispatchBatchUnknownWriteStartsNewBatchAfterConfirmation(t *testing.T) {
+	c, client, _, _ := newTestController(t)
+	bi := testBuildInfoObj(ebsv1.BuildInfoPending)
+	bi.Status.SpecResults = testSpecResults(map[string]ebsv1.SpecResult{"a": {}, "b": {}})
+	round := &reconcileRound{current: client.SeedBuildInfo(bi)}
+	next := round.current.DeepCopy()
+	next.Status.Phase = ebsv1.BuildInfoProcessing
+	if _, err := c.stageCreatedJob(round, "a", 1, testJobObj(bi, "a", 1, ebsv1.JobPending)); err != nil {
+		t.Fatal(err)
+	}
+	client.InjectWrite("update-status", clientpkg.WriteUnknown, 0, true)
+	if result, err := c.writeStatus(context.Background(), round, next); err != nil || result != (controller.ReconcileResult{}) {
+		t.Fatalf("confirm status = %+v, %v", result, err)
+	}
+	confirmed := round.current
+	if len(round.createdJobs) != 0 || round.specResult("a").DispatchCount != 1 || client.statusWrites != 1 {
+		t.Fatal("intermediate write must merge and confirm the staged Job without replay")
+	}
+	if _, err := c.stageCreatedJob(round, "b", 1, testJobObj(bi, "b", 1, ebsv1.JobPending)); err != nil {
+		t.Fatal(err)
+	}
+	if confirmed.Status.SpecResults.Entry("b").DispatchCount != 0 || round.current.ResourceVersion != confirmed.ResourceVersion {
+		t.Fatal("new batch must use the confirmed version without changing its status")
 	}
 }
 
@@ -1209,7 +1244,7 @@ func TestDispatchBatchStatusConflictRecoversFromJobList(t *testing.T) {
 		t.Fatalf("list Jobs: %v", err)
 	}
 	next := fresh.current.DeepCopy()
-	c.backfillJobs(fresh, next, jobs, map[string]bool{"a": true})
+	c.backfillJobs(fresh, next, jobs, nil)
 	if _, err := c.writeStatusIfChanged(context.Background(), fresh, next); err != nil {
 		t.Fatalf("backfill status: %v", err)
 	}
@@ -1231,7 +1266,7 @@ func TestBackfillDispatchCountUsesHighestGeneration(t *testing.T) {
 		job := testJobObj(bi, "a", 3, ebsv1.JobRunning)
 		round := &reconcileRound{current: bi}
 		next := bi.DeepCopy()
-		(&Controller{}).backfillJobs(round, next, []ebsv1.Job{*job}, map[string]bool{"a": true})
+		(&Controller{}).backfillJobs(round, next, []ebsv1.Job{*job}, nil)
 		if got := next.Status.SpecResults.Entry("a").DispatchCount; got != tc.want {
 			t.Errorf("current=%d, DispatchCount=%d, want %d", tc.current, got, tc.want)
 		}
@@ -1251,7 +1286,7 @@ func TestBackfillUsesPayloadSourceKey(t *testing.T) {
 	}
 	round := &reconcileRound{current: bi}
 	next := bi.DeepCopy()
-	(&Controller{}).backfillJobs(round, next, []ebsv1.Job{*job}, map[string]bool{"rpm-name": true})
+	(&Controller{}).backfillJobs(round, next, []ebsv1.Job{*job}, nil)
 	result := next.Status.SpecResults["source/different-file.spec"]
 	if result.Status != ebsv1.SpecInstallFailed || !result.Status.BuildSucceeded() ||
 		result.SpecName != "rpm-name" || len(result.MissingDeps) != 1 {
@@ -1262,7 +1297,7 @@ func TestBackfillUsesPayloadSourceKey(t *testing.T) {
 	}
 	// A source filename is not inferred from the RPM Name or a truncated package label.
 	job.Spec.Payload = `{"package_name":"source","spec_file_name":"broken.spec"}`
-	(&Controller{}).backfillJobs(round, next, []ebsv1.Job{*job}, map[string]bool{"rpm-name": true})
+	(&Controller{}).backfillJobs(round, next, []ebsv1.Job{*job}, nil)
 	if next.Status.SpecResults["source/broken.spec"].Status != ebsv1.SpecPrepareFailed {
 		t.Fatal("mismatched Job identity changed preparation result")
 	}
@@ -1683,14 +1718,38 @@ func TestDispatchSpecUnknownMissingRetriesDeterministicName(t *testing.T) {
 	}
 }
 
-func TestLatestJobOrdering(t *testing.T) {
-	at := metav1.NewTime(testStart)
-	group := []ebsv1.Job{
-		{ObjectMeta: metav1.ObjectMeta{Name: "job-b", CreationTimestamp: at}},
-		{ObjectMeta: metav1.ObjectMeta{Name: "job-a", CreationTimestamp: at}},
-		{ObjectMeta: metav1.ObjectMeta{Name: "job-z"}}, // zero timestamp sorts earliest
+func TestBackfillLatestJobAndPublication(t *testing.T) {
+	bi := testBuildInfoObj(ebsv1.BuildInfoProcessing)
+	bi.Status.SpecResults = testSpecResults(map[string]ebsv1.SpecResult{"a": {}})
+	round := &reconcileRound{current: bi, rpmRepoHeld: true, rpmRepo: testRpmRepoObj(testRepoURL)}
+	first := testJobObj(bi, "a", 1, ebsv1.JobRunning)
+	second := testJobObj(bi, "a", 2, ebsv1.JobRunning)
+	first.CreationTimestamp = metav1.NewTime(testStart)
+	second.CreationTimestamp = first.CreationTimestamp
+	if first.Name > second.Name {
+		first, second = second, first
 	}
-	if got := latestJob(group); got.Name != "job-b" {
-		t.Fatalf("latestJob = %q, want job-b (greatest creationTimestamp, then name)", got.Name)
+	second.Status.Phase = ebsv1.JobSucceeded
+	second.Status.Result = &ebsv1.JobResult{Status: ebsv1.JobResultSucceeded}
+	older := testJobObj(bi, "a", 3, ebsv1.JobRunning) // zero timestamp, highest valid generation
+	foreign := testJobObj(bi, "a", 4, ebsv1.JobRunning)
+	foreign.Name = jobNameFor("previous-buildinfo", "a", 4)
+	mismatch := testJobObj(bi, "a", 5, ebsv1.JobRunning)
+	mismatch.Spec.Payload = "{}"
+	foreign.CreationTimestamp = metav1.NewTime(testStart.Add(time.Minute))
+	mismatch.CreationTimestamp = foreign.CreationTimestamp
+	jobs := []ebsv1.Job{*first, *second, *older, *foreign, *mismatch}
+	next := bi.DeepCopy()
+	bySpec := (&Controller{}).backfillJobs(round, next, jobs, nil)
+	if result := next.Status.SpecResults.Entry("a"); result.Status != ebsv1.SpecSucceeded || result.DispatchCount != 3 {
+		t.Fatalf("expected phase from latest Job and count from highest verified generation, got %+v", result)
+	}
+	round.rpmRepo.Status.Repository.SourceJobNames = []string{first.Name, older.Name, foreign.Name, mismatch.Name}
+	if publishedSpecs(round, bySpec)["a"] {
+		t.Fatal("non-latest or unverified Job satisfied publication")
+	}
+	round.rpmRepo.Status.Repository.SourceJobNames = []string{second.Name}
+	if !publishedSpecs(round, bySpec)["a"] {
+		t.Fatal("latest verified Job did not satisfy publication")
 	}
 }

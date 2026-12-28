@@ -86,7 +86,8 @@ func missingBuildRequires(depend *specparse.SpecDepend, sources *rpmver.RpmMetaS
 
 const maxJobCreatesPerReconcile = 20
 
-type createdJob struct {
+type jobResult struct {
+	key        string
 	job        *ebsv1.Job
 	generation int64
 }
@@ -293,28 +294,22 @@ func (c *Controller) stageCreatedJob(
 			fmt.Errorf("Job %s source identity does not match registered spec %s", job.Name, specName))
 	}
 	if round.createdJobs == nil {
-		round.createdJobs = make(map[string]createdJob)
+		// Keep the confirmed object immutable; subsequent Jobs share this batch's working copy.
+		round.current = round.current.DeepCopy()
+		round.createdJobs = make(map[string]jobResult)
 	}
-	created := createdJob{job: job, generation: generation}
+	created := jobResult{key: key, job: job, generation: generation}
 	round.createdJobs[specName] = created
-	round.current = round.current.DeepCopy()
-	applyCreatedJobs(round.current, map[string]createdJob{specName: created})
+	created.apply(round.current)
 	return controller.ReconcileResult{}, nil
 }
 
-func applyCreatedJobs(next *ebsv1.BuildInfo, jobs map[string]createdJob) {
-	for name, created := range jobs {
-		key, err := jobResultKey(created.job)
-		ss, exists := next.Status.SpecResults[key]
-		if err != nil || !exists || ss.SpecName != name || ss.Status == ebsv1.SpecPrepareFailed {
-			continue
-		}
-		if ss.DispatchCount < created.generation {
-			ss.DispatchCount = created.generation
-		}
-		applyJobPhase(&ss, created.job)
-		next.Status.SpecResults[key] = ss
-	}
+func (r jobResult) apply(next *ebsv1.BuildInfo) bool {
+	ss := next.Status.SpecResults[r.key]
+	ss.DispatchCount = max(ss.DispatchCount, r.generation)
+	known := applyJobPhase(&ss, r.job)
+	next.Status.SpecResults[r.key] = ss
+	return known
 }
 
 func (c *Controller) flushCreatedJobs(ctx context.Context, round *reconcileRound) (controller.ReconcileResult, error) {
@@ -345,7 +340,7 @@ func (c *Controller) markSpecTerminal(
 	message string,
 ) (controller.ReconcileResult, error) {
 	next := round.current.DeepCopy()
-	key := round.specKey(specName)
+	key := round.specKeys()[specName]
 	ss, exists := next.Status.SpecResults[key]
 	if !exists {
 		return controller.ReconcileResult{}, controller.NewPermanentError(fmt.Errorf("spec %s has no registered result", specName))
@@ -720,113 +715,76 @@ func jobResultKey(job *ebsv1.Job) (string, error) {
 	return payload.PackageName + "/" + payload.SpecFileName, nil
 }
 
-// groupJobsBySpec groups listed Jobs by their spec-name label; Jobs without a label or outside the scope set are
-// skipped.
-func (c *Controller) groupJobsBySpec(
-	round *reconcileRound,
-	jobs []ebsv1.Job,
-	scope map[string]bool,
-) map[string][]ebsv1.Job {
-	bySpec := map[string][]ebsv1.Job{}
-	for i := range jobs {
-		job := jobs[i]
-		encoded := job.Labels[ebsv1.JobSpecNameLabel]
-		spec, valid := labelcodec.Decode(encoded)
-		if !valid || !scope[spec] {
-			c.logf(round.key, "OrphanJob", "job %s spec-name %q out of scope, skipped", job.Name, encoded)
-			continue
-		}
-		bySpec[spec] = append(bySpec[spec], job)
-	}
-	return bySpec
+type jobSummary struct {
+	jobResult
+	listed, foreign int
 }
 
-// backfillJobs folds listed Jobs into next.Status. Only Jobs named for this BuildInfo UID count, so a replacement with
-// the same name cannot inherit old phases or dispatch counts. Source entries are persisted before Job creation.
+// backfillJobs checks each listed Job once. The latest verified Job determines phase and publication,
+// independently of the maximum confirmed generation. Pending uses the build set; otherwise use persisted specs.
 func (c *Controller) backfillJobs(
 	round *reconcileRound,
 	next *ebsv1.BuildInfo,
 	jobs []ebsv1.Job,
-	scope map[string]bool,
-) map[string][]ebsv1.Job {
-	bySpec := c.groupJobsBySpec(round, jobs, scope)
+	buildSet map[string]specparse.SpecDepend,
+) map[string]*jobSummary {
+	bySpec := make(map[string]*jobSummary)
 	uid := string(round.current.UID)
+	for i := range jobs {
+		job := &jobs[i]
+		encoded := job.Labels[ebsv1.JobSpecNameLabel]
+		spec, valid := labelcodec.Decode(encoded)
+		_, inScope := buildSet[spec]
+		if buildSet == nil {
+			_, inScope = round.specKeys()[spec]
+		}
+		if !valid || !inScope {
+			c.logf(round.key, "OrphanJob", "job %s spec-name %q out of scope, skipped", job.Name, encoded)
+			continue
+		}
+		group := bySpec[spec]
+		if group == nil {
+			group = &jobSummary{}
+			bySpec[spec] = group
+		}
+		group.listed++
+		generation := jobGeneration(job, uid, spec)
+		if generation == 0 {
+			group.foreign++
+			continue
+		}
+		key, err := jobResultKey(job)
+		result, exists := next.Status.SpecResults[key]
+		if err != nil || !exists || result.SpecName != spec || result.Status == ebsv1.SpecPrepareFailed {
+			c.logf(round.key, "JobResultIdentityMismatch", "job %s has no matching source result", job.Name)
+			continue
+		}
+		group.generation = max(group.generation, generation)
+		if group.job == nil || jobLess(group.job, job) {
+			group.job, group.key = job, key
+		}
+	}
 	for spec, group := range bySpec {
-		own := filterJobsByIdentity(group, uid)
-		if len(own) < len(group) {
-			c.logf(
-				round.key,
-				"ForeignIncarnationJob",
+		if group.foreign > 0 {
+			c.logf(round.key, "ForeignIncarnationJob",
 				"spec %s: %d of %d listed jobs belong to a previous same-name buildinfo; excluded from folding",
-				spec,
-				len(group)-len(own),
-				len(group),
-			)
+				spec, group.foreign, group.listed)
 		}
-		verified := make([]ebsv1.Job, 0, len(own))
-		for i := range own {
-			key, err := jobResultKey(&own[i])
-			result, exists := next.Status.SpecResults[key]
-			if err != nil || !exists || result.SpecName != spec || result.Status == ebsv1.SpecPrepareFailed {
-				c.logf(round.key, "JobResultIdentityMismatch", "job %s has no matching source result", own[i].Name)
-				continue
-			}
-			verified = append(verified, own[i])
+		if group.job != nil && !group.apply(next) {
+			c.logf(round.key, "UnknownJobPhase", "job %s phase %q unknown, status mapping skipped",
+				group.job.Name, group.job.Status.Phase)
 		}
-		own = verified
-		if len(own) > 0 {
-			latest := latestJob(own)
-			key, _ := jobResultKey(latest)
-			ss := next.Status.SpecResults[key]
-			// Preserve the highest confirmed generation even if older Jobs were cleaned up.
-			for i := range own {
-				job := &own[i]
-				if gen, err := strconv.ParseInt(job.Annotations[annDispatchGeneration], 10, 64); err == nil &&
-					gen > ss.DispatchCount {
-					ss.DispatchCount = gen
-				}
-			}
-			if !applyJobPhase(&ss, latest) {
-				c.logf(
-					round.key, "UnknownJobPhase", "job %s phase %q unknown, status mapping skipped",
-					latest.Name, latest.Status.Phase,
-				)
-			}
-			next.Status.SpecResults[key] = ss
-		}
-		bySpec[spec] = own
 	}
 	return bySpec
 }
 
-// filterJobsByIdentity checks the deterministic name against the current BuildInfo UID, spec label and dispatch
-// generation.
-func filterJobsByIdentity(jobs []ebsv1.Job, uid string) []ebsv1.Job {
-	out := make([]ebsv1.Job, 0, len(jobs))
-	for i := range jobs {
-		job := &jobs[i]
-		generation, err := strconv.ParseInt(job.Annotations[annDispatchGeneration], 10, 64)
-		spec, valid := labelcodec.Decode(job.Labels[ebsv1.JobSpecNameLabel])
-		if err == nil && generation > 0 && valid && job.Name == jobNameFor(uid, spec, generation) {
-			out = append(out, jobs[i])
-		}
+// jobGeneration returns zero for Jobs not named for this BuildInfo incarnation and spec.
+func jobGeneration(job *ebsv1.Job, uid, spec string) int64 {
+	generation, err := strconv.ParseInt(job.Annotations[annDispatchGeneration], 10, 64)
+	if err != nil || generation <= 0 || job.Name != jobNameFor(uid, spec, generation) {
+		return 0
 	}
-	return out
-}
-
-// latestJob picks the multi-generation target Job by the greatest (creationTimestamp, name) pair; a zero timestamp
-// sorts earliest. An empty group yields nil — callers dispatching on the result must guard.
-func latestJob(group []ebsv1.Job) *ebsv1.Job {
-	if len(group) == 0 {
-		return nil
-	}
-	best := -1
-	for i := range group {
-		if best < 0 || jobLess(&group[best], &group[i]) {
-			best = i
-		}
-	}
-	return &group[best]
+	return generation
 }
 
 func jobLess(a, b *ebsv1.Job) bool {
