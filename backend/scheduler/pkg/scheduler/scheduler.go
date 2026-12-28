@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"maps"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -157,15 +158,25 @@ func (s *Scheduler) onRunnerAdd(obj any) {
 	}
 }
 
+func sameRunnerMap(a, b map[string]string) bool {
+	// Preserve the distinction between absent and empty maps for queue activation.
+	return (a == nil) == (b == nil) && maps.Equal(a, b)
+}
+
 func (s *Scheduler) onRunnerUpdate(oldObj, newObj any) {
 	old, ok1 := oldObj.(*ebsv1.Runner)
 	r, ok2 := newObj.(*ebsv1.Runner)
-	if !ok1 || !ok2 {
+	if !ok1 || !ok2 || old == nil || r == nil {
+		return
+	}
+	changed := old.UID != r.UID || old.Status.Phase != r.Status.Phase || !sameRunnerMap(old.Labels, r.Labels) ||
+		!reflect.DeepEqual(&old.Spec, &r.Spec) || !sameRunnerMap(old.Status.Allocatable, r.Status.Allocatable)
+	// A relist or resync can still repair a missing cache entry without waking backed-off Jobs.
+	if !changed && s.cache.HasRunner(r.Name, r.UID) {
 		return
 	}
 	s.cache.UpsertRunner(r)
-	if old.UID != r.UID || !reflect.DeepEqual(old.Labels, r.Labels) || !reflect.DeepEqual(old.Spec, r.Spec) ||
-		old.Status.Phase != r.Status.Phase || !reflect.DeepEqual(old.Status.Allocatable, r.Status.Allocatable) {
+	if changed {
 		s.queue.ActivateAll()
 	}
 }

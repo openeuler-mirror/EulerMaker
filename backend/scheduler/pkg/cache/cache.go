@@ -190,6 +190,13 @@ func (c *SchedulerCache) removeRunningLocked(state *jobState) {
 	}
 }
 
+func (c *SchedulerCache) HasRunner(name string, uid types.UID) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	runner := c.runners[name]
+	return runner != nil && runner.uid == uid
+}
+
 func (c *SchedulerCache) UpsertRunner(runner *ebsv1.Runner) {
 	if runner == nil {
 		return

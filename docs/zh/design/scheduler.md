@@ -348,9 +348,11 @@ Cache 是 apiserver 对象的本地镜像，基于 `client-go/tools/cache` 实�
 
 纯调度模型位于 `pkg/framework`，完整包边界见第十三节。`pkg/cache` 只定义缓存内部状态、assumed 状态和操作参数，并负责生成 `framework.Snapshot`。后续代码片段为简洁省略部分 `framework.` 前缀。
 
-`SchedulerCache` 在事件到达时解析资源，只保留调度字段。Job 按主键保存 UID、resourceVersion、阶段、绑定和资源请求，仅为未绑定的 Pending Job 保存运行时、选择器和容忍配置。Runner 按名称保存 UID、标签、spec、阶段和可分配资源。写入缓存和生成快照时分别复制可变字段，不复制完整 API 对象。
+`SchedulerCache` 只保留调度字段，写入和生成快照时分别复制可变字段，不复制完整 API 对象。Job 按主键保存 UID、resourceVersion、阶段、绑定和资源请求，仅为未绑定的 Pending Job 保存运行时、选择器和容忍配置。即使只有元数据变化，也要刷新 Job 的 resourceVersion。
 
-`runnerState.revision` 是 Scheduler 进程内的调度版本，不写入 API。Runner 的 phase、spec、labels、allocatable 或该 Runner 上 Running Job 的集合发生调度相关变化时递增；只更新 heartbeat、addresses 等无关字段时不递增。assumed 变化不递增 Revision，由原子容量检查直接处理。
+Runner 更新时先比较新旧对象的 UID、labels、完整 spec、phase 和原始 allocatable。字段均未变化且缓存中同名 Runner 的 UID 一致时，跳过资源解析和缓存重建。仅更新心跳、地址或活跃任务数时也适用。缓存缺失或 UID 不符时，即使是 resync 也要从当前对象重建该条目。
+
+`runnerState.revision` 是进程内的调度版本，不写入 API。Runner 的 UID、labels、spec、phase、解析后的可分配资源、解析错误或 Running Job 占用发生调度相关变化时递增。仅将 CPU 从 `1` 改写为 `1000m` 会激活队列，但不递增版本。assumed 变化由原子容量检查处理，不递增版本。
 
 #### Cache 接口
 
@@ -748,9 +750,8 @@ duration = min(initial * 2^(retries-1), max)
 | Pending Job spec/priority 更新 | Add，更新条目并立即激活 |
 | Job 进入非 Pending 状态 | Delete |
 | Job 删除 | Delete，并清理 assumed 记录 |
-| 新增可调度 Runner | ActivateAll |
-| Runner 从不可调度变为可调度 | ActivateAll |
-| Runner type、labels、taints、allocatable 改善 | ActivateAll |
+| 新增 Runner，或 UID、labels、spec、phase、原始 allocatable 发生变化 | ActivateAll |
+| Runner 上述字段未变化，包括仅补建缓存的情况 | 保持退避 |
 | Running Job 进入终态并释放资源 | ActivateAll |
 
 首版使用 `ActivateAll` 保证正确性，后续可按 Filter 失败原因建立精准激活索引。

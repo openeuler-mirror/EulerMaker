@@ -119,6 +119,116 @@ func TestWorkerRetriesAfterMetadataOnlyUpdate(t *testing.T) {
 	})
 }
 
+func TestRunnerUpdateCacheAndActivation(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		change   func(*ebsv1.Runner)
+		activate bool
+		revision uint64
+	}{
+		{"resync", func(*ebsv1.Runner) {}, false, 1},
+		{"heartbeat", func(r *ebsv1.Runner) {
+			r.ResourceVersion = "2"
+			r.Status.Heartbeat = metav1.Now()
+			r.Status.ActiveJobs = 3
+			r.Status.Capacity = map[string]string{"cpu": "8"}
+			r.Status.Addresses = []ebsv1.RunnerAddress{{Address: "node"}}
+		}, false, 1},
+		{"replacement", func(r *ebsv1.Runner) { r.UID = "replacement" }, true, 2},
+		{"phase", func(r *ebsv1.Runner) { r.Status.Phase = ebsv1.RunnerOffline }, true, 2},
+		{"labels", func(r *ebsv1.Runner) { r.Labels = map[string]string{"pool": "new"} }, true, 2},
+		{"absent to empty labels", func(r *ebsv1.Runner) { r.Labels = map[string]string{} }, true, 2},
+		{"taints", func(r *ebsv1.Runner) { r.Spec.Taints = []ebsv1.RunnerTaint{{Key: "pool"}} }, true, 2},
+		{"allocatable", func(r *ebsv1.Runner) { r.Status.Allocatable["cpu"] = "2" }, true, 2},
+		{"equivalent quantity", func(r *ebsv1.Runner) { r.Status.Allocatable["cpu"] = "1000m" }, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Scheduler{cache: cache.New(), queue: queue.New(time.Hour, time.Hour)}
+			defer s.queue.ShutDown()
+			runner := &ebsv1.Runner{
+				ObjectMeta: metav1.ObjectMeta{Name: "node", UID: "original"},
+				Status:     ebsv1.RunnerStatus{Phase: ebsv1.RunnerOnline, Allocatable: map[string]string{"cpu": "1"}},
+			}
+			s.onRunnerAdd(runner)
+			s.onJobAdd(&ebsv1.Job{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "p", Name: "j", UID: "job"},
+				Status:     ebsv1.JobStatus{Phase: ebsv1.JobPending},
+			})
+			item, _ := s.queue.Pop()
+			s.queue.AddBackoff(item, nil)
+			next := runner.DeepCopy()
+			tc.change(next)
+			s.onRunnerUpdate(runner, next)
+			active, backoff, _ := s.queue.Depths()
+			if (active == 1) != tc.activate || active+backoff != 1 {
+				t.Fatalf("active=%d backoff=%d, want activation=%t", active, backoff, tc.activate)
+			}
+			snap, err := s.cache.Snapshot(item.Key, item.UID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := snap.Runners[runner.Name]
+			if got == nil || got.UID != next.UID || got.Revision != tc.revision {
+				t.Fatalf("unexpected Runner snapshot: %+v", got)
+			}
+		})
+	}
+}
+
+func TestRunnerResyncRepairsCacheAndInvalidCapacity(t *testing.T) {
+	s := &Scheduler{cache: cache.New(), queue: queue.New(time.Hour, time.Hour)}
+	defer s.queue.ShutDown()
+	s.cache.UpsertJob(&ebsv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "p", Name: "j", UID: "job"},
+		Status:     ebsv1.JobStatus{Phase: ebsv1.JobPending},
+	})
+	snapshot := func() *framework.RunnerSnapshot {
+		t.Helper()
+		snap, err := s.cache.Snapshot("p/j", "job")
+		if err != nil || snap.Runners["node"] == nil {
+			t.Fatalf("missing Runner after update: snapshot=%+v err=%v", snap, err)
+		}
+		return snap.Runners["node"]
+	}
+	runner := &ebsv1.Runner{
+		ObjectMeta: metav1.ObjectMeta{Name: "node", UID: "original"},
+		Status:     ebsv1.RunnerStatus{Phase: ebsv1.RunnerOnline, Allocatable: map[string]string{"cpu": "invalid"}},
+	}
+	s.onRunnerUpdate(runner, runner)
+	if snapshot().Invalid == nil {
+		t.Fatal("resync did not restore the invalid Runner")
+	}
+	replacement := runner.DeepCopy()
+	replacement.UID = "replacement"
+	s.onRunnerUpdate(replacement, replacement)
+	if got := snapshot(); got.UID != replacement.UID || got.Invalid == nil {
+		t.Fatalf("resync kept the stale Runner: %+v", got)
+	}
+	fixed := replacement.DeepCopy()
+	fixed.Status.Allocatable["cpu"] = "2"
+	s.onRunnerUpdate(replacement, fixed)
+	if got := snapshot(); got.Invalid != nil || got.Allocatable.CPU.Value() != 2 {
+		t.Fatalf("capacity did not recover: %+v", got)
+	}
+}
+
+func BenchmarkRunnerHeartbeat(b *testing.B) {
+	s := &Scheduler{cache: cache.New(), queue: queue.New(time.Second, time.Second)}
+	defer s.queue.ShutDown()
+	runner := &ebsv1.Runner{
+		ObjectMeta: metav1.ObjectMeta{Name: "node", UID: "runner", Labels: map[string]string{"arch": "aarch64", "pool": "build"}},
+		Spec:       ebsv1.RunnerSpec{Type: ebsv1.ExecutionTypeContainer, Taints: []ebsv1.RunnerTaint{{Key: "pool"}}},
+		Status:     ebsv1.RunnerStatus{Phase: ebsv1.RunnerOnline, Allocatable: map[string]string{"cpu": "64", "memory": "128Gi"}},
+	}
+	s.onRunnerAdd(runner)
+	next := runner.DeepCopy()
+	next.Status.Heartbeat = metav1.Now()
+	b.ReportAllocs()
+	for b.Loop() {
+		s.onRunnerUpdate(runner, next)
+	}
+}
+
 func TestScheduleInvalidJobInput(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
