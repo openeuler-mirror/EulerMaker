@@ -41,6 +41,7 @@ type reconcileRound struct {
 	rpmRepo             *ebsv1.RpmRepo
 	rpmRepoHeld         bool
 	payload             map[string]any
+	jobDefaults         map[string]any
 	prefer              []string
 	scriptRef           ebsv1.ScriptRef
 	reposByName         map[string]*ebsv1.PackageRepo

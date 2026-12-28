@@ -405,6 +405,7 @@ func (r *reconcileRound) parseBuildPayload() error {
 		return fmt.Errorf("invalid buildPayload.rpmbuild_script %q: %s", name, strings.Join(reasons, ", "))
 	}
 	r.payload = payload
+	r.jobDefaults = nil
 	r.prefer = stringList(payload["prefer"])
 	r.scriptRef = ebsv1.ScriptRef{Name: name}
 	return nil
@@ -482,8 +483,35 @@ func (c *Controller) jobForSpec(
 	return job
 }
 
-// jobPayload assembles only the recognized per-Job fields from buildPayload and the resolved spec and repository
-// inputs.
+// Encode the two script-validated fields once, only in rounds that dispatch Jobs.
+func (r *reconcileRound) jobPayloadDefaults() (map[string]any, error) {
+	if r.jobDefaults != nil {
+		return r.jobDefaults, nil
+	}
+	defaults := make(map[string]any, 2)
+	for _, key := range []string{"preinstall", "macros"} {
+		value, ok := r.payload[key]
+		if !ok {
+			continue
+		}
+		raw, err := json.Marshal(value)
+		if err != nil {
+			// YAML maps may have non-string keys. Preserve their JSON form for script validation.
+			data, err := yaml.Marshal(value)
+			if err != nil {
+				return nil, err
+			}
+			raw, err = syaml.YAMLToJSON(data)
+			if err != nil {
+				return nil, err
+			}
+		}
+		defaults[key] = json.RawMessage(raw)
+	}
+	r.jobDefaults = defaults
+	return defaults, nil
+}
+
 func (c *Controller) jobPayload(
 	round *reconcileRound,
 	specName string,
@@ -492,11 +520,16 @@ func (c *Controller) jobPayload(
 	contentURL string,
 	sources *rpmver.RpmMetaSources,
 ) string {
-	payload := map[string]any{
-		"spec_name":      specName,
-		"spec_file_name": depend.SpecFileName,
-		"package_name":   depend.RepoName,
+	defaults, err := round.jobPayloadDefaults()
+	if err != nil {
+		c.logf(round.key, "PayloadMarshalFailed", "payload JSON conversion failed: %v", err)
+		return ""
 	}
+	payload := make(map[string]any, 10)
+	maps.Copy(payload, defaults)
+	payload["spec_name"] = specName
+	payload["spec_file_name"] = depend.SpecFileName
+	payload["package_name"] = depend.RepoName
 	configured := round.payload
 	var originURL string
 	if repo := round.packageRepo(snapshot, depend.RepoName); repo != nil {
@@ -507,13 +540,6 @@ func (c *Controller) jobPayload(
 			ref = snapshot.Spec.DefaultRef
 		}
 		payload["origin_ref"] = ref
-	}
-	if preinstall, exists := configured["preinstall"]; exists {
-		// Keep the declared value so the script can reject malformed input.
-		payload["preinstall"] = preinstall
-	}
-	if macros, exists := configured["macros"]; exists {
-		payload["macros"] = macros
 	}
 	skipCheck, _ := configured["skip_check"].([]any)
 	if slices.Contains(skipCheck, "*") || slices.Contains(skipCheck, any(specName)) {
@@ -533,6 +559,34 @@ func (c *Controller) jobPayload(
 	entry := snapshot.Status.PackageRepoStatuses[depend.RepoName]
 	payload["clone_url"] = entry.CloneURL
 	payload["commit_id"] = entry.CommitID
+	if entry.SourceManifest != nil && entry.SourceManifest.Present {
+		payload["source_plan"] = jobSourcePlan(entry, originURL)
+	}
+	bootstrapRepos := bootstrapRepoURLs(round.current.Spec.BootstrapRepos, round.build.Spec.Arch)
+	repoReference := jobRepositoryReference(round, contentURL)
+	repoURLs := repoPayloadURLs(repoReference, bootstrapRepos)
+	if len(repoURLs) == 0 && !round.isSingle() {
+		repoURLs = configuredRepoURLs(configured["repo"])
+	}
+	if len(repoURLs) > 0 {
+		repos := make([]payloadRepo, len(repoURLs))
+		for i, url := range repoURLs {
+			repos[i] = payloadRepo{URL: url, Priority: 99}
+		}
+		if repoReference != "" {
+			repos[0].Priority = 10
+		}
+		payload["repo"] = repos
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		c.logf(round.key, "PayloadMarshalFailed", "payload marshal failed: %v", err)
+		return ""
+	}
+	return string(data)
+}
+
+func jobSourcePlan(entry ebsv1.PackageRepoStatus, originURL string) ebsv1.SourcePlan {
 	manifest := entry.SourceManifest.DeepCopy()
 	manifest.Normalize()
 	plan := ebsv1.SourcePlan{
@@ -555,26 +609,7 @@ func (c *Controller) jobPayload(
 			CommitID:  source.CommitID,
 		})
 	}
-	bootstrapRepos := bootstrapRepoURLs(round.current.Spec.BootstrapRepos, round.build.Spec.Arch)
-	repoReference := jobRepositoryReference(round, contentURL)
-	repoURLs := repoPayloadURLs(repoReference, bootstrapRepos)
-	if len(repoURLs) == 0 && !round.isSingle() {
-		// Use an explicitly configured fallback, but emit the same array shape as repositories resolved by the controller.
-		repoURLs = configuredRepoURLs(configured["repo"])
-	}
-	if len(repoURLs) == 0 {
-		return c.marshalPayload(round, payload, plan)
-	}
-	repos := make([]payloadRepo, len(repoURLs))
-	for i, url := range repoURLs {
-		priority := 99
-		if i == 0 && repoReference != "" {
-			priority = 10
-		}
-		repos[i] = payloadRepo{URL: url, Priority: priority}
-	}
-	payload["repo"] = repos
-	return c.marshalPayload(round, payload, plan)
+	return plan
 }
 
 // jobRepositoryReference keeps Job repository locations independent of the controller's internal Artifact Manager address.
@@ -594,8 +629,8 @@ func jobRepositoryReference(round *reconcileRound, resolvedURL string) string {
 }
 
 type payloadRepo struct {
-	URL      string `json:"url"`
 	Priority int    `json:"priority"`
+	URL      string `json:"url"`
 }
 
 // jobPrefer uses the same layered provider choice as dependency graph construction, but records only choices made by
@@ -641,40 +676,6 @@ func configuredRepoURLs(value any) []string {
 	default:
 		return nil
 	}
-}
-
-func (c *Controller) marshalPayload(round *reconcileRound, fields map[string]any, plan ebsv1.SourcePlan) string {
-	payloadYAML, err := yaml.Marshal(fields)
-	if err != nil {
-		// Defensive: the fields are YAML-decoded values plus derived values, so a marshal failure is a programming error;
-		// keep a trace.
-		c.logf(round.key, "PayloadMarshalFailed", "payload marshal failed: %v", err)
-		return ""
-	}
-	// buildPayload accepts YAML, including nested maps. Convert the assembled representation to JSON so scripts can parse
-	// long scalar values reliably.
-	payload, err := syaml.YAMLToJSON(payloadYAML)
-	if err != nil {
-		c.logf(round.key, "PayloadMarshalFailed", "payload JSON conversion failed: %v", err)
-		return ""
-	}
-	// Normalize YAML-valued configuration first, then encode the typed plan with its JSON contract.
-	var normalized map[string]json.RawMessage
-	if err := json.Unmarshal(payload, &normalized); err != nil {
-		c.logf(round.key, "PayloadMarshalFailed", "payload normalization failed: %v", err)
-		return ""
-	}
-	if plan.ManifestPresent {
-		normalized["source_plan"], err = json.Marshal(plan)
-	}
-	if err == nil {
-		payload, err = json.Marshal(normalized)
-	}
-	if err != nil {
-		c.logf(round.key, "PayloadMarshalFailed", "source plan encoding failed: %v", err)
-		return ""
-	}
-	return string(payload)
 }
 
 func resolveResources(resource *ebsv1.BuildResourceContent, packageName, arch string) ebsv1.ResourceRequirements {
