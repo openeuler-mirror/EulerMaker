@@ -318,9 +318,11 @@ Do not rebuild from Indexer and replace SchedulerCache wholesale at startup, or 
 
 Scheduling cycles read Scheduler's own tables, not Informer Indexer directly. Event handlers populate those tables; snapshots and assumptions use them. Pure models live in `pkg/framework`; `pkg/cache` defines internal/assumed state and operation arguments and constructs `framework.Snapshot`. Some examples omit the framework prefix for brevity.
 
-`SchedulerCache` parses resources on events and keeps only scheduling fields. Each Job entry stores its UID, resourceVersion, phase, binding and requests. Only unbound Pending Jobs retain runtime, selectors and tolerations. Runner entries store UID, labels, spec, phase and allocatable resources by name. Copy mutable fields both on insertion and on snapshot creation, not entire API objects.
+`SchedulerCache` keeps only scheduling fields and copies mutable fields, not entire API objects, on insertion and snapshot creation. Each Job entry stores its UID, resourceVersion, phase, binding and requests. Only unbound Pending Jobs retain runtime, selectors and tolerations. Even metadata-only updates refresh the Job resourceVersion.
 
-runnerState.revision is process-local and never written to API. Increment it for scheduling-related changes to phase, spec, labels, allocatable, or the Runner's Running Job set. Heartbeat/address-only changes do not increment it. Assumed changes use atomic capacity checks rather than Revision increments.
+On Runner updates, compare the old and new UID, labels, full spec, phase and raw allocatable values. If all match and the cached Runner of that name has the same UID, skip resource parsing and cache replacement. This covers changes to heartbeat, addresses or active Job count alone. If the entry is missing or the UID differs, rebuild it from the current object even on resync.
+
+`runnerState.revision` is process-local and never written to the API. It increments on scheduling-relevant changes to UID, labels, spec, phase, parsed allocatable resources, parse errors or Running Job usage. Rewriting CPU from `1` to `1000m` activates the queue without incrementing the revision. Assumed changes use atomic capacity checks instead of revision increments.
 
 #### Cache interface
 
@@ -709,9 +711,8 @@ Duplicate notifications may be dropped when one is already pending: Pop recalcul
 | Pending spec/priority update | Add, update and activate immediately |
 | Job leaves Pending | Delete |
 | Job deletion | Delete and clear assumed records |
-| New schedulable Runner | ActivateAll |
-| Runner becomes schedulable | ActivateAll |
-| Runner type/labels/taints/allocatable improve | ActivateAll |
+| Runner added or UID, labels, spec, phase or raw allocatable values changed | ActivateAll |
+| None of these Runner fields changed, including cache repair alone | Preserve backoff |
 | Running Job terminates and releases resources | ActivateAll |
 
 Initially ActivateAll ensures correctness; precise indexes by failed Filter reason can follow.
