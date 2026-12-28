@@ -134,7 +134,11 @@ func TestChildCreationConfirmation(t *testing.T) {
 					} else if actual != nil {
 						t.Fatalf("failed confirmation returned an object: %+v", actual)
 					}
-					if api.CallCount("Get"+kind+" "+r.key) != 2 || api.CallCount("Create"+kind+" "+r.key) != 1 {
+					fields := "metadata"
+					if kind == "Snapshot" {
+						fields = "metadata,status.phase"
+					}
+					if api.CallCount("Get"+kind+" "+r.key+" "+fields) != 2 || api.CallCount("Create"+kind+" "+r.key) != 1 {
 						t.Fatalf("unexpected confirmation calls: %v", api.Calls())
 					}
 				})

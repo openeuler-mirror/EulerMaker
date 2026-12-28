@@ -121,6 +121,11 @@ func TestPendingAdvancesToPrepared(t *testing.T) {
 			if stored.Status.Phase != ebsv1.BuildPrepared || stored.Status.Stage != "" {
 				t.Fatalf("phase/stage = %q/%q", stored.Status.Phase, stored.Status.Stage)
 			}
+			calls := api.Calls()
+			if !slices.Contains(calls, "GetSnapshot project-a/build-a metadata,status.phase") ||
+				slices.Contains(calls, "GetSnapshot project-a/build-a "+incrementalSnapshotFields) != (tc.buildType == ebsv1.BuildTypeIncremental) {
+				t.Fatalf("unexpected Snapshot reads: %v", calls)
+			}
 			if got := api.CallCount("CreateRpmRepo") > 0; got != tc.wantRpmRepo {
 				t.Fatalf("RpmRepo created = %v, want %v", got, tc.wantRpmRepo)
 			}
@@ -133,6 +138,24 @@ func TestPendingAdvancesToPrepared(t *testing.T) {
 
 // TestPendingAdvancesWhenSnapshotReportsMissingTargets pins the boundary that missing target packages are a
 // Snapshot quality record only: the Build still waits for Active only and advances to Prepared.
+func TestPendingDoesNotUseReplacedIncrementalSnapshot(t *testing.T) {
+	api := newFakeAPI()
+	api.builds["project-a/build-a"] = unresolvedIncremental("")
+	api.hooks.getSnapshot = func(project, name string) (*ebsv1.Snapshot, error) {
+		snapshot := activeSnapshot(project, name)
+		snapshot.UID = "original"
+		if api.CallCount("GetSnapshot") == 2 {
+			snapshot.UID = "replacement"
+		}
+		return snapshot, nil
+	}
+	c := newTestController(t, api, newTestClock())
+	_, err := c.sync(context.Background(), "project-a/build-a")
+	if err != nil || api.CallCount("GetSnapshot") != 2 || api.CallCount("UpdateBuild") != 0 || api.CallCount("GetRpmRepo") != 0 {
+		t.Fatalf("err=%v calls=%v", err, api.Calls())
+	}
+}
+
 func TestPendingAdvancesWhenSnapshotReportsMissingTargets(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
@@ -200,6 +223,9 @@ func TestPreparedEnsuresBuildInfoAndEntersBuildStage(t *testing.T) {
 		t.Fatalf("BuildInfo = %+v", info)
 	}
 	stored := api.build("project-a", "build-a")
+	if !slices.Contains(api.Calls(), "GetProject project-a metadata,spec.distro,spec.bootstrapRepos,spec.buildPayload") {
+		t.Fatalf("unexpected BuildInfo inputs: %v", api.Calls())
+	}
 	if info.Spec.Image != "build:test" || api.CallCount("GetBuildTargetContent") != 1 {
 		t.Fatalf("image = %q, config reads = %d", info.Spec.Image, api.CallCount("GetBuildTargetContent"))
 	}
@@ -231,6 +257,9 @@ func TestProcessingBuildWaitsForCompletedBuildInfo(t *testing.T) {
 			result, err := c.sync(context.Background(), "project-a/build-a")
 			if err != nil || result != (controller.ReconcileResult{}) {
 				t.Fatalf("result=%+v err=%v", result, err)
+			}
+			if api.CallCount("GetBuildInfo") != 1 || !slices.Contains(api.Calls(), "GetBuildInfo project-a/build-a metadata,status.phase") {
+				t.Fatalf("polled more than the BuildInfo phase: %v", api.Calls())
 			}
 			if api.CallCount("UpdateBuildStatus") != 0 {
 				t.Fatal("an unfinished BuildInfo must not advance the Build")
@@ -266,23 +295,73 @@ func TestProcessingBuildFailsOnFailedBuildInfo(t *testing.T) {
 }
 
 func TestProcessingBuildFailsWhenBuildInfoIsMissing(t *testing.T) {
-	api := newFakeAPI()
-	api.builds[key("project-a", "build-a")] = withPhaseStage(newBuild("project-a", "build-a", "full", []string{"gcc"}), ebsv1.BuildProcessing, ebsv1.BuildStageBuild)
-	c := newTestController(t, api, newTestClock())
-	_, err := c.sync(context.Background(), "project-a/build-a")
-	if !controller.IsPermanent(err) {
-		t.Fatalf("want permanent error, got %v", err)
+	for _, at := range []string{"phase", "results"} {
+		t.Run(at, func(t *testing.T) {
+			api := newFakeAPI()
+			api.builds[key("project-a", "build-a")] = withPhaseStage(newBuild("project-a", "build-a", "full", []string{"gcc"}), ebsv1.BuildProcessing, ebsv1.BuildStageBuild)
+			if at == "results" {
+				api.hooks.getBuildInfo = func(project, name string) (*ebsv1.BuildInfo, error) {
+					api.hooks.getBuildInfo = nil
+					return newBuildInfoObject(project, name, ebsv1.BuildInfoCompleted, nil), nil
+				}
+			}
+			c := newTestController(t, api, newTestClock())
+			_, err := c.sync(context.Background(), "project-a/build-a")
+			if !controller.IsPermanent(err) {
+				t.Fatalf("want permanent error, got %v", err)
+			}
+			stored := api.build("project-a", "build-a")
+			if stored.Status.Phase != ebsv1.BuildFailed || stored.Status.Stage != ebsv1.BuildStageBuild || stored.Status.EndTime.IsZero() {
+				t.Fatalf("status = %+v", stored.Status)
+			}
+			condition := findCondition(t, stored.Status.Conditions, ConditionBuildSucceed)
+			if condition.Status != metav1.ConditionFalse || condition.Reason != ReasonChildResourceMissing {
+				t.Fatalf("condition = %+v", condition)
+			}
+			if api.CallCount("CreateBuildInfo") != 0 || api.CallCount("GetProject") != 0 || api.CallCount("GetSnapshot") != 0 {
+				t.Fatal("a missing direct dependency must not rebuild earlier stages")
+			}
+		})
 	}
-	stored := api.build("project-a", "build-a")
-	if stored.Status.Phase != ebsv1.BuildFailed || stored.Status.Stage != ebsv1.BuildStageBuild || stored.Status.EndTime.IsZero() {
-		t.Fatalf("status = %+v", stored.Status)
-	}
-	condition := findCondition(t, stored.Status.Conditions, ConditionBuildSucceed)
-	if condition.Status != metav1.ConditionFalse || condition.Reason != ReasonChildResourceMissing {
-		t.Fatalf("condition = %+v", condition)
-	}
-	if api.CallCount("CreateBuildInfo") != 0 || api.CallCount("GetProject") != 0 || api.CallCount("GetSnapshot") != 0 {
-		t.Fatal("a missing direct dependency must not rebuild earlier stages")
+}
+
+func TestProcessingBuildRechecksCompletedInfo(t *testing.T) {
+	temporary := errors.New("read interrupted")
+	for _, tc := range []struct {
+		name    string
+		change  func(*ebsv1.BuildInfo)
+		err     error
+		requeue bool
+	}{
+		{name: "replaced", change: func(info *ebsv1.BuildInfo) { info.UID = "replacement" }, requeue: true},
+		{name: "not completed", change: func(info *ebsv1.BuildInfo) { info.Status.Phase = ebsv1.BuildInfoProcessing }},
+		{name: "read failed", err: temporary},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newFakeAPI()
+			api.builds["project-a/build-a"] = withPhaseStage(newBuild("project-a", "build-a", "single", nil), ebsv1.BuildProcessing, ebsv1.BuildStageBuild)
+			api.hooks.getBuildInfo = func(project, name string) (*ebsv1.BuildInfo, error) {
+				info := newBuildInfoObject(project, name, ebsv1.BuildInfoCompleted, nil)
+				info.UID = "original"
+				if api.CallCount("GetBuildInfo") == 1 {
+					return info, nil
+				}
+				if tc.err != nil {
+					return nil, tc.err
+				}
+				tc.change(info)
+				return info, nil
+			}
+			c := newTestController(t, api, newTestClock())
+			result, err := c.sync(context.Background(), "project-a/build-a")
+			if !errors.Is(err, tc.err) || controller.IsPermanent(err) || (result.RequeueAfter > 0) != tc.requeue {
+				t.Fatalf("result=%+v err=%v", result, err)
+			}
+			if api.CallCount("UpdateBuildStatus") != 0 || api.CallCount("GetBuildInfo") != 2 ||
+				!slices.Contains(api.Calls(), "GetBuildInfo project-a/build-a metadata,status.phase,status.specResults") {
+				t.Fatalf("unexpected calls: %v", api.Calls())
+			}
+		})
 	}
 }
 
@@ -384,19 +463,24 @@ func TestProcessingBuildSingleAggregation(t *testing.T) {
 }
 
 func TestAggregateSpecResultsIsIndependentOfMapOrder(t *testing.T) {
-	first := map[string]ebsv1.SpecResult{}
-	first["consumer"] = ebsv1.SpecResult{Status: ebsv1.SpecSkipped}
-	first["gcc"] = ebsv1.SpecResult{Status: ebsv1.SpecSucceeded}
-	first["glibc"] = ebsv1.SpecResult{Status: ebsv1.SpecBuildFailed}
-	second := map[string]ebsv1.SpecResult{}
-	second["glibc"] = ebsv1.SpecResult{Status: ebsv1.SpecBuildFailed}
-	second["gcc"] = ebsv1.SpecResult{Status: ebsv1.SpecSucceeded}
-	second["consumer"] = ebsv1.SpecResult{Status: ebsv1.SpecSkipped}
-	firstResult, firstSpec := aggregateSpecResults(testSpecResults(first))
-	secondResult, secondSpec := aggregateSpecResults(testSpecResults(second))
-	if firstResult != secondResult || firstSpec != secondSpec || firstResult || firstSpec != "glibc" {
-		t.Fatalf("aggregation depends on map order: %v/%q vs %v/%q", firstResult, firstSpec, secondResult, secondSpec)
+	results := ebsv1.SpecResults{
+		"a/consumer.spec": {Status: ebsv1.SpecSkipped},
+		"b/gcc.spec":      {Status: ebsv1.SpecSucceeded},
+		"c/z.spec":        {Status: ebsv1.SpecBuildFailed, SpecName: "z"},
+		"d/a.spec":        {Status: ebsv1.SpecInstallFailed, SpecName: "a"},
 	}
+	check := func(want string) {
+		t.Helper()
+		if ok, got := aggregateSpecResults(results); ok || got != want {
+			t.Fatalf("aggregation = %v/%q, want false/%q", ok, got, want)
+		}
+	}
+	check("z")
+	results["c/z.spec"] = ebsv1.SpecResult{Status: ebsv1.SpecPrepareFailed}
+	check("c/z.spec")
+	delete(results, "c/z.spec")
+	delete(results, "d/a.spec")
+	check("")
 }
 
 func TestProcessingBuildNonSingleResults(t *testing.T) {
@@ -484,6 +568,9 @@ func TestProcessingPublishWaitsForReleaseOutcome(t *testing.T) {
 			result, err := c.sync(context.Background(), "project-a/build-a")
 			if err != nil || result != (controller.ReconcileResult{}) {
 				t.Fatalf("result=%+v err=%v", result, err)
+			}
+			if !slices.Contains(api.Calls(), "GetRpmRepo project-a/build-a metadata,status.release.phase") {
+				t.Fatalf("unexpected release reads: %v", api.Calls())
 			}
 			if api.CallCount("UpdateBuildStatus") != 0 {
 				t.Fatal("an unfinished release must not advance the Build")

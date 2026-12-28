@@ -50,7 +50,8 @@ func (s *stubSharedClient) ListPage(context.Context, schema.GroupVersionResource
 	return source.ListPage{}, nil
 }
 
-func (s *stubSharedClient) ListProjectPageWithFields(ctx context.Context, gvr schema.GroupVersionResource, project string, opts metav1.ListOptions, _ string) (source.ListPage, error) {
+func (s *stubSharedClient) ListProjectPageWithFields(ctx context.Context, gvr schema.GroupVersionResource, project string, opts metav1.ListOptions, fields string) (source.ListPage, error) {
+	s.fields = fields
 	return s.ListProjectPage(ctx, gvr, project, opts)
 }
 
@@ -150,8 +151,8 @@ func TestGetLastPublishedBuildScopesTheQueryToTheProject(t *testing.T) {
 		t.Fatalf("list calls = %d", len(shared.lists))
 	}
 	call := shared.lists[0]
-	if call.gvr != source.BuildsGVR || call.project != "project-a" {
-		t.Fatalf("list call = %+v", call)
+	if call.gvr != source.BuildsGVR || call.project != "project-a" || shared.fields != "metadata" {
+		t.Fatalf("list call = %+v, fields = %q", call, shared.fields)
 	}
 	if call.options.Limit != 1 {
 		t.Fatalf("limit = %d", call.options.Limit)
@@ -225,7 +226,7 @@ func TestTypedGettersValidateResponses(t *testing.T) {
 	t.Run("project scope and identity", func(t *testing.T) {
 		shared := &stubSharedClient{getResult: &ebsv1.Project{ObjectMeta: metav1.ObjectMeta{Name: "other", UID: "uid", ResourceVersion: "1"}}}
 		client := newAPIClient(shared)
-		_, err := client.GetProject(context.Background(), "project-a")
+		_, err := client.GetProject(context.Background(), "project-a", "metadata")
 		assertContractError(t, err)
 		if call := shared.lastGet(t); call.namespace != "" || call.gvr != source.ProjectsGVR {
 			t.Fatalf("Get call = %+v", call)
@@ -245,12 +246,18 @@ func TestTypedGettersValidateResponses(t *testing.T) {
 				UID:             "uid",
 				ResourceVersion: "1",
 			}},
-			read: func(c Client) error { _, err := c.GetBuild(context.Background(), "project-a", "build-a"); return err },
+			read: func(c Client) error {
+				_, err := c.GetBuild(context.Background(), "project-a", "build-a", "metadata")
+				return err
+			},
 		},
 		{
 			name:   "build missing server metadata",
 			result: &ebsv1.Build{ObjectMeta: metav1.ObjectMeta{Name: "build-a", Namespace: "project-a"}},
-			read:   func(c Client) error { _, err := c.GetBuild(context.Background(), "project-a", "build-a"); return err },
+			read: func(c Client) error {
+				_, err := c.GetBuild(context.Background(), "project-a", "build-a", "metadata")
+				return err
+			},
 		},
 		{
 			name: "snapshot wrong type",
@@ -261,7 +268,7 @@ func TestTypedGettersValidateResponses(t *testing.T) {
 				ResourceVersion: "1",
 			}},
 			read: func(c Client) error {
-				_, err := c.GetSnapshot(context.Background(), "project-a", "build-a")
+				_, err := c.GetSnapshot(context.Background(), "project-a", "build-a", "metadata")
 				return err
 			},
 		},
@@ -273,13 +280,16 @@ func TestTypedGettersValidateResponses(t *testing.T) {
 				UID:             "uid",
 				ResourceVersion: "1",
 			}},
-			read: func(c Client) error { _, err := c.GetRpmRepo(context.Background(), "project-a", "build-a"); return err },
+			read: func(c Client) error {
+				_, err := c.GetRpmRepo(context.Background(), "project-a", "build-a", "metadata")
+				return err
+			},
 		},
 		{
 			name:   "build info missing server metadata",
 			result: &ebsv1.BuildInfo{ObjectMeta: metav1.ObjectMeta{Name: "build-a", Namespace: "project-a"}},
 			read: func(c Client) error {
-				_, err := c.GetBuildInfo(context.Background(), "project-a", "build-a")
+				_, err := c.GetBuildInfo(context.Background(), "project-a", "build-a", "metadata")
 				return err
 			},
 		},
@@ -301,7 +311,7 @@ func TestTypedGettersValidateResponses(t *testing.T) {
 
 	t.Run("empty project input", func(t *testing.T) {
 		client := newAPIClient(&stubSharedClient{})
-		_, err := client.GetProject(context.Background(), "")
+		_, err := client.GetProject(context.Background(), "", "metadata")
 		assertContractError(t, err)
 	})
 }

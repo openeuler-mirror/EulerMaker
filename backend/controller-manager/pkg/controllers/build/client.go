@@ -17,19 +17,25 @@ import (
 // lastPublishedBuildFieldSelector narrows the search to Builds that finished the publish stage successfully.
 const lastPublishedBuildFieldSelector = "status.phase=Success,status.stage=publish,metadata.deletionTimestamp=null"
 
+const (
+	fullBuildFields           = "" // Updates must start from an unprojected Build.
+	phaseFields               = "metadata,status.phase"
+	buildInfoResultFields     = "metadata,status.phase,status.specResults"
+	incrementalSnapshotFields = "metadata,status.phase,spec.packageRepos.name,spec.packageRepos.url,status.packageRepoStatuses"
+)
+
 // Client is the typed API surface the Build controller depends on.
 // It is implemented by wrapping the shared controller-manager API client, so write errors keep the
 // shared NotSent / Rejected / Unknown classification and are never re-derived from status codes.
 type Client interface {
 	// GetBuildTargetContent reads the image mappings used when creating a BuildInfo.
 	GetBuildTargetContent(ctx context.Context) (*ebsv1.BuildTargetContent, error)
-	GetProject(ctx context.Context, project string) (*ebsv1.Project, error)
-	GetBuild(ctx context.Context, project, name string) (*ebsv1.Build, error)
+	GetProject(ctx context.Context, project, fields string) (*ebsv1.Project, error)
+	GetBuild(ctx context.Context, project, name, fields string) (*ebsv1.Build, error)
 	GetLastPublishedBuild(ctx context.Context, project, targetArch string) (*ebsv1.Build, error)
-	GetSnapshot(ctx context.Context, project, name string) (*ebsv1.Snapshot, error)
-	GetResultSnapshot(ctx context.Context, project, name string) (*ebsv1.Snapshot, error)
-	GetRpmRepo(ctx context.Context, project, name string) (*ebsv1.RpmRepo, error)
-	GetBuildInfo(ctx context.Context, project, name string) (*ebsv1.BuildInfo, error)
+	GetSnapshot(ctx context.Context, project, name, fields string) (*ebsv1.Snapshot, error)
+	GetRpmRepo(ctx context.Context, project, name, fields string) (*ebsv1.RpmRepo, error)
+	GetBuildInfo(ctx context.Context, project, name, fields string) (*ebsv1.BuildInfo, error)
 
 	GetBuildResult(ctx context.Context, project, name string, metadataOnly bool) (*ebsv1.BuildResult, error)
 	CreateBuildResult(ctx context.Context, project string, obj *ebsv1.BuildResult) (*ebsv1.BuildResult, error)
@@ -101,11 +107,11 @@ func (c *apiClient) GetBuildTargetContent(ctx context.Context) (*ebsv1.BuildTarg
 	return &content, nil
 }
 
-func (c *apiClient) GetProject(ctx context.Context, project string) (*ebsv1.Project, error) {
+func (c *apiClient) GetProject(ctx context.Context, project, fields string) (*ebsv1.Project, error) {
 	if project == "" {
 		return nil, contractErrorf("project is required")
 	}
-	obj, err := c.client.Get(ctx, source.ProjectsGVR, "", project)
+	obj, err := c.client.GetWithFields(ctx, source.ProjectsGVR, "", project, fields)
 	if err != nil {
 		return nil, err
 	}
@@ -116,8 +122,8 @@ func (c *apiClient) GetProject(ctx context.Context, project string) (*ebsv1.Proj
 	return value, nil
 }
 
-func (c *apiClient) GetBuild(ctx context.Context, project, name string) (*ebsv1.Build, error) {
-	obj, err := c.client.Get(ctx, source.BuildsGVR, project, name)
+func (c *apiClient) GetBuild(ctx context.Context, project, name, fields string) (*ebsv1.Build, error) {
+	obj, err := c.client.GetWithFields(ctx, source.BuildsGVR, project, name, fields)
 	if err != nil {
 		return nil, err
 	}
@@ -135,11 +141,11 @@ func (c *apiClient) GetLastPublishedBuild(ctx context.Context, project, targetAr
 	selector := labels.Set{
 		ebsv1.BuildTargetArchLabel: targetArch,
 	}.String()
-	page, err := c.client.ListProjectPage(ctx, source.BuildsGVR, project, metav1.ListOptions{
+	page, err := c.client.ListProjectPageWithFields(ctx, source.BuildsGVR, project, metav1.ListOptions{
 		LabelSelector: selector,
 		FieldSelector: lastPublishedBuildFieldSelector,
 		Limit:         1,
-	})
+	}, "metadata")
 	if err != nil {
 		return nil, err
 	}
@@ -153,16 +159,7 @@ func (c *apiClient) GetLastPublishedBuild(ctx context.Context, project, targetAr
 	return value, nil
 }
 
-func (c *apiClient) GetSnapshot(ctx context.Context, project, name string) (*ebsv1.Snapshot, error) {
-	return c.getSnapshot(ctx, project, name, "")
-}
-
-// GetResultSnapshot omits source manifests and per-repository status for result aggregation.
-func (c *apiClient) GetResultSnapshot(ctx context.Context, project, name string) (*ebsv1.Snapshot, error) {
-	return c.getSnapshot(ctx, project, name, "metadata,spec.packageRepos,status.phase")
-}
-
-func (c *apiClient) getSnapshot(ctx context.Context, project, name, fields string) (*ebsv1.Snapshot, error) {
+func (c *apiClient) GetSnapshot(ctx context.Context, project, name, fields string) (*ebsv1.Snapshot, error) {
 	obj, err := c.client.GetWithFields(ctx, source.SnapshotsGVR, project, name, fields)
 	if err != nil {
 		return nil, err
@@ -174,8 +171,8 @@ func (c *apiClient) getSnapshot(ctx context.Context, project, name, fields strin
 	return value, nil
 }
 
-func (c *apiClient) GetRpmRepo(ctx context.Context, project, name string) (*ebsv1.RpmRepo, error) {
-	obj, err := c.client.Get(ctx, source.RpmReposGVR, project, name)
+func (c *apiClient) GetRpmRepo(ctx context.Context, project, name, fields string) (*ebsv1.RpmRepo, error) {
+	obj, err := c.client.GetWithFields(ctx, source.RpmReposGVR, project, name, fields)
 	if err != nil {
 		return nil, err
 	}
@@ -186,8 +183,8 @@ func (c *apiClient) GetRpmRepo(ctx context.Context, project, name string) (*ebsv
 	return value, nil
 }
 
-func (c *apiClient) GetBuildInfo(ctx context.Context, project, name string) (*ebsv1.BuildInfo, error) {
-	obj, err := c.client.GetWithFields(ctx, source.BuildInfosGVR, project, name, "metadata,status.phase,status.specResults")
+func (c *apiClient) GetBuildInfo(ctx context.Context, project, name, fields string) (*ebsv1.BuildInfo, error) {
+	obj, err := c.client.GetWithFields(ctx, source.BuildInfosGVR, project, name, fields)
 	if err != nil {
 		return nil, err
 	}

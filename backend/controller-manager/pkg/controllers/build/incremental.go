@@ -22,7 +22,7 @@ func (r *reconciler) incrementalPackageSeeds(snapshot *ebsv1.Snapshot) ([]string
 	var baseStatuses map[string]ebsv1.PackageRepoStatus
 	baseURLs := map[string]string{}
 	if baseName != "" {
-		baseSnapshot, err := r.controller.client.GetSnapshot(r.ctx, r.project, baseName)
+		baseSnapshot, err := r.controller.client.GetSnapshot(r.ctx, r.project, baseName, incrementalSnapshotFields)
 		if err != nil {
 			return nil, historicalReadError("Snapshot", baseName, err)
 		}
@@ -76,11 +76,11 @@ func (r *reconciler) historicalFailureSeeds(name string) (map[string]bool, error
 			return nil, controller.NewPermanentError(fmt.Errorf("historical Build baseline cycle at %s/%s", r.project, name))
 		}
 		visited[name] = true
-		build, err := r.controller.client.GetBuild(r.ctx, r.project, name)
+		build, err := r.controller.client.GetBuild(r.ctx, r.project, name, "metadata,spec.buildType,status.baseBuildRef")
 		if err != nil {
 			return nil, historicalReadError("Build", name, err)
 		}
-		info, err := r.controller.client.GetBuildInfo(r.ctx, r.project, name)
+		info, err := r.controller.client.GetBuildInfo(r.ctx, r.project, name, buildInfoResultFields)
 		if err != nil {
 			return nil, historicalReadError("BuildInfo", name, err)
 		}
@@ -168,7 +168,7 @@ func historicalReadError(kind, name string, err error) error {
 // writeIncrementalPackages never replays a PUT whose outcome is unknown. It confirms the original
 // package list with a GET and uses that returned object for the subsequent /status CAS.
 func (r *reconciler) writeIncrementalPackages(packages []string) (*ebsv1.Build, controller.ReconcileResult, error) {
-	latest, err := r.controller.client.GetBuild(r.ctx, r.project, r.current.Name)
+	latest, err := r.controller.client.GetBuild(r.ctx, r.project, r.current.Name, fullBuildFields)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, controller.ReconcileResult{}, nil
@@ -199,7 +199,7 @@ func (r *reconciler) writeIncrementalPackages(packages []string) (*ebsv1.Build, 
 	}
 	switch writeErr.Outcome {
 	case clientpkg.WriteUnknown:
-		confirmed, getErr := r.controller.client.GetBuild(r.ctx, r.project, r.current.Name)
+		confirmed, getErr := r.controller.client.GetBuild(r.ctx, r.project, r.current.Name, fullBuildFields)
 		if apierrors.IsNotFound(getErr) {
 			return nil, controller.ReconcileResult{}, nil
 		}

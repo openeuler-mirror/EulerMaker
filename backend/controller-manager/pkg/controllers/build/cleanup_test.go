@@ -64,6 +64,11 @@ func TestBuildCleanupDeletesDirectChildren(t *testing.T) {
 	if _, err := c.sync(context.Background(), k); err == nil {
 		t.Fatal("expected deletion error")
 	}
+	for _, resource := range []string{"Snapshot", "BuildInfo", "RpmRepo"} {
+		if !slices.Contains(f.Calls(), "Get"+resource+" "+k+" metadata") {
+			t.Fatalf("expected metadata-only cleanup for %s: %v", resource, f.Calls())
+		}
+	}
 	if !slices.Contains(f.builds[k].Finalizers, ebsv1.BuildCleanupFinalizer) {
 		t.Fatal("finalized before direct children disappeared")
 	}

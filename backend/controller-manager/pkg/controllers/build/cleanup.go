@@ -22,7 +22,7 @@ func (c *Controller) cleanupBuild(ctx context.Context, build *ebsv1.Build) (cont
 	}
 	wait := controller.ReconcileResult{RequeueAfter: time.Second}
 	if publishes(build) {
-		repo, err := c.client.GetRpmRepo(ctx, build.Namespace, build.Name)
+		repo, err := c.client.GetRpmRepo(ctx, build.Namespace, build.Name, "metadata,status.conditions")
 		if err != nil && !namedNotFound(err, source.RpmReposGVR, build.Name) {
 			return controller.ReconcileResult{}, err
 		}
@@ -59,7 +59,7 @@ func (c *Controller) cleanupBuild(ctx context.Context, build *ebsv1.Build) (cont
 		return wait, nil
 	}
 	// Finalize only after all directly created resources have disappeared.
-	latest, err := c.client.GetBuild(ctx, build.Namespace, build.Name)
+	latest, err := c.client.GetBuild(ctx, build.Namespace, build.Name, fullBuildFields)
 	if apierrors.IsNotFound(err) {
 		return controller.ReconcileResult{}, nil
 	}
@@ -80,7 +80,7 @@ func (c *Controller) cleanupBuild(ctx context.Context, build *ebsv1.Build) (cont
 
 // cleanupBuildInfo delegates descendant cleanup and waits until BuildInfo is absent.
 func (c *Controller) cleanupBuildInfo(ctx context.Context, build *ebsv1.Build) (bool, error) {
-	info, err := c.client.GetBuildInfo(ctx, build.Namespace, build.Name)
+	info, err := c.client.GetBuildInfo(ctx, build.Namespace, build.Name, "metadata")
 	if apierrors.IsNotFound(err) {
 		return true, nil
 	}
@@ -105,7 +105,7 @@ func (c *Controller) cleanupBuildInfo(ctx context.Context, build *ebsv1.Build) (
 
 // cleanupSnapshot requests deletion and confirms absence on a subsequent reconcile.
 func (c *Controller) cleanupSnapshot(ctx context.Context, build *ebsv1.Build) (bool, error) {
-	snapshot, err := c.client.GetSnapshot(ctx, build.Namespace, build.Name)
+	snapshot, err := c.client.GetSnapshot(ctx, build.Namespace, build.Name, "metadata")
 	if apierrors.IsNotFound(err) {
 		return true, nil
 	}
@@ -127,7 +127,7 @@ func (c *Controller) cleanupSnapshot(ctx context.Context, build *ebsv1.Build) (b
 
 // cleanupRpmRepo delegates repository cleanup and waits until RpmRepo is absent.
 func (c *Controller) cleanupRpmRepo(ctx context.Context, build *ebsv1.Build) (bool, error) {
-	repo, err := c.client.GetRpmRepo(ctx, build.Namespace, build.Name)
+	repo, err := c.client.GetRpmRepo(ctx, build.Namespace, build.Name, "metadata")
 	if apierrors.IsNotFound(err) {
 		return true, nil
 	}

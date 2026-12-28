@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"log"
 	"slices"
-	"sort"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -24,7 +23,8 @@ func (r *reconciler) pending() (controller.ReconcileResult, error) {
 			return controller.ReconcileResult{}, err
 		}
 		if reason != "" {
-			return r.failResultBaseline(reason)
+			return r.finish(ebsv1.BuildFailed, ConditionBuildSucceed, reason,
+				fmt.Errorf("%s: Build %s baseline %q", reason, r.key, r.current.Status.BaseBuildRef.Name))
 		}
 	}
 	snapshot, outcome := r.ensureSnapshot()
@@ -35,7 +35,17 @@ func (r *reconciler) pending() (controller.ReconcileResult, error) {
 		return controller.ReconcileResult{}, nil
 	}
 	if r.current.Spec.BuildType == ebsv1.BuildTypeIncremental {
-		packages, err := r.incrementalPackageSeeds(snapshot)
+		inputs, err := r.controller.client.GetSnapshot(r.ctx, r.project, r.current.Name, incrementalSnapshotFields)
+		if apierrors.IsNotFound(err) {
+			return controller.ReconcileResult{RequeueAfter: conflictRequeueDelay}, nil
+		}
+		if err != nil {
+			return controller.ReconcileResult{}, classifyReadError(err)
+		}
+		if inputs.UID != snapshot.UID || inputs.DeletionTimestamp != nil || inputs.Status.Phase != ebsv1.SnapshotActive {
+			return controller.ReconcileResult{}, nil
+		}
+		packages, err := r.incrementalPackageSeeds(inputs)
 		if err != nil {
 			return controller.ReconcileResult{}, err
 		}
@@ -99,104 +109,57 @@ func (r *reconciler) prepared() (controller.ReconcileResult, error) {
 
 // processingBuild waits for the BuildInfo of this round and aggregates its spec results.
 func (r *reconciler) processingBuild() (controller.ReconcileResult, error) {
-	info, err := r.controller.client.GetBuildInfo(r.ctx, r.project, r.current.Name)
+	info, err := r.controller.client.GetBuildInfo(r.ctx, r.project, r.current.Name, phaseFields)
+	if err == nil && info.Status.Phase == ebsv1.BuildInfoCompleted {
+		uid := info.UID
+		info, err = r.controller.client.GetBuildInfo(r.ctx, r.project, r.current.Name, buildInfoResultFields)
+		if err == nil && info.UID != uid {
+			return controller.ReconcileResult{RequeueAfter: conflictRequeueDelay}, nil
+		}
+	}
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			return r.failChildResourceMissing(ebsv1.BuildStageBuild, ConditionBuildSucceed, "BuildInfo")
+			return r.failChildResourceMissing(ConditionBuildSucceed, "BuildInfo")
 		}
 		return controller.ReconcileResult{}, classifyReadError(err)
 	}
-	if info.Status.Phase != ebsv1.BuildInfoCompleted {
-		if info.Status.Phase == ebsv1.BuildInfoFailed {
-			return r.failBuildPayload()
-		}
+	switch info.Status.Phase {
+	case ebsv1.BuildInfoFailed:
+		return r.finish(ebsv1.BuildFailed, ConditionBuildSucceed, ReasonBuildPayloadParseFailed, nil)
+	case ebsv1.BuildInfoCompleted:
+		return r.finishBuild(aggregateSpecResults(info.Status.SpecResults))
+	default:
 		return controller.ReconcileResult{}, nil
 	}
-	succeeded, failing := aggregateSpecResults(info.Status.SpecResults)
-	if r.current.Spec.BuildType == ebsv1.BuildTypeSingle {
-		return r.finishSingleBuild(succeeded, failing)
-	}
-	return r.advanceNonSingleBuild(succeeded, failing)
 }
 
-func (r *reconciler) failBuildPayload() (controller.ReconcileResult, error) {
-	target := r.current.DeepCopy()
-	target.Status.Phase = ebsv1.BuildFailed
-	target.Status.Stage = ebsv1.BuildStageBuild
-	target.Status.EndTime = r.now
-	merged, intent := r.withCondition(target.Status.Conditions, ConditionBuildSucceed, metav1.ConditionFalse, ReasonBuildPayloadParseFailed)
-	target.Status.Conditions = merged
-	return r.apply(target, writeIntent{
-		uid: target.UID, phase: target.Status.Phase, stage: target.Status.Stage,
-		setEndTime: true, endTime: r.now,
-		setConditions: true, conditions: merged, conditionIntents: []conditionIntent{intent},
-	}, nil)
-}
-
-// finishSingleBuild ends a single build directly: it never creates, reads or publishes a repository.
-func (r *reconciler) finishSingleBuild(succeeded bool, failing string) (controller.ReconcileResult, error) {
-	target := r.current.DeepCopy()
-	target.Status.EndTime = r.now
-	merged, intent := r.withCondition(target.Status.Conditions, ConditionBuildSucceed, conditionStatus(succeeded), buildResultReason(succeeded))
-	target.Status.Conditions = merged
-	target.Status.Stage = ebsv1.BuildStageBuild
-	if succeeded {
-		target.Status.Phase = ebsv1.BuildSuccess
-	} else {
-		target.Status.Phase = ebsv1.BuildFailed
-	}
-	write := writeIntent{
-		uid: target.UID, phase: target.Status.Phase, stage: target.Status.Stage,
-		setEndTime: true, endTime: r.now,
-		setConditions: true, conditions: merged, conditionIntents: []conditionIntent{intent},
-	}
-	if succeeded {
-		return r.apply(target, write, nil)
-	}
-	log.Printf("controller=%s key=%q uid=%q phase=%q stage=%q reason=%s spec=%q", Name, r.key, target.UID, target.Status.Phase, target.Status.Stage, ReasonBuildFailed, failing)
-	return r.apply(target, write, controller.NewPermanentError(
-		fmt.Errorf("Build %s/%s failed for spec %q", target.Namespace, target.Name, failing)))
-}
-
-// advanceNonSingleBuild records the build result and either skips publishing or waits for the release.
-// BuildSucceed reports the build result only and never gates the release.
-func (r *reconciler) advanceNonSingleBuild(succeeded bool, failing string) (controller.ReconcileResult, error) {
-	target := r.current.DeepCopy()
-	merged, intent := r.withCondition(target.Status.Conditions, ConditionBuildSucceed, conditionStatus(succeeded), buildResultReason(succeeded))
-	target.Status.Conditions = merged
-	target.Status.Stage = ebsv1.BuildStageBuild
-	write := writeIntent{
-		uid: target.UID, phase: target.Status.Phase, stage: target.Status.Stage,
-		setConditions: true, conditions: merged, conditionIntents: []conditionIntent{intent},
-	}
+// BuildSucceed reports the build result but does not gate publication.
+func (r *reconciler) finishBuild(succeeded bool, failing string) (controller.ReconcileResult, error) {
 	if publishes(r.current) {
+		target := r.current.DeepCopy()
 		target.Status.Stage = ebsv1.BuildStagePublish
-		write.stage = target.Status.Stage
-		return r.apply(target, write, nil)
+		merged, intent := r.withCondition(target.Status.Conditions, ConditionBuildSucceed, conditionStatus(succeeded), buildResultReason(succeeded))
+		target.Status.Conditions = merged
+		return r.apply(target, writeIntent{
+			uid: target.UID, phase: target.Status.Phase, stage: target.Status.Stage,
+			setConditions: true, conditions: merged, conditionIntents: []conditionIntent{intent},
+		}, nil)
 	}
 	if succeeded {
-		target.Status.Phase = ebsv1.BuildSuccess
-	} else {
-		target.Status.Phase = ebsv1.BuildFailed
+		return r.finish(ebsv1.BuildSuccess, ConditionBuildSucceed, ReasonBuildSucceeded, nil)
 	}
-	target.Status.EndTime = r.now
-	write.phase = target.Status.Phase
-	write.setEndTime = true
-	write.endTime = r.now
-	if succeeded {
-		return r.apply(target, write, nil)
-	}
-	log.Printf("controller=%s key=%q uid=%q phase=%q stage=%q reason=%s spec=%q", Name, r.key, target.UID, target.Status.Phase, target.Status.Stage, ReasonBuildFailed, failing)
-	return r.apply(target, write, controller.NewPermanentError(
-		fmt.Errorf("Build %s/%s failed for spec %q", target.Namespace, target.Name, failing)))
+	build := r.current
+	log.Printf("controller=%s key=%q uid=%q phase=%q stage=%q reason=%s spec=%q", Name, r.key, build.UID, ebsv1.BuildFailed, build.Status.Stage, ReasonBuildFailed, failing)
+	return r.finish(ebsv1.BuildFailed, ConditionBuildSucceed, ReasonBuildFailed,
+		fmt.Errorf("Build %s/%s failed for spec %q", build.Namespace, build.Name, failing))
 }
 
 // processingPublish consumes the release phase of the RpmRepo created for this Build.
 func (r *reconciler) processingPublish() (controller.ReconcileResult, error) {
-	repo, err := r.controller.client.GetRpmRepo(r.ctx, r.project, r.current.Name)
+	repo, err := r.controller.client.GetRpmRepo(r.ctx, r.project, r.current.Name, "metadata,status.release.phase")
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			return r.failChildResourceMissing(ebsv1.BuildStagePublish, ConditionPublishSucceed, "RpmRepo")
+			return r.failChildResourceMissing(ConditionPublishSucceed, "RpmRepo")
 		}
 		return controller.ReconcileResult{}, classifyReadError(err)
 	}
@@ -207,49 +170,40 @@ func (r *reconciler) processingPublish() (controller.ReconcileResult, error) {
 	if release == nil || (release.Phase != ebsv1.RpmRepoReleaseReady && release.Phase != ebsv1.RpmRepoReleaseFailed) {
 		return controller.ReconcileResult{}, nil
 	}
-	succeeded := release.Phase == ebsv1.RpmRepoReleaseReady
-	if succeeded && publishes(r.current) {
+	if release.Phase == ebsv1.RpmRepoReleaseFailed {
+		return r.finish(ebsv1.BuildFailed, ConditionPublishSucceed, ReasonPublishFailed,
+			fmt.Errorf("release of Build %s/%s failed", r.project, r.current.Name))
+	}
+	if publishes(r.current) {
 		if outcome := r.ensureBuildResult(); !outcome.ready {
 			return outcome.result(), outcome.err
 		}
 	}
-	target := r.current.DeepCopy()
-	target.Status.Stage = ebsv1.BuildStagePublish
-	target.Status.EndTime = r.now
-	merged, intent := r.withCondition(target.Status.Conditions, ConditionPublishSucceed, conditionStatus(succeeded), publishResultReason(succeeded))
-	target.Status.Conditions = merged
-	write := writeIntent{
-		uid: target.UID, phase: target.Status.Phase, stage: target.Status.Stage,
-		setEndTime: true, endTime: r.now,
-		setConditions: true, conditions: merged, conditionIntents: []conditionIntent{intent},
-	}
-	if !succeeded {
-		target.Status.Phase = ebsv1.BuildFailed
-		write.phase = target.Status.Phase
-		return r.apply(target, write, controller.NewPermanentError(
-			fmt.Errorf("release of Build %s/%s failed", target.Namespace, target.Name)))
-	}
-	target.Status.Phase = ebsv1.BuildSuccess
-	write.phase = target.Status.Phase
-	return r.apply(target, write, nil)
+	return r.finish(ebsv1.BuildSuccess, ConditionPublishSucceed, ReasonPublishSucceeded, nil)
 }
 
-// failChildResourceMissing records a direct dependency that disappeared while the Build was processing.
-func (r *reconciler) failChildResourceMissing(stage ebsv1.BuildStage, conditionType, kind string) (controller.ReconcileResult, error) {
-	log.Printf("controller=%s key=%q uid=%q phase=%q stage=%q reason=ChildResourceMissing resource=%s name=%q", Name, r.key, r.current.UID, r.current.Status.Phase, r.current.Status.Stage, kind, r.current.Name)
+func (r *reconciler) failChildResourceMissing(conditionType, kind string) (controller.ReconcileResult, error) {
+	build := r.current
+	log.Printf("controller=%s key=%q uid=%q phase=%q stage=%q reason=ChildResourceMissing resource=%s name=%q", Name, r.key, build.UID, build.Status.Phase, build.Status.Stage, kind, build.Name)
+	return r.finish(ebsv1.BuildFailed, conditionType, ReasonChildResourceMissing,
+		fmt.Errorf("%s %s/%s is missing while Build is in %s/%s", kind, r.project, build.Name, build.Status.Phase, build.Status.Stage))
+}
+
+// finish preserves the current stage. Report a business error only after the terminal write is confirmed.
+func (r *reconciler) finish(phase ebsv1.BuildPhase, conditionType, reason string, outcomeErr error) (controller.ReconcileResult, error) {
 	target := r.current.DeepCopy()
-	target.Status.Phase = ebsv1.BuildFailed
-	target.Status.Stage = stage
+	target.Status.Phase = phase
 	target.Status.EndTime = r.now
-	merged, intent := r.withCondition(target.Status.Conditions, conditionType, metav1.ConditionFalse, ReasonChildResourceMissing)
+	merged, intent := r.withCondition(target.Status.Conditions, conditionType, conditionStatus(phase == ebsv1.BuildSuccess), reason)
 	target.Status.Conditions = merged
-	write := writeIntent{
-		uid: target.UID, phase: target.Status.Phase, stage: target.Status.Stage,
+	if outcomeErr != nil {
+		outcomeErr = controller.NewPermanentError(outcomeErr)
+	}
+	return r.apply(target, writeIntent{
+		uid: target.UID, phase: phase, stage: target.Status.Stage,
 		setEndTime: true, endTime: r.now,
 		setConditions: true, conditions: merged, conditionIntents: []conditionIntent{intent},
-	}
-	return r.apply(target, write, controller.NewPermanentError(
-		fmt.Errorf("%s %s/%s is missing while Build is in %s/%s", kind, r.project, r.current.Name, r.current.Status.Phase, stage)))
+	}, outcomeErr)
 }
 
 // withCondition merges one result condition and returns the intent entry describing the written fields.
@@ -266,31 +220,27 @@ func (r *reconciler) withCondition(conditions []metav1.Condition, condType strin
 
 // aggregateSpecResults reports whether every spec of a completed BuildInfo succeeded. An empty result set is a
 // failure: a completed BuildInfo must describe every target spec of the build.
-func aggregateSpecResults(specStatus ebsv1.SpecResults) (bool, string) {
-	if specStatus.Len() == 0 {
-		return false, ""
-	}
-	names := make([]string, 0, specStatus.Len())
-	for name := range specStatus {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	allSucceeded := true
-	for _, name := range names {
-		status := specStatus[name]
-		if status.Status == ebsv1.SpecSkipped {
-			// Report the failed seed, even when a skipped dependent sorts first.
-			allSucceeded = false
+func aggregateSpecResults(results ebsv1.SpecResults) (bool, string) {
+	allSucceeded := len(results) > 0
+	var firstKey string
+	foundFailure := false
+	for key, result := range results {
+		if result.Status == ebsv1.SpecSucceeded {
 			continue
 		}
-		if status.Status != ebsv1.SpecSucceeded {
-			if status.SpecName != "" {
-				return false, status.SpecName
-			}
-			return false, name
+		allSucceeded = false
+		// Keep the first failing key in lexical order, ignoring skipped dependents.
+		if result.Status != ebsv1.SpecSkipped && (!foundFailure || key < firstKey) {
+			firstKey, foundFailure = key, true
 		}
 	}
-	return allSucceeded, ""
+	if !foundFailure {
+		return allSucceeded, ""
+	}
+	if name := results[firstKey].SpecName; name != "" {
+		return false, name
+	}
+	return false, firstKey
 }
 
 func conditionStatus(succeeded bool) metav1.ConditionStatus {
@@ -305,11 +255,4 @@ func buildResultReason(succeeded bool) string {
 		return ReasonBuildSucceeded
 	}
 	return ReasonBuildFailed
-}
-
-func publishResultReason(succeeded bool) string {
-	if succeeded {
-		return ReasonPublishSucceeded
-	}
-	return ReasonPublishFailed
 }

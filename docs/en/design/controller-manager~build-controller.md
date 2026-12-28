@@ -162,7 +162,11 @@ Idempotency in creation phases cannot distinguish “never created” from “cr
 
 This version does not inspect earlier children, add annotations, or run periodic full-chain checks. Phase/stage records steps completed previously, not continued existence of those children. Child Controllers must still check their own runtime dependencies.
 
-Read Project only when Snapshot is NotFound: call `GetProject(Build.metadata.namespace)` once, construct Snapshot from that response's `spec.defaultRef` and `spec.packageRepos` filtered under B.2, and create it. An existing Snapshot requires no Project read or spec overwrite. `GetProject` NotFound is permanent: create no child and do not write `Build.status`.
+Read-only requests use `includeFields` and retain metadata for identity, deletion and version checks. Read the full Build before updating it or confirming an unknown Build write outcome.
+
+- Snapshot creation reads `defaultRef`, `packageURLTemplate` and `packageRepos` from one Project response (filtering under B.2). BuildInfo creation reads only `distro`, `bootstrapRepos` and `buildPayload`. An existing child requires no Project read. A missing Project is a permanent error without child creation or Build status changes.
+- Poll Snapshot and BuildInfo for metadata and phase only. Only incremental builds fetch repository names, URLs and resolution statuses after Snapshot becomes Active. Aggregation fetches `specResults` after BuildInfo reaches Completed. Recheck UID and phase before using either response. Historical seed selection and BuildResult merging read their required inputs directly.
+- Read metadata only for the latest published Build, RpmRepo/BuildInfo existence checks and child deletion. In addition to metadata, repository inheritance needs only repository UID and content URL, publication polling needs `release.phase`, and cleanup readiness needs conditions.
 
 ## 5. Reconcile flow
 
@@ -232,17 +236,10 @@ Only when BuildInfo is absent, read Project and `Config/build-target`, resolve t
 ### 5.4 Processing/build
 
 - Read BuildInfo as in Section 4. On absence, write Failed/build and stop. Wait while Pending/Processing. `BuildInfo.status.phase=Failed` takes precedence over specResults aggregation: write `Build.status.phase=Failed`, `stage=build`, `endTime`, and `BuildSucceed=False/reason=BuildPayloadParseFailed` in one status update. Use that same fixed phrase as message; retain configuration details in BuildInfo's condition message. Neither single nor non-single may enter publish or override this outcome using successful specs or the publish flag. Follow Section 7 and protect external Aborted.
-- Shared aggregation rule: `specResults` must be nonempty and every entry must have `status == Succeeded`. An empty build set, missing result, or non-Succeeded result means failure. Map iteration order must not affect the outcome; B.4's Completed contract guarantees target-spec completeness.
-- For `Build.spec.buildType=single`:
-  - Aggregate failure (build or install not Succeeded): write `phase=Failed`, `stage=build`, `endTime`, and `BuildSucceed=False/BuildFailed`.
-  - Aggregate success: finish directly with `phase=Success`, `stage=build`, `endTime`, and `BuildSucceed=True/BuildSucceeded`.
-- For non-single:
-  - Set `BuildSucceed` from aggregation: `True/BuildSucceeded` or `False/BuildFailed`.
-  - This condition records whether all target specs' build and install dependencies succeeded; it is not a publication gate.
-  - With `Build.spec.publish=false`, write `phase=Success` or `Failed` according to `BuildSucceed`, `stage=build`, `endTime`, and the calculated condition.
-  - Otherwise write `stage=publish` and the calculated `BuildSucceed`; retain `phase=Processing` while waiting for RpmRepo's release outcome.
-
-Neither single nor non-single with `publish=false` writes `PublishSucceed` or waits for publication. Section 4 still governs dependency reads and absence at phase entry.
+- Under the Completed contract in B.4, success requires nonempty `specResults` with every entry `Succeeded`. Scan once without sorting. A `Skipped` entry prevents success but is not a diagnostic candidate. Among non-successful, non-skipped entries, report the `specName` of the lexically smallest key, falling back to the key itself. Leave the diagnostic empty if there is no candidate.
+- Record `BuildSucceed` as `True/BuildSucceeded` or `False/BuildFailed`.
+  - Single builds and builds with `publish=false` finish in `stage=build`. Write `phase=Success` or `Failed` and `endTime` without writing `PublishSucceed` or waiting for publication.
+  - Non-single builds with publishing enabled remain in `phase=Processing` and enter `stage=publish` regardless of aggregation success. Wait for the RpmRepo release outcome.
 
 ### 5.5 Processing/publish
 
@@ -419,7 +416,7 @@ BaseController guarantees that only one worker reconciles `{namespace}/{name}` a
 
 The terminal/deleting guards here apply to normal business-status writes. Finalizer metadata updates use Section 5.7's dedicated confirmation rules and must not be skipped by these guards.
 
-Build Controller, child Controllers, and external abort flows can update the same object:
+Build completion, publication and prerequisite failures share the same terminal write. Preserve the current stage and commit phase, endTime and the corresponding condition together. When a business error is permanent, return it only after confirming the write; otherwise follow the conflict or recovery rules below.
 
 - Before each Build status write, GET the latest Build again and compare it with the entry object used for the decision, in this order:
   - NotFound, different UID, terminal state, or nonempty `metadata.deletionTimestamp`: discard the write, end the old cycle, return zero result + `nil`.
@@ -636,19 +633,18 @@ package build
 type Client interface {
     // Project-scoped reads.
     // GetProject supplies Snapshot inputs and BuildInfo image resolution, bootstrapRepos, and buildPayload.
-    GetProject(ctx context.Context, project string) (*v1.Project, error)
+    GetProject(ctx context.Context, project, fields string) (*v1.Project, error)
     // GetBuildTargetContent reads the image mapping needed to create BuildInfo.
     GetBuildTargetContent(ctx context.Context) (*v1.BuildTargetContent, error)
-    GetBuild(ctx context.Context, project, name string) (*v1.Build, error)
+    GetBuild(ctx context.Context, project, name, fields string) (*v1.Build, error)
     // GetLastPublishedBuild returns the last successfully published Build.
     // See A.2 for project scope and filtering.
     GetLastPublishedBuild(ctx context.Context, project, arch string) (*v1.Build, error)
     // Incremental reads baseBuildRef children after Snapshot Active to calculate repository seeds.
     UpdateBuild(ctx context.Context, obj *v1.Build) (*v1.Build, error)
-    GetSnapshot(ctx context.Context, project, name string) (*v1.Snapshot, error)
-    GetRpmRepo(ctx context.Context, project, name string) (*v1.RpmRepo, error)
-    GetBuildInfo(ctx context.Context, project, name string) (*v1.BuildInfo, error)
-    GetResultSnapshot(ctx context.Context, project, name string) (*v1.Snapshot, error)
+    GetSnapshot(ctx context.Context, project, name, fields string) (*v1.Snapshot, error)
+    GetRpmRepo(ctx context.Context, project, name, fields string) (*v1.RpmRepo, error)
+    GetBuildInfo(ctx context.Context, project, name, fields string) (*v1.BuildInfo, error)
     GetBuildResult(ctx context.Context, project, name string, metadataOnly bool) (*v1.BuildResult, error)
 
     // Child creation (create-only).
