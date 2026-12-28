@@ -31,7 +31,7 @@ func (s *RpmMetaSources) FindProvider(
 	constraint ebsv1.VersionConstraint,
 	prefer []string,
 ) (ProviderSelection, bool) {
-	for _, src := range s.layers() {
+	for src := range s.layers {
 		if selected := GetProvideInfo(name, src, prefer, constraint); selected.Provider.SpecName != "" {
 			return selected, true
 		}
@@ -48,7 +48,7 @@ func GetProvideInfo(name string, src *RpmMetaSource, prefer []string, constraint
 	}
 	// An unversioned Provides matches by name regardless of the requested version. Only versioned capabilities are
 	// compared against constraints.
-	filtered := make(map[string]ProvideEntry, len(candidates))
+	names := make([]string, 0, 4)
 	for rpmName, entry := range candidates {
 		if entry.Version != "" {
 			ok, err := VersionSatisfies(entry.Version, constraint)
@@ -56,27 +56,24 @@ func GetProvideInfo(name string, src *RpmMetaSource, prefer []string, constraint
 				continue
 			}
 		}
-		filtered[rpmName] = entry
+		if len(candidates) == 1 {
+			return ProviderSelection{Provider: entry, RPMName: baseName(rpmName), Reason: SelectionSingle}
+		}
+		names = append(names, rpmName)
 	}
-	switch len(filtered) {
+	switch len(names) {
 	case 0:
 		return ProviderSelection{}
 	case 1:
-		for rpmName, entry := range filtered {
-			return ProviderSelection{Provider: entry, RPMName: baseName(rpmName), Reason: SelectionSingle}
-		}
+		return ProviderSelection{Provider: candidates[names[0]], RPMName: baseName(names[0]), Reason: SelectionSingle}
 	}
 	// Sort candidate names for deterministic tie-breaking.
-	names := make([]string, 0, len(filtered))
-	for rpmName := range filtered {
-		names = append(names, rpmName)
-	}
 	sort.Strings(names)
 	// Match prefer entries in order against normalized RPM names.
 	for _, want := range prefer {
 		for _, rpmName := range names {
 			if baseName(rpmName) == want {
-				return ProviderSelection{Provider: filtered[rpmName], RPMName: want, Reason: SelectionPrefer}
+				return ProviderSelection{Provider: candidates[rpmName], RPMName: want, Reason: SelectionPrefer}
 			}
 		}
 	}
@@ -89,13 +86,13 @@ func GetProvideInfo(name string, src *RpmMetaSource, prefer []string, constraint
 		return src.RpmByName[rpmName].Version
 	}
 	bestName := names[0]
-	best := filtered[bestName]
+	best := candidates[bestName]
 	bestVersion := rankVersion(bestName, best)
 	if bestVersion == "" {
 		return ProviderSelection{}
 	}
 	for _, rpmName := range names[1:] {
-		entry := filtered[rpmName]
+		entry := candidates[rpmName]
 		version := rankVersion(rpmName, entry)
 		if version == "" {
 			return ProviderSelection{}
@@ -112,7 +109,7 @@ func GetProvideInfo(name string, src *RpmMetaSource, prefer []string, constraint
 // Available checks each layer for a matching provide, then for an RPM with the requested name and version. A miss
 // continues to the next layer.
 func (s *RpmMetaSources) Available(name string, constraint ebsv1.VersionConstraint) bool {
-	for _, src := range s.layers() {
+	for src := range s.layers {
 		if GetProvideInfo(name, src, nil, constraint).Provider.SpecName != "" {
 			return true
 		}

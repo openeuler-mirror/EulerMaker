@@ -42,7 +42,7 @@ type cleanupFake struct {
 	afterList  func(string)
 }
 
-func (f *cleanupFake) GetRpmRepo(context.Context, string, string) (*ebsv1.RpmRepo, error) {
+func (f *cleanupFake) GetRpmRepo(context.Context, string, string, string) (*ebsv1.RpmRepo, error) {
 	if f.repoErr != nil {
 		return nil, f.repoErr
 	}
@@ -408,7 +408,7 @@ type branchesCleanupFake struct {
 	jobLists     int
 }
 
-func (f *branchesCleanupFake) GetRpmRepo(context.Context, string, string) (*ebsv1.RpmRepo, error) {
+func (f *branchesCleanupFake) GetRpmRepo(context.Context, string, string, string) (*ebsv1.RpmRepo, error) {
 	if f.repoErr != nil {
 		return nil, f.repoErr
 	}

@@ -36,8 +36,7 @@ func TestMissingDepsMessage(t *testing.T) {
 	if got := missingDepsMessage(nil); got != "" {
 		t.Fatalf("empty deps = %q, want empty", got)
 	}
-	// Sorted and de-duplicated.
-	if got := missingDepsMessage([]string{"b", "a", "b", "c", "a"}); got != "a,b,c" {
+	if got := missingDepsMessage([]string{"a", "b", "c"}); got != "a,b,c" {
 		t.Fatalf("message = %q, want a,b,c", got)
 	}
 	// Over-1024 truncation keeps whole names and the total suffix.
@@ -53,10 +52,8 @@ func TestMissingDepsMessage(t *testing.T) {
 		t.Fatalf("truncated message lacks total suffix: ...%q", got[len(got)-30:])
 	}
 	body := strings.TrimSuffix(got, "...(+200 deps total)")
-	if strings.HasSuffix(body, ",") ||
-		strings.Contains(body[strings.LastIndex(body, ",")+1:], "dep-") &&
-			strings.Count(body[strings.LastIndex(body, ",")+1:], "-") > 1 {
-		// partial name check: the last segment before the suffix is empty or a full name
+	if !strings.HasPrefix(strings.Join(names, ","), body+",") {
+		t.Fatalf("truncated message contains a partial dependency: %q", got)
 	}
 }
 

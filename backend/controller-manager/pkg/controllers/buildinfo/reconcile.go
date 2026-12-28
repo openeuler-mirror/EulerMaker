@@ -374,7 +374,8 @@ func (c *Controller) releaseFailedGuard(
 	ctx context.Context,
 	round *reconcileRound,
 ) (bool, controller.ReconcileResult, error) {
-	repo, err := c.client.GetRpmRepo(ctx, round.current.Namespace, round.current.Name)
+	const fields = "metadata,status.release.phase,status.repository.contentURL,status.repository.sourceJobNames"
+	repo, err := c.client.GetRpmRepo(ctx, round.current.Namespace, round.current.Name, fields)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			// A missing RpmRepo may still be created by the Build controller.

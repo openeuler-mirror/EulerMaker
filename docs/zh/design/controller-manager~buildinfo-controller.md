@@ -487,7 +487,7 @@ buildSet = buildSet ∪ direct                                                # 
 扩散包首次派发先执行上述种子检查。通过后，一个 spec S 的依赖满足，当且仅当**两个条件同时满足**：
 
 1. **上游 spec 全部终态（Succeeded/InstallFailed/PrepareFailed/BuildFailed/RpmDependsMissing/ArchUnsupported/Skipped）**：`Cache.dcgDict.nodes[S].InDep ∪ Cache.dcgDict.nodes[S].InstallInDep`（build/install 边合并后的上游全集）中的所有上游 spec 均达终态。全部 `Succeeded` → 正常路径；存在 `Failed` 上游 → **不做上游级产物可用性裁决**（已下发的下游重建取消见 6.4.2；未下发的下游 Failed 上游跳过——失败的 Job 产物凭据不存在），其影响统一经下方条件 2 的依赖存在性裁决表达（缺失 → **S 自身**标 `RpmDependsMissing`，不创建 Job）——**自判非传播**（不沿 outDep 递归标记，其下游在各自判定时逐跳传导），见 E-17。
-2. **构建依赖统一可用性裁决**：S 的全部 `buildRequires`（取自本轮组装的 specDepends（B.11），剔除 `buildRemoves` 排除项）逐项在 RpmMetaSources 分层缓存中可查到（先 RpmRepo 层、后 BootstrapRepo 层按声明顺序兜底，两阶段匹配：provide 能力名反查 → rpm 名兜底，见 C.1；缓存机制见 B.10），且满足对应 `VersionConstraint` 版本约束。发布确认门禁通过（Succeeded 直接上游产物已发布，6.4.5）、Failed 上游不再产出 → 此时仍不可用即**真缺失**，标 `RpmDependsMissing`（message 记缺失依赖名），不创建 Job——依赖存在（上轮/v1 产物、替代提供方或 bootstrap 基础包已可用）则照常下发（best-effort）。仓库查询及元数据读取错误统一按 B.10 分类处理，未完成读取时依赖裁决保持待定；contentURL 为空（首轮/全量构建本轮首个物理版本物化前，B.4）为正常空态——RpmRepo 层无 XML 可解析、视为空数据源，分层查询自然短路至 BootstrapRepo 层照常裁决，不构成待定、不计入失败计数。install 依赖不参与本校验（不阻断下发，残余由 6.4.6 运行期 install 校验兜底）；install 边仅承担构建排序（把提供方纳入本批构建，见 C.1）。
+2. **构建依赖统一可用性裁决**：S 的全部 `buildRequires`（取自本轮组装的 specDepends（B.11），剔除 `buildRemoves` 排除项）逐项在 RpmMetaSources 分层缓存中可查到（先 RpmRepo 层、后 BootstrapRepo 层按声明顺序兜底，两阶段匹配：provide 能力名反查 → rpm 名兜底，见 C.1；缓存机制见 B.10），且满足对应 `VersionConstraint` 版本约束。发布确认门禁通过（Succeeded 直接上游产物已发布，6.4.5）、Failed 上游不再产出 → 此时仍不可用即**真缺失**，标 `RpmDependsMissing`（只对实际缺失的依赖名按字典序排序一次，直接用于 message），不创建 Job——依赖存在（上轮/v1 产物、替代提供方或 bootstrap 基础包已可用）则照常下发（best-effort）。仓库查询及元数据读取错误统一按 B.10 分类处理，未完成读取时依赖裁决保持待定；contentURL 为空（首轮/全量构建本轮首个物理版本物化前，B.4）为正常空态——RpmRepo 层无 XML 可解析、视为空数据源，分层查询自然短路至 BootstrapRepo 层照常裁决，不构成待定、不计入失败计数。install 依赖不参与本校验（不阻断下发，残余由 6.4.6 运行期 install 校验兜底）；install 边仅承担构建排序（把提供方纳入本批构建，见 C.1）。
 
 > **spec 级依赖边推导**（dcgDict 构建依据）：spec S 依赖 spec U，当且仅当 S 的 `buildRequires`（build 边）或 install 依赖集（install 边，见 C.1）声明的 RPM 名命中了 U 的 `provides` 产出的 RPM 名（版本感知反查：providesInfo + prefer + 版本约束过滤；算法细则见 C.1）。由此得到 `outDep[S]`（S 的下游，两类边合并）、`inDep[S]`（S 的 build 边上游）与 `installInDep[S]`（S 的 install 边上游）。
 >
@@ -978,7 +978,7 @@ type Client interface {
 
     // 只读依赖
     GetBuild(ctx context.Context, project, name string) (*ebsv1.Build, error)
-    GetRpmRepo(ctx context.Context, project, name string) (*ebsv1.RpmRepo, error)
+    GetRpmRepo(ctx context.Context, project, name, fields string) (*ebsv1.RpmRepo, error)
     GetSnapshot(ctx context.Context, project, name string, includeFields ...string) (*ebsv1.Snapshot, error)
     GetProject(ctx context.Context, project string) (*ebsv1.Project, error)
     GetScript(ctx context.Context, name string) (*ebsv1.Script, error)
@@ -992,6 +992,8 @@ type Client interface {
 ```
 
 资源访问路径与用途统一见 B.1。HTTP 实现复用共享 client 的 `Get` / `GetWithFields` / `ListPage` / `ListProjectPageWithFields` / `Create` / `UpdateStatus` / `PostSubresource` 等能力；写请求使用对象 `metadata.resourceVersion` 触发乐观锁。Config 的业务内容由 apiserver 在创建、更新时完整校验，类型化适配方法负责读取、响应校验和反序列化，本轮新 Job 共享已解析配置。
+
+父 Build 只读取 `metadata`、`spec.buildType/arch/packages/priority` 和 `status.phase`。RpmRepo 在正常调谐时读取 `metadata`、`status.release.phase`、`status.repository.contentURL` 和 `status.repository.sourceJobNames`；删除时只读取 `metadata` 和 `status.conditions` 确认 `CleanupReady`。投影不改变对象身份校验和读取失败处理。
 
 `ListJobs` 与 `ListOldJobs` 共用分页读取和响应校验；不传字段选择时返回完整对象。调谐回填的 Job LIST 和创建冲突、结果未知时的确认 GET 使用 `includeFields=metadata,spec.payload,status.phase,status.result`，保留来源、代次、最新 Job 判定与安装缺依赖信息。`cleanup.go` 按第 3 节的字段投影和完整分页规则组合清理目标，保留列表对象供条件写入使用。
 
@@ -1386,12 +1388,10 @@ type RpmMetaSources struct {
 - `name` → rpm 名（`RpmByName` key；同源内同名不同 arch 并存时取目标 arch 条目）；
 - `version` = `epoch:version-release` 拼接（版本约束比较输入）；
 - `specName` 由 `sourcerpm` 派生：剥离 `-<version>-<release>.src.rpm` 后缀；sourcerpm 缺失/异常时以 rpm 名兜底。Artifact Manager 物化侧的 RPM 归属提取规则见 [Artifact Manager 设计](artifact-manager.md) 8.7 第 5 步；
-- `provides` → map[string]string（能力名 → 版本）：合并 `rpm:provides/rpm:entry` 和 `format/file`，文件路径使用所属 RPM 的完整版本。普通文件以及带 `type="dir"`、`type="ghost"` 的条目均按路径建立提供能力；同名路径使用文件条目的 RPM 版本。完成架构和同名 RPM 版本筛选后，再生成 `ProvidesInfo`，供过程仓及 bootstrap 仓的路径依赖匹配共用。
-- `requires` → map[string]VersionConstraint（XML requires 条目的 flags/ver 映射为 VersionConstraint）。
+- `provides` 合并 `rpm:provides/rpm:entry` 与 `format/file`。普通文件、目录和 ghost 路径使用所属 RPM 的完整版本，覆盖同名能力。
+- `requires` 将 XML 条目的 flags 和版本映射为 `VersionConstraint`。
 
-解析完成即生成该来源的 `RpmByName` 与 `ProvidesInfo` 两个索引。
-
-`RpmMeta` 定义于 `pkg/controllers/buildinfo/rpmver/rpmcache.go`，属于控制器内部类型而非公共 API；其字段各消费点：`version`（epoch:ver-rel，版本约束比较输入）、`specName`（产出方 spec 名；步骤 0 扩散中用于归属 rpm 至 spec——`specName ∈ 本轮全量 specDepends` 即本工程产出 rpm，定位其 provides/requires；**仅 RpmRepo 层参与该判定**，bootstrap 层为外部上游包、其 sourcerpm 派生 specName 可能与 specDepends 同名，不得据此误判为本工程产出）、`provides`（map[string]string，生成 providesInfo 反查索引；步骤 0 扩散的 provides 收集来源）、`requires`（map[string]VersionConstraint，rpm 元数据 Requires 声明，安装期依赖；步骤 0 扩散的 requires 交集扫描来源，数据源为 RpmMetaSources RpmRepo 层（含继承版本），见 6.2.2）。
+先按 RPM 名筛选：目标架构优先于 noarch，同架构取最高版本，相等或不可比较时保留首条。只为入选 RPM 建立 `RpmByName` 和 `ProvidesInfo`，分别用于 RPM 名回退和能力反查。仅过程仓保留每个 RPM 的 `Provides`、`Requires`，供增量扩散和安装依赖建图使用（6.2.2）。Bootstrap 仓即使有同名 spec，也不据此判定为本工程产出。
 
 **填充 / 刷新 / 失效**：
 
@@ -1482,23 +1482,12 @@ Snapshot 固定 url/commit 只保证源码输入不变，不保证任意宏展�
 
 > Go 落地点：`dcg.go` / `rpmrepo.go` / `rpmcache.go`。
 
-**providesInfo 生成**：输入为各来源 XML 解析产物（B.10：每个 `rpmMetaSource` 解析时独立生成 `ProvidesInfo`，来源间不合并），输出二级索引 `{provide能力名: {rpm名: {version, specName}}}`：
-
-```go
-providesInfo := map[string]map[string]ProvideEntry{}
-for rpmName, meta := range source.RpmByName {
-    for provideName, version := range meta.Provides {
-        providesInfo[provideName][rpmName] = ProvideEntry{Version: version, SpecName: meta.SpecName}
-    }
-}
-```
-
-同一 provide 能力名被多个 rpm 提供时逐条登记；生成过程遇数据异常视同该来源 XML 解析失败（B.10 错误语义：连续达到解析失败阈值才按 E-29 收口，未达阈值等待下一轮，不误标 Failed）。
+**提供方索引**：每个来源独立维护 `ProvidesInfo[能力名][RPM 名] = {Version, SpecName}`，保留同一能力的所有提供方。查询按优先级直接遍历各层，不合并索引或复制来源列表。XML 解析失败沿用 B.10 的连续失败阈值和 E-29 收敛规则。
 
 **建边反查选择链**：对 spec S 的每条 buildRequire `(name, versionConst)`，在 RpmMetaSources 分层缓存中**逐层执行同一选择链**（先 RpmRepo 层、后 BootstrapRepo 层按声明顺序，任一层命中即以该层结果为准——层间短路，与构建环境 repo 优先级对齐，B.10）：在当前层的 providesInfo 中查 `name` 的候选集，按以下顺序裁决提供方：
 
 1. **版本约束过滤**：有版本的 `Provides` 按 `VersionConstraint` 中非空的 gt/ge/eq/le/lt 约束逐项比较；无版本的 `Provides` 仅按能力名匹配，不比较提供方 RPM 包版本；0 候选 → 未命中。
-2. **单候选**：1 候选 → 直选。
+2. **单候选**：仅一个候选满足约束时直接选用。多个候选只收集匹配的 RPM 名，按字典序排序以稳定处理同名归一化和版本并列。
 3. **prefer 命中**：多候选时按 BuildInfo `spec.buildPayload` 的 `prefer` 列表**顺序**匹配——候选 key 先按 `@` 前 base 名归一化（无 `@` 的 key base 名即自身），首个命中 prefer 项的候选即中选；无命中进入下一步。
 4. **最高版本**：迭代候选，`vrCompare(当前最高, "LT", 候选)` 为真则替换最高；有版本的 `Provides` 使用能力版本排序，无版本的 `Provides` 使用提供方 RPM 包版本排序。若排序所需版本仍为空串（S3 脏数据），该 provide 整体判未命中；此查询级判定不计入 E-29 就绪性失败计数。
 

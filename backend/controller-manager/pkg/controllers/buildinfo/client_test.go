@@ -54,8 +54,8 @@ func TestGetScriptReadsOnlyMetadata(t *testing.T) {
 	}
 }
 
-func TestCleanupTypedReads(t *testing.T) {
-	for _, resource := range []string{"jobs", "buildgraphs", "rpmrepos"} {
+func TestProjectedReads(t *testing.T) {
+	for _, resource := range []string{"jobs", "buildgraphs", "builds"} {
 		t.Run(resource, func(t *testing.T) {
 			missing := false
 			client := &apiClient{client: cleanupPages{get: func(gvr schema.GroupVersionResource,
@@ -66,6 +66,8 @@ func TestCleanupTypedReads(t *testing.T) {
 					wantFields = "metadata,spec.payload,status.phase,status.result"
 				case "buildgraphs":
 					wantFields = "metadata"
+				case "builds":
+					wantFields = "metadata,spec.buildType,spec.arch,spec.packages,spec.priority,status.phase"
 				}
 				if gvr.Resource != resource || project != "project" || name != "child" || fields != wantFields {
 					t.Fatalf("unexpected read: %v %s/%s fields=%q", gvr, project, name, fields)
@@ -77,8 +79,8 @@ func TestCleanupTypedReads(t *testing.T) {
 				switch resource {
 				case "buildgraphs":
 					return &ebsv1.BuildGraph{ObjectMeta: metadata}, nil
-				case "rpmrepos":
-					return &ebsv1.RpmRepo{ObjectMeta: metadata}, nil
+				case "builds":
+					return &ebsv1.Build{ObjectMeta: metadata}, nil
 				default:
 					return &ebsv1.Job{ObjectMeta: metadata}, nil
 				}
@@ -91,8 +93,8 @@ func TestCleanupTypedReads(t *testing.T) {
 					_, err = client.GetJob(ctx, "project", "child")
 				case "buildgraphs":
 					_, err = client.GetBuildGraph(ctx, "project", "child", true)
-				case "rpmrepos":
-					_, err = client.GetRpmRepo(ctx, "project", "child")
+				case "builds":
+					_, err = client.GetBuild(ctx, "project", "child")
 				}
 				return err
 			}
@@ -104,6 +106,37 @@ func TestCleanupTypedReads(t *testing.T) {
 				t.Fatalf("missing resource error=%v", err)
 			}
 		})
+	}
+}
+
+func TestRpmRepoGuardProjections(t *testing.T) {
+	ctx := context.Background()
+	info := testBuildInfoObj(ebsv1.BuildInfoProcessing)
+	want := "metadata,status.release.phase,status.repository.contentURL,status.repository.sourceJobNames"
+	missing := false
+	client := &apiClient{client: cleanupPages{get: func(gvr schema.GroupVersionResource,
+		project, name, fields string) (runtime.Object, error) {
+		if gvr.Resource != "rpmrepos" || project != info.Namespace || name != info.Name || fields != want {
+			t.Fatalf("unexpected read: %v %s/%s fields=%q, want %q", gvr, project, name, fields, want)
+		}
+		if missing {
+			return nil, apierrors.NewNotFound(gvr.GroupResource(), name)
+		}
+		return &ebsv1.RpmRepo{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: project, UID: "uid", ResourceVersion: "1",
+		}}, nil
+	}}}
+	c := &Controller{client: client}
+	round := &reconcileRound{current: info}
+	if stop, _, err := c.releaseFailedGuard(ctx, round); err != nil || stop || !round.rpmRepoHeld {
+		t.Fatalf("release guard: stop=%v held=%v err=%v", stop, round.rpmRepoHeld, err)
+	}
+	want = "metadata,status.conditions"
+	for _, absent := range []bool{false, true} {
+		missing = absent
+		if ready, err := checkCleanupRepository(ctx, client, info.Namespace, info.Name); err != nil || ready != absent {
+			t.Fatalf("cleanup guard: absent=%v ready=%v err=%v", absent, ready, err)
+		}
 	}
 }
 

@@ -70,15 +70,15 @@ func archSupported(depend *specparse.SpecDepend, arch string) bool {
 	return false
 }
 
-// missingBuildRequires returns unavailable build requirements, excluding buildRemoves, in sorted order without
-// duplicates.
+// Only missing dependencies need a stable order for diagnostics.
 func missingBuildRequires(depend *specparse.SpecDepend, sources *rpmver.RpmMetaSources) []string {
 	var missing []string
-	for _, name := range sortedConstKeys(depend.BuildRequires, depend.BuildRemoves) {
-		if !sources.Available(name, depend.BuildRequires[name]) {
+	for name, constraint := range depend.BuildRequires {
+		if _, removed := depend.BuildRemoves[name]; !removed && !sources.Available(name, constraint) {
 			missing = append(missing, name)
 		}
 	}
+	slices.Sort(missing)
 	return missing
 }
 

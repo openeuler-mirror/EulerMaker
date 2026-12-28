@@ -347,7 +347,11 @@ func TestPrimaryFileProviders(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("selected RPM provides = %v, want %v", got, want)
 	}
-	for _, sources := range []*RpmMetaSources{{RepoLayer: src}, {BootstrapLayer: []*RpmMetaSource{src}}} {
+	bootstrap := &RpmMetaSources{}
+	if err := bootstrap.EnsureBootstrapLayers(context.Background(), f.fetch, []string{"http://repo"}, "aarch64"); err != nil {
+		t.Fatal(err)
+	}
+	for _, sources := range []*RpmMetaSources{{RepoLayer: src}, bootstrap} {
 		for name, provides := range want {
 			for provide, version := range provides {
 				selected, ok := sources.FindProvider(provide, ebsv1.VersionConstraint{EQ: version}, nil)
@@ -409,6 +413,9 @@ func TestEnsureBootstrapLayersOnce(t *testing.T) {
 	}
 	s := &RpmMetaSources{}
 	urls := []string{"http://repo", "http://repo2"}
+	if err := s.EnsureBootstrapLayers(context.Background(), counting, urls, "x86_64"); err == nil || s.BootstrapLayer != nil {
+		t.Fatalf("partially loaded bootstrap: layers=%v err=%v", s.BootstrapLayer, err)
+	}
 	f["http://repo2/repodata/repomd.xml"] = f["http://repo/repodata/repomd.xml"]
 	f["http://repo2/repodata/abc-primary.xml.gz"] = f["http://repo/repodata/abc-primary.xml.gz"]
 	if err := s.EnsureBootstrapLayers(context.Background(), counting, urls, "x86_64"); err != nil {
@@ -417,6 +424,9 @@ func TestEnsureBootstrapLayersOnce(t *testing.T) {
 	if len(s.BootstrapLayer) != 2 || s.BootstrapLayer[0].URL != "http://repo" ||
 		s.BootstrapLayer[1].URL != "http://repo2" {
 		t.Fatalf("bootstrap layers not in declaration order: %+v", s.BootstrapLayer)
+	}
+	if rpm := s.BootstrapLayer[0].RpmByName["glibc"]; rpm.Provides != nil || rpm.Requires != nil || rpm.Version != "0:2.36-4" {
+		t.Fatalf("unexpected bootstrap RPM metadata: %+v", rpm)
 	}
 	first := calls
 	if err := s.EnsureBootstrapLayers(context.Background(), counting, urls, "x86_64"); err != nil {
@@ -466,6 +476,9 @@ func TestGetProvideInfoChain(t *testing.T) {
 		t.Fatalf("single = %+v", got)
 	}
 	// Version-constraint filter leaves nobody.
+	if got := GetProvideInfo("single", src, nil, ebsv1.VersionConstraint{GT: "0:9.9-1"}); got.Provider.SpecName != "" {
+		t.Fatalf("over-constrained single = %+v, want miss", got)
+	}
 	if got := GetProvideInfo("libfoo", src, nil, ebsv1.VersionConstraint{GT: "0:9.9-1"}); got.Provider.SpecName != "" {
 		t.Fatalf("over-constrained = %+v, want miss", got)
 	}
@@ -480,7 +493,7 @@ func TestGetProvideInfoChain(t *testing.T) {
 		t.Fatalf("prefer first = %+v, want foo-ng", got)
 	}
 	got = GetProvideInfo("libfoo", src, []string{"foo"}, ebsv1.VersionConstraint{})
-	if got.Provider.SpecName != "foo-epel" && got.Provider.SpecName != "foo" {
+	if got.Provider.SpecName != "foo" {
 		t.Fatalf("prefer foo base = %+v", got)
 	}
 	// Without prefer: highest version wins.

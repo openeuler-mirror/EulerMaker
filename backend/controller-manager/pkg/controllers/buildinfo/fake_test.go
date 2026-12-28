@@ -412,7 +412,7 @@ func (f *fakeClient) GetBuild(_ context.Context, project, name string) (*ebsv1.B
 	return value.DeepCopy(), nil
 }
 
-func (f *fakeClient) GetRpmRepo(_ context.Context, project, name string) (*ebsv1.RpmRepo, error) {
+func (f *fakeClient) GetRpmRepo(_ context.Context, project, name, _ string) (*ebsv1.RpmRepo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.consumeInjectedReadLocked("rpmrepos"); err != nil {
