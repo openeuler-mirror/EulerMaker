@@ -74,7 +74,7 @@ Snapshot/BuildInfo/RpmRepo            reconcile（仅经包内 Client）──�
 **框架接口与注册**
 
 - 分页 List 的 fieldSelector 通过 `PollingSourceFactory.ForResource(gvr, period, options)` 注入；
-- 项目级 List 与子资源创建使用共享 client 的 `ListProjectPage` 与 `Create`；
+- 项目级 List 与子资源创建使用共享 client 的 `ListProjectPageWithFields` 与 `Create`；
 - 在 `backend/controller-manager/cmd/controller-manager/main.go` 的 `initializers` map 中加入 `build.Initializer(...)`。
 
 ### 2.3 PollingSource 装配语义
@@ -757,7 +757,7 @@ type Client interface {
 - Build status：`PUT /apis/ebs/v1/projects/{project}/builds/{name}/status`。
 - 增量种子：`PUT /apis/ebs/v1/projects/{project}/builds/{name}` 仅更新 Pending Build 的 `spec.packages`；以 resourceVersion 乐观锁保护，进入 Prepared 后冻结。
 
-HTTP 实现复用共享 client 的 `Get` / `ListProjectPage` / `Create` / `Update` / `UpdateStatus` 等能力；写请求使用对象 `metadata.resourceVersion` 触发乐观锁。
+HTTP 实现复用共享 client 的 `Get` / `ListProjectPageWithFields` / `Create` / `Update` / `UpdateStatus` 等能力；写请求使用对象 `metadata.resourceVersion` 触发乐观锁。
 
 <a id="33-fake"></a>
 

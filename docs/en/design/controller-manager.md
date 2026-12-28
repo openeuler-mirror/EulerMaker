@@ -83,8 +83,8 @@ BuildInfo spec parsing runs in the Controller Manager container without independ
 | State/data | Owner and purpose | Restart/recovery boundary |
 | --- | --- | --- |
 | Queue, dirty/processing, delayed entries, slow-backoff records | Each Controller's memory | Not persisted; sources rediscover objects without restoring queue order/retry counts |
-| Watch cache, indexes, resourceVersion | Source's read-only local view | Rebuilt with List/Watch; not business checkpoints or database backups |
-| Polling snapshot, last success time, sync state | Change detection and readiness | Rebuilt by complete scans; failed/incomplete pages cannot replace snapshots or imply deletion |
+| Watch cache and resourceVersion | Source's read-only local view | Rebuilt with List/Watch; not business checkpoints or database backups |
+| Polling snapshot and last successful scan time | Change detection and readiness | Rebuilt by complete scans; failed/incomplete pages cannot replace snapshots or imply deletion |
 | Business spec/status, UID, resourceVersion | API Server persistence; Controllers access owned fields | Identity, concurrency, and recovery evidence; a new UID at the same name cannot inherit old intent |
 | Checkpoints, ownerReferences, finalizers | Business resources, interpreted by the owning Controller | Stopping a process neither cancels issued work nor removes cleanup responsibility |
 | External tasks, source, artifacts | Git Server, Artifact Manager, Runner, and other owners | Manager cannot roll back/back up these alone; query according to business protocols |
@@ -178,7 +178,6 @@ type Source interface {
 type CachedSource interface {
     Source
     GetByKey(key string) (obj runtime.Object, exists bool, err error)
-    ByIndex(indexName, indexedValue string) ([]runtime.Object, error)
 }
 
 type ResourceEventHandler interface {
@@ -240,7 +239,7 @@ Manager merges both factories' Sources, starts only those requested by enabled C
 
 ### 3.3 Job and Runner WatchSource
 
-Use client-go Reflector/SharedIndexInformer semantics:
+Use client-go Reflector/SharedInformer semantics:
 
 - HasSynced becomes true only after successful initial List and local cache replacement.
 - Resume disconnected Watch from the latest resourceVersion; relist after version expiry.
@@ -252,7 +251,7 @@ Multiple Controllers may subscribe, each using its own mapper/queue. Never mutat
 
 #### 3.3.1 Read-only cache interface
 
-Controllers access WatchSource only through CachedSource, not concrete *source.WatchSource, SharedIndexInformer, Indexer, or Store. This keeps cache ownership, copying, and synchronization checks inside Source.
+Controllers access WatchSource only through CachedSource, not concrete *source.WatchSource, SharedInformer, Indexer, or Store. This keeps cache ownership, copying, and synchronization checks inside Source.
 
 GetByKey follows cache.MetaNamespaceKeyFunc:
 
@@ -261,53 +260,11 @@ namespace-scoped: {namespace}/{name}
 cluster-scoped:   {name}
 ```
 
-A hit returns DeepCopyObject(), true, nil. A miss returns nil, false, nil and is not an error. Before initial synchronization return ErrCacheNotSynced. Invalid keys/Indexer read failures return explicit wrappable errors. Returned objects never share mutable cache memory and may be safely modified.
+A hit returns DeepCopyObject(), true, nil. A miss returns nil, false, nil and is not an error. Before initial synchronization return ErrCacheNotSynced. Store read failures and unexpected object types return errors. Returned objects never share mutable cache memory and may be safely modified.
 
-ByIndex uses registered indexes. Unknown indexName returns an error, never a full scan fallback. No matches returns a non-nil empty slice and nil. Both slice and objects are fresh copies. Ordering is unspecified; callers sort if needed. Before initial sync return ErrCacheNotSynced.
+The shared cache supports primary keys only. Controllers that need reverse lookups, such as Job Controller, maintain their own indexes in event handlers.
 
-```go
-var ErrCacheNotSynced = errors.New("source cache has not synced")
-
-func (s *WatchSource) GetByKey(key string) (runtime.Object, bool, error) {
-    if !s.HasSynced() {
-        return nil, false, ErrCacheNotSynced
-    }
-    obj, exists, err := s.informer.GetIndexer().GetByKey(key)
-    if err != nil || !exists {
-        return nil, exists, err
-    }
-    value, ok := obj.(runtime.Object)
-    if !ok {
-        return nil, false, fmt.Errorf("cached object %T is not runtime.Object", obj)
-    }
-    return value.DeepCopyObject(), true, nil
-}
-
-func (s *WatchSource) ByIndex(indexName, indexedValue string) ([]runtime.Object, error) {
-    if !s.HasSynced() {
-        return nil, ErrCacheNotSynced
-    }
-    values, err := s.informer.GetIndexer().ByIndex(indexName, indexedValue)
-    if err != nil {
-        return nil, err
-    }
-    result := make([]runtime.Object, 0, len(values))
-    for _, obj := range values {
-        value, ok := obj.(runtime.Object)
-        if !ok {
-            return nil, fmt.Errorf("cached object %T is not runtime.Object", obj)
-        }
-        result = append(result, value.DeepCopyObject())
-    }
-    return result, nil
-}
-```
-
-This illustrates semantics; actual errors should include Source name, key, or index context. Reads hold only Indexer's own read lock and must not call APIs, Handlers, or business code while holding it.
-
-WatchSource initially registers only cache.NamespaceIndex. Controllers needing reverse relationships maintain their own concurrency-safe indexes in event handlers, as Job Controller does. Runtime Indexer registration is not exposed, avoiding shared-name conflicts/startup races.
-
-Run starts SharedIndexInformer and waits for cancellation. Reflector backoff/relist handles temporary failures; ordinary disconnects do not return errors from Run. After initial sync, Ready remains true: Reflector does not expose a reliable stale signal distinguishing a quiet healthy Watch from disconnected retries. Therefore no time threshold applies. Only unexpected informer-goroutine exit with active context returns an unrecoverable Source-named error.
+WatchSource runs the SharedInformer directly. HasSynced and Ready use the informer's initial sync state. Reflector handles temporary failures through backoff and relisting. Disconnections do not invalidate initial sync, and no stale threshold applies. Cancellation stops Run normally; unexpected informer exit with an active context returns an error identifying the Source.
 
 ### 3.4 PollingSource for non-Watch resources
 
@@ -327,24 +284,18 @@ type ListFunc func(
 ) (ListPage, error)
 ```
 
-Factory constructs ListFunc from the shared Client. Every page preserves registered labelSelector/fieldSelector and follows returned continue until empty. Default configurable limit is 500. Build/BuildInfo/RpmRepo/Snapshot polling uses includeFields=metadata for mapping only; Worker GET still reads complete objects. Historical Job summary projection follows the Client contract; other resources omit includeFields. Use meta.Accessor for metadata; unreadable name/namespace/UID/resourceVersion fails the whole scan.
+Every page preserves the registered labelSelector and fieldSelector and follows the returned continue token until empty. The configurable page size defaults to 500. Build, BuildInfo, RpmRepo and Snapshot polling requests only metadata for event mapping.
 
-Each round lists all pages, compares UID identity and resourceVersion changes with the last successful snapshot, emits Add/Update/Delete, atomically replaces the read-only snapshot, records success time, and waits for the next round.
+1. The API Client decodes each List request into a fresh object. ListFunc transfers ownership of the items to the scanner and must not reuse or mutate them. Page extraction and snapshot construction do not copy individual objects.
+2. Only the scan loop owns the snapshot. Inaccessible metadata, a missing name, UID or resourceVersion, and duplicate keys in one scan are fatal data errors. Failed page requests leave the old snapshot and success time intact and emit no events.
+3. After all pages succeed, replace the snapshot and compare by key and UID. Entering or leaving the filter emits Add or Delete. A UID change emits Delete before Add. An unchanged UID emits Update on every scan, even at the same resourceVersion, to recover missed work. Each subscriber receives independent deep copies of the old and new objects.
+4. After dispatch, atomically record the last successful scan time for HasSynced and Ready. An empty list also counts as a successful scan.
 
-- First complete List sets HasSynced; an empty list counts as success.
-- Any page failure fails the round without replacing the snapshot or emitting Delete.
-- Same-name UID replacement emits old Delete plus new Add.
-- DeepCopy snapshot objects; subscribers cannot mutate them.
-- Successful scans may resync all objects, enabled by default, to repair missed events/side effects.
-- List failures use independent exponential backoff; success restores the normal period.
-- Cancellation stops waiting/further scans; already issued HTTP requests carry that context.
-- Polling notifications are not Watch events and provide no strong real-time guarantee.
+Temporary List errors retry with independent exponential backoff. Exceeding the stale threshold makes Ready false without clearing HasSynced. A complete scan restores readiness and the normal period. Cancellation stops waiting and propagates to in-flight HTTP requests. Polling does not provide real-time Watch semantics.
 
-Temporary List failures retry continuously. Exceeding stale threshold makes readiness false; a successful complete scan restores it. Temporary failures do not terminate Run or replace snapshots. Fixed configuration errors, undecodable protocol responses, or unexpected loop exit with active context are unrecoverable.
+The default period is 10 seconds. Subscribers with identical resources and filters share one Source. Startup freezes subscriptions and the shortest requested period under the same lock. The next wait begins only after the previous scan completes; scans never overlap.
 
-Default period is 10 seconds, configurable by resource/Controller. Shared identical resource/filter requests use the shortest subscriber period. Scans never overlap; waiting begins after the previous scan completes. Entering filters emits Add, changing while matching emits Update, and leaving emits Delete.
-
-Workers use API Get for current non-Watch objects. Polling snapshots support change detection, indexes, and mapping, not write concurrency preconditions. Only where the API lacks a corresponding Get may business Controllers read snapshots, documenting the eventual-consistency limitation.
+Workers fetch current fields on demand through API GET. Polling snapshots are private and cannot serve as write preconditions.
 
 ## 4. WorkQueue and Workers
 
@@ -427,9 +378,9 @@ type DeletePreconditions struct {
 
 See [API Server client](../../../backend/controller-manager/pkg/clients/apiserver/client.go) for complete signatures. It supports paginated List, projected GET, Watch parsing, Create/Update/UpdateStatus, subresource POST, and conditional DELETE. Business adapters expose only needed methods.
 
-ListPage reads cluster collection paths. ListProjectPage accepts only namespace-scoped resources with a nonempty Project and reads `/projects/{project}/{resource}`. Both preserve pagination/selector ListOptions.
+ListPage reads cluster collection paths. ListProjectPageWithFields accepts only namespace-scoped resources with a nonempty Project and reads `/projects/{project}/{resource}`. Both preserve pagination/selector ListOptions.
 
-Cluster Job ListPage supports historical cleanup with `metadata,status.phase,status.endTime` projection; Project Job lists remain complete. Initial Watch List and incremental Job Watch exclude Succeeded, Failed, and Aborted, keeping historical objects out of cache. Historical cleanup separately paginates by day; see Job Controller design.
+Cluster Job ListPage supports historical cleanup with `metadata,status.phase,status.endTime` projection; project-scoped Job lists use the requested projection or return complete objects when no fields are specified. Initial Watch List and incremental Job Watch exclude Succeeded, Failed, and Aborted, keeping historical objects out of cache. Historical cleanup separately paginates by day; see Job Controller design.
 
 Namespace-scoped writes require a nonempty namespace; cluster-scoped writes require it empty. Validate name, GVR, object type, and deletion preconditions before sending. Create object's namespace must match the target without preset UID/resourceVersion. Update carries server-returned UID/resourceVersion. Controller deletion requires both nonempty UID and resourceVersion; no unconditional delete interface is provided.
 
@@ -617,7 +568,8 @@ These are verification scenarios and acceptance requirements, not evidence that 
 - Success/permanent error/deletion/valid business requeue clear slow state; shutdown prevents new delayed entries.
 - Wrapped permanent errors, Forget, and later event reactivation.
 - Panic recovery, unexpected Controller exit, and tombstone Delete.
-- Empty first Polling List; Add/Update/Delete, UID replacement, complete pagination, failed pages preserving snapshots, and serial rounds.
+- Empty first List, serial polling, same-version updates, UID replacement and subscriber isolation.
+- Failed pages emit no events and preserve snapshots; complete scans restore readiness after staleness.
 - No enqueue during shutdown, Worker exit waiting, Manager-owned shutdown deadline, and readiness transitions.
 
 ### 10.2 Controller contract tests

@@ -44,7 +44,6 @@ func (s *fakeCachedSource) GetByKey(key string) (runtime.Object, bool, error) {
 	}
 	return obj.DeepCopyObject(), true, nil
 }
-func (s *fakeCachedSource) ByIndex(string, string) ([]runtime.Object, error) { return nil, nil }
 
 type fakeClient struct {
 	getFn       func(context.Context, string) (*ebsv1.Runner, error)

@@ -180,6 +180,8 @@ func TestControllerEntersSlowRetryAndClearsItAfterSuccess(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("controller did not continue slow retries")
 	}
+	// The callback signals before processNext clears retry state and calls Done.
+	c.queue.ShutDownWithDrain()
 	if c.isSlowRetry("key") {
 		t.Fatal("successful reconciliation did not clear slow retry state")
 	}

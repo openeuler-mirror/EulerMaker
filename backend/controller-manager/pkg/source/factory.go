@@ -3,6 +3,7 @@ package source
 import (
 	"fmt"
 	"net/url"
+	"sort"
 	"sync"
 	"time"
 
@@ -30,28 +31,31 @@ type WatchResource struct {
 	ListerWatcher cache.ListerWatcher
 	ObjectType    runtime.Object
 }
+
 type WatchResolver func(schema.GroupVersionResource) (WatchResource, error)
 
 type WatchSourceFactory interface {
 	ForResource(schema.GroupVersionResource) (CachedSource, error)
 	Sources() []Source
 }
+
 type PollingSourceFactory interface {
 	ForResource(schema.GroupVersionResource, time.Duration, metav1.ListOptions) (Source, error)
 	Sources() []Source
 }
 
 type watchFactory struct {
-	mu            sync.Mutex
-	frozen        bool
-	resolver      WatchResolver
-	resync, stale time.Duration
-	sources       map[schema.GroupVersionResource]*WatchSource
+	mu       sync.Mutex
+	frozen   bool
+	resolver WatchResolver
+	resync   time.Duration
+	sources  map[schema.GroupVersionResource]*WatchSource
 }
 
-func NewWatchSourceFactory(resolver WatchResolver, resync, stale time.Duration) WatchSourceFactory {
-	return &watchFactory{resolver: resolver, resync: resync, stale: stale, sources: make(map[schema.GroupVersionResource]*WatchSource)}
+func NewWatchSourceFactory(resolver WatchResolver, resync time.Duration) WatchSourceFactory {
+	return &watchFactory{resolver: resolver, resync: resync, sources: make(map[schema.GroupVersionResource]*WatchSource)}
 }
+
 func (f *watchFactory) ForResource(gvr schema.GroupVersionResource) (CachedSource, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -71,13 +75,14 @@ func (f *watchFactory) ForResource(gvr schema.GroupVersionResource) (CachedSourc
 	if err != nil {
 		return nil, err
 	}
-	s, err := NewWatchSource(gvr.String(), resource.ListerWatcher, resource.ObjectType, f.resync, f.stale)
+	s, err := NewWatchSource(gvr.String(), resource.ListerWatcher, resource.ObjectType, f.resync)
 	if err != nil {
 		return nil, err
 	}
 	f.sources[gvr] = s
 	return s, nil
 }
+
 func (f *watchFactory) Sources() []Source {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -102,6 +107,7 @@ type pollingSourceKey struct {
 func NewPollingSourceFactory(list ListFunc, pageSize int64, stale time.Duration) PollingSourceFactory {
 	return &pollingFactory{list: list, pageSize: pageSize, stale: stale, sources: make(map[pollingSourceKey]*PollingSource)}
 }
+
 func (f *pollingFactory) ForResource(gvr schema.GroupVersionResource, period time.Duration, options metav1.ListOptions) (Source, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -123,11 +129,17 @@ func (f *pollingFactory) ForResource(gvr schema.GroupVersionResource, period tim
 	f.sources[key] = s
 	return s, nil
 }
+
 func (f *pollingFactory) Sources() []Source {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.frozen = true
-	return orderedPollingSources(f.sources)
+	out := make([]Source, 0, len(f.sources))
+	for _, s := range f.sources {
+		out = append(out, s)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name() < out[j].Name() })
+	return out
 }
 
 func orderedWatchSources(items map[schema.GroupVersionResource]*WatchSource) []Source {
@@ -136,24 +148,6 @@ func orderedWatchSources(items map[schema.GroupVersionResource]*WatchSource) []S
 		if s := items[gvr]; s != nil {
 			out = append(out, s)
 		}
-	}
-	return out
-}
-func orderedPollingSources(items map[pollingSourceKey]*PollingSource) []Source {
-	keys := make([]pollingSourceKey, 0, len(items))
-	for key := range items {
-		keys = append(keys, key)
-	}
-	for i := 0; i < len(keys); i++ {
-		for j := i + 1; j < len(keys); j++ {
-			if pollingSourceName(keys[j].gvr, metav1.ListOptions{LabelSelector: keys[j].labelSelector, FieldSelector: keys[j].fieldSelector}) < pollingSourceName(keys[i].gvr, metav1.ListOptions{LabelSelector: keys[i].labelSelector, FieldSelector: keys[i].fieldSelector}) {
-				keys[i], keys[j] = keys[j], keys[i]
-			}
-		}
-	}
-	out := make([]Source, 0, len(keys))
-	for _, key := range keys {
-		out = append(out, items[key])
 	}
 	return out
 }

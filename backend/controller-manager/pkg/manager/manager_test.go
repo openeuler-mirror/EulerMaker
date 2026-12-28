@@ -9,7 +9,6 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	clientpkg "controller-manager/pkg/clients/apiserver"
@@ -27,8 +26,6 @@ func (f *fakeSource) Name() string                                      { return
 func (f *fakeSource) AddEventHandler(source.ResourceEventHandler) error { return nil }
 func (f *fakeSource) HasSynced() bool                                   { return f.synced }
 func (f *fakeSource) Ready() bool                                       { return f.ready }
-func (f *fakeSource) GetByKey(string) (runtime.Object, bool, error)     { return nil, false, nil }
-func (f *fakeSource) ByIndex(string, string) ([]runtime.Object, error)  { return nil, nil }
 func (f *fakeSource) Run(ctx context.Context) error {
 	if f.runErr != nil {
 		return f.runErr
