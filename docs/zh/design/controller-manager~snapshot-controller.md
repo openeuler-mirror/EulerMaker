@@ -245,17 +245,15 @@ Build Controller 在 Pending 阶段创建 Snapshot
 
 并发阶段采用“worker 只计算、主 goroutine 唯一合并”的模型。通过 `context.WithTimeout` 创建 `budgetCtx`，总预算为 `resolveBudget`，默认值见 7.1：
 
-- 进入并发阶段前，主 goroutine 为目标 `PackageRepo` 分配其在 `Snapshot.spec.packageRepos` 中的稳定索引，并跳过已有成功结果或不可重试 error 的项。仓库名称非空且唯一由 apiserver 保证。
-- 主 goroutine 创建容量等于待解析项数量的 `jobs` 和 `results` 通道，按下述轮转顺序写入任务后关闭 `jobs`。worker 数为 `min(resolveWorkers, 待解析项数量)`；没有任务时不启动 worker。
+- 按 `Snapshot.spec.packageRepos` 原顺序筛选目标，只记录未完成项的原始下标。apiserver 保证仓库名非空且唯一。已就绪或不可重试的目标在此步计为完成，不再参与派发和后续完成判定。
+- 从有序下标中二分定位游标起点，按待解析项数分配结果槽位，启动 `min(resolveWorkers, 待解析项数量)` 个 worker。无任务时不读取 Git 服务配置、不启动 worker。
 - 按 Snapshot UID 保存进程内派发游标，初始为索引 0；每轮从游标开始按稳定索引环形排列尚未完成项。所有 worker 退出后，由主 goroutine 将游标推进到本轮最后领取项的下一原始索引；未领取任何任务则保持不变。游标按领取顺序而非结果完成顺序计算，即使本轮因预算中断或 status 写入冲突也推进，避免队首慢请求长期阻塞队尾。它只影响调度顺序，不代表业务完成；重启丢失游标允许重新扫描，成功/跳过项仍由持久化 status 排除。游标与 failureTracker 使用同样的 UID 隔离、并发锁和对象删除/终态清理规则。
-- 每个 worker 是一个固定 goroutine，循环从 `jobs` 领取任务。领取前以及领取后、发起外部请求前都检查 `budgetCtx.Err()`；context 已取消时立即退出，不再领取或处理后续任务。禁止为单个 PackageRepo 再创建子 goroutine。
-- 每个 worker 只读取不可变的 `PackageRepo`、baseline 和 reconcile 上下文，调用 git-server 后返回一条不可变的 `packageResolveResult`。worker 不得修改 Snapshot、`status.packageRepoStatuses`、conditions、failure tracker、指标计数器或工作队列。
-- 结果至少携带稳定索引、包名、解析状态（Resolved/Progress/Waiting/Deferred/Failed/Skipped）、当前阶段的 `PackageRepoStatus`，以及失败时的分类、reason 和已消毒 message。`results` 容量等于待解析项数量，worker 发送结果不得因主 goroutine 尚未读取而阻塞。
-- 已经启动的 git-server 请求必须遵守 `budgetCtx` 并及时退出。一个专用收尾 goroutine 只负责 `WaitGroup.Wait()` 后关闭 `results`；主 goroutine range 读取结果直至通道关闭。所有 worker 退出前 reconcile 不得返回，不允许遗留 goroutine 在本周期结束后继续执行。
-- 每包每轮最多调用一次 `CheckSynced`，随后根据结果调用一次 `PublishSyncTask`、`ResolveFullRef` 或 `ResolveCommitID`，不进行轮内重复检查。调用间预算到期，或请求因 `budgetCtx` 到期而中断，返回 Deferred；单请求自身超时且非总预算中断才返回 Failed。请求返回时即判定并记录分类，不因之后总预算到期改写已取得的 Resolved、Waiting、Skipped 或真实 Failed 结果。主 goroutine 根据稳定索引与已收到结果的差集为未领取/未返回结果项补充 Deferred，每个目标项恰好汇总一次。Manager context 取消直接结束，不生成业务结果。
-- 主 goroutine 收齐结果后，按稳定索引升序合并，而不是按 goroutine 完成顺序合并。因此相同输入在不同调度时序下必须生成相同的 `packageRepoStatuses`、conditions 和日志结果。
-- 合并以 API GET 得到对象的 DeepCopy 为基础。主包 URL 从不可变 spec 读取，关联源 URL 从已冻结清单读取。已有完整成功或不可重试 error 保持不变；Resolved/Progress 保存当前阶段结果并清空顶层旧 error。主包尚未固定时 Waiting 不创建条目，并清除旧可重试 error；关联源等待时保留主包、清单及其他已固定来源，只清除当前来源错误。Skipped/Failed 保留这些检查点，分别记录不可重试/可重试 error；达到跨轮预算时改写为不可重试 RetryExhausted。任何 worker 结果都不能覆盖其他组件拥有的字段。
-- 主包并发结果身份为规范化 URL、有效 ref、commitID。同一身份已有持久化 commitID 时，以该值为基准；本轮解析结果不同则按 `CommitConflict` 跳过，不覆盖已有结果。同一身份在本轮产生多个结果且没有已有基准时，按稳定索引处理：第一个已接受的 commit 作为本轮基准；后续结果相同则正常接受，不同则按 `CommitConflict` 跳过。关联来源按包名与来源名隔离，同 URL 可选择不同提交，不套用主包跨包冲突规则。
+- worker 在锁内检查预算并领取唯一槽位，锁外读取不可变的仓库、已有状态和 baseline，发起请求前再次检查预算。只写自己的结果槽位，不修改 Snapshot、tracker、指标或队列，不为单仓库另起 goroutine。
+- 请求遵守 `budgetCtx`。主 goroutine 等待全部 worker 退出，再按领取数量为未派发项补 Deferred；每个目标恰好汇总一次。
+- 每包每轮最多调用一次 `CheckSynced`，随后根据结果调用一次 `PublishSyncTask`、`ResolveFullRef` 或 `ResolveCommitID`，不进行轮内重复检查。调用间预算到期，或请求因 `budgetCtx` 到期而中断，返回 Deferred；单请求自身超时且非总预算中断才返回 Failed。请求返回时即判定并记录分类，不因之后总预算到期改写已取得的 Resolved、Waiting、Skipped 或真实 Failed 结果。Manager context 取消直接结束，不生成业务结果。
+- 主 goroutine 顺序合并结果槽位，不按完成顺序合并，也不再对任务或结果排序。因此相同输入在不同调度时序下必须生成相同的 `packageRepoStatuses`、conditions 和日志结果。
+- 以完整 Snapshot 为只读基线，浅拷贝对象构造写入意图。修改前复制 conditions；首次实际增删改仓库状态时浅拷贝状态表，按整项替换。解析关联源时只复制该包的 sources 表，清单保持只读。主包 URL 从不可变 spec 读取，关联源 URL 从已冻结清单读取。已有完整成功或不可重试 error 保持不变；Resolved/Progress 保存当前阶段结果并清空顶层旧 error。主包尚未固定时 Waiting 不创建条目，并清除旧可重试 error；关联源等待时保留主包、清单及其他已固定来源，只清除当前来源错误。Skipped/Failed 保留这些检查点，分别记录不可重试/可重试 error；达到跨轮预算时改写为不可重试 RetryExhausted。任何 worker 结果都不能覆盖其他组件拥有的字段。
+- 仅遇到首个 Resolved/Progress 结果时，基于合并前所有已固定主包构建冲突索引，包括已完成仓库。主包并发结果身份为规范化 URL、有效 ref、commitID。同一身份已有持久化 commitID 时，以该值为基准；本轮解析结果不同则按 `CommitConflict` 跳过，不覆盖已有结果。同一身份在本轮产生多个结果且没有已有基准时，按稳定索引处理：第一个已接受的 commit 作为本轮基准；后续结果相同则正常接受，不同则按 `CommitConflict` 跳过。关联来源按包名与来源名隔离，同 URL 可选择不同提交，不套用主包跨包冲突规则。
 - 主 goroutine 按 3.4 计算 failure tracker 的候选增量及清理项，用于生成目标 status；计数的提交和丢弃同样遵循 3.4。
 - Deferred 不修改该包的 `packageRepoStatuses` 或失败计数，也不能作为 Resolved/Skipped 参与完成判定；它与 Waiting 一起触发延迟重入。
 - 汇总完成后最多执行一次本轮最终 `/status` 写入；并发阶段不得执行状态写入。若在写入前发现 reconcile context 已取消，则丢弃尚未持久化的合并结果，由后续 List 重新触发。
@@ -268,7 +266,7 @@ Build Controller 在 Pending 阶段创建 Snapshot
 2. 仅当 `phase=Pending` 时，调用 `advancePhase` 以单次 PUT `/status` 推进 `Pending→Processing`（先持久化再进填充，避免内存状态与存储状态不一致；`Processing→Processing` 异常重入跳过本步）。
    - 成功时用 `advancePhase` 返回的服务端 Snapshot 替换当前工作对象，后续处理只能使用其 UID、status 和新 `resourceVersion`。
    - 写入错误按 6.4 处理；成功或确认成功后继续，其他结果结束本周期，不启动包级任务。
-3. 通过 `client.GetBuild(namespace, snapshot.name)` 读取同名父 Build，用于确定构建类型和目标包范围。
+3. 通过 `client.GetBuild(namespace, snapshot.name)` 读取同名父 Build，只投影 `metadata,spec.buildType,spec.packages`，用于身份核对、删除守卫和目标选择。
    - 父 Build 按 DR-16 必然存在；404、5xx、网络错误等读取失败均返回临时错误并限速重试，本周期不得继续解析。
    - 父 Build 的 deletionTimestamp 非空时，本轮直接结束，等待 Build Controller 回收 Snapshot，避免启动新的包级解析；复用本次 Build GET，不增加请求。入口 Pending→Processing 可能先于父对象检查，但不启动 git-server 请求；已开始的解析轮次可以结束。该守卫用于减少无效工作，不作为删除完成的确认条件。
    - 不根据父 Build phase 中止 Snapshot 解析；Build 已进入终态也不改变已经固化的 Snapshot 输入。
@@ -286,7 +284,7 @@ Build Controller 在 Pending 阶段创建 Snapshot
    - 尚有 Waiting、Deferred 或可重试 Failed 时保持 Processing；按第 6.5 节计算返回值（Waiting/Deferred 优先）。全部目标完成时返回零值 Result 和 nil。
    - 仅完成中间步骤、没有等待或失败时，确认写入后返回 Requeue=true，下一轮读取持久化状态再推进。
 8. 回写（updateSnapshot，调用 PUT：PUT /status 写 packageRepoStatuses + phase + conditions）。
-   - 脏检查：reconcile 入口 DeepCopy 快照，回写前 `reflect.DeepEqual` 对比 status，无变化跳过 PUT。
+   - 写入前检查 phase、conditions 和本轮触及的仓库状态，首次初始化状态表仍计为变化。无变化跳过 PUT；写入确认后只对变更的仓库名排序并记录日志。
    - status 无变化时直接提交候选 failureTracker 变更，并返回第 7 步计算的 `postWriteResult/postWriteErr`。
    - 写入结果按 6.4 分类、按第 6.5 节决定返回动作。最终写入确认后按 3.4 提交候选计数变更，并返回第 7 步预先计算的结果；不得因写入确认而改变该队列动作。
 
@@ -400,7 +398,7 @@ git-server 为外部服务，可能不可用或响应延迟。Controller 必须�
 
 `WriteUnknown` 包括请求可能已发送但响应超时、EOF、连接重置、响应截断、异常 2xx，以及不能证明 NotSent/Rejected 的其他错误。Controller 必须先确认，不能原样重放请求对象。
 
-发起状态写入前，Controller 必须保存本次写入意图，包括 Snapshot UID，以及 Snapshot Controller 拥有字段的目标值：`status.phase`、`status.packageRepoStatuses` 和 `status.conditions`。写入意图中的 map 和 slice 必须深拷贝，不能引用后续仍可能被修改的对象。确认比较采用语义比较：`packageRepoStatuses` 的 nil map 与空 map 等价；`conditions` 按 `type` 匹配并比较 `status`、`reason` 和 `message`，不依赖切片顺序，也不比较可能被服务端规范化的 `lastTransitionTime`。
+发起状态写入前，Controller 必须保存本次写入意图，包括 Snapshot UID，以及 Snapshot Controller 拥有字段的目标值：`status.phase`、`status.packageRepoStatuses` 和 `status.conditions`。写入意图在确认前保持不变，仅共享只读数据。结果未知时仍重新 GET 完整 Snapshot，核对 UID 及全部目标状态。确认比较采用语义比较：`packageRepoStatuses` 的 nil map 与空 map 等价；`conditions` 按 `type` 匹配并比较 `status`、`reason` 和 `message`，不依赖切片顺序，也不比较可能被服务端规范化的 `lastTransitionTime`。
 
 若 Manager context 已取消，Controller 不在停止阶段启动确认请求，直接返回 context 错误；未确认的写入由进程重启后的初始 List 和正常调谐收敛。
 

@@ -32,7 +32,7 @@ func (c *apiClient) GetSnapshot(ctx context.Context, namespace, name string) (*e
 }
 
 func (c *apiClient) GetBuild(ctx context.Context, namespace, name string) (*ebsv1.Build, error) {
-	obj, err := c.client.Get(ctx, source.BuildsGVR, namespace, name)
+	obj, err := c.client.GetWithFields(ctx, source.BuildsGVR, namespace, name, "metadata,spec.buildType,spec.packages")
 	if err != nil {
 		return nil, err
 	}

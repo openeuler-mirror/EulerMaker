@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -125,7 +126,8 @@ func parseSourceManifest(body string) (*ebsv1.SourceManifest, error) {
 
 // Each successful step is persisted before a later step can consume it.
 func (c *Controller) resolveSources(ctx context.Context, git gitserver.GitServerClient, task resolveTask, baseline time.Time) resolveResult {
-	status := *task.status.DeepCopy()
+	status := task.status
+	status.Sources = maps.Clone(status.Sources)
 	status.Error = nil
 	result := resolveResult{index: task.index, repo: task.repo, state: stateProgress, status: status}
 	if status.SourceManifest == nil {

@@ -263,6 +263,7 @@ func TestSourcesInheritMainBranch(t *testing.T) {
 			task := resolveTask{repo: effectiveRepo(ebsv1.PackageRepo{Name: "pkg", URL: "https://example.com/pkg", Ref: tc.mainRef, CommitID: resolvedCommit}, tc.defaultRef), status: ebsv1.PackageRepoStatus{
 				CommitID: resolvedCommit, CloneURL: "git-server:///main", SourceManifest: &ebsv1.SourceManifest{Present: true, Version: 1, Sources: []ebsv1.SourceRepository{source}},
 			}}
+			task.status.Sources = make(map[string]ebsv1.SourceStatus)
 			calls := 0
 			git := &fakeGitClient{resolve: func(repo, selector string) (string, error) {
 				calls++
@@ -275,6 +276,9 @@ func TestSourcesInheritMainBranch(t *testing.T) {
 				return resolvedCommit, nil
 			}}
 			result := c.resolveSources(context.Background(), git, task, time.Now())
+			if len(task.status.Sources) != 0 {
+				t.Fatal("worker modified the persisted source map")
+			}
 			if tc.want == "" || tc.missing {
 				if result.state != stateSkipped || result.status.Error == nil || result.status.Error.Retryable {
 					t.Fatalf("expected permanent error: %+v", result)

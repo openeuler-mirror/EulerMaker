@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"log"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 
@@ -24,7 +26,7 @@ func TestRecordStatusTruncatesPackageNames(t *testing.T) {
 			log.SetOutput(&output)
 			t.Cleanup(func() { log.SetOutput(oldWriter) })
 			c := newTestController(t, &fakeClient{}, &fakeGitClient{}, Config{})
-			c.recordStatus(before, after)
+			c.recordStatus(before, after, slices.Collect(maps.Keys(after.Status.PackageRepoStatuses)))
 			shown := min(count, 3)
 			names := make([]string, shown)
 			for i := range names {
@@ -54,7 +56,7 @@ func TestRecordStatusGroupsSuccessAndSeparatesErrors(t *testing.T) {
 	oldWriter := log.Writer()
 	log.SetOutput(&output)
 	t.Cleanup(func() { log.SetOutput(oldWriter) })
-	c.recordStatus(before, after)
+	c.recordStatus(before, after, []string{"z", "bad", "empty", "a"})
 	lines := strings.Split(strings.TrimSpace(output.String()), "\n")
 	if len(lines) != 2 || !strings.Contains(lines[0], `package_name="bad"`) || !strings.Contains(lines[0], `reason="SyncFailed"`) {
 		t.Fatalf("unexpected error logs: %s", output.String())
@@ -66,14 +68,14 @@ func TestRecordStatusGroupsSuccessAndSeparatesErrors(t *testing.T) {
 		t.Fatalf("unexpected package or sensitive data: %s", output.String())
 	}
 	output.Reset()
-	c.recordStatus(after, after.DeepCopy())
+	c.recordStatus(after, after.DeepCopy(), nil)
 	if output.Len() != 0 {
 		t.Fatalf("unchanged status logged: %s", output.String())
 	}
 	output.Reset()
 	onlyError := after.DeepCopy()
 	onlyError.Status.PackageRepoStatuses["bad"].Error.Code = ebsv1.PackageRepoRetryExhausted
-	c.recordStatus(after, onlyError)
+	c.recordStatus(after, onlyError, []string{"bad"})
 	if strings.Contains(output.String(), "PackagesResolved") || strings.Count(output.String(), "\n") != 1 {
 		t.Fatalf("error-only cycle emitted summary: %s", output.String())
 	}
