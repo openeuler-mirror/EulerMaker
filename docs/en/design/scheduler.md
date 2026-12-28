@@ -132,7 +132,13 @@ GET /apis/ebs/v1/jobs
 GET /apis/ebs/v1/jobs?watch=true&resourceVersion={resourceVersion}
 ```
 
-The initial implementation filters locally without relying on field selectors:
+Initial List, relist and Watch use the same field selector to exclude terminal Jobs:
+
+```text
+status.phase!=Succeeded,status.phase!=Failed,status.phase!=Aborted
+```
+
+Keep Running Jobs for resource accounting. Only enqueue Jobs that satisfy:
 
 ```text
 job.status.phase == "Pending" && job.status.runner == ""
@@ -270,7 +276,7 @@ Derive request contexts from Scheduler's lifecycle and cancel active list/watch 
 
 #### Request and response semantics
 
-- Pass standard ListOptions unchanged, including resourceVersion, timeoutSeconds, allowWatchBookmarks, and selectors. Scheduler itself initially sets no Job field selector.
+- The Job informer combines the nonterminal filter with any existing field selector and preserves resourceVersion, timeoutSeconds, allowWatchBookmarks and other options. Runner List/Watch and individual GETs for binding or assumption confirmation are unaffected.
 - Ordinary List/Get/UpdateStatus use `--request-timeout`. Watch uses `ListOptions.TimeoutSeconds` and lifecycle cancellation instead of that short timeout.
 - Send a complete Job in UpdateStatus. Namespace/name must match method arguments, and UID/resourceVersion must be nonempty; reject invalid input before transmission.
 - Return the latest persisted Job. Statement uses response UID, runner, phase, and resourceVersion to establish binding, never the request object alone.
@@ -318,7 +324,11 @@ Do not rebuild from Indexer and replace SchedulerCache wholesale at startup, or 
 
 Scheduling cycles read Scheduler's own tables, not Informer Indexer directly. Event handlers populate those tables; snapshots and assumptions use them. Pure models live in `pkg/framework`; `pkg/cache` defines internal/assumed state and operation arguments and constructs `framework.Snapshot`. Some examples omit the framework prefix for brevity.
 
-`SchedulerCache` keeps only scheduling fields and copies mutable fields, not entire API objects, on insertion and snapshot creation. Each Job entry stores its UID, resourceVersion, phase, binding and requests. Only unbound Pending Jobs retain runtime, selectors and tolerations. Even metadata-only updates refresh the Job resourceVersion.
+`SchedulerCache` keeps only scheduling fields and copies mutable fields, not entire API objects, on insertion and snapshot creation. Each Job entry stores its UID, resourceVersion, phase, binding and requests. Only unbound Pending Jobs retain runtime, selectors and tolerations.
+
+When the Job UID, full spec, phase and runner are unchanged and the cached UID and resourceVersion match the previous event, update only the resourceVersion in place if it changed. Do not reparse resources, copy selectors or tolerations, or alter backoff or assumptions. If the entry is missing or mismatched, rebuild it from the new object without activating the queue just for cache repair.
+
+A Job leaving the filtered watch on completion is handled as a deletion. Remove queue entries, cached state and assumptions by key and UID. Use the cached phase to release Running usage and wake backed-off Jobs. A direct terminal update follows the same path. Duplicate or stale deletions do not affect a replacement Job with the same name.
 
 On Runner updates, compare the old and new UID, labels, full spec, phase and raw allocatable values. If all match and the cached Runner of that name has the same UID, skip resource parsing and cache replacement. This covers changes to heartbeat, addresses or active Job count alone. If the entry is missing or the UID differs, rebuild it from the current object even on resync.
 
@@ -710,7 +720,7 @@ Duplicate notifications may be dropped when one is already pending: Pop recalcul
 | New Pending Job | Add |
 | Pending spec/priority update | Add, update and activate immediately |
 | Job leaves Pending | Delete |
-| Job deletion | Delete and clear assumed records |
+| Job deleted or becomes terminal | Delete and clear assumptions for the matching UID |
 | Runner added or UID, labels, spec, phase or raw allocatable values changed | ActivateAll |
 | None of these Runner fields changed, including cache repair alone | Preserve backoff |
 | Running Job terminates and releases resources | ActivateAll |

@@ -134,7 +134,13 @@ GET /apis/ebs/v1/jobs
 GET /apis/ebs/v1/jobs?watch=true&resourceVersion={resourceVersion}
 ```
 
-首版不依赖 field selector，在本地筛选：
+初始 List、重新 List 和 Watch 使用相同的字段选择器，排除终态 Job：
+
+```text
+status.phase!=Succeeded,status.phase!=Failed,status.phase!=Aborted
+```
+
+保留 Running Job 用于计算资源占用，仅将符合以下条件的 Job 加入调度队列：
 
 ```text
 job.status.phase == "Pending" && job.status.runner == ""
@@ -292,7 +298,7 @@ func (l *runnerListerWatcher) Watch(opts metav1.ListOptions) (watch.Interface, e
 
 #### 请求与返回语义
 
-- `List` 和 `Watch` 必须原样传递 `resourceVersion`、`timeoutSeconds`、`allowWatchBookmarks` 和 selector 等标准 `ListOptions`；首版 Scheduler 本身不设置 Job field selector。
+- Job Informer 将非终态条件与已有字段选择器取交集，保留 `resourceVersion`、`timeoutSeconds`、`allowWatchBookmarks` 等选项。Runner List/Watch、绑定前和预占确认的单对象 GET 不受此筛选影响。
 - 普通 `List`、`Get` 和 `UpdateStatus` 使用 `--request-timeout`；watch 不使用该短超时，由 `ListOptions.TimeoutSeconds` 和生命周期 context 控制。
 - `UpdateStatus` 必须发送完整 Job 对象。对象的 namespace/name 必须与方法参数一致，并携带非空 `metadata.uid` 和 `metadata.resourceVersion`，否则客户端在发出请求前返回输入错误。
 - `UpdateStatus` 返回 apiserver 持久化后的最新 Job。Statement 以返回对象的 UID、runner、phase 和 resourceVersion 作为 Bind 成功结果，不使用请求对象猜测服务端状态。
@@ -348,7 +354,11 @@ Cache 是 apiserver 对象的本地镜像，基于 `client-go/tools/cache` 实�
 
 纯调度模型位于 `pkg/framework`，完整包边界见第十三节。`pkg/cache` 只定义缓存内部状态、assumed 状态和操作参数，并负责生成 `framework.Snapshot`。后续代码片段为简洁省略部分 `framework.` 前缀。
 
-`SchedulerCache` 只保留调度字段，写入和生成快照时分别复制可变字段，不复制完整 API 对象。Job 按主键保存 UID、resourceVersion、阶段、绑定和资源请求，仅为未绑定的 Pending Job 保存运行时、选择器和容忍配置。即使只有元数据变化，也要刷新 Job 的 resourceVersion。
+`SchedulerCache` 只保留调度字段，写入和生成快照时分别复制可变字段，不复制完整 API 对象。Job 按主键保存 UID、resourceVersion、阶段、绑定和资源请求，仅为未绑定的 Pending Job 保存运行时、选择器和容忍配置。
+
+Job 的 UID、完整 spec、phase 和 runner 均未变化，且缓存的 UID 和 resourceVersion 与旧事件一致时，只在版本变化时原地刷新 resourceVersion，不重新解析资源、复制选择器和容忍配置，也不改变退避或预占。缓存缺失或不匹配时，使用新对象重建该条目，不因修复缓存额外激活队列。
+
+Job 进入终态后离开 Watch 结果集，按删除事件处理。按主键和 UID 清理队列、缓存及预占，以缓存中的原阶段判断是否释放 Running 占用并唤醒退避任务。直接收到终态更新时也走此路径。重复删除和旧 UID 的迟到事件不影响同名新 Job。
 
 Runner 更新时先比较新旧对象的 UID、labels、完整 spec、phase 和原始 allocatable。字段均未变化且缓存中同名 Runner 的 UID 一致时，跳过资源解析和缓存重建。仅更新心跳、地址或活跃任务数时也适用。缓存缺失或 UID 不符时，即使是 resync 也要从当前对象重建该条目。
 
@@ -749,7 +759,7 @@ duration = min(initial * 2^(retries-1), max)
 | 新增 Pending Job | Add |
 | Pending Job spec/priority 更新 | Add，更新条目并立即激活 |
 | Job 进入非 Pending 状态 | Delete |
-| Job 删除 | Delete，并清理 assumed 记录 |
+| Job 删除或进入终态 | Delete，清理匹配 UID 的 assumed 记录 |
 | 新增 Runner，或 UID、labels、spec、phase、原始 allocatable 发生变化 | ActivateAll |
 | Runner 上述字段未变化，包括仅补建缓存的情况 | 保持退避 |
 | Running Job 进入终态并释放资源 | ActivateAll |
