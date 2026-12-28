@@ -62,7 +62,7 @@ PollingSources --key------->  reconcile through typed Client ---->  GET, main-re
   /artifacts/v1/.../manifest
 ```
 
-Use PollingSourceFactory.ForResource(gvr, period, options) under 2.3 and shared-client Get/ListProjectPage/UpdateStatus. Do not modify shared clients/framework for Artifact Manager Retry-After: this controller converts applicable 429/503 to ReconcileResult{RequeueAfter} (section 5). The initializer map in cmd/controller-manager/main.go already registers rpmrepo.
+Use PollingSourceFactory.ForResource(gvr, period, options) under 2.3 and shared-client GetWithFields/ListProjectPageWithFields for read-only projections and Get/UpdateStatus/Update for individual RpmRepo objects. Do not modify shared clients/framework for Artifact Manager Retry-After: this controller converts applicable 429/503 to ReconcileResult{RequeueAfter} (section 5). The initializer map in cmd/controller-manager/main.go already registers rpmrepo.
 
 ### 2.3 Source assembly semantics
 
@@ -152,22 +152,22 @@ Abort stops controller progression, not already-accepted Artifact Manager work o
 
 ## 4. Input selection and batches
 
-**Eligibility.** Call ListJobs with `labelSelector=ebs.io/build-name=<RpmRepo name>` using labels.Set{ebsv1.JobBuildNameLabel: rpmRepoName}.String(). Do not add status.phase filtering. The project path and selector already guarantee namespace/build ownership. Missing build-name is an upstream contract failure invisible to these lists; do not add a separate warning. A different build-name belongs to its own key.
+**Eligibility.** List project Jobs with both `labelSelector=ebs.io/build-name=<RpmRepo name>` and `fieldSelector=status.phase=Succeeded`. The project path and build-name selector establish ownership. Jobs with a missing or different build-name are not visible to this key.
 
 A candidate must:
 
-1. Have status.phase=Succeeded; other phases appear in the complete List and are explicitly skipped.
+1. Still pass the controller's defensive `status.phase=Succeeded` check.
 2. Carry spec-name that reversibly decodes to a nonempty original SPEC name, and target-arch equal to Build.spec.arch. Job labels are not server-validated; this defensive check prevents cross-target input. Missing/invalid labels log InputLabelMismatch, exclude the Job without enqueueing it, and do not block publication.
 3. Be absent from repository.sourceJobNames and current transition.inputs.
 4. Be absent from repository.skippedJobNames. Neither selection nor release revalidation reads Manifests. Artifact Manager validates sealed manifests/artifacts/RPMs during materialization. A failure identifying a Job in this batch can persistently skip it and rebatch; unlocalized failures close the batch. Skipped names are not consumed names.
 
 **Batch formation.** Persisted Job terminal state controls eligibility. Aborted is excluded even with a Completed Manifest; continue other Jobs without producing BuildAborted. If Succeeded won the race, /abort does not reverse it. Immutable terminal status means ordinary abort cannot mutate a frozen successful input, so there is no new rollback path. Publication still requires BuildInfo Completed and policy approval.
 
-Sort candidates by creationTimestamp, name, UID ascending. Select at most --rpmrepo-max-jobs-per-batch, at most one Job per specName. Same-spec duplicates remain for later batches and do not consume batch capacity. First read and sort the entire paginated List; selection may stop once the batch is full. Do not wait for a time window or BuildInfo Completed to materialize eligible inputs.
+After all pages succeed, filter the Jobs and stable-sort only eligible references once by creationTimestamp, name, and UID ascending. Select at most `--rpmrepo-max-jobs-per-batch` distinct spec names. Duplicates remain for later batches without consuming capacity. Do not wait for a time window or BuildInfo Completed. Rechecks after promotion and before publication still read all pages afresh, but stop local filtering at the first eligible Job without sorting.
 
 **Baseline and idempotency.** Use repository.repositoryUID as baseRepositoryUID when nonempty. Initially Build Controller supplies the last published Build's version via GetLastPublishedBuild(project, arch); later it is this object's promoted version. Empty means materialize from scratch. A nonempty base must be Ready and different from the new UID; Artifact Manager validates it. 422 BaseRepositoryNotReady, including project/architecture mismatch, is nonretryable and logs RepositoryCreationFailed.
 
-repositoryUID is the idempotency key and must use Artifact Manager's calculation. repositoryName must equal buildName, otherwise 422 InvalidRepositoryRequest. project/buildName come from namespace/name; targetArch from Build.spec.arch; baseline from the frozen batch. Map transition.inputs to manifests containing only jobName, sorted ascending. Artifact Manager validates identifiers and duplicate names (422 InvalidManifestReference). Same inputs/base replay the same version; changed base or membership produces another immutable version.
+repositoryUID is the idempotency key and must use Artifact Manager's calculation. repositoryName must equal buildName, otherwise 422 InvalidRepositoryRequest. project/buildName come from namespace/name; targetArch from Build.spec.arch; baseline from the frozen batch. Keep transition.inputs in selection order. Sort manifest references by jobName once for both UID calculation and submission. On replay, rebuild the sorted request from frozen inputs and retain the checkpoint UID. Artifact Manager validates identifiers and duplicate names (422 InvalidManifestReference). Same inputs/base replay the same version; changed base or membership produces another immutable version.
 
 Recovery needs no surviving Job API object: manifests are referenced by jobName at Artifact Manager. If history GC removed a Job, replay the checkpoint. Expired input identified by a current-batch jobName is skipped and rebatched.
 
@@ -261,7 +261,7 @@ Project-scoped ListRpmRepos combines both selectors with the namespace implied b
 
 The returned set is unordered. Prefer objects with nonempty release.transition regardless of the ordinary candidate predicate, so damaged version pointers/ledgers cannot suppress recovery. Without in-flight work, candidates require nil repository.transition, nonempty repository.sourceJobNames, and nonterminal release phase.
 
-**Selection:** sort by creationTimestamp then name ascending. Advance at most one object's publication per round, but inspect/skip multiple not-yet-started candidates. A skip means continue scanning, not return Sync. In-flight objects instead block new same-target publication when dependencies are missing or targets mismatch: retain the checkpoint, warn, and await recovery/intervention.
+**Selection:** prioritize by creationTimestamp then name ascending. Find the earliest in-flight release in one pass. Only when none exists, sort the eligible candidates. Advance at most one object's publication per round, but inspect/skip multiple not-yet-started candidates. A skip means continue scanning, not return Sync. In-flight objects instead block new same-target publication when dependencies are missing or targets mismatch: retain the checkpoint, warn, and await recovery/intervention.
 
 - Pick the earliest in-flight object first. If deleting, enqueue its actual key for section 7 and start no new publication. Multiple in-flight objects log MultipleReleaseInFlight; others wait for the selected object to finish.
 - Otherwise inspect candidates in order, skipping deleting objects. BuildInfo NotFound/Pending/Processing logs BuildInfoNotReady and skips; Failed follows failure closure. Temporary read errors return retryable errors, valid Retry-After delays, permission/input/identity errors return PermanentError, and cancellation returns ctx.Err(). Error branches neither write status nor call Artifact Manager/policy and must not masquerade as ordinary not-readiness. Apply the same classification during final revalidation.
@@ -495,8 +495,8 @@ Test inputs and invariants below refer to complete state/error/queue rules in se
 
 **Batch selection/submission**
 
-- ListJobs uses exactly build-name ownership filtering and empty FieldSelector, derived from object name rather than RpmRepo labels.
-- Cover invalid/missing spec-name, missing/mismatched architecture, consumed/skipped names, stable ordering, same-spec deduplication, and batch capacity. Pending/Running/Failed appear in Lists but are excluded. Invalid labels log InputLabelMismatch without blocking release. No Manifest reads during selection.
+- ListJobs combines the RpmRepo name as the build-name label selector with `status.phase=Succeeded`. Projections and selectors remain unchanged across pages.
+- Cover invalid/missing spec-name, missing/mismatched architecture, consumed/skipped names, stable ordering, same-spec deduplication, and batch capacity. Even if a fake returns Pending/Running/Failed Jobs, exclude them locally. Invalid labels log InputLabelMismatch without blocking release. No Manifest reads during selection.
 - Persist complete checkpoint before SubmitRepository. No candidates means no unnecessary intermediate write. More than the limit selects the first N distinct specs; duplicates do not consume capacity.
 - Each supported manifest/RPM input code with a current-batch jobName skips only that Job, clears checkpoint, and requeues without failure conditions/release closure. Missing/out-of-batch names conservatively close failure.
 
@@ -588,11 +588,10 @@ type Client interface {
     GetProject(ctx context.Context, project string) (*v1.Project, error)
     GetBuild(ctx context.Context, project, name string) (*v1.Build, error)
     GetBuildInfo(ctx context.Context, project, name string) (*v1.BuildInfo, error)
-    GetResultSnapshot(ctx context.Context, project, name string) (*v1.Snapshot, error)
-    GetBuildResult(ctx context.Context, project, name string, metadataOnly bool) (*v1.BuildResult, error)
+    ReleaseBuildAdmission(ctx context.Context, build *v1.Build) error
     GetRpmRepo(ctx context.Context, project, name string) (*v1.RpmRepo, error)
     // Read all Job pages; return the complete set or nil, error.
-    // Filter build-name server-side; validate phase/spec-name/target-arch in the controller.
+    // Filter build-name and succeeded phase server-side; recheck phase/spec-name/target-arch locally.
     ListJobs(ctx context.Context, project string, options metav1.ListOptions) ([]v1.Job, error)
     // Read all RpmRepo pages; return the complete set or nil, error.
     // Filter target-arch and exclude terminal release phases server-side.
@@ -605,12 +604,14 @@ type Client interface {
 }
 ```
 
-ListJobs/ListRpmRepos use shared ListProjectPage on project-scoped jobs/rpmrepos. GET 404 preserves read status and is not WriteError. GetProject reads the artifact instance annotation; a shared configuration provider resolves Config/services. This does not expand policy into direct Project operations.
+Read-only projections: Project needs metadata for artifact instance selection. Build needs metadata, spec.buildType, spec.arch, spec.publish, status.phase and status.baseBuildRef, including the rollback baseline for deletion. BuildInfo and Job need only metadata and status.phase, avoiding spec results and Job payloads. Revisit projections when extending publication policy.
+
+The release group list needs only RpmRepo metadata, conditions, both transitions, sourceJobNames and skippedJobNames. Never write back a list projection. Reload the complete RpmRepo and recheck UID and status before advancing it. GET 404 preserves read status and is not a WriteError.
 
 **Complete-pagination contract, owned by the typed client:**
 
 - Each call starts at page one, copies ListOptions, and clears Continue without mutating the caller or reusing previous cursors. Positive Limit is page size, zero defaults to 500, negative is local input error. It is neither a total-result nor batch-size limit.
-- Pass each returned Continue unchanged to ListProjectPage. Keep resource/project/selectors/Limit/all query options fixed; never parse or construct cursors.
+- Pass each returned Continue unchanged to ListProjectPageWithFields. Keep resource/project/selectors/includeFields/Limit/all query options fixed; never parse or construct cursors.
 - Stop only on empty response Continue. Empty/short pages with Continue still require another request. Candidate counts or discovered in-flight objects never permit early return.
 - Return the complete set only after every page succeeds, or empty set/nil when none exist. Reconcile sorts/selects/truncates later. No status, materialization, or release writes may depend on partial pages.
 - Any request/decode/conversion failure discards all accumulated data and returns nil/error, preserving read status/reason/retry hints without WriteError wrapping. Cursor expiry 410 is retryable but ends this call; the next round starts fresh, without splicing scans or endlessly restarting within one call.
@@ -620,7 +621,7 @@ ListJobs/ListRpmRepos use shared ListProjectPage on project-scoped jobs/rpmrepos
 ### A.2 Paths
 
 - GET `/apis/ebs/v1/projects/{project}/{resource}/{name}`, with resource builds/buildinfos/rpmrepos.
-- GET `/apis/ebs/v1/projects/{project}/jobs?labelSelector=ebs.io/build-name=<buildName>`; buildName equals RpmRepo name. No phase field selector.
+- GET `/apis/ebs/v1/projects/{project}/jobs?labelSelector=ebs.io/build-name=<buildName>&fieldSelector=status.phase=Succeeded&includeFields=metadata,status.phase`.
 - GET `/apis/ebs/v1/projects/{project}/rpmrepos?fieldSelector=status.release.phase!=Ready,status.release.phase!=Failed,status.release.phase!=Skipped&labelSelector=ebs.io/target-arch=<arch>`. Both selectors and project scope combine with AND.
 - PUT `/apis/ebs/v1/projects/{project}/rpmrepos/{name}` for finalizer removal.
 - PUT `/apis/ebs/v1/projects/{project}/rpmrepos/{name}/status` for business status.

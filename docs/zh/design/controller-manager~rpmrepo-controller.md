@@ -76,7 +76,7 @@ PollingSources ─key────────▶   reconcile（经包内 Client�
 **框架接入**
 
 - Source 装配复用 `PollingSourceFactory.ForResource(gvr, period, options)`，具体规则见 2.3。
-- 复用共享 client 的 `Get` / `ListProjectPage` / `UpdateStatus`；
+- 共享 client 通过 `GetWithFields` / `ListProjectPageWithFields` 投影只读数据；单个 RpmRepo 使用完整 `Get`，写入走 `UpdateStatus` 或 `Update`；
 - 不为 `Retry-After` 修改共享客户端或控制器框架：带 `Retry-After` 的 `429` / `503` 由本控制器换算为 `ReconcileResult{RequeueAfter}`（见第 5 节）；
 - `cmd/controller-manager/main.go` 的 initializer map 已注册 rpmrepo。
 
@@ -176,7 +176,7 @@ func MergeCondition(conditions []metav1.Condition, condType string, status metav
 
 **入选条件**
 
-候选来自 `ListJobs(project, metav1.ListOptions{LabelSelector: labels.Set{ebsv1.JobBuildNameLabel: rpmRepoName}.String()})`，即 `labelSelector=ebs.io/build-name=<RpmRepo 名>`：只有 `ebs.io/build-name` 参与服务端过滤，归属键与 §2.3 的轮询触发同源；`Job.status.phase` 与 `ebs.io/spec-name` / `ebs.io/target-arch` 一律在控制器侧按下列规则校验，不附加 `status.phase` 字段选择器，因此同 Build 的非 `Succeeded` Job 也会被列出、并按规则 1 显式跳过。`ebs.io/build-name` 缺失的 Job 不会出现在任何列表、也不会被任何键看到（该 label 由 BuildInfo Controller 负责写入，缺失属上游契约问题，本控制器不额外告警）；取值不等于本 RpmRepo 名的 Job 归属到其 label 指向的键，不在本键处理。项目级路径已保证 `metadata.namespace` 等于 Project；它与 `ebs.io/build-name` 同属一次列表调用保证的条件，规则中不重复校验。
+候选来自工程内的 `ListJobs`，同时使用 `labelSelector=ebs.io/build-name=<RpmRepo 名>` 和 `fieldSelector=status.phase=Succeeded`。工程路径与归属标签由服务端过滤，缺失或不匹配归属标签的 Job 不在本键处理。控制器仍复核相位、Spec 名和目标架构。
 
 候选 Job 必须同时满足：
 
@@ -189,10 +189,9 @@ func MergeCondition(conditions []metav1.Condition, condType string, status metav
 
 Job 主动中止以 apiserver 持久化的终态为准：Aborted 即使已有 Completed Manifest，也不入候选、不加入 `sourceJobNames`，继续扫描其它成功 Job；单个 Job 中止不等同于父 Build 中止，不触发 `BuildAborted` 发布失败。Succeeded 先写入时 `/abort` 不改变其结果，仍按正常规则归档。终态 status 不可变，因此正常 `/abort` 不会使已冻结的成功输入变为 Aborted，也不新增批次回滚路径。最终发布仍遵循 BuildInfo Completed 和发布策略。
 
-- 候选按 `creationTimestamp`、`metadata.name`、`metadata.uid` 升序稳定排序；
-- 同一批次内每个 `specName` 至多选择一个 Job，其余留到下一批；
-- 按顺序选取至多 `--rpmrepo-max-jobs-per-batch` 个 Job；同一批次内重复 spec 的 Job 留待下一批；
-- Job 列表仍需完整分页读取并稳定排序；选满本批后无需继续扫描后续 Job。同 spec 的重复 Job 不计入本批容量；
+- 所有分页读取成功后先过滤，再仅对有效候选按 `creationTimestamp`、`metadata.name`、`metadata.uid` 升序稳定排序一次，不复制或排序整份 Job 列表；
+- 按序选择至多 `--rpmrepo-max-jobs-per-batch` 个不同 `specName` 的 Job，重复 Spec 留待下一批，不占本批容量；
+- 物化提升后和发布前仍重新读取完整分页。只判断是否有待处理输入时，找到首个有效候选即停止本地扫描，无需排序；
 - 不使用时间窗口等待更多 Job；存在可入选 Job 即组批，不受 `BuildInfo.status.phase=Completed` 门禁约束。
 
 **基础仓与幂等键**
@@ -202,7 +201,7 @@ Job 主动中止以 apiserver 持久化的终态为准：Aborted 即使已有 Co
   - 为空时表示无基础仓，由 Artifact Manager 从零物化；
   - 非空基础仓必须是 Ready 版本，不能引用本批 repositoryUID；不得以空版本冒充基础仓。基础仓有效性由 Artifact Manager 校验；
   - 若 Artifact Manager 因基础仓的 Project / 架构与请求不一致（或基础仓不是 `Ready`）返回 `422 BaseRepositoryNotReady`，按**不可重试失败**收口（本设计不自行校验该一致性），并记录 `reason=RepositoryCreationFailed` 告警日志；
-- `repositoryUID` 是物化请求的幂等键，计算必须与 Artifact Manager 的计算保持一致。
+- 检查点 `inputs` 保留选批顺序。首次提交将 `manifests` 按 Job 名排序一次，计算 `repositoryUID` 和提交请求复用该顺序。恢复时仅从冻结的 `inputs` 重建有序请求，沿用检查点中的 `repositoryUID`。
 - `SubmitRepository` 请求字段推导固定为：`repositoryName` 必须等于 `buildName`（Artifact Manager 校验两者相等，否则返回 `422 InvalidRepositoryRequest`）；`project` / `buildName` 取 RpmRepo 的 `metadata.namespace` / `metadata.name`；`targetArch` 取 `Build.spec.arch`；`baseRepositoryUID` 取本批冻结的基础仓（无基础仓时为空串）；`manifests` 由 `repository.transition.inputs` 映射，只含 `jobName`，并按 `jobName` 升序提交（Artifact Manager 会服务端排序并校验 `jobName` 不重复、标识符合法，否则返回 `422 InvalidManifestReference`）。
 - 相同批次重试自然复用同一 `repositoryUID`；基础仓或批次成员变化必然产生不同的不可变版本。
 - 恢复不依赖 Job 对象仍然存在：`SubmitRepository` 按 `jobName` 引用 Artifact Manager 侧已封账的 manifest，Job 被 history GC 回收后仍可按 `repository.transition` 重放；若输入已过期且 Artifact Manager 返回本批 `jobName`，按异常输入跳过并重新组批。
@@ -320,9 +319,7 @@ Manager context 已取消时返回零值 + `ctx.Err()`，停止后续请求，�
 
 返回集合即本键候选集、顺序不保证：集合内先取 `release.transition` 非空的在途对象（在途判据不受候选谓词约束），无在途对象时才用候选谓词筛出发布候选——`repository.transition==nil`、`repository.sourceJobNames` 非空（产出含义见附录 B）且 `release.phase` 不属于 `{Ready, Failed, Skipped}`。
 
-选对象与前置判定（本键候选集内一律按 `creationTimestamp`、`metadata.name` 升序取第一个）：
-
-**选对象**（每轮最多推进一个对象的发布，但允许按稳定顺序检查并跳过多个未开始发布的候选）：
+**选对象**：按 `creationTimestamp`、`metadata.name` 升序确定优先级。一次扫描选出最早的在途发布；没有在途发布时，仅排序符合条件的候选。每轮最多推进一个对象的发布。
 
 本节的“跳过”对无检查点候选表示继续当前循环，不能直接返回 Sync；只有扫描完全部候选才按等待返回零值 + `nil`。在途对象优先且不适用该跳过规则：其依赖缺失或目标不匹配时告警并停止本轮，保留检查点，等待恢复或人工处理，不启动同目标的新发布。5.4 的等待类返回值以此区分为准。
 
@@ -595,8 +592,8 @@ rpmrepo_controller_status_update_unknown_total
 
 **过程仓：批次选择与提交**
 
-- 候选扫描查询：断言 `ListJobs` 的 labelSelector 恰为 `ebs.io/build-name=<RpmRepo 名>` 且 FieldSelector 为空，且选择器取自 RpmRepo/Build 名而非 RpmRepo labels 或其它字段。
-- 批次选择：`ebs.io/spec-name` 缺失或编码无效、`ebs.io/target-arch` 缺失或取值与 `Build.spec.arch` 不一致、Job 名称已在 `repository.sourceJobNames` 或 `skippedJobNames` 中的过滤；稳定排序；同 `specName` 去重；按 Job 数量限制批次。选批阶段不读取上传清单，由 Artifact Manager 校验本批输入；Fake 预置 phase 为 `Pending` / `Running` / `Failed` 的 Job 时断言它们被列出但不进入候选；label 校验失败断言输出 `InputLabelMismatch` 且不阻塞发布触发。
+- 候选查询：断言 `ListJobs` 使用 RpmRepo 名构造 `ebs.io/build-name` 选择器，叠加 `status.phase=Succeeded`，每页保持相同的字段投影与选择器。
+- 批次选择：`ebs.io/spec-name` 缺失或编码无效、`ebs.io/target-arch` 缺失或取值与 `Build.spec.arch` 不一致、Job 名称已在 `repository.sourceJobNames` 或 `skippedJobNames` 中的过滤；稳定排序；同 `specName` 去重；按 Job 数量限制批次。选批阶段不读取上传清单，由 Artifact Manager 校验本批输入；Fake 预置 phase 为 `Pending` / `Running` / `Failed` 的 Job 时断言控制器仍将其排除；label 校验失败断言输出 `InputLabelMismatch` 且不阻塞发布触发。
 - 提交批次：验证先 CAS 持久化完整检查点，再调用 SubmitRepository；无候选不写 status，不产生多余中间状态写入。
 - 批次数量：候选超过 `--rpmrepo-max-jobs-per-batch` 时，断言仅选择稳定排序后的前 N 个不同 `specName`，余下候选留待下一批。
 - RPM 冲突：断言 Ready 响应中的冲突与版本在同一次写入中确认，受影响的 Job 进入 `sourceJobNames`。重复告警、重启和后续正常批次不得重复或丢失已有摘要。
@@ -691,11 +688,10 @@ type Client interface {
     GetProject(ctx context.Context, project string) (*v1.Project, error)
     GetBuild(ctx context.Context, project, name string) (*v1.Build, error)
     GetBuildInfo(ctx context.Context, project, name string) (*v1.BuildInfo, error)
-    GetResultSnapshot(ctx context.Context, project, name string) (*v1.Snapshot, error)
-    GetBuildResult(ctx context.Context, project, name string, metadataOnly bool) (*v1.BuildResult, error)
+    ReleaseBuildAdmission(ctx context.Context, build *v1.Build) error
     GetRpmRepo(ctx context.Context, project, name string) (*v1.RpmRepo, error)
     // ListJobs 按项目作用域读取全部分页；成功返回完整集合，失败返回 nil、error。
-    // 调用方以 labelSelector=ebs.io/build-name=<RpmRepo 名> 做服务端归属过滤，相位、spec-name 与 target-arch 在控制器侧校验。
+    // 服务端按 build-name 和成功相位过滤，控制器复核相位、spec-name 与 target-arch。
     ListJobs(ctx context.Context, project string, options metav1.ListOptions) ([]v1.Job, error)
     // ListRpmRepos 按项目作用域读取全部分页；成功返回完整集合，失败返回 nil、error。
     // 调用方以 labelSelector（ebs.io/target-arch）做服务端目标过滤，并按 fieldSelector 排除发布终态。
@@ -709,12 +705,14 @@ type Client interface {
 }
 ```
 
-`ListJobs` / `ListRpmRepos` 通过共享 client 的 `ListProjectPage` 分别调用 `jobs` / `rpmrepos` 的项目级路径；Get 类方法在 404 时返回保留状态码的读取错误，不包装为写错误。`GetProject` 用于读取制品实例 annotation；实例地址通过公共服务配置提供者读取 Config/services。发布策略不因该读取而扩展为直接操作 Project。
+只读投影：Project 取 `metadata` 以选择制品实例；Build 取 `metadata`、`spec.buildType/arch/publish`、`status.phase/baseBuildRef`，保留删除回滚所需的基线；BuildInfo 和 Job 仅取 `metadata,status.phase`，不传输 Spec 结果或 Job payload。扩展发布策略时需同步核对投影字段。
+
+发布候选列表只取 RpmRepo 的元数据、Conditions、两类 transition、sourceJobNames 和 skippedJobNames。列表不作为写入依据；推进时重新读取完整 RpmRepo 并复核 UID 和状态。GET 404 保留读取错误状态码，不包装为写错误。
 
 **完整分页契约**（由类型化 Client 实现，不由 reconcile 手动翻页）：
 
 - 每次调用从首页开始，复制 `ListOptions` 并清空 `Continue`，不修改调用方参数、不沿用上次调用的游标。`Limit > 0` 时作为每页大小，`Limit == 0` 时默认每页 500 条；负数为本地输入错误。`Limit` 不是结果总数上限，也不使用批次的 Job 数量上限截断列表。
-- 循环调用 `ListProjectPage`，下一页 `Continue` 原样取上一页返回值。整个调用保持 resource、project、labelSelector、fieldSelector、Limit 及其它查询条件不变，不解析或自行构造游标。
+- 循环调用 `ListProjectPageWithFields`，下一页 `Continue` 原样取上一页返回值。整个调用保持 resource、project、labelSelector、fieldSelector、includeFields、Limit 及其它查询条件不变，不解析或自行构造游标。
 - 仅当响应 `Continue` 为空时结束。空页或不足一页但仍有 Continue 时必须继续读取；不得根据页长度、当前已有候选数或找到在途对象提前返回。
 - 所有页面读取成功后才返回完整集合；无对象返回空集合与 `nil`。完整结果的排序、候选选择与批次截断由 reconcile 执行；列表读取期间不得基于已读页面写 status、提交物化或启动发布。
 - 任意页请求、解码或对象转换失败，丢弃本次已累计数据，返回 `nil, error`，保留读取错误的状态码、原因与重试提示，不包装为 `WriteError`。临时错误按读取错误规则重试；游标过期（410）同样结束本次调用并作为可重试读取错误返回，下一周期从首页重新读取，不拼接新旧扫描结果，也不在本次调用中无限重新扫描。
@@ -724,7 +722,7 @@ type Client interface {
 ### A.2 路径约定 <a id="32-路径约定"></a>
 
 - 子资源单对象：`GET /apis/ebs/v1/projects/{project}/{resource}/{name}`，`{resource}` 取 `builds` / `buildinfos` / `rpmrepos`；
-- Job 列表：`GET /apis/ebs/v1/projects/{project}/jobs?labelSelector=ebs.io/build-name=<buildName>`（`buildName` 等于 RpmRepo 名；仅按归属 label 服务端过滤，不附加 `status.phase` 字段选择器）；
+- Job 列表：`GET /apis/ebs/v1/projects/{project}/jobs?labelSelector=ebs.io/build-name=<buildName>&fieldSelector=status.phase=Succeeded&includeFields=metadata,status.phase`；
 - RpmRepo 列表（发布候选）：`GET /apis/ebs/v1/projects/{project}/rpmrepos?fieldSelector=status.release.phase!=Ready,status.release.phase!=Failed,status.release.phase!=Skipped&labelSelector=ebs.io/target-arch=<arch>`（两个选择器与 Project 路径隐含的 namespace 条件按 AND 组合）；
 - RpmRepo finalizer：`PUT /apis/ebs/v1/projects/{project}/rpmrepos/{name}`。
 - RpmRepo status：`PUT /apis/ebs/v1/projects/{project}/rpmrepos/{name}/status`。

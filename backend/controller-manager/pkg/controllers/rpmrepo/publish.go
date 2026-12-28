@@ -26,30 +26,34 @@ func (r *reconciler) reconcileRelease(arch string) (controller.ReconcileResult, 
 	if err != nil {
 		return controller.ReconcileResult{}, classifyReadError(err)
 	}
-	sortRpmRepos(items)
-	inflight := make([]ebsv1.RpmRepo, 0, len(items))
-	for _, item := range items {
-		if item.Status.Release != nil && item.Status.Release.Transition != nil {
-			inflight = append(inflight, item)
+	var inflight *ebsv1.RpmRepo
+	count := 0
+	var candidates []*ebsv1.RpmRepo
+	for i := range items {
+		repo := &items[i]
+		if repo.Status.Release != nil && repo.Status.Release.Transition != nil {
+			count++
+			if inflight == nil || releaseBefore(repo, inflight) {
+				inflight = repo
+			}
+			continue
+		}
+		repository := repo.Status.Repository
+		if repo.DeletionTimestamp == nil && repository != nil && repository.Transition == nil && len(repository.SourceJobNames) > 0 {
+			candidates = append(candidates, repo)
 		}
 	}
-	if len(inflight) > 0 {
-		if len(inflight) > 1 {
-			log.Printf("controller=%s key=%q reason=MultipleReleaseInFlight count=%d", Name, r.key, len(inflight))
+	if inflight != nil {
+		if count > 1 {
+			log.Printf("controller=%s key=%q reason=MultipleReleaseInFlight count=%d", Name, r.key, count)
 		}
-		if r.enqueueOtherRelease(inflight[0]) {
+		if r.enqueueOtherRelease(inflight) {
 			return controller.ReconcileResult{}, nil
 		}
-		return r.resumeRelease(inflight[0])
+		return r.resumeRelease(inflight)
 	}
-	for i := range items {
-		repo := items[i]
-		if repo.DeletionTimestamp != nil {
-			continue
-		}
-		if repo.Status.Repository == nil || repo.Status.Repository.Transition != nil || len(repo.Status.Repository.SourceJobNames) == 0 {
-			continue
-		}
+	sort.SliceStable(candidates, func(i, j int) bool { return releaseBefore(candidates[i], candidates[j]) })
+	for _, repo := range candidates {
 		if rpmRepoKey(repo.Namespace, repo.Name) != r.key {
 			ready, err := r.queueReleaseCandidate(repo)
 			if err != nil || ready {
@@ -66,7 +70,7 @@ func (r *reconciler) reconcileRelease(arch string) (controller.ReconcileResult, 
 }
 
 // Every writer of a repository, including release scans, runs under that repository's queue key.
-func (r *reconciler) enqueueOtherRelease(repo ebsv1.RpmRepo) bool {
+func (r *reconciler) enqueueOtherRelease(repo *ebsv1.RpmRepo) bool {
 	key := rpmRepoKey(repo.Namespace, repo.Name)
 	if key == r.key {
 		return false
@@ -76,7 +80,7 @@ func (r *reconciler) enqueueOtherRelease(repo ebsv1.RpmRepo) bool {
 }
 
 // Inspect foreign candidates without writing them; their own queue key performs the final recheck and submission.
-func (r *reconciler) queueReleaseCandidate(repo ebsv1.RpmRepo) (bool, error) {
+func (r *reconciler) queueReleaseCandidate(repo *ebsv1.RpmRepo) (bool, error) {
 	if meta.IsStatusConditionTrue(repo.Status.Conditions, ebsv1.RpmRepoConditionCleanupReady) {
 		return false, nil
 	}
@@ -91,7 +95,7 @@ func (r *reconciler) queueReleaseCandidate(repo ebsv1.RpmRepo) (bool, error) {
 		r.enqueueOtherRelease(repo)
 		return false, nil
 	}
-	if mismatchBuildTarget(&repo, build) {
+	if mismatchBuildTarget(repo, build) {
 		return false, nil
 	}
 	info, err := r.controller.client.GetBuildInfo(r.ctx, repo.Namespace, repo.Name)
@@ -108,7 +112,7 @@ func (r *reconciler) queueReleaseCandidate(repo ebsv1.RpmRepo) (bool, error) {
 	if info.Status.Phase != ebsv1.BuildInfoCompleted {
 		return false, nil
 	}
-	scan, err := r.scanCandidates(&repo, build)
+	scan, err := r.scanCandidates(repo, build, true)
 	if err != nil {
 		return false, err
 	}
@@ -132,7 +136,7 @@ const (
 )
 
 // resumeRelease continues an existing checkpoint without re-reading the policy.
-func (r *reconciler) resumeRelease(candidate ebsv1.RpmRepo) (controller.ReconcileResult, error) {
+func (r *reconciler) resumeRelease(candidate *ebsv1.RpmRepo) (controller.ReconcileResult, error) {
 	target, load, result, err := r.loadReleaseTarget(candidate)
 	if load != releaseLoaded {
 		return result, err
@@ -153,7 +157,7 @@ func (r *reconciler) resumeRelease(candidate ebsv1.RpmRepo) (controller.Reconcil
 
 // tryStartRelease performs the complete recheck of one candidate before a release checkpoint is written. It
 // reports whether this round handled the candidate; an unhandled candidate is skipped and the scan continues.
-func (r *reconciler) tryStartRelease(candidate ebsv1.RpmRepo) (bool, controller.ReconcileResult, error) {
+func (r *reconciler) tryStartRelease(candidate *ebsv1.RpmRepo) (bool, controller.ReconcileResult, error) {
 	target, load, result, err := r.loadReleaseTarget(candidate)
 	if load != releaseLoaded {
 		return load == releaseFinished, result, err
@@ -171,7 +175,7 @@ func (r *reconciler) tryStartRelease(candidate ebsv1.RpmRepo) (bool, controller.
 
 // loadReleaseTarget reloads the candidate and applies the checks both release paths share: object identity,
 // deletion, terminal phase, the owning Build, target label agreement and the abort terminal.
-func (r *reconciler) loadReleaseTarget(candidate ebsv1.RpmRepo) (*releaseTarget, releaseLoad, controller.ReconcileResult, error) {
+func (r *reconciler) loadReleaseTarget(candidate *ebsv1.RpmRepo) (*releaseTarget, releaseLoad, controller.ReconcileResult, error) {
 	repo, skip, err := r.reloadReleaseTarget(candidate)
 	if err != nil {
 		return nil, releaseFinished, controller.ReconcileResult{}, err
@@ -236,7 +240,7 @@ func (r *reconciler) recheckReleaseInputs(repo *ebsv1.RpmRepo, build *ebsv1.Buil
 		log.Printf("controller=%s key=%q uid=%q phase=%q reason=BuildInfoNotReady", Name, r.key, repo.UID, info.Status.Phase)
 		return nil, true, nil
 	}
-	scan, err := r.scanCandidates(repo, build)
+	scan, err := r.scanCandidates(repo, build, true)
 	if err != nil {
 		return nil, false, err
 	}
@@ -318,7 +322,7 @@ func (r *reconciler) writeReleaseSkipped(repo *ebsv1.RpmRepo) (*ebsv1.RpmRepo, e
 }
 
 // reloadReleaseTarget re-reads the selected object and reports whether the candidate must be skipped.
-func (r *reconciler) reloadReleaseTarget(candidate ebsv1.RpmRepo) (*ebsv1.RpmRepo, bool, error) {
+func (r *reconciler) reloadReleaseTarget(candidate *ebsv1.RpmRepo) (*ebsv1.RpmRepo, bool, error) {
 	repo, err := r.controller.client.GetRpmRepo(r.ctx, r.project, candidate.Name)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
@@ -507,13 +511,11 @@ func (r *reconciler) collectReleaseFailure(repo *ebsv1.RpmRepo, transition *ebsv
 	return controller.ReconcileResult{}, nil
 }
 
-func sortRpmRepos(items []ebsv1.RpmRepo) {
-	sort.SliceStable(items, func(i, j int) bool {
-		if !items[i].CreationTimestamp.Equal(&items[j].CreationTimestamp) {
-			return items[i].CreationTimestamp.Before(&items[j].CreationTimestamp)
-		}
-		return items[i].Name < items[j].Name
-	})
+func releaseBefore(a, b *ebsv1.RpmRepo) bool {
+	if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+		return a.CreationTimestamp.Before(&b.CreationTimestamp)
+	}
+	return a.Name < b.Name
 }
 
 // collectBuildAborted registers the terminal for a build the user aborted. The repository fields, including an

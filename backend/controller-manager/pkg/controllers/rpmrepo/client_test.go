@@ -3,6 +3,7 @@ package rpmrepo
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -22,7 +23,8 @@ type testAPIClient struct {
 	post func(context.Context, schema.GroupVersionResource, string, string, string, any) (runtime.Object, error)
 	clientpkg.Interface
 	getResults  []runtime.Object
-	getCalls    int
+	getFields   []string
+	listFields  []string
 	listPages   []source.ListPage
 	listErrors  []error
 	listOptions []metav1.ListOptions
@@ -31,19 +33,24 @@ type testAPIClient struct {
 	updateCalls int
 }
 
-func (s *testAPIClient) Get(context.Context, schema.GroupVersionResource, string, string) (runtime.Object, error) {
-	index := s.getCalls
-	s.getCalls++
+func (s *testAPIClient) Get(ctx context.Context, gvr schema.GroupVersionResource, project, name string) (runtime.Object, error) {
+	return s.GetWithFields(ctx, gvr, project, name, "")
+}
+
+func (s *testAPIClient) GetWithFields(_ context.Context, _ schema.GroupVersionResource, _, _, fields string) (runtime.Object, error) {
+	index := len(s.getFields)
+	s.getFields = append(s.getFields, fields)
 	if index >= len(s.getResults) {
 		return nil, errors.New("unexpected Get call")
 	}
 	return s.getResults[index], nil
 }
 
-func (s *testAPIClient) ListProjectPage(
-	_ context.Context, gvr schema.GroupVersionResource, _ string, options metav1.ListOptions,
+func (s *testAPIClient) ListProjectPageWithFields(
+	_ context.Context, gvr schema.GroupVersionResource, _ string, options metav1.ListOptions, fields string,
 ) (source.ListPage, error) {
 	index := len(s.listOptions)
+	s.listFields = append(s.listFields, fields)
 	s.listOptions = append(s.listOptions, options)
 	s.listGVRs = append(s.listGVRs, gvr)
 	if index < len(s.listErrors) && s.listErrors[index] != nil {
@@ -75,7 +82,7 @@ type endlessCursorClient struct {
 	pages int
 }
 
-func (e *endlessCursorClient) ListProjectPage(context.Context, schema.GroupVersionResource, string, metav1.ListOptions) (source.ListPage, error) {
+func (e *endlessCursorClient) ListProjectPageWithFields(context.Context, schema.GroupVersionResource, string, metav1.ListOptions, string) (source.ListPage, error) {
 	e.pages++
 	return source.ListPage{Items: []runtime.Object{jobObject("job-a")}, Continue: "cursor-" + strconv.Itoa(e.pages)}, nil
 }
@@ -138,7 +145,8 @@ func TestAdapterRejectsUnexpectedGetResponses(t *testing.T) {
 func TestAdapterAcceptsMatchingGetResponses(t *testing.T) {
 	build := newBuild(testBuild)
 	info := newBuildInfo(testBuild, ebsv1.BuildInfoCompleted)
-	shared := &testAPIClient{getResults: []runtime.Object{testRpmRepo(), build, info}}
+	project := &ebsv1.Project{ObjectMeta: metav1.ObjectMeta{Name: testProject, UID: "uid-project"}}
+	shared := &testAPIClient{getResults: []runtime.Object{testRpmRepo(), build, info, project}}
 	client := newAPIClient(shared)
 	repo, err := client.GetRpmRepo(context.Background(), testProject, testBuild)
 	if err != nil {
@@ -154,6 +162,13 @@ func TestAdapterAcceptsMatchingGetResponses(t *testing.T) {
 	gotInfo, err := client.GetBuildInfo(context.Background(), testProject, testBuild)
 	if err != nil || gotInfo.UID != info.UID {
 		t.Fatalf("GetBuildInfo: %+v %v", gotInfo, err)
+	}
+	if _, err := client.GetProject(context.Background(), testProject); err != nil {
+		t.Fatalf("GetProject: %v", err)
+	}
+	want := []string{"", "metadata,spec.buildType,spec.arch,spec.publish,status.phase,status.baseBuildRef", "metadata,status.phase", "metadata"}
+	if !slices.Equal(shared.getFields, want) {
+		t.Fatalf("GET projections = %q, want %q", shared.getFields, want)
 	}
 }
 
@@ -227,6 +242,7 @@ func TestListReadsEveryPageAndKeepsSelectors(t *testing.T) {
 	tests := []struct {
 		name    string
 		gvr     schema.GroupVersionResource
+		fields  string
 		first   runtime.Object
 		last    runtime.Object
 		options metav1.ListOptions
@@ -235,8 +251,9 @@ func TestListReadsEveryPageAndKeepsSelectors(t *testing.T) {
 	}{
 		{
 			name: "jobs", gvr: source.JobsGVR,
-			first: jobObject("job-a"), last: jobObject("job-b"),
-			options: metav1.ListOptions{LabelSelector: ebsv1.JobBuildNameLabel + "=" + testBuild},
+			fields: "metadata,status.phase",
+			first:  jobObject("job-a"), last: jobObject("job-b"),
+			options: metav1.ListOptions{LabelSelector: ebsv1.JobBuildNameLabel + "=" + testBuild, FieldSelector: "status.phase=Succeeded"},
 			list: func(c Client, options metav1.ListOptions) ([]string, error) {
 				items, err := c.ListJobs(context.Background(), testProject, options)
 				names := make([]string, len(items))
@@ -249,7 +266,8 @@ func TestListReadsEveryPageAndKeepsSelectors(t *testing.T) {
 		},
 		{
 			name: "rpmrepos", gvr: source.RpmReposGVR,
-			first: firstRepo, last: secondRepo,
+			fields: "metadata,status.conditions,status.release.transition,status.repository.transition,status.repository.sourceJobNames,status.repository.skippedJobNames",
+			first:  firstRepo, last: secondRepo,
 			options: metav1.ListOptions{
 				FieldSelector: nonTerminalRpmRepoFieldSelector,
 				LabelSelector: ebsv1.BuildTargetArchLabel + "=" + testArch,
@@ -289,6 +307,9 @@ func TestListReadsEveryPageAndKeepsSelectors(t *testing.T) {
 				t.Fatalf("expected three page reads, got %d", len(shared.listOptions))
 			}
 			for i, request := range shared.listOptions {
+				if shared.listFields[i] != tt.fields {
+					t.Fatalf("page %d projection = %q, want %q", i, shared.listFields[i], tt.fields)
+				}
 				if request.Continue != cursors[i] {
 					t.Fatalf("page %d cursor = %q, want %q", i, request.Continue, cursors[i])
 				}

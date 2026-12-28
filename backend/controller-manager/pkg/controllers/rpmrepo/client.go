@@ -51,7 +51,7 @@ func contractErrorf(format string, args ...any) error {
 }
 
 func (c *apiClient) GetProject(ctx context.Context, project string) (*ebsv1.Project, error) {
-	obj, err := c.client.Get(ctx, source.ProjectsGVR, "", project)
+	obj, err := c.client.GetWithFields(ctx, source.ProjectsGVR, "", project, "metadata")
 	if err != nil {
 		return nil, err
 	}
@@ -63,7 +63,8 @@ func (c *apiClient) GetProject(ctx context.Context, project string) (*ebsv1.Proj
 }
 
 func (c *apiClient) GetBuild(ctx context.Context, project, name string) (*ebsv1.Build, error) {
-	obj, err := c.client.Get(ctx, source.BuildsGVR, project, name)
+	obj, err := c.client.GetWithFields(ctx, source.BuildsGVR, project, name,
+		"metadata,spec.buildType,spec.arch,spec.publish,status.phase,status.baseBuildRef")
 	if err != nil {
 		return nil, err
 	}
@@ -75,7 +76,7 @@ func (c *apiClient) GetBuild(ctx context.Context, project, name string) (*ebsv1.
 }
 
 func (c *apiClient) GetBuildInfo(ctx context.Context, project, name string) (*ebsv1.BuildInfo, error) {
-	obj, err := c.client.Get(ctx, source.BuildInfosGVR, project, name)
+	obj, err := c.client.GetWithFields(ctx, source.BuildInfosGVR, project, name, "metadata,status.phase")
 	if err != nil {
 		return nil, err
 	}
@@ -99,7 +100,7 @@ func (c *apiClient) GetRpmRepo(ctx context.Context, project, name string) (*ebsv
 }
 
 func (c *apiClient) ListJobs(ctx context.Context, project string, options metav1.ListOptions) ([]ebsv1.Job, error) {
-	items, err := c.listAll(ctx, source.JobsGVR, project, options)
+	items, err := c.listAll(ctx, source.JobsGVR, project, options, "metadata,status.phase")
 	if err != nil {
 		return nil, err
 	}
@@ -115,7 +116,9 @@ func (c *apiClient) ListJobs(ctx context.Context, project string, options metav1
 }
 
 func (c *apiClient) ListRpmRepos(ctx context.Context, project string, options metav1.ListOptions) ([]ebsv1.RpmRepo, error) {
-	items, err := c.listAll(ctx, source.RpmReposGVR, project, options)
+	// Release candidates are reloaded in full before any checkpoint is advanced.
+	items, err := c.listAll(ctx, source.RpmReposGVR, project, options,
+		"metadata,status.conditions,status.release.transition,status.repository.transition,status.repository.sourceJobNames,status.repository.skippedJobNames")
 	if err != nil {
 		return nil, err
 	}
@@ -133,7 +136,7 @@ func (c *apiClient) ListRpmRepos(ctx context.Context, project string, options me
 // listAll implements the complete paging contract: every call starts from the first page, passes the returned
 // cursor through unchanged and only finishes when the server stops returning one. Partial results are
 // discarded on failure so callers never treat a truncated list as a complete one.
-func (c *apiClient) listAll(ctx context.Context, gvr schema.GroupVersionResource, project string, options metav1.ListOptions) ([]runtime.Object, error) {
+func (c *apiClient) listAll(ctx context.Context, gvr schema.GroupVersionResource, project string, options metav1.ListOptions, includeFields string) ([]runtime.Object, error) {
 	request := options
 	if request.Limit < 0 {
 		return nil, contractErrorf("negative list limit is not supported for %s", gvr.Resource)
@@ -159,7 +162,7 @@ func (c *apiClient) listAll(ctx context.Context, gvr schema.GroupVersionResource
 		if pages > maxListPages {
 			return nil, contractErrorf("list %s exceeded %d pages", gvr.Resource, maxListPages)
 		}
-		page, err := c.client.ListProjectPage(ctx, gvr, project, request)
+		page, err := c.client.ListProjectPageWithFields(ctx, gvr, project, request, includeFields)
 		if err != nil {
 			return nil, err
 		}

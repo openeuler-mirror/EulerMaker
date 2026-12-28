@@ -12,55 +12,47 @@ import (
 
 // candidate is one succeeded Job eligible for materialization; its manifest is checked by Artifact Manager.
 type candidate struct {
-	name      string
-	specName  string
-	createdAt int64
+	job      *ebsv1.Job
+	specName string
 }
 
-// sortCandidates orders inputs by creation time and name so a retry selects the same batch.
-func sortCandidates(values []candidate) {
-	sort.SliceStable(values, func(i, j int) bool {
-		if values[i].createdAt != values[j].createdAt {
-			return values[i].createdAt < values[j].createdAt
+// selectBatch sorts only the eligible references, leaving the Job list untouched.
+func selectBatch(candidates []candidate, maxJobs int) []ebsv1.RepositoryInput {
+	sort.SliceStable(candidates, func(i, j int) bool {
+		a, b := candidates[i].job, candidates[j].job
+		if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+			return a.CreationTimestamp.Before(&b.CreationTimestamp)
 		}
-		if values[i].name != values[j].name {
-			return values[i].name < values[j].name
+		if a.Name != b.Name {
+			return a.Name < b.Name
 		}
-		return false
+		return a.UID < b.UID
 	})
-}
-
-// selectBatch keeps at most one Job per spec, in stable order, up to the Job count limit.
-func selectBatch(candidates []candidate, maxJobs int) []candidate {
-	ordered := append([]candidate(nil), candidates...)
-	sortCandidates(ordered)
-	seenSpecs := make(map[string]struct{}, len(ordered))
-	selection := make([]candidate, 0, min(len(ordered), maxJobs))
-	for i := range ordered {
-		item := ordered[i]
-		if _, exists := seenSpecs[item.specName]; exists {
+	capacity := min(len(candidates), maxJobs)
+	seen := make(map[string]struct{}, capacity)
+	inputs := make([]ebsv1.RepositoryInput, 0, capacity)
+	for _, item := range candidates {
+		if _, exists := seen[item.specName]; exists {
 			continue
 		}
-		if len(selection) >= maxJobs {
+		seen[item.specName] = struct{}{}
+		inputs = append(inputs, ebsv1.RepositoryInput{JobName: item.job.Name, SpecName: item.specName})
+		if len(inputs) == maxJobs {
 			break
 		}
-		seenSpecs[item.specName] = struct{}{}
-		selection = append(selection, item)
 	}
-	return selection
+	return inputs
 }
 
 // repositoryUID reproduces the Artifact Manager identity: SHA-256 over length prefixed project, build name and
 // base repository UID followed by the length prefixed Job names in ascending order.
-func repositoryUID(project, buildName, baseRepositoryUID string, inputs []ebsv1.RepositoryInput) (string, error) {
+func repositoryUID(project, buildName, baseRepositoryUID string, sortedManifests []ManifestReference) (string, error) {
 	if project == "" || buildName == "" {
 		return "", fmt.Errorf("repository UID requires project and build name")
 	}
-	if len(inputs) == 0 {
+	if len(sortedManifests) == 0 {
 		return "", fmt.Errorf("repository UID requires at least one input")
 	}
-	ordered := append([]ebsv1.RepositoryInput(nil), inputs...)
-	sort.Slice(ordered, func(i, j int) bool { return ordered[i].JobName < ordered[j].JobName })
 	hash := sha256.New()
 	writeLengthPrefixed := func(value string) {
 		var length [8]byte
@@ -71,29 +63,20 @@ func repositoryUID(project, buildName, baseRepositoryUID string, inputs []ebsv1.
 	writeLengthPrefixed(project)
 	writeLengthPrefixed(buildName)
 	writeLengthPrefixed(baseRepositoryUID)
-	for _, item := range ordered {
+	for _, item := range sortedManifests {
 		writeLengthPrefixed(item.JobName)
 	}
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
-// repositoryInputs maps selected candidates onto the frozen checkpoint inputs.
-func repositoryInputs(selection []candidate) []ebsv1.RepositoryInput {
-	inputs := make([]ebsv1.RepositoryInput, 0, len(selection))
-	for _, item := range selection {
-		inputs = append(inputs, ebsv1.RepositoryInput{JobName: item.name, SpecName: item.specName})
-	}
-	return inputs
-}
-
-// repositoryRequests maps frozen inputs onto the Artifact Manager request, ordered by Job name.
+// repositoryRequests sorts the manifest references once for both the UID and the wire request.
+// The checkpoint itself retains selection order.
 func repositoryRequests(inputs []ebsv1.RepositoryInput) []ManifestReference {
-	ordered := append([]ebsv1.RepositoryInput(nil), inputs...)
-	sort.Slice(ordered, func(i, j int) bool { return ordered[i].JobName < ordered[j].JobName })
-	manifests := make([]ManifestReference, 0, len(ordered))
-	for _, item := range ordered {
-		manifests = append(manifests, ManifestReference{JobName: item.JobName})
+	manifests := make([]ManifestReference, len(inputs))
+	for i, item := range inputs {
+		manifests[i].JobName = item.JobName
 	}
+	sort.Slice(manifests, func(i, j int) bool { return manifests[i].JobName < manifests[j].JobName })
 	return manifests
 }
 

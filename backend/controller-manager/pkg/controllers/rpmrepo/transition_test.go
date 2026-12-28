@@ -32,11 +32,11 @@ func TestScanDecodesSpecNameForRepositoryInput(t *testing.T) {
 	job := newSucceededJob("job-a", raw, "uid-job-a", time.Unix(1, 0))
 	controller := scanFixture(t, job, NewFakeArtifactManager(), client)
 	reconciler := &reconciler{controller: controller, ctx: context.Background(), project: testProject, key: rpmRepoKey(testProject, testBuild)}
-	scan, err := reconciler.scanCandidates(client.RpmRepos[key(testProject, testBuild)], client.Builds[key(testProject, testBuild)])
+	scan, err := reconciler.scanCandidates(client.RpmRepos[key(testProject, testBuild)], client.Builds[key(testProject, testBuild)], false)
 	if err != nil || len(scan) != 1 || scan[0].specName != raw {
 		t.Fatalf("scanCandidates = %+v, %v; want original SPEC name", scan, err)
 	}
-	if inputs := repositoryInputs(scan); len(inputs) != 1 || inputs[0].SpecName != raw {
+	if inputs := selectBatch(scan, 1); len(inputs) != 1 || inputs[0].SpecName != raw {
 		t.Fatalf("repository inputs lost original SPEC name: %+v", inputs)
 	}
 }
@@ -110,6 +110,23 @@ func TestScanSkipsConsumedJobs(t *testing.T) {
 	}
 }
 
+func TestCandidateRecheckStopsAtFirstEligibleJob(t *testing.T) {
+	client := NewFakeClient()
+	repo := newRpmRepo(testBuild)
+	repo.Status.Repository.SourceJobNames = []string{"source"}
+	repo.Status.Repository.SkippedJobNames = []string{"skipped"}
+	repo.Status.Repository.Transition = &ebsv1.RepositoryTransition{Inputs: []ebsv1.RepositoryInput{{JobName: "frozen"}}}
+	for i, name := range []string{"source", "skipped", "frozen", "newer", "older"} {
+		client.Jobs[testProject] = append(client.Jobs[testProject], newSucceededJob(name, "gcc", "uid-"+name, time.Unix(10-int64(i), 0)))
+	}
+	c := newTestController(t, client, NewFakeArtifactManager(), testConfig())
+	r := &reconciler{controller: c, ctx: context.Background(), project: testProject}
+	scan, err := r.scanCandidates(repo, newBuild(testBuild), true)
+	if err != nil || len(scan) != 1 || scan[0].job.Name != "newer" {
+		t.Fatalf("expected first eligible Job without sorting: %+v, %v", scan, err)
+	}
+}
+
 func TestScanStopsSelectingWhenBatchIsFull(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -119,6 +136,12 @@ func TestScanStopsSelectingWhenBatchIsFull(t *testing.T) {
 		wantSelected []string
 	}{
 		{
+			name:  "single slot still selects oldest",
+			specs: []string{"gcc", "glibc"}, maxJobs: 1,
+			reverseJobs:  true,
+			wantSelected: []string{"job-a"},
+		},
+		{
 			name:  "job count limit",
 			specs: []string{"gcc", "glibc", "bash"}, maxJobs: 2,
 			reverseJobs:  true,
@@ -127,6 +150,7 @@ func TestScanStopsSelectingWhenBatchIsFull(t *testing.T) {
 		{
 			name:  "duplicate spec does not fill batch",
 			specs: []string{"gcc", "gcc", "glibc", "bash"}, maxJobs: 2,
+			reverseJobs:  true,
 			wantSelected: []string{"job-a", "job-c"},
 		},
 	}
@@ -148,14 +172,14 @@ func TestScanStopsSelectingWhenBatchIsFull(t *testing.T) {
 			config.MaxJobsPerBatch = tt.maxJobs
 			c := newTestController(t, client, artifacts, config)
 			r := &reconciler{controller: c, ctx: context.Background(), project: testProject}
-			scan, err := r.scanCandidates(newRpmRepo(testBuild), newBuild(testBuild))
+			scan, err := r.scanCandidates(newRpmRepo(testBuild), newBuild(testBuild), false)
 			if err != nil {
 				t.Fatalf("scanCandidates: %v", err)
 			}
 			selection := selectBatch(scan, config.MaxJobsPerBatch)
 			var gotSelected []string
 			for _, item := range selection {
-				gotSelected = append(gotSelected, item.name)
+				gotSelected = append(gotSelected, item.JobName)
 			}
 			if !reflect.DeepEqual(gotSelected, tt.wantSelected) {
 				t.Fatalf("selected jobs = %v, want %v", gotSelected, tt.wantSelected)
@@ -164,7 +188,7 @@ func TestScanStopsSelectingWhenBatchIsFull(t *testing.T) {
 	}
 }
 
-func TestCandidateScanUsesTheBuildNameSelector(t *testing.T) {
+func TestCandidateScanSelectsSucceededJobsByBuildName(t *testing.T) {
 	client := NewFakeClient()
 	job := newSucceededJob("job-a", "gcc", "uid-job-a", time.Unix(1, 0))
 	artifacts := NewFakeArtifactManager()
@@ -182,8 +206,8 @@ func TestCandidateScanUsesTheBuildNameSelector(t *testing.T) {
 	if options.LabelSelector != "ebs.io/build-name="+testBuild {
 		t.Fatalf("unexpected Job label selector %q", options.LabelSelector)
 	}
-	if options.FieldSelector != "" {
-		t.Fatalf("the Job list must not carry a field selector, got %q", options.FieldSelector)
+	if options.FieldSelector != "status.phase=Succeeded" {
+		t.Fatalf("unexpected Job field selector %q", options.FieldSelector)
 	}
 }
 
@@ -742,7 +766,10 @@ func TestReconcileBuildSubmitsBatchAndWaitsForMaterialization(t *testing.T) {
 	client.RpmRepos[key(testProject, testBuild)] = repo
 	client.Builds[key(testProject, testBuild)] = newBuild(testBuild)
 	client.BuildInfos[key(testProject, testBuild)] = newBuildInfo(testBuild, ebsv1.BuildInfoCompleted)
-	client.Jobs[testProject] = []ebsv1.Job{newSucceededJob("job-a", "gcc", "uid-job-a", time.Unix(1, 0))}
+	client.Jobs[testProject] = []ebsv1.Job{
+		newSucceededJob("job-a", "gcc", "uid-job-a", time.Unix(2, 0)),
+		newSucceededJob("job-z", "glibc", "uid-job-z", time.Unix(1, 0)),
+	}
 
 	artifacts := NewFakeArtifactManager()
 	artifacts.SubmitRepositoryFunc = func(_ context.Context, req CreateRepositoryRequest) (RepositoryResponse, error) {
@@ -761,7 +788,7 @@ func TestReconcileBuildSubmitsBatchAndWaitsForMaterialization(t *testing.T) {
 		t.Fatalf("expected exactly the checkpoint write, got %d", len(client.StatusWrites))
 	}
 	transition := client.StatusWrites[0].Status.Repository.Transition
-	if transition == nil || len(transition.Inputs) != 1 || transition.Inputs[0].JobName != "job-a" {
+	if transition == nil || len(transition.Inputs) != 2 || transition.Inputs[0].JobName != "job-z" || transition.Inputs[1].JobName != "job-a" {
 		t.Fatalf("checkpoint does not freeze the batch: %+v", transition)
 	}
 	if len(artifacts.SubmitRepositoryRequests) != 1 {
@@ -770,6 +797,20 @@ func TestReconcileBuildSubmitsBatchAndWaitsForMaterialization(t *testing.T) {
 	request := artifacts.SubmitRepositoryRequests[0]
 	if request.RepositoryUID != transition.RepositoryUID || request.RepositoryName != testBuild || request.TargetArch != testArch {
 		t.Fatalf("unexpected materialization request %+v", request)
+	}
+	want := []ManifestReference{{JobName: "job-a"}, {JobName: "job-z"}}
+	if !reflect.DeepEqual(request.Manifests, want) {
+		t.Fatalf("manifests = %+v, want %+v", request.Manifests, want)
+	}
+	artifacts.GetRepositoryFunc = func(context.Context, string, string, string) (RepositoryResponse, error) {
+		return RepositoryResponse{}, &artifactError{operation: "get-repository", kind: artifactNotFound, code: "RepositoryNotFound"}
+	}
+	client.ListJobsErr = errors.New("recovery must not select a new batch")
+	if _, err := c.sync(context.Background(), rpmRepoKey(testProject, testBuild)); err != nil {
+		t.Fatal(err)
+	}
+	if len(artifacts.SubmitRepositoryRequests) != 2 || !reflect.DeepEqual(artifacts.SubmitRepositoryRequests[1], request) {
+		t.Fatalf("replay changed the original request: %+v", artifacts.SubmitRepositoryRequests)
 	}
 	if client.Jobs[testProject][0].Status.Phase != ebsv1.JobSucceeded {
 		t.Fatalf("the controller must not modify Job status")
