@@ -28,7 +28,7 @@ var (
 
 // Only log confirmed changes, not identical outcomes on every periodic resync.
 // Error codes are safe to log; URLs and remote error text may contain credentials.
-func (c *Controller) recordStatus(before, after *ebsv1.Snapshot) {
+func (c *Controller) recordStatus(before, after *ebsv1.Snapshot, names []string) {
 	if before.Status.Phase != after.Status.Phase {
 		phaseTransitions.Inc()
 		log.Printf("controller=snapshot key=%q snapshot_uid=%q from=%q to=%q resourceVersion=%q retries=%d reason=PhaseChanged", after.Namespace+"/"+after.Name, after.UID, before.Status.Phase, after.Status.Phase, before.ResourceVersion, c.Queue().NumRequeues(after.Namespace+"/"+after.Name))
@@ -36,17 +36,10 @@ func (c *Controller) recordStatus(before, after *ebsv1.Snapshot) {
 	if !reflect.DeepEqual(normalizeConditions(before.Status.Conditions), normalizeConditions(after.Status.Conditions)) {
 		conditionsChanged.Inc()
 	}
-	names := make([]string, 0, len(after.Status.PackageRepoStatuses))
-	for name := range after.Status.PackageRepoStatuses {
-		names = append(names, name)
-	}
 	sort.Strings(names)
 	resolved := make([]string, 0, len(names))
 	for _, name := range names {
 		status := after.Status.PackageRepoStatuses[name]
-		if reflect.DeepEqual(before.Status.PackageRepoStatuses[name], status) {
-			continue
-		}
 		if status.Error == nil {
 			if status.CommitID != "" {
 				resolved = append(resolved, name)

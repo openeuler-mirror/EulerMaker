@@ -82,7 +82,8 @@ func TestResolveSnapshotDefaultRef(t *testing.T) {
 			snapshot.Spec.DefaultRef = tc.fallback
 			git := &fakeGitClient{}
 			c := newTestController(t, &fakeClient{snapshot: snapshot, build: build}, git, Config{})
-			results, err := c.resolveAll(context.Background(), snapshot, snapshot.Spec.PackageRepos)
+			targets, _ := c.pendingTargets(snapshot, build)
+			results, err := c.resolveAll(context.Background(), snapshot, targets)
 			if err != nil || len(results) != 1 {
 				t.Fatalf("results=%v err=%v", results, err)
 			}
@@ -172,7 +173,8 @@ func TestBudgetWaitsForWorkersAndPreservesStableOrder(t *testing.T) {
 	c.config.ResolveBudget = 20 * time.Millisecond
 	c.failures.observe("project-a/build-a", snapshot.UID)
 	c.failures.setCursor(snapshot.UID, 5)
-	results, err := c.resolveAll(context.Background(), snapshot, snapshot.Spec.PackageRepos)
+	targets, _ := c.pendingTargets(snapshot, build)
+	results, err := c.resolveAll(context.Background(), snapshot, targets)
 	if err != nil || len(results) != 10 || active != 0 || peak != 2 || calls != 2 || c.failures.cursor(snapshot.UID) != 7 {
 		t.Fatalf("err=%v results=%d active=%d peak=%d calls=%d cursor=%d", err, len(results), active, peak, calls, c.failures.cursor(snapshot.UID))
 	}
@@ -219,9 +221,49 @@ func TestCommitConflictPreservesCloneURLAndCanonicalIdentity(t *testing.T) {
 	snapshot, build := baseObjects([]ebsv1.PackageRepo{first, second})
 	snapshot.Status.PackageRepoStatuses = map[string]ebsv1.PackageRepoStatus{"first": {CommitID: strings.Repeat("a", 40)}}
 	c := newTestController(t, &fakeClient{snapshot: snapshot, build: build}, &fakeGitClient{}, Config{})
-	c.mergeResults(snapshot, []resolveResult{{repo: second, state: stateResolved, status: ebsv1.PackageRepoStatus{CommitID: strings.Repeat("b", 40), CloneURL: "git-server:///git/example.com/pkg.git"}}})
-	got := snapshot.Status.PackageRepoStatuses["second"]
+	intent := *snapshot
+	merged := c.mergeResults(&intent, []resolveResult{{
+		repo:   second,
+		state:  stateResolved,
+		status: ebsv1.PackageRepoStatus{CommitID: strings.Repeat("b", 40), CloneURL: "git-server:///git/example.com/pkg.git"},
+	}})
+	if len(snapshot.Status.PackageRepoStatuses) != 1 || !reflect.DeepEqual(merged.changed, []string{"second"}) {
+		t.Fatalf("baseline changed or wrong changed names: %v %v", snapshot.Status.PackageRepoStatuses, merged.changed)
+	}
+	got := intent.Status.PackageRepoStatuses["second"]
 	if got.Error == nil || got.Error.Code != ebsv1.PackageRepoCommitConflict || got.CommitID != "" || got.CloneURL != "git-server:///git/example.com/pkg.git" {
 		t.Fatalf("status=%+v", got)
+	}
+}
+
+func TestSparseTargetsRotateDispatchButMergeInSpecOrder(t *testing.T) {
+	snapshot, build := baseObjects(branchRepos(6))
+	build.Spec.BuildType = ebsv1.BuildTypeSingle
+	build.Spec.Packages = []string{"pkg-4", "pkg-1/a.spec", "pkg-1/b.spec", "pkg-0", "pkg-2", "z", "a"}
+	snapshot.Status.PackageRepoStatuses = map[string]ebsv1.PackageRepoStatus{
+		"pkg-0": {CommitID: resolvedCommit, CloneURL: "git-server:///main", SourceManifest: &ebsv1.SourceManifest{Version: 1}},
+		"pkg-2": {Error: &ebsv1.PackageRepoError{Code: ebsv1.PackageRepoRetryExhausted}},
+	}
+	var dispatched []string
+	git := &fakeGitClient{resolve: func(url, _ string) (string, error) {
+		dispatched = append(dispatched, url)
+		return resolvedCommit, nil
+	}}
+	c := newTestController(t, &fakeClient{}, git, Config{})
+	c.config.ResolveWorkers = 1
+	c.failures.observe("project-a/build-a", snapshot.UID)
+	c.failures.setCursor(snapshot.UID, 3)
+	c.failures.set(snapshot.UID, "pkg-0", 2)
+	targets, missing := c.pendingTargets(snapshot, build)
+	if !reflect.DeepEqual(targets, []int{1, 4}) || !reflect.DeepEqual(missing, []string{"a", "z"}) || c.failures.count(snapshot.UID, "pkg-0") != 0 {
+		t.Fatalf("targets=%v missing=%v tracker=%v", targets, missing, c.failures.count(snapshot.UID, "pkg-0"))
+	}
+	results, err := c.resolveAll(context.Background(), snapshot, targets)
+	if err != nil || len(results) != 2 || results[0].index != 1 || results[1].index != 4 {
+		t.Fatalf("results=%v err=%v", results, err)
+	}
+	repos := snapshot.Spec.PackageRepos
+	if !reflect.DeepEqual(dispatched, []string{repos[4].URL, repos[1].URL}) || c.failures.cursor(snapshot.UID) != 2 {
+		t.Fatalf("dispatch=%v cursor=%d", dispatched, c.failures.cursor(snapshot.UID))
 	}
 }

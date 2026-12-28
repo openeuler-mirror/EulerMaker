@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -74,65 +75,68 @@ func (c *Controller) sync(ctx context.Context, key string) (controller.Reconcile
 		c.failures.clearUID(snapshot.UID)
 		return controller.ReconcileResult{}, nil
 	}
-	original := snapshot.DeepCopy()
-	targets, missing := selectTargets(snapshot.Spec.PackageRepos, build)
+	targets, missing := c.pendingTargets(snapshot, build)
+	// The spec and existing status entries are read-only throughout the round.
+	intent := *snapshot
+	intent.Status.Conditions = slices.Clone(snapshot.Status.Conditions)
 	if len(snapshot.Spec.PackageRepos) == 0 {
-		setCondition(&snapshot.Status.Conditions, metav1.Condition{Type: "InvalidPackageRepos", Status: metav1.ConditionTrue, Reason: "NoPackageRepos", Message: "Snapshot contains no package repositories"}, c.clock.Now())
+		setCondition(&intent.Status.Conditions, metav1.Condition{Type: "InvalidPackageRepos", Status: metav1.ConditionTrue, Reason: "NoPackageRepos", Message: "Snapshot contains no package repositories"}, c.clock.Now())
 	} else {
-		removeCondition(&snapshot.Status.Conditions, "InvalidPackageRepos")
+		removeCondition(&intent.Status.Conditions, "InvalidPackageRepos")
 	}
 	if len(missing) > 0 {
-		setCondition(&snapshot.Status.Conditions, metav1.Condition{Type: "TargetPackagesNotFound", Status: metav1.ConditionTrue, Reason: "TargetPackagesNotFound", Message: sanitize("target packages not found: " + strings.Join(missing, ", "))}, c.clock.Now())
+		setCondition(&intent.Status.Conditions, metav1.Condition{Type: "TargetPackagesNotFound", Status: metav1.ConditionTrue, Reason: "TargetPackagesNotFound", Message: sanitize("target packages not found: " + strings.Join(missing, ", "))}, c.clock.Now())
 	} else {
-		removeCondition(&snapshot.Status.Conditions, "TargetPackagesNotFound")
+		removeCondition(&intent.Status.Conditions, "TargetPackagesNotFound")
 	}
 	results, err := c.resolveAll(ctx, snapshot, targets)
 	if err != nil {
 		return controller.ReconcileResult{}, err
 	}
-	changes, waiting, failed := c.mergeResults(snapshot, results)
-	if allTargetsComplete(snapshot, targets) {
-		snapshot.Status.Phase = ebsv1.SnapshotActive
+	merged := c.mergeResults(&intent, results)
+	if merged.complete {
+		intent.Status.Phase = ebsv1.SnapshotActive
 	}
 	postResult := controller.ReconcileResult{}
 	var postErr error
-	if snapshot.Status.Phase != ebsv1.SnapshotActive {
-		if waiting {
+	if intent.Status.Phase != ebsv1.SnapshotActive {
+		if merged.waiting {
 			postResult.RequeueAfter = c.config.SyncRequeueDelay
-		} else if failed {
+		} else if merged.failed {
 			postErr = errPackagesRetryable
 		} else {
 			postResult.Requeue = true
 		}
 	}
 	finish := func() (controller.ReconcileResult, error) {
-		c.applyTrackerChanges(snapshot.UID, changes)
-		if snapshot.Status.Phase == ebsv1.SnapshotActive {
+		c.applyTrackerChanges(snapshot.UID, merged.tracker)
+		if intent.Status.Phase == ebsv1.SnapshotActive {
 			c.failures.clearUID(snapshot.UID)
 		}
 		return postResult, postErr
 	}
-	if reflect.DeepEqual(original.Status, snapshot.Status) {
+	// As before, initializing a nil status map counts as a write.
+	packagesChanged := snapshot.Status.PackageRepoStatuses == nil || len(merged.changed) != 0
+	if !packagesChanged && snapshot.Status.Phase == intent.Status.Phase && reflect.DeepEqual(snapshot.Status.Conditions, intent.Status.Conditions) {
 		return finish()
 	}
 	confirmed := func() (controller.ReconcileResult, error) {
-		c.recordStatus(original, snapshot)
+		c.recordStatus(snapshot, &intent, merged.changed)
 		return finish()
 	}
-	intent := snapshot.DeepCopy()
-	_, err = c.client.UpdateSnapshotStatus(ctx, intent)
+	_, err = c.client.UpdateSnapshotStatus(ctx, &intent)
 	if err != nil {
-		return c.handleWriteError(ctx, err, intent, confirmed)
+		return c.handleWriteError(ctx, err, &intent, confirmed)
 	}
 	return confirmed()
 }
 
 func (c *Controller) advancePhase(ctx context.Context, snapshot *ebsv1.Snapshot) (*ebsv1.Snapshot, error) {
-	request := snapshot.DeepCopy()
+	request := *snapshot
 	request.Status.Phase = ebsv1.SnapshotProcessing
-	updated, err := c.client.UpdateSnapshotStatus(ctx, request)
+	updated, err := c.client.UpdateSnapshotStatus(ctx, &request)
 	if err == nil {
-		c.recordStatus(snapshot, updated)
+		c.recordStatus(snapshot, updated, nil)
 		return updated, nil
 	}
 	var writeErr *clientpkg.WriteError
@@ -154,7 +158,7 @@ func (c *Controller) advancePhase(ctx context.Context, snapshot *ebsv1.Snapshot)
 		return nil, apierrors.NewNotFound(source.SnapshotsGVR.GroupResource(), request.Name)
 	}
 	if statusEquivalent(latest.Status, request.Status) {
-		c.recordStatus(snapshot, latest)
+		c.recordStatus(snapshot, latest, nil)
 		return latest, nil
 	}
 	return nil, apierrors.NewConflict(source.SnapshotsGVR.GroupResource(), request.Name, err)
@@ -233,40 +237,38 @@ func splitKey(key string) (string, string, bool) {
 	return parts[0], parts[1], true
 }
 
-func selectTargets(repos []ebsv1.PackageRepo, build *ebsv1.Build) ([]ebsv1.PackageRepo, []string) {
-	if build.Spec.BuildType != ebsv1.BuildTypeSingle {
-		return append([]ebsv1.PackageRepo(nil), repos...), nil
-	}
-	wanted := make(map[string]struct{}, len(build.Spec.Packages))
-	for _, seed := range build.Spec.Packages {
-		wanted[ebsv1.SpecResultRepo(seed)] = struct{}{}
-	}
-	found := make(map[string]struct{})
-	result := make([]ebsv1.PackageRepo, 0, len(wanted))
-	for _, repo := range repos {
-		if _, ok := wanted[repo.Name]; ok {
-			result = append(result, repo)
-			found[repo.Name] = struct{}{}
+func (c *Controller) pendingTargets(snapshot *ebsv1.Snapshot, build *ebsv1.Build) ([]int, []string) {
+	var wanted map[string]struct{}
+	if build.Spec.BuildType == ebsv1.BuildTypeSingle {
+		wanted = make(map[string]struct{}, len(build.Spec.Packages))
+		for _, seed := range build.Spec.Packages {
+			wanted[ebsv1.SpecResultRepo(seed)] = struct{}{}
 		}
 	}
-	missing := make([]string, 0)
+	var targets []int
+	for i, repo := range snapshot.Spec.PackageRepos {
+		if wanted != nil {
+			if _, ok := wanted[repo.Name]; !ok {
+				continue
+			}
+			delete(wanted, repo.Name)
+		}
+		if repoComplete(snapshot.Status.PackageRepoStatuses[repo.Name]) {
+			c.failures.set(snapshot.UID, repo.Name, 0)
+			continue
+		}
+		targets = append(targets, i)
+	}
+	var missing []string
 	for name := range wanted {
-		if _, ok := found[name]; !ok {
-			missing = append(missing, name)
-		}
+		missing = append(missing, name)
 	}
 	sort.Strings(missing)
-	return result, missing
+	return targets, missing
 }
 
-func allTargetsComplete(snapshot *ebsv1.Snapshot, targets []ebsv1.PackageRepo) bool {
-	for _, repo := range targets {
-		status, ok := snapshot.Status.PackageRepoStatuses[repo.Name]
-		if !ok || (!status.SourcesReady() && (status.Error == nil || status.Error.Retryable)) {
-			return false
-		}
-	}
-	return true
+func repoComplete(status ebsv1.PackageRepoStatus) bool {
+	return status.SourcesReady() || status.Error != nil && !status.Error.Retryable
 }
 
 func (c *Controller) applyTrackerChanges(uid types.UID, changes []trackerChange) {

@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
+	"reflect"
 	"sort"
 	"sync"
 	"time"
@@ -44,7 +46,7 @@ type resolveResult struct {
 
 var errResolveBudget = errors.New("snapshot resolve budget exhausted")
 
-func (c *Controller) resolveAll(parent context.Context, snapshot *ebsv1.Snapshot, targets []ebsv1.PackageRepo) ([]resolveResult, error) {
+func (c *Controller) resolveAll(parent context.Context, snapshot *ebsv1.Snapshot, targets []int) ([]resolveResult, error) {
 	started := c.clock.Now()
 	defer func() {
 		resolveBatches.Inc()
@@ -52,90 +54,55 @@ func (c *Controller) resolveAll(parent context.Context, snapshot *ebsv1.Snapshot
 			resolveDuration.Add(uint64(elapsed))
 		}
 	}()
-	results := make([]resolveResult, 0, len(targets))
-	tasks := make([]resolveTask, 0, len(targets))
-	indices := make(map[string]int, len(snapshot.Spec.PackageRepos))
-	for index, repo := range snapshot.Spec.PackageRepos {
-		indices[repo.Name] = index
-	}
-	for _, repo := range targets {
-		index := indices[repo.Name]
-		repo = effectiveRepo(repo, snapshot.Spec.DefaultRef)
-		if status, ok := snapshot.Status.PackageRepoStatuses[repo.Name]; ok && (status.SourcesReady() || (status.Error != nil && !status.Error.Retryable)) {
-			c.failures.set(snapshot.UID, repo.Name, 0)
-			continue
-		}
-		tasks = append(tasks, resolveTask{index: index, repo: repo, status: snapshot.Status.PackageRepoStatuses[repo.Name]})
-	}
-	if len(tasks) == 0 {
-		sortResults(results)
-		return results, nil
+	if len(targets) == 0 {
+		return nil, nil
 	}
 	gitClient, err := serviceconfig.NewRound(c.services).GitClient(parent)
 	if err != nil {
 		return nil, err
 	}
-	sort.SliceStable(tasks, func(i, j int) bool { return tasks[i].index < tasks[j].index })
 	budgetCtx, cancel := context.WithTimeoutCause(parent, c.config.ResolveBudget, errResolveBudget)
 	defer cancel()
-	// Rotate dispatch order, while preserving stable indices for merging.
-	cursor := c.failures.cursor(snapshot.UID)
-	pivot := sort.Search(len(tasks), func(i int) bool { return tasks[i].index >= cursor })
-	tasks = append(append(make([]resolveTask, 0, len(tasks)), tasks[pivot:]...), tasks[:pivot]...)
-	jobs := make(chan resolveTask, len(tasks))
-	resultCh := make(chan resolveResult, len(tasks))
-	for _, task := range tasks {
-		jobs <- task
-	}
-	close(jobs)
-	workers := c.config.ResolveWorkers
-	if workers > len(tasks) {
-		workers = len(tasks)
-	}
+
+	// Rotate dispatch only. Each worker owns a distinct result slot in spec order.
+	pivot := sort.SearchInts(targets, c.failures.cursor(snapshot.UID))
+	results := make([]resolveResult, len(targets))
 	var wg sync.WaitGroup
 	var dispatchMu sync.Mutex
-	nextCursor := cursor
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	dispatched := 0
+	for range min(c.config.ResolveWorkers, len(targets)) {
+		wg.Go(func() {
 			for {
-				// Serialize receipt and cursor accounting, never external requests.
 				dispatchMu.Lock()
-				if budgetCtx.Err() != nil {
+				if budgetCtx.Err() != nil || dispatched == len(targets) {
 					dispatchMu.Unlock()
 					return
 				}
-				task, ok := <-jobs
-				if !ok {
-					dispatchMu.Unlock()
-					return
-				}
-				nextCursor = (task.index + 1) % len(snapshot.Spec.PackageRepos)
+				slot := (pivot + dispatched) % len(targets)
+				dispatched++
 				dispatchMu.Unlock()
-				resultCh <- c.resolveOne(budgetCtx, gitClient, task, snapshot.CreationTimestamp.Time)
+
+				index := targets[slot]
+				repo := effectiveRepo(snapshot.Spec.PackageRepos[index], snapshot.Spec.DefaultRef)
+				task := resolveTask{index: index, repo: repo, status: snapshot.Status.PackageRepoStatuses[repo.Name]}
+				results[slot] = c.resolveOne(budgetCtx, gitClient, task, snapshot.CreationTimestamp.Time)
 			}
-		}()
+		})
 	}
-	go func() {
-		wg.Wait()
-		close(resultCh)
-	}()
-	received := make(map[int]struct{}, len(tasks))
-	for result := range resultCh {
-		results = append(results, result)
-		received[result.index] = struct{}{}
+	wg.Wait()
+	if dispatched > 0 {
+		last := targets[(pivot+dispatched-1)%len(targets)]
+		c.failures.setCursor(snapshot.UID, (last+1)%len(snapshot.Spec.PackageRepos))
 	}
-	c.failures.setCursor(snapshot.UID, nextCursor)
 	if parent.Err() != nil {
 		return nil, parent.Err()
 	}
-	for _, task := range tasks {
-		if _, ok := received[task.index]; !ok {
-			results = append(results, resolveResult{index: task.index, repo: task.repo, state: stateDeferred})
-		}
+	for i := dispatched; i < len(targets); i++ {
+		slot := (pivot + i) % len(targets)
+		index := targets[slot]
+		repo := effectiveRepo(snapshot.Spec.PackageRepos[index], snapshot.Spec.DefaultRef)
+		results[slot] = resolveResult{index: index, repo: repo, state: stateDeferred}
 	}
-	sortResults(results)
 	for _, result := range results {
 		if result.unexpectedError {
 			unexpectedGitErrors.Inc()
@@ -250,22 +217,36 @@ func isTimeout(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &networkError) && networkError.Timeout())
 }
 
-func (c *Controller) mergeResults(snapshot *ebsv1.Snapshot, results []resolveResult) ([]trackerChange, bool, bool) {
-	if snapshot.Status.PackageRepoStatuses == nil {
+type mergeSummary struct {
+	tracker  []trackerChange
+	changed  []string
+	complete bool
+	waiting  bool
+	failed   bool
+}
+
+func (c *Controller) mergeResults(snapshot *ebsv1.Snapshot, results []resolveResult) mergeSummary {
+	previous := snapshot.Status.PackageRepoStatuses
+	if previous == nil {
 		snapshot.Status.PackageRepoStatuses = make(map[string]ebsv1.PackageRepoStatus)
 	}
-	accepted := make(map[string]string)
-	for _, repo := range snapshot.Spec.PackageRepos {
-		if status := snapshot.Status.PackageRepoStatuses[repo.Name]; status.CommitID != "" {
-			accepted[repoIdentity(effectiveRepo(repo, snapshot.Spec.DefaultRef))] = status.CommitID
-		}
-	}
-	changes := make([]trackerChange, 0, len(results))
-	waiting, failed := false, false
+	var accepted map[string]string
+	merged := mergeSummary{complete: true, tracker: make([]trackerChange, 0, len(results))}
 	for _, result := range results {
+		if result.state == stateDeferred {
+			merged.waiting = true
+			merged.complete = false
+			continue
+		}
 		name := result.repo.Name
+		change := trackerChange{repo: name}
+		remove := false
 		switch result.state {
 		case stateResolved, stateProgress:
+			// Only a commit-bearing result needs the full, pre-merge conflict index.
+			if accepted == nil {
+				accepted = pinnedCommits(snapshot.Spec, previous)
+			}
 			identity := repoIdentity(result.repo)
 			if commit, ok := accepted[identity]; ok && commit != result.status.CommitID {
 				cloneURL := result.status.CloneURL
@@ -273,24 +254,10 @@ func (c *Controller) mergeResults(snapshot *ebsv1.Snapshot, results []resolveRes
 				result.status.CloneURL = cloneURL
 			} else {
 				accepted[identity] = result.status.CommitID
-				snapshot.Status.PackageRepoStatuses[name] = result.status
-				changes = append(changes, trackerChange{repo: name})
-				continue
 			}
-			fallthrough
-		case stateSkipped:
-			snapshot.Status.PackageRepoStatuses[name] = result.status
-			changes = append(changes, trackerChange{repo: name})
-		case stateDeferred:
-			waiting = true
 		case stateWaiting:
-			waiting = true
-			if result.status.CommitID != "" {
-				snapshot.Status.PackageRepoStatuses[name] = result.status
-			} else if old, ok := snapshot.Status.PackageRepoStatuses[name]; ok && old.Error != nil && old.Error.Retryable {
-				delete(snapshot.Status.PackageRepoStatuses, name)
-			}
-			changes = append(changes, trackerChange{repo: name})
+			merged.waiting = true
+			remove = result.status.CommitID == ""
 		case stateFailed:
 			next := c.failures.count(snapshot.UID, name) + 1
 			if next >= c.config.FailureLimit {
@@ -303,15 +270,47 @@ func (c *Controller) mergeResults(snapshot *ebsv1.Snapshot, results []resolveRes
 					}
 				}
 				result.status.Error = &ebsv1.PackageRepoError{Code: ebsv1.PackageRepoRetryExhausted, Message: message, Retryable: false}
-				changes = append(changes, trackerChange{repo: name})
 			} else {
-				failed = true
-				changes = append(changes, trackerChange{repo: name, count: next})
+				merged.failed = true
+				change.count = next
 			}
+		}
+		merged.tracker = append(merged.tracker, change)
+		if !repoComplete(result.status) {
+			merged.complete = false
+		}
+		old, exists := previous[name]
+		if remove {
+			if old.Error == nil || !old.Error.Retryable {
+				continue
+			}
+		} else if exists && reflect.DeepEqual(old, result.status) {
+			continue
+		}
+		if len(merged.changed) == 0 && previous != nil {
+			snapshot.Status.PackageRepoStatuses = maps.Clone(previous)
+		}
+		merged.changed = append(merged.changed, name)
+		if remove {
+			delete(snapshot.Status.PackageRepoStatuses, name)
+		} else {
 			snapshot.Status.PackageRepoStatuses[name] = result.status
 		}
 	}
-	return changes, waiting, failed
+	return merged
+}
+
+func pinnedCommits(spec ebsv1.SnapshotSpec, statuses map[string]ebsv1.PackageRepoStatus) map[string]string {
+	accepted := make(map[string]string, len(statuses))
+	if len(statuses) == 0 {
+		return accepted
+	}
+	for _, repo := range spec.PackageRepos {
+		if status := statuses[repo.Name]; status.CommitID != "" {
+			accepted[repoIdentity(effectiveRepo(repo, spec.DefaultRef))] = status.CommitID
+		}
+	}
+	return accepted
 }
 
 func skippedResult(index int, repo ebsv1.PackageRepo, code ebsv1.PackageRepoErrorCode, message string) resolveResult {
@@ -320,10 +319,6 @@ func skippedResult(index int, repo ebsv1.PackageRepo, code ebsv1.PackageRepoErro
 
 func failedResult(index int, repo ebsv1.PackageRepo, code ebsv1.PackageRepoErrorCode, message string) resolveResult {
 	return resolveResult{index: index, repo: repo, state: stateFailed, status: ebsv1.PackageRepoStatus{Error: &ebsv1.PackageRepoError{Code: code, Message: sanitize(message), Retryable: true}}}
-}
-
-func sortResults(results []resolveResult) {
-	sort.Slice(results, func(i, j int) bool { return results[i].index < results[j].index })
 }
 
 func repoIdentity(repo ebsv1.PackageRepo) string {

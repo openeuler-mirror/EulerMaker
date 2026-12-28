@@ -279,6 +279,34 @@ func TestPublishFailureCountsOnceAndRecovers(t *testing.T) {
 	}
 }
 
+func TestIdenticalFailureAdvancesBudgetWithoutRewritingStatus(t *testing.T) {
+	snapshot, build := baseObjects(branchRepos(2))
+	snapshot.Status.Phase = ebsv1.SnapshotProcessing
+	snapshot.Status.PackageRepoStatuses = map[string]ebsv1.PackageRepoStatus{
+		"pkg-0": {CommitID: resolvedCommit, CloneURL: "git-server:///main", SourceManifest: &ebsv1.SourceManifest{Version: 1}},
+	}
+	api := &fakeClient{snapshot: snapshot, build: build}
+	git := &fakeGitClient{unsynced: true, publishErr: errors.New("unavailable")}
+	c := newTestController(t, api, git, Config{})
+	for attempt := 1; attempt <= 2; attempt++ {
+		if _, err := c.sync(context.Background(), "project-a/build-a"); !errors.Is(err, errPackagesRetryable) {
+			t.Fatalf("attempt %d: %v", attempt, err)
+		}
+		if api.updates != 1 || git.checks != attempt || c.failures.count(snapshot.UID, "pkg-1") != attempt {
+			t.Fatalf("attempt %d: updates=%d checks=%d retries=%d", attempt, api.updates, git.checks, c.failures.count(snapshot.UID, "pkg-1"))
+		}
+	}
+	git.publishErr = nil
+	api.unknownAt = 2
+	result, err := c.sync(context.Background(), "project-a/build-a")
+	if err != nil || result.RequeueAfter != c.config.SyncRequeueDelay || api.updates != 2 || c.failures.count(snapshot.UID, "pkg-1") != 0 {
+		t.Fatalf("waiting: result=%+v err=%v updates=%d", result, err, api.updates)
+	}
+	if _, ok := api.snapshot.Status.PackageRepoStatuses["pkg-1"]; ok || !api.snapshot.Status.PackageRepoStatuses["pkg-0"].SourcesReady() {
+		t.Fatalf("waiting must remove only the retryable error: %+v", api.snapshot.Status)
+	}
+}
+
 func TestCursorAdvancesDespiteStatusConflict(t *testing.T) {
 	snapshot, build := baseObjects(branchRepos(5))
 	snapshot.Status.Phase = ebsv1.SnapshotProcessing
