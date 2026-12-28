@@ -2,7 +2,6 @@ package buildinfo
 
 import (
 	"fmt"
-	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -102,27 +101,13 @@ func stopCondition(conditions []metav1.Condition) *metav1.Condition {
 	return nil
 }
 
-// missingDepsMessage renders the RpmDependsMissing message: dependency names sorted, de-duplicated and comma-joined;
-// over 1024 characters the list is truncated and suffixed with `...(+N deps total)`.
+// missingBuildRequires supplies sorted, unique dependency names.
 func missingDepsMessage(names []string) string {
-	if len(names) == 0 {
-		return ""
-	}
-	sorted := make([]string, 0, len(names))
-	seen := map[string]struct{}{}
-	for _, name := range names {
-		if _, ok := seen[name]; ok {
-			continue
-		}
-		seen[name] = struct{}{}
-		sorted = append(sorted, name)
-	}
-	sort.Strings(sorted)
-	message := strings.Join(sorted, ",")
+	message := strings.Join(names, ",")
 	if len(message) <= conditionMessageMax {
 		return message
 	}
-	suffix := fmt.Sprintf("...(+%d deps total)", len(sorted))
+	suffix := fmt.Sprintf("...(+%d deps total)", len(names))
 	keep := conditionMessageMax - len(suffix)
 	if keep < 0 {
 		keep = 0

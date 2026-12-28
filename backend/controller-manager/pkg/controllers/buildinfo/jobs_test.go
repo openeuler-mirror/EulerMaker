@@ -793,6 +793,18 @@ func TestJobPayloadPackageFlagsMatchRepository(t *testing.T) {
 	}
 }
 
+func TestMissingBuildRequires(t *testing.T) {
+	depend := dependEntry("a")
+	depend.BuildRequires = map[string]ebsv1.VersionConstraint{"z": {}, "removed": {}, "a": {}, "ok": {}}
+	depend.BuildRemoves = map[string]ebsv1.VersionConstraint{"removed": {}}
+	sources := &rpmver.RpmMetaSources{RepoLayer: &rpmver.RpmMetaSource{
+		RpmByName: map[string]rpmver.RpmMeta{"ok": {Version: "0:1-1"}},
+	}}
+	if got := missingBuildRequires(&depend, sources); !reflect.DeepEqual(got, []string{"a", "z"}) {
+		t.Fatalf("missing dependencies = %v, want [a z]", got)
+	}
+}
+
 func TestJobPayloadPreferIsPerSpec(t *testing.T) {
 	c, client, _, _ := newTestController(t)
 	bi := testBuildInfoObj(ebsv1.BuildInfoProcessing)

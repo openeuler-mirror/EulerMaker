@@ -39,7 +39,7 @@ func (c *Controller) cleanupChildren(ctx context.Context, info *ebsv1.BuildInfo)
 
 // checkCleanupRepository waits for the producer's CleanupReady acknowledgment.
 func checkCleanupRepository(ctx context.Context, client Client, project, name string) (bool, error) {
-	repo, err := client.GetRpmRepo(ctx, project, name)
+	repo, err := client.GetRpmRepo(ctx, project, name, "metadata,status.conditions")
 	if errors.Is(err, ErrNotFound) {
 		return true, nil
 	}

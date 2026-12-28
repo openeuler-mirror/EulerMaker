@@ -123,12 +123,12 @@ func (e *SourceError) Error() string {
 
 func (e *SourceError) Unwrap() error { return e.Err }
 
-// ParseRepoSource downloads and parses one repository. The repomd.xml file identifies primary metadata, which is
-// downloaded, decompressed if needed, and indexed by RPM and provided capability.
-//
-// Arch selection: entries of the target arch plus noarch are indexed; on a same-name conflict the target arch wins
-// ("同源内同名不同 arch 并存时取目标 arch 条目"); on a same name+arch collision the highest version wins.
+// ParseRepoSource builds the full project repository indexes.
 func ParseRepoSource(ctx context.Context, fetch Fetcher, baseURL, arch string) (*RpmMetaSource, error) {
+	return parseRepoSource(ctx, fetch, baseURL, arch, false)
+}
+
+func parseRepoSource(ctx context.Context, fetch Fetcher, baseURL, arch string, bootstrap bool) (*RpmMetaSource, error) {
 	u, err := url.Parse(baseURL)
 	if err != nil {
 		return nil, &SourceError{Kind: FailureConfig, URL: baseURL, Err: err}
@@ -182,67 +182,78 @@ func ParseRepoSource(ctx context.Context, fetch Fetcher, baseURL, arch string) (
 	if err := xml.Unmarshal(body, &meta); err != nil {
 		return nil, &SourceError{Kind: FailureParse, URL: primaryURL, Err: err}
 	}
-	src := &RpmMetaSource{
-		URL:          base,
-		RpmByName:    map[string]RpmMeta{},
-		ProvidesInfo: map[string]map[string]ProvideEntry{},
+	return indexPackages(base, arch, meta.Packages, bootstrap), nil
+}
+
+func indexPackages(base, arch string, packages []packageXML, bootstrap bool) *RpmMetaSource {
+	// Pick winners before allocating dependency maps. Target arch beats noarch;
+	// within one arch, ties and comparison errors keep the first entry.
+	type candidate struct {
+		pkg     *packageXML
+		version string
 	}
-	archByName := map[string]string{}
-	for i := range meta.Packages {
-		p := &meta.Packages[i]
+	selected := make(map[string]candidate)
+	for i := range packages {
+		p := &packages[i]
 		if p.Arch != arch && p.Arch != "noarch" {
 			continue
 		}
-		rpm := RpmMeta{
-			Name:     p.Name,
-			Version:  joinVersion(p.Version.Epoch, p.Version.Ver, p.Version.Rel),
-			SpecName: specNameFromSourceRpm(p.Format.SourceRpm, p.Name),
-			Provides: map[string]string{},
-			Requires: map[string]ebsv1.VersionConstraint{},
-		}
-		for _, e := range p.Format.Provides {
-			rpm.Provides[e.Name] = joinVersion(e.Epoch, e.Ver, e.Rel)
-		}
-		// File dependencies (for example /usr/bin/netstat) are advertised separately from rpm:provides in primary metadata.
-		// Index them using the owning RPM's version, just like the legacy repository parser.
-		for _, path := range p.Format.Files {
-			if path != "" {
-				rpm.Provides[path] = rpm.Version
-			}
-		}
-		for _, e := range p.Format.Requires {
-			rpm.Requires[e.Name] = flagsToVersionConstraint(e.Flags, joinVersion(e.Epoch, e.Ver, e.Rel))
-		}
-		if existingArch, ok := archByName[rpm.Name]; ok {
-			// Same-name conflict: the target arch beats noarch; within one arch the highest version wins (compare failure keeps
-			// the first entry, leaving invalid metadata unavailable.
-			switch {
-			case p.Arch == arch && existingArch != arch:
-				// target arch replaces noarch
-			case p.Arch != arch && existingArch == arch:
-				continue
-			default:
-				better, cmpErr := VRCompare(rpm.Version, OpGT, src.RpmByName[rpm.Name].Version)
-				if cmpErr != nil || !better {
+		version := joinVersion(p.Version.Epoch, p.Version.Ver, p.Version.Rel)
+		if old, ok := selected[p.Name]; ok {
+			if old.pkg.Arch == p.Arch {
+				if better, err := VRCompare(version, OpGT, old.version); err != nil || !better {
 					continue
 				}
+			} else if old.pkg.Arch == arch {
+				continue
 			}
 		}
-		src.RpmByName[rpm.Name] = rpm
-		archByName[rpm.Name] = p.Arch
+		selected[p.Name] = candidate{p, version}
 	}
-	// Build a separate providesInfo index for each source.
-	for rpmName, rpm := range src.RpmByName {
-		for provideName, version := range rpm.Provides {
-			bucket := src.ProvidesInfo[provideName]
+
+	src := &RpmMetaSource{
+		URL:          base,
+		RpmByName:    make(map[string]RpmMeta, len(selected)),
+		ProvidesInfo: make(map[string]map[string]ProvideEntry, len(selected)),
+	}
+	for name, item := range selected {
+		format := &item.pkg.Format
+		rpm := RpmMeta{
+			Name:     name,
+			Version:  item.version,
+			SpecName: specNameFromSourceRpm(format.SourceRpm, name),
+		}
+		// Only the project repository supplies reverse build expansion and install edges.
+		if !bootstrap {
+			rpm.Provides = make(map[string]string, len(format.Provides)+len(format.Files))
+			rpm.Requires = make(map[string]ebsv1.VersionConstraint, len(format.Requires))
+			for _, e := range format.Requires {
+				rpm.Requires[e.Name] = flagsToVersionConstraint(e.Flags, joinVersion(e.Epoch, e.Ver, e.Rel))
+			}
+		}
+		addProvide := func(capability, version string) {
+			if !bootstrap {
+				rpm.Provides[capability] = version
+			}
+			bucket := src.ProvidesInfo[capability]
 			if bucket == nil {
 				bucket = map[string]ProvideEntry{}
-				src.ProvidesInfo[provideName] = bucket
+				src.ProvidesInfo[capability] = bucket
 			}
-			bucket[rpmName] = ProvideEntry{Version: version, SpecName: rpm.SpecName}
+			bucket[name] = ProvideEntry{Version: version, SpecName: rpm.SpecName}
 		}
+		for _, e := range format.Provides {
+			addProvide(e.Name, joinVersion(e.Epoch, e.Ver, e.Rel))
+		}
+		// File entries override explicit provides for the same path.
+		for _, path := range format.Files {
+			if path != "" {
+				addProvide(path, rpm.Version)
+			}
+		}
+		src.RpmByName[name] = rpm
 	}
-	return src, nil
+	return src
 }
 
 // EnsureRepoLayer refreshes the RpmRepo layer:
@@ -272,7 +283,7 @@ func (s *RpmMetaSources) EnsureBootstrapLayers(ctx context.Context, fetch Fetche
 	}
 	layers := make([]*RpmMetaSource, 0, len(urls))
 	for _, u := range urls {
-		src, err := ParseRepoSource(ctx, fetch, u, arch)
+		src, err := parseRepoSource(ctx, fetch, u, arch, true)
 		if err != nil {
 			return err
 		}
@@ -282,14 +293,16 @@ func (s *RpmMetaSources) EnsureBootstrapLayers(ctx context.Context, fetch Fetche
 	return nil
 }
 
-// layers returns the query order: RpmRepo layer first, then BootstrapRepo layers in declaration order.
-func (s *RpmMetaSources) layers() []*RpmMetaSource {
-	var out []*RpmMetaSource
-	if s.RepoLayer != nil {
-		out = append(out, s.RepoLayer)
+// Visit layers in repository priority order without building a slice for every dependency.
+func (s *RpmMetaSources) layers(yield func(*RpmMetaSource) bool) {
+	if s.RepoLayer != nil && !yield(s.RepoLayer) {
+		return
 	}
-	out = append(out, s.BootstrapLayer...)
-	return out
+	for _, src := range s.BootstrapLayer {
+		if !yield(src) {
+			return
+		}
+	}
 }
 
 // specNameFromSourceRpm derives the producing spec name by stripping the

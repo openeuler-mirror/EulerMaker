@@ -54,7 +54,7 @@ type Client interface {
 
 	// GetBuild reads the parent Build without modifying it.
 	GetBuild(ctx context.Context, project, name string) (*ebsv1.Build, error)
-	GetRpmRepo(ctx context.Context, project, name string) (*ebsv1.RpmRepo, error)
+	GetRpmRepo(ctx context.Context, project, name, fields string) (*ebsv1.RpmRepo, error)
 	GetSnapshot(ctx context.Context, project, name string, includeFields ...string) (*ebsv1.Snapshot, error)
 	GetProject(ctx context.Context, project string) (*ebsv1.Project, error)
 	GetScript(ctx context.Context, name string) (*ebsv1.Script, error)
@@ -292,7 +292,8 @@ func (c *apiClient) GetBuild(ctx context.Context, project, name string) (*ebsv1.
 	if project == "" || name == "" {
 		return nil, contractErrorf("project and name are required")
 	}
-	obj, err := c.readGet(ctx, source.BuildsGVR, project, name)
+	const fields = "metadata,spec.buildType,spec.arch,spec.packages,spec.priority,status.phase"
+	obj, err := c.readGet(ctx, source.BuildsGVR, project, name, fields)
 	if err != nil {
 		return nil, err
 	}
@@ -304,11 +305,11 @@ func (c *apiClient) GetBuild(ctx context.Context, project, name string) (*ebsv1.
 	return value, nil
 }
 
-func (c *apiClient) GetRpmRepo(ctx context.Context, project, name string) (*ebsv1.RpmRepo, error) {
+func (c *apiClient) GetRpmRepo(ctx context.Context, project, name, fields string) (*ebsv1.RpmRepo, error) {
 	if project == "" || name == "" {
 		return nil, contractErrorf("project and name are required")
 	}
-	obj, err := c.readGet(ctx, source.RpmReposGVR, project, name)
+	obj, err := c.readGet(ctx, source.RpmReposGVR, project, name, fields)
 	if err != nil {
 		return nil, err
 	}

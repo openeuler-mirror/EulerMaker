@@ -7,6 +7,29 @@ import (
 	ebsv1 "ebs-api/ebs/v1"
 )
 
+func BenchmarkFindProvider(b *testing.B) {
+	s := &RpmMetaSources{
+		RepoLayer: &RpmMetaSource{},
+		BootstrapLayer: []*RpmMetaSource{provideSource(map[string]map[string]ProvideEntry{
+			"single": {"a": {Version: "0:1-1", SpecName: "a"}},
+			"multiple": {
+				"a": {Version: "0:1-1", SpecName: "a"},
+				"b": {Version: "0:2-1", SpecName: "b"},
+			},
+		})},
+	}
+	for _, name := range []string{"single", "multiple"} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, ok := s.FindProvider(name, ebsv1.VersionConstraint{}, nil); !ok {
+					b.Fatal("provider not found")
+				}
+			}
+		})
+	}
+}
+
 func TestRepoRequiresBySpec(t *testing.T) {
 	src, _ := testRepo(t)
 	s := &RpmMetaSources{BootstrapLayer: []*RpmMetaSource{src}}

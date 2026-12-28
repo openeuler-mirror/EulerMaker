@@ -388,7 +388,7 @@ Initialization and advancement compare phase, conditions, and specResults semant
 Both conditions must hold for spec S:
 
 1. Every upstream in InDep ∪ InstallInDep is terminal: Succeeded, InstallFailed, PrepareFailed, BuildFailed, RpmDependsMissing, Skipped, or ArchUnsupported. Failed upstreams do not trigger a separate upstream-artifact decision. Rebuild cancellation follows 6.4.2; after the trigger check, undispatched downstream specs decide their own availability under condition 2. Missing dependencies mark **S itself** RpmDependsMissing without creating a Job, not recursively propagating failure through outDep (E-17).
-2. Every buildRequires entry in this round's specDepends, excluding buildRemoves, is available with its VersionConstraint in layered RpmMetaSources: RpmRepo first, then bootstrap sources in declared order. Within each source, try providesInfo capability lookup then RpmByName fallback (C.1/B.10). After successful upstream publication confirmation and terminal failed upstreams, remaining absence is real: set RpmDependsMissing with missing names. Existing v1/historical/alternative/bootstrap packages permit best-effort dispatch. Incomplete repository/metadata reads leave the decision pending, never “missing.” Empty contentURL is a normal empty RpmRepo layer: fall through to bootstrap without a failure count or pending decision. Install dependencies order builds but do not participate in this existence gate; runtime checking handles residual failures (6.4.6).
+2. Every buildRequires entry in this round's specDepends, excluding buildRemoves, is available with its VersionConstraint in layered RpmMetaSources: RpmRepo first, then bootstrap sources in declared order. Within each source, try providesInfo capability lookup then RpmByName fallback (C.1/B.10). After successful upstream publication confirmation and terminal failed upstreams, remaining absence is real: set RpmDependsMissing with only the missing names, sorted once in lexical order. Existing v1/historical/alternative/bootstrap packages permit best-effort dispatch. Incomplete repository/metadata reads leave the decision pending, never “missing.” Empty contentURL is a normal empty RpmRepo layer: fall through to bootstrap without a failure count or pending decision. Install dependencies order builds but do not participate in this existence gate; runtime checking handles residual failures (6.4.6).
 
 Graph edges derive from version-aware matches of buildRequires or install dependency names to provider outputs (C.1), producing merged outDep, build inDep, and installInDep. Capability names need not equal RPM names (virtual provides/sonames); both lookup stages remain within each source before falling through to later layers. Invalid comparison candidates such as empty versions are unavailable, but RpmDependsMissing may be decided only after successful metadata reads. VersionSatisfies uses RPM epoch:version-release comparison.
 
@@ -805,7 +805,7 @@ type Client interface {
 
     // Read-only dependencies.
     GetBuild(ctx context.Context, project, name string) (*ebsv1.Build, error)
-    GetRpmRepo(ctx context.Context, project, name string) (*ebsv1.RpmRepo, error)
+    GetRpmRepo(ctx context.Context, project, name, fields string) (*ebsv1.RpmRepo, error)
     GetSnapshot(ctx context.Context, project, name string, includeFields ...string) (*ebsv1.Snapshot, error)
     GetProject(ctx context.Context, project string) (*ebsv1.Project, error)
     GetScript(ctx context.Context, name string) (*ebsv1.Script, error)
@@ -819,6 +819,8 @@ type Client interface {
 ```
 
 Reuse shared Get/GetWithFields/ListPage/ListProjectPageWithFields/Create/UpdateStatus/PostSubresource capabilities and object resourceVersion for optimistic locking. Apiserver validates Config business content on creation/update; typed adapters read, validate responses, and deserialize. New Jobs in a round share parsed configuration.
+
+Parent Build reads select `metadata`, `spec.buildType`, `spec.arch`, `spec.packages`, `spec.priority`, and `status.phase`. Normal RpmRepo reads select `metadata`, `status.release.phase`, `status.repository.contentURL`, and `status.repository.sourceJobNames`. Cleanup reads only `metadata` and `status.conditions` to check `CleanupReady`. Object identity validation and read error handling are unchanged.
 
 ListJobs/ListOldJobs share pagination/response validation and return full objects without field selection. Job backfill LIST and confirmation GET after creation conflicts or unknown writes use `includeFields=metadata,spec.payload,status.phase,status.result` to retain source identity, generation, latest Job ordering and missing install dependencies. cleanup.go uses 7.1's projections and complete pagination, retaining listed objects for conditional writes. Cleanup reuses AbortJob with listed Project/name/UID and reason=BuildDeleted, including response identity/terminal validation; relist next round to confirm terminal state before deletion. Failed/Unknown abort retains the cleanup finalizer.
 
@@ -1186,10 +1188,10 @@ The top-level key matches Cache.dcgDict. Within each BuildInfo, RepoLayer preced
 - `name` is the RpmByName key; prefer the target architecture when a source contains multiple architectures for the same name.
 - `version` is `epoch:version-release`, used in constraint comparisons.
 - `specName` removes `-<version>-<release>.src.rpm` from sourcerpm, falling back to the RPM name if sourcerpm is missing or invalid. Materialization ownership is described in [Artifact Manager](artifact-manager.md).
-- `provides` maps capabilities to versions, combining `rpm:provides/rpm:entry` with `format/file`. File paths use the owning RPM's full version, including regular files and `type="dir"`/`type="ghost"` entries. For identical paths, use the file entry's RPM version. Generate ProvidesInfo after architecture and same-name RPM version filtering; both process and bootstrap repositories use it for path dependencies.
-- `requires` maps names to VersionConstraint, translating XML flags/ver.
+- `provides` combines `rpm:provides/rpm:entry` with `format/file`. Regular files, directories, and ghost paths use the owning RPM's full version, overriding any explicit entry for the same path.
+- `requires` maps XML flags and versions to `VersionConstraint`.
 
-`RpmMeta` lives in `pkg/controllers/buildinfo/rpmver/rpmcache.go`, not the public API. Its version feeds comparisons; specName identifies the producer; provides builds the reverse index and supplies step-0 capabilities; requires supplies installation dependencies and step-0 intersection scans (6.2.2). Only RepoLayer identifies project outputs by `specName ∈ specDepends`. Bootstrap packages are external; coincidentally matching sourcerpm names must not classify them as project outputs.
+Select one entry per RPM name before indexing. Prefer the target architecture over noarch, then the highest version within that architecture. Keep the first entry on ties or comparison errors. Build `RpmByName` for name fallback and `ProvidesInfo` for capability lookup only for selected RPMs. Only RepoLayer retains per-RPM `Provides` and `Requires` for incremental expansion and install edges (6.2.2). Matching spec names alone do not make bootstrap packages project outputs.
 
 **Population, refresh, and invalidation:**
 
@@ -1268,23 +1270,12 @@ This appendix defines the core algorithms referenced above through rules and Go 
 
 Implementation: `dcg.go`, `rpmrepo.go`, and `rpmcache.go`.
 
-**providesInfo:** independently index each XML source (B.10) as capability → RPM → {version, specName}; never merge sources:
-
-```go
-providesInfo := map[string]map[string]ProvideEntry{}
-for rpmName, meta := range source.RpmByName {
-    for provideName, version := range meta.Provides {
-        providesInfo[provideName][rpmName] = ProvideEntry{Version: version, SpecName: meta.SpecName}
-    }
-}
-```
-
-Register each provider of a shared capability. Invalid data during index generation counts as that source's XML-parse failure: wait below the consecutive-failure threshold, then apply E-29, without incorrectly marking a package Failed.
+**Provider index:** each source keeps its own `ProvidesInfo[capability][RPM name] = {Version, SpecName}` with all providers for each capability. Queries visit layers in priority order without merging indexes or copying the layer list. XML parse errors still use the consecutive failure threshold in B.10 and the E-29 recovery rules.
 
 **Provider selection:** for each buildRequire `(name, versionConst)` of spec S, query RepoLayer followed by bootstrap sources in order. Stop at the first layer that matches. Within each layer:
 
 1. Filter versioned Provides against every nonempty gt/ge/eq/le/lt constraint. Unversioned Provides matches by capability name alone; do not compare the provider RPM version against the constraint. Zero candidates means no match.
-2. Select a sole candidate directly.
+2. Select a sole matching candidate directly. For multiple matches, collect only their RPM names and sort them lexically for deterministic selection when normalized names or versions tie.
 3. With multiple candidates, process buildPayload.prefer in order. Normalize candidate keys to the base name before `@` (or the unchanged key without `@`); the first matching prefer entry wins.
 4. Otherwise choose the highest version using `vrCompare(current, "LT", candidate)`. Sort versioned Provides by capability version and unversioned Provides by provider RPM version. If a required sorting version is empty, the entire provide query misses. This query-level dirty-data result does not increment E-29 readiness counters.
 
