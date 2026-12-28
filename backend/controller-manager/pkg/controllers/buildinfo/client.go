@@ -228,11 +228,14 @@ func buildGraphWriteResponse(operation string, intent *ebsv1.BuildGraph, result 
 	return graph, nil
 }
 
+// Creation confirmation and backfill both verify source identity and apply script results.
+const jobResultFields = "metadata,spec.payload,status.phase,status.result"
+
 func (c *apiClient) GetJob(ctx context.Context, project, name string) (*ebsv1.Job, error) {
 	if project == "" || name == "" {
 		return nil, contractErrorf("project and name are required")
 	}
-	obj, err := c.readGet(ctx, source.JobsGVR, project, name)
+	obj, err := c.readGet(ctx, source.JobsGVR, project, name, jobResultFields)
 	if err != nil {
 		return nil, err
 	}

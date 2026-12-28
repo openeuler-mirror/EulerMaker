@@ -61,7 +61,10 @@ func TestCleanupTypedReads(t *testing.T) {
 			client := &apiClient{client: cleanupPages{get: func(gvr schema.GroupVersionResource,
 				project, name, fields string) (runtime.Object, error) {
 				wantFields := ""
-				if resource == "buildgraphs" {
+				switch resource {
+				case "jobs":
+					wantFields = "metadata,spec.payload,status.phase,status.result"
+				case "buildgraphs":
 					wantFields = "metadata"
 				}
 				if gvr.Resource != resource || project != "project" || name != "child" || fields != wantFields {
@@ -152,6 +155,40 @@ func TestCleanupJobPaginationIsComplete(t *testing.T) {
 	items, err = listCleanupJobs(context.Background(), client, build)
 	if err == nil || items != nil {
 		t.Fatalf("incomplete scan returned candidates: %v, %v", items, err)
+	}
+}
+
+func TestRoundJobProjectionAndBackfill(t *testing.T) {
+	bi := testBuildInfoObj(ebsv1.BuildInfoProcessing)
+	bi.Status.SpecResults = testSpecResults(map[string]ebsv1.SpecResult{"a": {}})
+	round := &reconcileRound{current: bi}
+	job := testJobObj(bi, "a", 1, ebsv1.JobSucceeded)
+	job.UID, job.ResourceVersion = "job-uid", "1"
+	job.Status.Result.Status = ebsv1.JobResultInstallFailed
+	calls := 0
+	shared := cleanupPages{list: func(gvr schema.GroupVersionResource, project string, options metav1.ListOptions,
+		fields string) (source.ListPage, error) {
+		calls++
+		if gvr != source.JobsGVR || project != bi.Namespace || options.LabelSelector != "ebs.io/build-name="+bi.Name ||
+			fields != "metadata,spec.payload,status.phase,status.result" {
+			t.Fatalf("unexpected job query: %s %s %+v %q", gvr, project, options, fields)
+		}
+		if options.Continue == "" {
+			return source.ListPage{Continue: "next"}, nil
+		}
+		return source.ListPage{Items: []runtime.Object{job}}, nil
+	}}
+	c := &Controller{client: &apiClient{client: shared}}
+	for range 2 {
+		jobs, err := c.listRoundJobs(context.Background(), round)
+		if err != nil || len(jobs) != 1 || calls != 2 {
+			t.Fatalf("list jobs: count=%d requests=%d err=%v", len(jobs), calls, err)
+		}
+	}
+	next := bi.DeepCopy()
+	c.backfillJobs(round, next, round.jobs, nil)
+	if got := next.Status.SpecResults.Entry("a"); got.Status != ebsv1.SpecInstallFailed || got.DispatchCount != 1 {
+		t.Fatalf("projected job backfill = %+v", got)
 	}
 }
 

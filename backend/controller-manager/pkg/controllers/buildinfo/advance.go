@@ -76,16 +76,13 @@ func (c *Controller) advanceBuildInfo(ctx context.Context, round *reconcileRound
 		if err != nil || result != (controller.ReconcileResult{}) || dcg == nil {
 			return result, err
 		}
-	}
-	required := dcg.DispatchRequirements()
-	if dispatchReady {
-		if result, err = c.advanceDownstream(ctx, round, dcg, asm, snapshot, sources, bySpec, required); err != nil ||
+		if result, err = c.advanceDownstream(ctx, round, dcg, asm, snapshot, sources, bySpec); err != nil ||
 			result != (controller.ReconcileResult{}) {
 			return result, err
 		}
 	}
 
-	return c.checkCompletion(ctx, round, dcg, required)
+	return c.checkCompletion(ctx, round, dcg)
 }
 
 // advanceDcg loads the persisted graph. Processing never creates a new graph.
@@ -251,7 +248,6 @@ func (c *Controller) advanceDownstream(
 	snapshot *ebsv1.Snapshot,
 	sources *rpmver.RpmMetaSources,
 	bySpec map[string]*jobSummary,
-	required map[string]int64,
 ) (controller.ReconcileResult, error) {
 	contentURL, err := c.resolveContentURL(ctx, round, heldContentURL(round))
 	if err != nil {
@@ -269,7 +265,7 @@ func (c *Controller) advanceDownstream(
 		}
 		ss := round.specResult(name)
 		node := dcg.Node(name)
-		if ss.DispatchCount >= effectiveRequired(dcg, round, name, required) {
+		if ss.DispatchCount >= effectiveRequired(dcg, round, name) {
 			continue
 		}
 		if ss.Status == ebsv1.SpecRunning || specWithoutOutput(ss.Status) {
@@ -288,7 +284,7 @@ func (c *Controller) advanceDownstream(
 			continue
 		}
 		if !(node.BootstrapBreak && ss.DispatchCount == 0) &&
-			!upstreamsReady(dcg, round, name, ss, required, published) {
+			!upstreamsReady(dcg, round, name, ss, published) {
 			continue
 		}
 		// Unsupported architectures fail without creating a Job.
@@ -324,12 +320,11 @@ func upstreamsReady(
 	round *reconcileRound,
 	spec string,
 	ss ebsv1.SpecResult,
-	required map[string]int64,
 	published map[string]bool,
 ) bool {
 	node := dcg.Node(spec)
 	rebuild := ss.DispatchCount >= 1 && !node.BootstrapBreak
-	firstOffCycle := ss.DispatchCount == 0 && required[spec] == 1
+	firstOffCycle := ss.DispatchCount == 0 && !dcg.IsCycleNode(spec)
 	failed, consistent := false, true
 	for up := range node.upstreams {
 		result := round.specResult(up)
@@ -343,8 +338,8 @@ func upstreamsReady(
 		if !published[up] {
 			return false
 		}
-		if !failed && consistent && (rebuild || firstOffCycle && required[up] == 2) {
-			consistent = result.DispatchCount >= effectiveRequired(dcg, round, up, required)
+		if !failed && consistent && (rebuild || firstOffCycle && dcg.IsCycleNode(up)) {
+			consistent = result.DispatchCount >= effectiveRequired(dcg, round, up)
 		}
 	}
 	return failed || consistent
@@ -377,12 +372,9 @@ func outputsPublished(round *reconcileRound, upstreams []string, published map[s
 	return true
 }
 
-// effectiveRequired applies a relaxation: any Failed direct upstream
-// (inDep ∪ installInDep) cancels the rebuild — the effective required is 1;
-// otherwise the DispatchRequirements value (cycle 2 / normal 1, 0 defaults to 1 for graph-less single paths).
-func effectiveRequired(dcg *DcgDict, round *reconcileRound, spec string, required map[string]int64) int64 {
-	req := required[spec]
-	if req <= 1 {
+// Only cycle nodes need a second dispatch, and a failed direct upstream cancels it.
+func effectiveRequired(dcg *DcgDict, round *reconcileRound, spec string) int64 {
+	if dcg == nil || !dcg.IsCycleNode(spec) {
 		return 1
 	}
 	for up := range dcg.Node(spec).upstreams {
@@ -390,24 +382,19 @@ func effectiveRequired(dcg *DcgDict, round *reconcileRound, spec string, require
 			return 1
 		}
 	}
-	return req
+	return 2
 }
 
 // checkCompletion requires every spec to be terminal and every successful spec to reach its required dispatch count.
 // It writes Completed; source-keyed spec results carry the verdict.
-func (c *Controller) checkCompletion(
-	ctx context.Context,
-	round *reconcileRound,
-	dcg *DcgDict,
-	required map[string]int64,
-) (controller.ReconcileResult, error) {
+func (c *Controller) checkCompletion(ctx context.Context, round *reconcileRound, dcg *DcgDict) (controller.ReconcileResult, error) {
 	failed := 0
 	for _, result := range round.current.Status.SpecResults {
 		if !result.Status.IsTerminal() {
 			return controller.ReconcileResult{}, nil
 		}
 		if result.Status.BuildSucceeded() &&
-			result.DispatchCount < effectiveRequired(dcg, round, result.SpecName, required) {
+			result.DispatchCount < effectiveRequired(dcg, round, result.SpecName) {
 			return controller.ReconcileResult{}, nil
 		}
 		if result.Status.IsPackageFailure() {
@@ -451,7 +438,7 @@ func (c *Controller) advanceSingle(ctx context.Context, round *reconcileRound) (
 	if result, err := c.writeStatusIfChanged(ctx, round, next); err != nil || result != (controller.ReconcileResult{}) {
 		return result, err
 	}
-	return c.checkCompletion(ctx, round, nil, nil)
+	return c.checkCompletion(ctx, round, nil)
 }
 
 // closeStoppedResults records undispatched work as failed before the stop-dispatch closeout.

@@ -915,14 +915,35 @@ func TestMissingBuildResourceConfigPausesAndResumesDispatch(t *testing.T) {
 	}
 }
 
-func TestInitBackfillsExistingJob(t *testing.T) {
+func TestPendingReentryRequiresEveryPersistedSpec(t *testing.T) {
 	c, client, git, _ := newTestController(t)
 	bi := seedHealthyBasics(client, "full")
+	client.SeedBuildGraph(bi, map[string]ebsv1.BuildGraphNode{"missing": {Version: "1.0"}})
+	const commit = "1111111111111111111111111111111111111111"
+	client.SeedSnapshot(testSnapshotObj(repoEntry{name: "repo1", cloneURL: gitURL1, commitID: commit, declare: true}))
+	client.SeedRpmRepo(testRpmRepoObj(""))
+	git.repo(gitURL1, commit, map[string]string{"a.spec": specText("a")})
+
+	// Equal cardinality does not prove the parsed specs match the persisted graph.
+	_, err := c.reconcile(context.Background(), testNS+"/"+testBuild)
+	if err == nil || !strings.Contains(err.Error(), "BuildGraph node missing has no parsed spec") {
+		t.Fatalf("unexpected graph mismatch error: %v", err)
+	}
+	requirePhase(t, getBuildInfo(t, client), ebsv1.BuildInfoPending)
+	if len(listJobs(t, client)) != 0 {
+		t.Fatal("dispatched with inconsistent graph")
+	}
+}
+
+func TestInitBackfillsExistingJob(t *testing.T) {
+	c, client, git, _ := newTestController(t)
+	bi := seedHealthyBasics(client, "incremental", "repo1")
 	client.SeedBuildGraph(bi, map[string]ebsv1.BuildGraphNode{"a": {Version: "1.0"}})
 	client.SeedSnapshot(testSnapshotObj(
 		repoEntry{name: "repo1", cloneURL: gitURL1, commitID: "1111111111111111111111111111111111111111", declare: true}))
 	client.SeedRpmRepo(testRpmRepoObj(""))
-	git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{"a.spec": specText("a")})
+	// Re-expanding repo1 would also select b, which is not in the confirmed graph.
+	git.repo(gitURL1, "1111111111111111111111111111111111111111", map[string]string{"a.spec": specText("a"), "b.spec": specText("b")})
 	// The Job was created but the dispatch write-back was lost.
 	existing := client.SeedJob(testJobObj(bi, "a", 1, ebsv1.JobRunning))
 
@@ -930,6 +951,7 @@ func TestInitBackfillsExistingJob(t *testing.T) {
 
 	bi = getBuildInfo(t, client)
 	requirePhase(t, bi, ebsv1.BuildInfoProcessing)
+	requireSpecNames(t, bi, "a")
 	ss := bi.Status.SpecResults.Entry("a")
 	if ss.DispatchCount != 1 || ss.Status != ebsv1.SpecRunning {
 		t.Fatalf("specResults[a] = %+v, want backfilled gen-1 Running (%s)", ss, existing.Name)

@@ -111,12 +111,17 @@ func TestBuildGraphCacheAndRecovery(t *testing.T) {
 	if !slices.Equal(client.graphReads, []bool{false}) {
 		t.Fatalf("cold load must read the full graph once: %v", client.graphReads)
 	}
+	order := dcg.SortedNodes()
 	client.graphReads = nil
 	got, _, _, err := c.loadGraph(context.Background(), round)
 	if err != nil || got != dcg || !slices.Equal(client.graphReads, []bool{true}) {
 		t.Fatal("cache hit must only read metadata")
 	}
+	if &got.SortedNodes()[0] != &order[0] {
+		t.Fatal("cache hit did not reuse traversal order")
+	}
 	graph.Status.Nodes["a"] = ebsv1.BuildGraphNode{Version: "changed", OutDep: []string{"b"}}
+	graph.Status.Nodes["c"] = ebsv1.BuildGraphNode{Version: "1.0"}
 	if _, err := client.UpdateBuildGraphStatus(context.Background(), graph); err != nil {
 		t.Fatal(err)
 	}
@@ -124,6 +129,9 @@ func TestBuildGraphCacheAndRecovery(t *testing.T) {
 	got, _, _, err = c.loadGraph(context.Background(), round)
 	if err != nil || got.Node("a").Version != "changed" || !slices.Equal(client.graphReads, []bool{true, false}) {
 		t.Fatal("new version not loaded")
+	}
+	if !slices.Equal(got.SortedNodes(), []string{"a", "b", "c"}) {
+		t.Fatal("new graph version reused stale traversal order")
 	}
 	delete(client.graphs, round.key)
 	got, stop, _, err = c.loadGraph(context.Background(), round)

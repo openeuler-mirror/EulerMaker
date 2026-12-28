@@ -82,15 +82,6 @@ func TestDAGNoCycles(t *testing.T) {
 	for _, name := range []string{"a", "b", "c", "d"} {
 		requireCycle(t, d, name, false)
 	}
-	req := d.DispatchRequirements()
-	if len(req) != 4 {
-		t.Fatalf("DispatchRequirements len = %d, want 4", len(req))
-	}
-	for _, name := range []string{"a", "b", "c", "d"} {
-		if req[name] != 1 {
-			t.Fatalf("DispatchRequirements[%s] = %d, want 1", name, req[name])
-		}
-	}
 	if got, want := d.SortedNodes(), []string{"a", "b", "c", "d"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("SortedNodes() = %v, want %v", got, want)
 	}
@@ -100,9 +91,6 @@ func TestSelfLoop(t *testing.T) {
 	d := NewDcgDict(graphWith(edge{"a", "a"}))
 	requireCycle(t, d, "a", true)
 	requireBreaks(t, d, []string{"a"})
-	if got := d.DispatchRequirements()["a"]; got != 2 {
-		t.Fatalf("DispatchRequirements[a] = %d, want 2", got)
-	}
 }
 
 func TestTwoCycleOutDepTieBreak(t *testing.T) {
@@ -114,10 +102,6 @@ func TestTwoCycleOutDepTieBreak(t *testing.T) {
 	requireCycle(t, d, "b", true)
 	requireCycle(t, d, "c", false)
 	requireBreaks(t, d, []string{"b"})
-	req := d.DispatchRequirements()
-	if req["a"] != 2 || req["b"] != 2 || req["c"] != 1 {
-		t.Fatalf("DispatchRequirements = %v, want a=2 b=2 c=1", req)
-	}
 }
 
 func TestTwoCycleNameTieBreak(t *testing.T) {
@@ -160,8 +144,9 @@ func TestSortedNodesWithCycle(t *testing.T) {
 		edge{"c", "d"}, edge{"d", "c"}, edge{"e", "e"},
 	))
 	want := []string{"a", "b", "z", "c", "d", "e"}
+	state := d.ToState()
 	for i := 0; i < 20; i++ {
-		if got := d.SortedNodes(); !reflect.DeepEqual(got, want) {
+		if got := DcgDictFromState(state).SortedNodes(); !reflect.DeepEqual(got, want) {
 			t.Fatalf("SortedNodes() = %v, want %v", got, want)
 		}
 	}
@@ -206,20 +191,22 @@ func TestLoadDoesNotReselectBreaks(t *testing.T) {
 	requireBreaks(t, loaded, nil)
 	requireCycle(t, loaded, "a", true)
 	requireCycle(t, loaded, "b", true)
-	if got := loaded.DispatchRequirements()["a"]; got != 2 {
-		t.Fatalf("DispatchRequirements[a] = %d, want 2", got)
-	}
 }
 
 func TestAddInstallEdge(t *testing.T) {
 	d := NewDcgDict(graphWith(edge{"a", "b"}, edge{"z", "y"}))
 	vc := ebsv1.VersionConstraint{GE: "1.0"}
+	before := d.SortedNodes()
 
 	if d.AddInstallEdge("missing", "a", vc) || d.AddInstallEdge("a", "missing", vc) {
 		t.Fatal("AddInstallEdge with missing endpoint must return false")
 	}
 	if !d.AddInstallEdge("a", "z", vc) {
 		t.Fatal("AddInstallEdge must return true for a new edge")
+	}
+	after := d.SortedNodes()
+	if !reflect.DeepEqual(before, []string{"a", "b", "z", "y"}) || !reflect.DeepEqual(after, []string{"z", "a", "b", "y"}) {
+		t.Fatalf("traversal order before=%v after=%v", before, after)
 	}
 	if got := d.Node("a").InstallInDep["z"]; !reflect.DeepEqual(got, vc) {
 		t.Fatalf("installInDep[a][z] = %+v, want %+v", got, vc)
@@ -229,6 +216,9 @@ func TestAddInstallEdge(t *testing.T) {
 	}
 	if d.AddInstallEdge("a", "z", vc) {
 		t.Fatal("AddInstallEdge must be idempotent")
+	}
+	if &d.SortedNodes()[0] != &after[0] {
+		t.Fatal("duplicate edge invalidated the cached order")
 	}
 	if got := len(d.Node("z").OutDep); got != 2 {
 		t.Fatalf("outDep[z] grew on duplicate edge: %v", d.Node("z").OutDep)

@@ -351,12 +351,15 @@ func TestMissingDependenciesCancelDownstreamRebuild(t *testing.T) {
 	})
 	round := &reconcileRound{current: bi}
 	dcg := NewDcgDict(graphWith(edge{"a", "b"}, edge{"b", "a"}))
-	required := dcg.DispatchRequirements()
-	if required["b"] != 2 || effectiveRequired(dcg, round, "b", required) != 1 {
+	if !dcg.IsCycleNode("b") || effectiveRequired(dcg, round, "b") != 1 {
 		t.Fatal("missing dependencies must cancel the downstream rebuild")
 	}
-	if !upstreamsReady(dcg, round, "b", round.specResult("b"), required, nil) {
+	if !upstreamsReady(dcg, round, "b", round.specResult("b"), nil) {
 		t.Fatal("missing dependencies must count as a failed terminal upstream")
+	}
+	bi.Status.SpecResults.Set("a", ebsv1.SpecResult{Status: ebsv1.SpecSucceeded, DispatchCount: 1})
+	if effectiveRequired(dcg, round, "b") != 2 || effectiveRequired(nil, round, "b") != 1 {
+		t.Fatal("only cycle nodes with no failed upstream require a rebuild")
 	}
 }
 
@@ -370,9 +373,8 @@ func TestUpstreamFailureOnlyRelaxesRebuildConsistency(t *testing.T) {
 	round := &reconcileRound{current: bi}
 	dcg := NewDcgDict(graphWith(edge{"a", "a"}, edge{"a", "c"}, edge{"b", "c"}))
 	dcg.AddInstallEdge("c", "a", ebsv1.VersionConstraint{})
-	required := dcg.DispatchRequirements()
 	published := map[string]bool{"a": true}
-	ready := func() bool { return upstreamsReady(dcg, round, "c", round.specResult("c"), required, published) }
+	ready := func() bool { return upstreamsReady(dcg, round, "c", round.specResult("c"), published) }
 	if ready() {
 		t.Fatal("running upstream must block dispatch")
 	}
