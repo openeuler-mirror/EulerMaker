@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"testing"
-	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -15,15 +14,12 @@ import (
 	ebsv1 "ebs-api/ebs/v1"
 	"scheduler/pkg/cache"
 	"scheduler/pkg/client"
-	"scheduler/pkg/framework"
 )
 
 type fakeCache struct {
 	assumes int
 	forgets int
 }
-
-func (f *fakeCache) Snapshot(string, types.UID) (*framework.Snapshot, error) { return nil, nil }
 
 func (f *fakeCache) Assume(cache.AssumeRequest) (uint64, error) {
 	f.assumes++
@@ -33,12 +29,6 @@ func (f *fakeCache) Assume(cache.AssumeRequest) (uint64, error) {
 func (f *fakeCache) Forget(string, types.UID, uint64) bool {
 	f.forgets++
 	return true
-}
-
-func (f *fakeCache) GetAssumed(string, types.UID) (*cache.AssumedJob, bool) { return nil, false }
-
-func (f *fakeCache) ClaimExpiredAssumed(time.Time, time.Duration, int) []*cache.AssumedJob {
-	return nil
 }
 
 type fakeJobs struct {
@@ -82,8 +72,8 @@ func pending() *ebsv1.Job {
 	}
 }
 
-func request() Request {
-	return Request{
+func request() cache.AssumeRequest {
+	return cache.AssumeRequest{
 		JobKey:             "p/j",
 		JobUID:             "u",
 		RunnerName:         "r",

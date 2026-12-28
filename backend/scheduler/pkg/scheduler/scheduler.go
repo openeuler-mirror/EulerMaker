@@ -81,15 +81,7 @@ func (s *Scheduler) initInformers(ctx context.Context) error {
 		},
 		watch: c.Runners().Watch,
 	}
-	s.jobInformer = kcache.NewSharedIndexInformer(jlw, &ebsv1.Job{}, o.ResyncPeriod, kcache.Indexers{
-		kcache.NamespaceIndex: kcache.MetaNamespaceIndexFunc,
-		"status.runner": func(obj any) ([]string, error) {
-			return []string{obj.(*ebsv1.Job).Status.Runner}, nil
-		},
-		"status.phase": func(obj any) ([]string, error) {
-			return []string{string(obj.(*ebsv1.Job).Status.Phase)}, nil
-		},
-	})
+	s.jobInformer = kcache.NewSharedIndexInformer(jlw, &ebsv1.Job{}, o.ResyncPeriod, kcache.Indexers{})
 	s.runnerInformer = kcache.NewSharedIndexInformer(rlw, &ebsv1.Runner{}, o.ResyncPeriod, kcache.Indexers{})
 	var err error
 	s.jobRegistration, err = s.jobInformer.AddEventHandler(kcache.ResourceEventHandlerFuncs{
@@ -283,9 +275,7 @@ func (s *Scheduler) schedule(ctx context.Context, item *queue.QueuedJob) *framew
 	}
 	return s.action.Execute(ctx, &framework.Session{
 		Snapshot:        *snapshot,
-		TolerationError: plugin.ValidateTolerations(snapshot.Job.Spec.Tolerations),
-		FilterPlugins:   plugin.DefaultFilters(),
-		ScorePlugins:    plugin.DefaultScores(),
+		TolerationError: plugin.ValidateTolerations(snapshot.Job.Tolerations),
 	})
 }
 
@@ -307,10 +297,12 @@ func (s *Scheduler) confirmAssumed(ctx context.Context) {
 			return
 		case now := <-ticker.C:
 			records := s.cache.ClaimExpiredAssumed(now, s.options.AssumeRetryInterval, s.options.AssumeBatchSize)
+			if len(records) == 0 {
+				continue
+			}
 			sem := make(chan struct{}, s.options.AssumeWorkers)
 			var wg sync.WaitGroup
 			for _, record := range records {
-				record := record
 				wg.Add(1)
 				go func() {
 					defer wg.Done()

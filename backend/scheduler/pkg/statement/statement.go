@@ -8,12 +8,10 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 
 	ebsv1 "ebs-api/ebs/v1"
 	"scheduler/pkg/cache"
 	"scheduler/pkg/client"
-	"scheduler/pkg/framework"
 )
 
 var (
@@ -22,16 +20,6 @@ var (
 	ErrJobNoLongerSchedulable = errors.New("job is no longer schedulable")
 	ErrStatementDiscarded     = errors.New("statement discarded")
 )
-
-type Request struct {
-	JobKey             string
-	JobUID             types.UID
-	RunnerName         string
-	RunnerUID          types.UID
-	RunnerRevision     uint64
-	Requests           framework.Resource
-	JobResourceVersion string
-}
 
 type State string
 
@@ -46,13 +34,13 @@ const (
 type Statement struct {
 	cache            cache.Interface
 	jobs             client.JobInterface
-	request          Request
+	request          cache.AssumeRequest
 	assumeGeneration uint64
 	state            State
 	commitErr        error
 }
 
-func New(c cache.Interface, jobs client.JobInterface, request Request) (*Statement, error) {
+func New(c cache.Interface, jobs client.JobInterface, request cache.AssumeRequest) (*Statement, error) {
 	if c == nil || jobs == nil {
 		return nil, fmt.Errorf("cache and job client are required")
 	}
@@ -72,15 +60,7 @@ func (s *Statement) Commit(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return s.discard(err)
 	}
-	generation, err := s.cache.Assume(cache.AssumeRequest{
-		JobKey:             s.request.JobKey,
-		JobUID:             s.request.JobUID,
-		RunnerName:         s.request.RunnerName,
-		RunnerUID:          s.request.RunnerUID,
-		RunnerRevision:     s.request.RunnerRevision,
-		Requests:           s.request.Requests,
-		JobResourceVersion: s.request.JobResourceVersion,
-	})
+	generation, err := s.cache.Assume(s.request)
 	if err != nil {
 		return s.discard(err)
 	}

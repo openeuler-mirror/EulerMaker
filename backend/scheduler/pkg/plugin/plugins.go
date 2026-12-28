@@ -37,7 +37,7 @@ func Phase() framework.FilterPlugin {
 		if r.Invalid != nil {
 			return fail("PhaseFilter", r.Invalid)
 		}
-		if r.Runner.Status.Phase != ebsv1.RunnerOnline {
+		if r.Phase != ebsv1.RunnerOnline {
 			return reject("PhaseFilter", "runner phase is not schedulable")
 		}
 		return ok("PhaseFilter")
@@ -46,7 +46,7 @@ func Phase() framework.FilterPlugin {
 
 func Unschedulable() framework.FilterPlugin {
 	return filter{"UnschedulableFilter", func(_ *framework.Session, r *framework.RunnerSnapshot) *framework.Status {
-		if r.Runner.Spec.Unschedulable {
+		if r.Spec.Unschedulable {
 			return reject("UnschedulableFilter", "runner is marked unschedulable")
 		}
 		return ok("UnschedulableFilter")
@@ -55,11 +55,11 @@ func Unschedulable() framework.FilterPlugin {
 
 func Runtime() framework.FilterPlugin {
 	return filter{"RuntimeFilter", func(s *framework.Session, r *framework.RunnerSnapshot) *framework.Status {
-		runtime := s.Job.Spec.Runtime
+		runtime := s.Job.Runtime
 		if runtime == "" {
 			runtime = ebsv1.ExecutionTypeContainer
 		}
-		runnerRuntime := r.Runner.Spec.Type
+		runnerRuntime := r.Spec.Type
 		if runnerRuntime == "" {
 			runnerRuntime = ebsv1.ExecutionTypeContainer
 		}
@@ -72,8 +72,8 @@ func Runtime() framework.FilterPlugin {
 
 func NodeSelector() framework.FilterPlugin {
 	return filter{"NodeSelectorFilter", func(s *framework.Session, r *framework.RunnerSnapshot) *framework.Status {
-		for key, value := range s.Job.Spec.NodeSelector {
-			if r.Runner.Labels[key] != value {
+		for key, value := range s.Job.NodeSelector {
+			if r.Labels[key] != value {
 				return reject("NodeSelectorFilter", "node selector does not match")
 			}
 		}
@@ -117,8 +117,8 @@ func Taint() framework.FilterPlugin {
 		if s.TolerationError != nil {
 			return fail("TaintFilter", s.TolerationError)
 		}
-		for _, t := range r.Runner.Spec.Taints {
-			if (t.Effect == ebsv1.TaintEffectNoSchedule || t.Effect == ebsv1.TaintEffectNoExecute) && !tolerated(t, s.Job.Spec.Tolerations) {
+		for _, t := range r.Spec.Taints {
+			if (t.Effect == ebsv1.TaintEffectNoSchedule || t.Effect == ebsv1.TaintEffectNoExecute) && !tolerated(t, s.Job.Tolerations) {
 				return reject("TaintFilter", "runner taint is not tolerated")
 			}
 		}
@@ -233,8 +233,8 @@ func BalancedJobs() framework.ScorePlugin {
 func TaintPreference() framework.ScorePlugin {
 	return scorer{"TaintPreference", 10, func(s *framework.Session, r *framework.RunnerSnapshot) (int64, error) {
 		score := int64(100)
-		for _, t := range r.Runner.Spec.Taints {
-			if t.Effect == ebsv1.TaintEffectPreferNoSchedule && !tolerated(t, s.Job.Spec.Tolerations) {
+		for _, t := range r.Spec.Taints {
+			if t.Effect == ebsv1.TaintEffectPreferNoSchedule && !tolerated(t, s.Job.Tolerations) {
 				score -= 20
 			}
 		}

@@ -111,7 +111,7 @@ Scheduler 使用独立客户端直连 API Server，依赖 Job/Runner List-Watch 
 
 | 范围 | 当前实现与验证边界 |
 |------|--------------------|
-| 启动检查 | `pkg/scheduler/scheduler.go` 等待 Informer 和 handler 同步，但未执行第四章要求的独立缓存不变量校验 |
+| 启动检查 | `pkg/scheduler/scheduler.go` 等待 Informer 和 handler 同步，尚未独立校验缓存中的资源汇总与明细是否一致 |
 | assumed 确认错误 | `confirmOne` 将 GET 错误统一计为 error 并保留记录；尚未按第八章区分 NotFound 清理与 401/403 停止确认、撤销 readiness |
 | 探针 | `/healthz` 不逐个检测 worker；`/readyz` 不持续验证 Watch 新鲜度、Lease 连通性或所有认证错误 |
 | 指标 | 周期、队列、Bind 和确认有基础计数；插件耗时、过滤拒绝和超卖指标仍为固定零占位；unknown release 计数包含所有确认释放，不能精确量化 BindUnknown 窗口 |
@@ -324,21 +324,18 @@ REST client 必须在 transport 的请求生命周期中记录是否已经开始
 
 Cache 是 apiserver 对象的本地镜像，基于 `client-go/tools/cache` 实现：
 
-- 为 Job 和 Runner 分别创建 `ListWatch`、`SharedIndexInformer` 和 Indexer。
-- Job Indexer 的 key function 返回 `{namespace}/{name}`。
-- Job 增加 `status.runner`、`status.phase` 索引，用于统计 Runner 上 Running Job 的资源占用。
-- Runner 使用默认名称索引。
+- Job 和 Runner 分别使用 `ListWatch` 和 `SharedIndexInformer`，只使用默认主键（Job 为 `{namespace}/{name}`，Runner 为名称）。事件处理器按差量维护 Running 占用，无需额外索引。
 - informer 对象只读；所有需要修改的对象必须先 DeepCopy。
 
 不自行实现 Reflector、DeltaFIFO 或通用 Indexer。
 
 活动实例的启动顺序（启用选主时仅在取得 Lease 后启动 Informer）：
 
-1. 创建空的 SchedulerCache 和 SchedulingQueue。
+1. 创建空的 `SchedulerCache` 和 `queue.Queue`。
 2. 创建 Job、Runner informer，在 informer 启动前注册 event handler，并保存两个 `ResourceEventHandlerRegistration`。
 3. 启动 Job 和 Runner informer；初始 List 中的对象全部通过 event handler 增量写入 SchedulerCache，Pending 且未绑定的 Job 同时进入 Queue。
 4. 同时等待两个 informer 的 `HasSynced()` 和两个 handler registration 的 `HasSynced()`。registration 的同步表示初始 List 中的事件已经实际交付给该 handler，而不只是进入 Indexer。
-5. 同步完成后校验 SchedulerCache 内部索引和资源占用不变量，启动 assumed confirmer 和调度 worker。
+5. 同步完成后启动预占确认协程和调度 worker。
 6. readiness 变为成功。
 
 对活动实例，任一 informer 或 handler registration 尚未同步时不得启动 worker，也不得报告 ready。等待过程必须接受 Scheduler 生命周期 context；context 取消或同步失败时直接退出，不使用未完整初始化的 Cache。
@@ -351,57 +348,15 @@ Cache 是 apiserver 对象的本地镜像，基于 `client-go/tools/cache` 实�
 
 纯调度模型位于 `pkg/framework`，完整包边界见第十三节。`pkg/cache` 只定义缓存内部状态、assumed 状态和操作参数，并负责生成 `framework.Snapshot`。后续代码片段为简洁省略部分 `framework.` 前缀。
 
-```go
-type SchedulerCache struct {
-    mu sync.RWMutex
+`SchedulerCache` 在事件到达时解析资源，只保留调度字段。Job 按主键保存 UID、resourceVersion、阶段、绑定和资源请求，仅为未绑定的 Pending Job 保存运行时、选择器和容忍配置。Runner 按名称保存 UID、标签、spec、阶段和可分配资源。写入缓存和生成快照时分别复制可变字段，不复制完整 API 对象。
 
-    jobs            map[string]*JobState
-    runners         map[string]*RunnerState
-    runningUsage    map[string]framework.Resource
-    runningJobCount map[string]int64
-    assumedByJob    map[string]*AssumedJob
-    assumedByRunner map[string]map[string]*AssumedJob
-    nextAssumeGeneration uint64
-}
-
-type JobState struct {
-    Job      *ebsv1.Job
-    Requests framework.Resource
-    Invalid  error
-}
-
-type RunnerState struct {
-    Runner      *ebsv1.Runner
-    Allocatable framework.Resource
-    Invalid     error
-    Revision    uint64
-}
-
-```
-
-`RunnerSnapshot` 和 `Snapshot` 的结构见 4.2 节，`Resource` 见 5.2 节。
-
-`JobState` 和 `RunnerState` 在写入 Cache 时完成资源解析，避免每个调度周期重复解析字符串。缓存中的 Kubernetes 对象仍视为只读；写入时保存 DeepCopy，返回 Snapshot 时再次 DeepCopy，任何调用方都不能持有 Cache 内部对象的可变指针。
-
-`RunnerState.Revision` 是 Scheduler 进程内的调度版本，不写入 API。Runner 的 phase、spec、labels、allocatable 或该 Runner 上 Running Job 的集合发生调度相关变化时递增；只更新 heartbeat、addresses 等无关字段时不递增。assumed 变化不递增 Revision，由原子容量检查直接处理。
+`runnerState.revision` 是 Scheduler 进程内的调度版本，不写入 API。Runner 的 phase、spec、labels、allocatable 或该 Runner 上 Running Job 的集合发生调度相关变化时递增；只更新 heartbeat、addresses 等无关字段时不递增。assumed 变化不递增 Revision，由原子容量检查直接处理。
 
 #### Cache 接口
 
-Cache 对其他包只暴露以下同步接口：
+Scheduler 直接调用 `Snapshot` 和 `ClaimExpiredAssumed`。Allocate 将选中的 Runner 和本轮 Job 信息组成 `cache.AssumeRequest` 传给 Statement；`cache.Interface` 仅提供 `Assume` 和 `Forget`。
 
 ```go
-type Cache interface {
-    Snapshot(jobKey string, uid types.UID) (*framework.Snapshot, error)
-    Assume(request AssumeRequest) (generation uint64, err error)
-    Forget(jobKey string, uid types.UID, generation uint64) bool
-    GetAssumed(jobKey string, uid types.UID) (*AssumedJob, bool)
-    ClaimExpiredAssumed(
-        now time.Time,
-        retryAfter time.Duration,
-        limit int,
-    ) []*AssumedJob
-}
-
 type AssumeRequest struct {
     JobKey                string
     JobUID                types.UID
@@ -413,14 +368,14 @@ type AssumeRequest struct {
 }
 ```
 
-`Snapshot` 在 `RLock` 内检查 Job Key 和 UID，复制目标 Job、全部 Runner、Running 占用和 assumed 占用，然后释放锁。返回结果是该调用瞬间的一致只读视图；不同 Informer 的 apiserver resourceVersion 不要求相同，但所有已经进入 SchedulerCache 的事件必须以同一个锁边界被观察。
+`Snapshot` 在 `RLock` 内检查 Job Key 和 UID，复制目标 Job 和各 Runner 的调度字段，按 Runner 汇总值计算可用容量，然后释放锁。返回结果是该调用瞬间的一致只读视图；不同 Informer 的 apiserver resourceVersion 不要求相同，但所有已经进入 SchedulerCache 的事件必须以同一个锁边界被观察。
 
 `Assume` 在一次 `Lock` 临界区内完成：
 
 1. 校验缓存 Job 的 Key、UID、resourceVersion、phase 和 runner；resourceVersion 必须等于 `JobResourceVersion`，Job 必须仍为 Pending 且未绑定。
 2. 校验 Runner 存在，且 UID、`Revision` 分别等于 `RunnerUID`、`RunnerRevision`；任一不相等都返回 `ErrStaleSnapshot`，由新周期重新执行全部 Filter 和 Score。
-3. 基于当前 allocatable、Running 占用和全部 assumed 记录重新计算 available。
-4. 容量满足时分配新的 Generation，同时写入 `assumedByJob` 和 `assumedByRunner` 并返回 Generation；否则返回 `ErrStaleSnapshot`。
+3. 根据当前可分配资源、Running 占用和该 Runner 的预占总量重新检查容量，不遍历预占明细。
+4. 容量满足时分配并返回新的 Generation，保存 Job 预占明细并增加 Runner 的预占总量和计数；否则返回 `ErrStaleSnapshot`。
 
 同一 Job UID 已存在 assumed 记录时，完全相同的 Runner UID、Runner Revision、requests 和 Job resourceVersion 视为幂等重试，返回已有 Generation；任一字段不同都返回 `ErrStaleSnapshot`。`Forget` 只有在 Job Key、UID 和 Generation 全部匹配时才删除记录并返回 true，旧周期不能删除新周期的预占。Informer handler 在持有写锁时使用内部清理函数，可根据已经观察到的对象状态清理对应记录，不经过对外 `Forget` 接口。
 
@@ -436,7 +391,7 @@ Job event handler 在一次 `Lock` 中原子完成以下操作：
 - Job 删除、UID 改变或绑定到其他 Runner 时清理旧 assumed。
 - Running Job 集合变化时递增受影响 Runner 的 Revision。
 
-Runner event handler 在一次 `Lock` 中更新或删除 `runners`。只有调度相关字段变化才递增 Revision；Runner 删除时保留已经存在的 assumed 记录，等待进行中的 Bind 或后续确认流程处理。assumed 记录同时保存 Runner UID，不能把预占容量转移到同名重建的新 Runner。
+Runner 删除时保留未确认的预占，等待 Bind 或后续确认。记录仍绑定原 UID；同名 Runner 重建后，在旧记录释放前仍按名称保守扣减容量。
 
 如果 Runner 在 `Assume` 返回后才被删除，已经进入 REST Bind 阶段的 Statement 可以继续提交；此时 Runner handler 不主动 Forget 该 Statement 的 assumed 记录。Bind 明确失败时由 Statement Forget，写入结果未知或 Bind 成功时按正常 watch/超时确认流程清理。新调度周期不会再选择已经从 Cache 删除的 Runner。
 
@@ -445,7 +400,7 @@ Runner event handler 在一次 `Lock` 中更新或删除 `runners`。只有调�
 首版只使用 `SchedulerCache.mu` 保护上述所有状态，不再增加 per-Runner 锁或独立 assumed cache 锁。临界区只允许内存复制、比较、资源加减和 map 更新：
 
 - 不得在持有 Cache 锁时执行 REST 请求、插件、日志格式化或指标上报。
-- 不得在持有 Cache 锁时调用 SchedulingQueue；handler 先在锁内更新状态并记录所需的 Add/Delete/Activate 动作，释放锁后再操作队列。
+- 不得在持有 Cache 锁时调用队列方法；handler 先更新状态，释放锁后再操作队列。
 - worker 从 Queue Pop/Done 后才能调用 Cache，但不得同时持有 Queue 内部锁和 Cache 锁。
 - Statement 先调用 `Assume` 并保存返回的 Generation，释放 Cache 锁后再执行 Job GET 和 UpdateStatus；明确未写入时携带该 Generation 调用 `Forget`，写入结果未知时保留 assumed。
 - assumed 超时确认先在锁内复制记录，释放锁后 GET Job，再次加锁时必须重新比较 Job Key、UID 和 Generation，只有记录仍是同一代时才能确认或删除。
@@ -454,57 +409,28 @@ Runner event handler 在一次 `Lock` 中更新或删除 `runners`。只有调�
 
 | 操作 | 锁模式 | 锁内行为 |
 |------|--------|----------|
-| `Snapshot`、`GetAssumed` | `RLock` | 查找并复制，不返回内部指针 |
-| Job/Runner handler | `Lock` | 应用 old/new 差量，更新状态、占用、Revision 和 assumed 索引 |
-| `Assume` | `Lock` | 校验快照版本、复算容量、分配 Generation、写入双索引 |
-| `Forget` | `Lock` | 匹配 UID 和 Generation 后删除双索引 |
+| `Snapshot` | `RLock` | 复制调度字段，按 Runner 读取资源汇总 |
+| Job/Runner handler | `Lock` | 应用差量，更新状态、占用和 Revision |
+| `Assume` | `Lock` | 校验版本和容量，记录新预占并更新汇总 |
+| `Forget` | `Lock` | 匹配 UID 和 Generation 后删除明细并扣减汇总 |
 | `ClaimExpiredAssumed` | `Lock` | 领取到期记录、推迟 NextCheckAt 并返回副本 |
 | Filter、Score、REST、Queue、指标 | 不持有 Cache 锁 | 只操作快照或外部组件 |
 
 ### 4.2 Session
 
-framework 中的快照与 Session 定义如下。Session 表示一次 Job 调度周期的只读视图，作用类似 Volcano 的 scheduling session，但首版只处理一个 Job：
+每轮调度创建独立的只读 `Session`：
 
-```go
-type RunnerSnapshot struct {
-    Runner          *ebsv1.Runner
-    Allocatable     Resource
-    Available       Resource
-    RunningJobCount int64
-    AssumedJobCount int64
-    Revision        uint64
-    Invalid         error
-}
-
-type Snapshot struct {
-    Job      *ebsv1.Job
-    Requests Resource
-    Runners  map[string]*RunnerSnapshot
-    Invalid  error
-}
-
-type Session struct {
-    Snapshot
-    TolerationError error
-    FilterPlugins   []FilterPlugin
-    ScorePlugins    []ScorePlugin
-}
-```
-
-Session 直接使用 Cache 返回的快照，包括已经解析的 `Requests` 和解析错误 `Invalid`。创建 Session 时只校验一次 Job 的容忍配置，结果保存在 `TolerationError`。Filter 和 Score 使用同一快照，不重新读取 informer 对象。
+- `JobSnapshot` 包含 Job Key、UID、resourceVersion、运行时、节点选择器和容忍配置。资源请求和解析错误直接使用缓存中的解析结果。
+- `RunnerSnapshot` 包含 Runner 调度字段、可分配和可用资源、Running 和预占任务数、Revision 及资源错误。
+- 每轮只校验一次容忍配置，结果记录在 `TolerationError`。Filter 和 Score 读取同一快照，不再读取 informer。
 
 Session 关闭后不得继续使用其中的对象。Bind 前必须重新读取最新 Job 验证 UID、phase、runner 和 resourceVersion；Runner 身份、版本和可用资源由 Statement Commit 调用 `SchedulerCache.Assume` 原子确认。
 
 ### 4.3 Action
 
-Action 负责调度流程编排，Plugin 只负责算法判断。首版只有固定的 `Allocate` Action：
+`allocate.New` 初始化固定顺序的 Filter 和 Score 插件。多个 worker 复用同一组无状态插件，不在插件内保存周期数据。`Action.Execute` 编排调度并返回队列操作：
 
 ```go
-type Action interface {
-    Name() string
-    Execute(context.Context, *Session) *CycleResult
-}
-
 type QueueAction string
 
 const (
@@ -570,49 +496,7 @@ type ScorePlugin interface {
 
 ### 4.5 Statement
 
-Statement 管理本次周期的本地预占和 Job status 提交，借鉴 Volcano Statement 的 Commit/Discard 语义。实现放在独立的 `pkg/statement`，职责仅限于调用 Cache 的 `Assume`/`Forget` 以及执行 Job GET/UpdateStatus，不持有也不调用 SchedulingQueue。它通过构造函数注入 `cache.Cache` 和 `client.JobInterface`，不得依赖 Scheduler、Action、Plugin 或 Queue：
-
-```go
-type Request struct {
-    JobKey             string
-    JobUID             types.UID
-    RunnerName         string
-    RunnerUID          types.UID
-    RunnerRevision     uint64
-    Requests           framework.Resource
-    JobResourceVersion string
-}
-
-type State string
-
-const (
-    StateNew       State = "New"
-    StateAssumed   State = "Assumed"
-    StateCommitted State = "Committed"
-    StateUnknown   State = "Unknown"
-    StateDiscarded State = "Discarded"
-)
-
-type Statement struct {
-    cache            cache.Cache
-    jobs             client.JobInterface
-    request          Request
-    assumeGeneration uint64
-    state            State
-    commitErr        error
-}
-
-func (s *Statement) Commit(ctx context.Context) error
-func (s *Statement) Discard()
-
-func New(
-    schedulerCache cache.Cache,
-    jobs client.JobInterface,
-    request Request,
-) (*Statement, error)
-```
-
-`New` 校验依赖和 Request 的必填字段；失败时返回 `nil, error`，成功时创建 `StateNew` 的 Statement。Statement 只允许由创建它的调度周期 goroutine 串行使用，因此内部不增加 mutex。状态、assumed 所有权和允许操作固定如下：
+`pkg/statement` 通过 `cache.Interface` 管理本周期的预占，通过 `client.JobInterface` 读取 Job 和提交状态，不操作队列。`New` 校验依赖和 `cache.AssumeRequest` 的必填字段，成功时返回 `StateNew` 的 Statement。仅创建它的调度周期串行调用 `Commit` 和 `Discard`，无需内部互斥锁。
 
 | 状态 | assumed 所有权 | 再次 `Commit` | `Discard` |
 |------|----------------|---------------|-----------|
@@ -626,7 +510,7 @@ func New(
 
 `Commit` 用于绑定 Job，必须按以下顺序执行：
 
-1. 只有 `StateNew` 可以开始首次 Commit。调用 `SchedulerCache.Assume`，在同一锁内校验 Job、Runner UID、Runner Revision 和当前容量，并写入双索引 assumed 记录；成功时保存 Generation 并进入 `StateAssumed`；失败时进入 `StateDiscarded`，保存并返回 `ErrStaleSnapshot`。
+1. 只有 `StateNew` 可以开始首次 Commit。调用 `SchedulerCache.Assume`，在同一锁内校验 Job、Runner UID、Runner Revision 和当前容量，并更新预占明细和汇总；成功时保存 Generation 并进入 `StateAssumed`；失败时进入 `StateDiscarded`，保存并返回 `ErrStaleSnapshot`。
 2. Cache 解锁后 GET 最新 Job。UID 已变、非 Pending 或已绑定时返回 `ErrJobNoLongerSchedulable`。同一 UID 仍为未绑定 Pending，但 `resourceVersion` 与快照不一致时，返回 `ErrConflictRetryable`，释放预占并退避后重新选点。仅元数据变化不会触发 Informer 重新入队，不能依赖后续事件恢复。
 3. 仅当版本也匹配时，使用 GET 返回的 Job 更新 status。
 4. GET、校验失败，或 UpdateStatus 明确返回未写入错误时，立即携带 Generation 调用 `Forget`，进入 `StateDiscarded` 并保存对应错误。`Forget` 返回 false 表示记录已由 handler 清理或替换，不改变本次错误分类，也不得再次清理。
@@ -761,16 +645,6 @@ type QueuedJob struct {
     ReadyAt     time.Time
     Schedulable bool
 }
-
-type SchedulingQueue interface {
-    Add(*ebsv1.Job)
-    AddBackoff(*QueuedJob, error)
-    ActivateAll()
-    Delete(key string, uid types.UID)
-    Pop() (*QueuedJob, bool)
-    Done(*QueuedJob)
-    ShutDown()
-}
 ```
 
 `AddBackoff` 是一次 `Pop` 的终结操作：它必须在 Queue 的同一个锁临界区内移除匹配 Key 和 UID 的 `inFlight` 条目，并根据 dirty 和 activated 状态决定进入 `activeQ`、`backoffQ` 或结束。调用后不得再对同一调度周期调用 `Done`。`Done` 与 `AddBackoff` 是互斥的终结路径，每次成功 `Pop` 得到的条目最终必须且只能选择其中一个；二者对已经终结或 UID 不匹配的旧条目执行时均为幂等空操作。
@@ -892,29 +766,7 @@ duration = min(initial * 2^(retries-1), max)
 
 ## 八、Assumed Cache 与并发
 
-```go
-type AssumedJob struct {
-    JobKey             string
-    JobUID             types.UID
-    RunnerName         string
-    RunnerUID          types.UID
-    RunnerRevision     uint64
-    Requests           framework.Resource
-    JobResourceVersion string
-    Generation         uint64
-    AssumedAt          time.Time
-    NextCheckAt        time.Time
-}
-```
-
-assumed 不是独立 Cache，而是 `SchedulerCache` 的组成部分，由同一个 `SchedulerCache.mu` 保护。它同时按 Job Key 和 Runner 名称建立索引；“读取 available、检查容量、分配 Generation、写入两个索引”必须在一次写锁临界区内完成。`Generation` 由 `nextAssumeGeneration` 单调递增，用于防止旧的超时确认协程删除 Job 后来创建的新预占。
-
-首次 Assume 时设置：
-
-```text
-AssumedAt   = now
-NextCheckAt = now + assumeTimeout
-```
+`assumedByJob` 按 Job Key 保存 `AssumeRequest`、单调递增的 `Generation` 和 `NextCheckAt`（初值为 `now + assumeTimeout`）。`assumedByRunner` 只保存各 Runner 的资源总量和任务数。新增、释放和 Running 接管在同一把锁内同步更新明细和汇总；幂等重试不重复累计，最后一条释放后删除对应汇总。
 
 生命周期：
 
@@ -934,7 +786,7 @@ ClaimExpiredAssumed(now, retryAfter, limit)
 
 该方法在一个 `SchedulerCache.mu` 写锁临界区内：
 
-1. 从 `assumedByJob` 中选择 `NextCheckAt <= now` 的记录。
+1. 扫描 `assumedByJob`，仅对 `NextCheckAt <= now` 的记录按 Job Key 升序排序。
 2. 最多领取 `limit` 条；`limit <= 0` 时返回空集合。配置校验必须在启动时保证 `assumeBatchSize > 0` 和 `assumeRetryInterval > 0`。
 3. 将被领取记录的 `NextCheckAt` 更新为 `now + retryAfter`。
 4. 返回记录的 DeepCopy，禁止返回 Cache 内部指针。
@@ -1109,9 +961,8 @@ backend/scheduler/
 ```text
 cmd -> scheduler -> action/framework
                 -> cache/client
-                -> queue
-                -> statement
-action -> framework/statement
+                -> queue/statement/plugin
+action/allocate -> framework/statement/cache/client/plugin
 statement -> cache/client/framework
 plugin -> framework
 cache -> framework/API types
@@ -1135,6 +986,7 @@ framework 不得导入 scheduler 内的任何其他包。plugin 和 queue 不得
 - backoff 递增、上限、抖动和 ActivateAll。
 - `Pop` 在 activeQ 为空时等待最早 `ReadyAt`，到期批量推进，新的更早条目会重置等待，`ShutDown` 会立即唤醒全部 `Pop`。
 - 多个 `Pop` 并发等待时，到期条目不丢失、不重复，activeQ 仍有条目时能继续唤醒其他 worker。
+- 快照可变字段隔离、心跳与调度字段变化对 Revision 的影响、预占汇总在重复请求、Running 接管和旧代次释放时的一致性。
 - assumed cache 原子预占、确认、超时和 UID 变化。
 - ClaimExpiredAssumed 的批量上限、`limit <= 0` 返回空集合、NextCheckAt 推迟和 DeepCopy。
 - 一批 assumed 确认未全部结束时不启动下一轮领取，同一记录不会被两个确认 worker 并发处理。
