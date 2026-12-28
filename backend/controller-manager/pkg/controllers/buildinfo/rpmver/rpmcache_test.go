@@ -588,21 +588,3 @@ func TestAvailable(t *testing.T) {
 		t.Fatal("nowhere must be unavailable")
 	}
 }
-
-func TestRepoRequires(t *testing.T) {
-	s := &RpmMetaSources{}
-	if got := s.RepoRequires("glibc"); got != nil {
-		t.Fatalf("no repo layer: got %v, want nil", got)
-	}
-	src, _ := testRepo(t)
-	s.RepoLayer = src
-	got := s.RepoRequires("glibc")
-	// glibc and glibc-common both derive specName glibc; requires merge.
-	want := ebsv1.VersionConstraint{GE: "0:11-1"}
-	if !reflect.DeepEqual(got["basesystem"], want) {
-		t.Fatalf("RepoRequires glibc = %v", got)
-	}
-	if got := s.RepoRequires("absent"); got != nil {
-		t.Fatalf("absent spec = %v, want nil", got)
-	}
-}

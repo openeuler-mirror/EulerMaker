@@ -135,22 +135,29 @@ func (c *Controller) persistBuildSetResults(
 	round *reconcileRound,
 	buildSet map[string]specparse.SpecDepend,
 ) (controller.ReconcileResult, error) {
-	next := round.current.DeepCopy()
-	if next.Status.SpecResults == nil {
-		next.Status.SpecResults = ebsv1.SpecResults{}
-	}
+	next := round.current
 	for name, depend := range buildSet {
 		if depend.RepoName == "" || depend.SpecFileName == "" {
 			return controller.ReconcileResult{}, fmt.Errorf("spec %s has no repository/file identity", name)
 		}
 		key := depend.RepoName + "/" + depend.SpecFileName
-		if existing, ok := next.Status.SpecResults[key]; !ok || existing.Status == ebsv1.SpecPrepareFailed {
-			result := ebsv1.SpecResult{SpecName: name, Status: ebsv1.SpecPrepared}
-			setSpecMessage(&result, depend.ParseWarning)
-			next.Status.SpecResults[key] = result
+		if existing, ok := next.Status.SpecResults[key]; ok && existing.Status != ebsv1.SpecPrepareFailed {
+			continue
 		}
+		if next == round.current {
+			next = round.current.DeepCopy()
+			if next.Status.SpecResults == nil {
+				next.Status.SpecResults = make(ebsv1.SpecResults, len(buildSet))
+			}
+		}
+		result := ebsv1.SpecResult{SpecName: name, Status: ebsv1.SpecPrepared}
+		setSpecMessage(&result, depend.ParseWarning)
+		next.Status.SpecResults[key] = result
 	}
-	return c.writeStatusIfChanged(ctx, round, next)
+	if next == round.current {
+		return controller.ReconcileResult{}, nil
+	}
+	return c.writeStatus(ctx, round, next)
 }
 
 // roundDispatch carries the per-round dispatch constants resolved once and shared by every spec dispatch of the round.
@@ -454,23 +461,38 @@ func (c *Controller) persistAssemblyFailures(
 	if asm.err != nil {
 		return controller.ReconcileResult{}, asm.err
 	}
-	next := round.current.DeepCopy()
-	if next.Status.SpecResults == nil {
-		next.Status.SpecResults = ebsv1.SpecResults{}
-	}
-	if !asm.incomplete && next.Status.Phase == ebsv1.BuildInfoPending {
-		for key, result := range next.Status.SpecResults {
-			if result.Status == ebsv1.SpecPrepareFailed {
-				delete(next.Status.SpecResults, key)
+	var next *ebsv1.BuildInfo
+	if !asm.incomplete && round.current.Status.Phase == ebsv1.BuildInfoPending {
+		for key, result := range round.current.Status.SpecResults {
+			if result.Status != ebsv1.SpecPrepareFailed {
+				continue
 			}
+			if _, failed := asm.failures[key]; failed {
+				continue
+			}
+			if next == nil {
+				next = round.current.DeepCopy()
+			}
+			delete(next.Status.SpecResults, key)
 		}
 	}
 	for key, failure := range asm.failures {
-		if existing, ok := next.Status.SpecResults[key]; !ok || existing.Status == ebsv1.SpecPrepareFailed {
-			next.Status.SpecResults[key] = failure
+		if existing, ok := round.current.Status.SpecResults[key]; ok &&
+			(existing.Status != ebsv1.SpecPrepareFailed || specResultMatches(existing, failure)) {
+			continue
 		}
+		if next == nil {
+			next = round.current.DeepCopy()
+			if next.Status.SpecResults == nil {
+				next.Status.SpecResults = ebsv1.SpecResults{}
+			}
+		}
+		next.Status.SpecResults[key] = failure
 	}
-	return c.writeStatusIfChanged(ctx, round, next)
+	if next == nil {
+		return controller.ReconcileResult{}, nil
+	}
+	return c.writeStatus(ctx, round, next)
 }
 
 // applyDegradedConditions upserts this round's degradation conditions and removes the two degradation types absent this

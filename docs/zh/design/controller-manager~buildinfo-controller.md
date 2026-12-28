@@ -130,7 +130,7 @@ PollingSource 默认每 10s（`--poll-period`）轮询一次，作为丢事件�
 
 缓存结构与读写策略分别见 B.9（DCG）、B.10（RPM 元数据）、B.11（specDepends 与 spec 文件）。本节定义它们共享的生命周期及两个失败计数器。
 
-**DCG 获取顺序**：每轮需要图时先核对 BuildGraph 元数据；同 UID/resourceVersion 的内存命中直接复用，否则完整 GET 加载。仅满足首次建图条件的 NotFound 可以创建，具体边界见 B.9。加载时重算 cycleNodes、直读 bootstrapBreak 标记，不重选破环点。
+**DCG 获取顺序**：无同一 BuildInfo UID 的缓存时直接读取完整 BuildGraph；有缓存时先核对元数据。仅首次建图条件下的 NotFound 允许创建（B.9）。恢复时按需重算 `cycleNodes`，沿用持久化的破环标记。
 
 **共享失效规则**：dcgDict、rpmMetaSources、specDependsCache 按 namespace/name 隔离。reconcile 观察到终态或 GET 404 时立即失效；OnDelete 仅记录 tombstone，在宽限期内 OnAdd/OnUpdate 撤销标记，超时由 sweeper 或事件惰性清扫。宽限期见 9.1.1，用于避免一次空列表引发缓存重建风暴。全局 specFileCache 仅按 LRU 淘汰，不随 BuildInfo 终态失效。
 
@@ -311,6 +311,7 @@ ebs-apiserver (REST API)
 1.5. **确定目标架构**：复用 parentAbortGuard 持有的 Build；arch 为空时的防御行为见 E-19。
 2. **取得并持久化 DCG**：按 B.9 核对或创建 BuildGraph；首次建图要求本轮持有 RpmRepo 且所需元数据就绪。建边算法见 C.1、选点见 6.2.1。构图异常记录 DcgBuildFailed 并等待；持久化失败不更新缓存、不创建 Job。获取成功清除 DcgBuildFailed；图对象不可用按 B.9 记录 BuildGraphUnavailable。single 跳过此步。
 3. **预建、回填并派发无上游 spec**：DCG 落盘后仅计算一次 `SortedNodes()`，构建集确定与无上游派发共用该顺序；先持久化 Prepared 条目，再按 Job 的 payload 来源 key 回填，不覆盖已确认状态和派发计数。写入失败不派发。对无上游候选执行架构、依赖和资源校验后派发，每轮最多 20 次 CreateJob 请求，使用 BuildInfo.spec.image。
+   Pending 重入时先比对已有条目，仅在补齐构建集、增改准备失败记录或清除已恢复的失败时复制并写回 BuildInfo。输入不完整时保留尚未确认恢复的失败记录。
 4. **派发 bootstrap**：按 6.2.1 的破环点和 6.4.5 第 3 条门禁执行首次下发；已下发的不重复 bootstrap。破环异常记录 DcgBuildFailed 并等待。
 5. **完成初始化**：构建集为空且未被步骤 0 的确定性失败分支截获时，直接 Completed。构建集非空时，只有步骤 3、4 的派发遍历完成后才置 Processing；未派发条目已在步骤 3 预建，作为 5.4 完成判定的遍历基准。
 6. **写入**：仅实际状态变化才 PUT（见 6.3 回写约定），成功后由后续 Processing 调谐推进。
@@ -323,7 +324,7 @@ ebs-apiserver (REST API)
 
 节点字段见 B.9；入度按 len(InDep) + len(InstallInDep) 计算，无独立 inDegree 字段。
 
-**环检测（SCC 环组，不枚举初等环）**：Kosaraju 分解强连通分量（SCC），"依赖环组" = SCC。含环判定：SCC 节点数 > 1，或单节点存在自环（`outDep` 含自身）。环内节点集合 `cycleNodes` = **原图** SCC>1 全体成员 ∪ 自环节点——一次 SCC 计算即得，数学上恰等于"在任一初等环上的节点集"，无需枚举任何初等环。
+**环检测**：首次建图和每批运行时补边各执行一次 Kosaraju 分解。多个节点的强连通分量（SCC）和带自环的单节点分量组成 `cycleNodes`，破环点选择复用这些分量，跳过无环单节点。仅在写入确认且边集一致后复用候选图的环成员；恢复已有图或遇到 AlreadyExists 时，以持久化图为准。触发依赖的等待图边集不同，单独计算。
 
 **破环节点选择（迭代剥离，一点破多环）**：
 1. 循环执行直到全 SCC 节点全部处理：Kahn 拓扑推进（仅计 SCC 内边）至**僵局**——队列空且仍有未处理节点，即残余未处理节点均处于环上——在未处理节点中选 **`outDep`（下游列表）最大**的节点，并列时取 **spec 名字典序最大** 者为破环点，标记处理后继续推进（仅簿记选点计算，真实 dcgDict 不动）；
@@ -1314,7 +1315,7 @@ BuildGraph 与 BuildInfo 同 Project、同名，由本控制器单独持久化�
 #### 获取与缓存
 
 - `DcgCache` 用 `sync.RWMutex` 保护，key 为 `<namespace>/<buildinfo.name>`；条目保存 BuildInfo UID、BuildGraph UID/resourceVersion 和解析后的 DcgDict。I/O 与图计算在锁外，缓存不承担持久化职责，失效策略沿用 4.4。
-- 每轮需要图时调用 `GetBuildGraph(metadataOnly=true)`，请求 `includeFields=metadata`，核对归属、删除标记和图 UID/resourceVersion。同版本缓存可复用；未命中或版本变化时完整 GET，核对完整响应后替换缓存，本轮后续步骤共用同一图快照。投影响应不参与完整图校验或写入。
+- 缓存缺失或 BuildInfo UID 不同时，只发一次完整 GET。否则先用 `includeFields=metadata` 核对归属、删除标记和图 UID/resourceVersion；同版本复用缓存，版本或图 UID 变化时重新完整 GET。完整响应通过身份和节点校验后才能替换缓存，投影结果不作为节点数据。图恢复时仅在存在 `BuildGraphUnavailable` 或 `DcgBuildFailed` 时复制 BuildInfo 并清除对应条件；持续不可用时不重复写入相同诊断。
 - 首次创建只允许：BuildInfo 为 Pending，已解析 specResults 为空（PrepareFailed 不阻止首次建图），所有 dispatchCount 为 0，本轮完整 Job List 为空，且没有已确认图的缓存记录或 `BuildGraphUnavailable` 条件。此时 GET NotFound 才可按当前输入建图。初始构建集为空也可持久化空 nodes；不能以 `len(nodes)==0` 判定未创建。
 - 不满足首次创建条件的 NotFound、归属不匹配、删除中或完整图无效，均按 `BuildGraphUnavailable` 暂停派发，不基于最新 RpmRepo 重建。已有缓存不能掩盖明确的图丢失。父级中止/配置失败等前置守卫优先，避免图不可用阻碍这些终态路径。
 - 创建成功但尚未写入任何 BuildInfo 构建状态时，如果图被外部删除并且进程重启，仅靠现有状态无法识别其曾存在；这个狭窄窗口允许按首次创建规则重建，此时按 G-02 尚未派发任何 Job。开始写入构建集或进入 Processing 后不再自动重建。
@@ -1506,7 +1507,7 @@ for rpmName, meta := range source.RpmByName {
 
 **install 边建边**：除 buildRequires 外，spec 的**安装期依赖**同样参与建边（双层消解框架——建图期前置 + 运行期补边、残余来源与收敛闭环、G-02/G-09 例外声明见 6.4.6 引言）：
 
-1. **install 依赖集(S)** = `SpecDepend.requires`（本轮 specparse 显式声明）∪ RpmMetaSources RpmRepo 层（含继承版本产物，B.10）中 `specName == S` 的全部 rpm 的 `RpmMeta.requires`（rpm 真实运行时依赖，含 soname 等 spec 中不可见的自动生成项）。数据定位与 6.2.2「扩散数据源」同源（仅本轮 RpmRepo 层，B.10 消费点矩阵）；无继承数据（RpmRepo 层无 specName == S 的条目，即新包）→ 仅显式集。同名依赖取两集约束的**交集合并**（须同时满足两集约束，`VersionConstraint` 各比较字段并存时按交集收紧；两集约束矛盾时以`RpmMeta.requires`数据为准）。
+1. 首次建图时扫描一次当前 RpmRepo 层的 `RpmByName`，按构建集内的 `specName` 索引 `RpmMeta.requires`（含继承产物与自动生成的 soname 依赖），不纳入 bootstrap 层。多个 RPM 声明同名依赖时按 RPM 名字典序后者覆盖前者。再与 `SpecDepend.requires` 逐字段合并约束，冲突字段以 RPM 为准。无仓库记录时只用显式依赖。索引仅本次建图使用。
 2. **反查**：与 buildRequires 完全同一 providesInfo 选择链（上述四步裁决不变）。
 3. **命中处理**：
    - 提供方 ∈ 本批待构建 spec → **install 边**：`installInDep[S][提供方] = versionConst`，`outDep[提供方]` 追加 S（与 build 边共用 outDep，下游推进/入度合并计算）；

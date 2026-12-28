@@ -4,6 +4,8 @@ import (
 	"reflect"
 	"testing"
 
+	"controller-manager/pkg/controllers/buildinfo/rpmver"
+	"controller-manager/pkg/controllers/buildinfo/specparse"
 	ebsv1 "ebs-api/ebs/v1"
 )
 
@@ -40,6 +42,34 @@ func requireCycle(t *testing.T, d *DcgDict, name string, want bool) {
 	t.Helper()
 	if got := d.IsCycleNode(name); got != want {
 		t.Fatalf("IsCycleNode(%s) = %v, want %v", name, got, want)
+	}
+}
+
+func TestBuildDcgNodesIndexedInstallEdges(t *testing.T) {
+	buildSet := map[string]specparse.SpecDepend{
+		"provider": {},
+		"a": {
+			BuildRequires: map[string]ebsv1.VersionConstraint{"lib": {}},
+			Requires:      map[string]ebsv1.VersionConstraint{"lib": {GE: "1", LT: "3"}},
+		},
+		"z": {},
+	}
+	repo := &rpmver.RpmMetaSource{
+		RpmByName: map[string]rpmver.RpmMeta{
+			"a-extra": {SpecName: "a", Requires: map[string]ebsv1.VersionConstraint{"lib": {GE: "2"}}},
+			"z-extra": {SpecName: "z", Requires: map[string]ebsv1.VersionConstraint{"lib": {}}},
+		},
+		ProvidesInfo: map[string]map[string]rpmver.ProvideEntry{"lib": {"lib": {SpecName: "provider"}}},
+	}
+	nodes := BuildDcgNodes(buildSet, &rpmver.RpmMetaSources{RepoLayer: repo}, nil)
+	if got := nodes["provider"].OutDep; !reflect.DeepEqual(got, []string{"a", "a", "z"}) {
+		t.Fatalf("lost edge order or multiplicity: %v", got)
+	}
+	if got := nodes["a"].InstallInDep["provider"]; got != (ebsv1.VersionConstraint{GE: "2", LT: "3"}) {
+		t.Fatalf("merged requirements: %+v", got)
+	}
+	if buildSet["a"].Requires["lib"].GE != "1" || repo.RpmByName["a-extra"].Requires["lib"].LT != "" {
+		t.Fatal("building install edges mutated the input constraints")
 	}
 }
 

@@ -671,21 +671,16 @@ func specResultsMatches(a, b ebsv1.SpecResults) bool {
 	}
 	for key, left := range a {
 		right, ok := b[key]
-		if !ok {
-			return false
-		}
-		if left.Status != right.Status ||
-			left.SpecName != right.SpecName || left.DispatchCount != right.DispatchCount {
-			return false
-		}
-		if !missingDepsMatch(left.MissingDeps, right.MissingDeps) {
-			return false
-		}
-		if left.Message != right.Message {
+		if !ok || !specResultMatches(left, right) {
 			return false
 		}
 	}
 	return true
+}
+
+func specResultMatches(left, right ebsv1.SpecResult) bool {
+	return left.Status == right.Status && left.SpecName == right.SpecName && left.DispatchCount == right.DispatchCount &&
+		left.Message == right.Message && missingDepsMatch(left.MissingDeps, right.MissingDeps)
 }
 
 func missingDepsMatch(a, b map[string]ebsv1.MissingDep) bool {
