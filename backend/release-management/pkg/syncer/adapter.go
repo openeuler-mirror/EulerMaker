@@ -5,8 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"net/url"
-	"reflect"
 	"slices"
 	"strings"
 
@@ -32,9 +30,10 @@ type Difference struct {
 	Changes  []Change `json:"changes,omitempty"`
 }
 
-func buildList(b Binding, files []Manifest, defaultRef string) ([]ebsv1.PackageRepo, error) {
-	var repos []ebsv1.PackageRepo
+func buildList(files []Manifest, defaultRef string) ([]ebsv1.PackageRepo, error) {
+	repos := []ebsv1.PackageRepo{}
 	total := 0
+	needsDefaultRef := false
 	if len(files) == 0 || len(files) > maxFiles {
 		return nil, fmt.Errorf("manifest file count outside limits")
 	}
@@ -51,6 +50,13 @@ func buildList(b Binding, files []Manifest, defaultRef string) ([]ebsv1.PackageR
 		if !ok {
 			return nil, fmt.Errorf("manifest %s requires a packages array", file.Path)
 		}
+		if len(items) > 0 {
+			if file.PackageRef == "" {
+				needsDefaultRef = true
+			} else if !validRef(file.PackageRef) {
+				return nil, fmt.Errorf("manifest %s has invalid packageRef", file.Path)
+			}
+		}
 		for _, item := range items {
 			entry, ok := item.(map[string]any)
 			if !ok {
@@ -60,47 +66,52 @@ func buildList(b Binding, files []Manifest, defaultRef string) ([]ebsv1.PackageR
 			if !ok || !safeName.MatchString(name) {
 				return nil, fmt.Errorf("manifest %s contains an invalid package name", file.Path)
 			}
-			repos = append(repos, ebsv1.PackageRepo{Name: name, URL: strings.ReplaceAll(b.PackageURLTemplate, "{name}", url.PathEscape(name)), Ref: file.PackageRef})
+			repos = append(repos, ebsv1.PackageRepo{Name: name, Ref: file.PackageRef})
 			if len(repos) > 100000 {
 				return nil, fmt.Errorf("manifest package entry limit exceeded")
 			}
 		}
 	}
-	repos, err := normalize(repos)
+	repos, err := sortAndDeduplicate(repos)
 	if err != nil {
 		return nil, err
 	}
-	for _, repo := range repos {
-		if repo.Ref == "" && !validRef(defaultRef) {
-			return nil, fmt.Errorf("Project defaultRef is required for packages without an explicit reference")
-		}
+	if needsDefaultRef && !validRef(defaultRef) {
+		return nil, fmt.Errorf("Project defaultRef is required for packages without an explicit reference")
 	}
 	return repos, nil
 }
 
-func normalize(repos []ebsv1.PackageRepo) ([]ebsv1.PackageRepo, error) {
-	byName := make(map[string]ebsv1.PackageRepo, len(repos))
+func normalizeProjectRepos(repos []ebsv1.PackageRepo) ([]ebsv1.PackageRepo, error) {
 	for _, r := range repos {
 		if !safeName.MatchString(r.Name) {
 			return nil, fmt.Errorf("invalid package name")
 		}
-		if _, err := httpURL(r.URL); r.URL != "" && err != nil {
-			return nil, fmt.Errorf("package %s requires an HTTP(S) URL", r.Name)
+		if r.URL != "" {
+			if _, err := httpURL(r.URL); err != nil {
+				return nil, fmt.Errorf("package %s requires an HTTP(S) URL", r.Name)
+			}
 		}
 		if r.Ref != "" && !validRef(r.Ref) || r.CommitID != "" && !commitID.MatchString(r.CommitID) {
 			return nil, fmt.Errorf("package %s has invalid ref or commitID", r.Name)
 		}
-		if old, exists := byName[r.Name]; exists && old != r {
-			return nil, fmt.Errorf("conflicting package %s", r.Name)
+	}
+	return sortAndDeduplicate(repos)
+}
+
+// The manifest and Project response slices belong to this cycle and can be normalized in place.
+func sortAndDeduplicate(repos []ebsv1.PackageRepo) ([]ebsv1.PackageRepo, error) {
+	byName := func(a, b ebsv1.PackageRepo) int { return strings.Compare(a.Name, b.Name) }
+	if !slices.IsSortedFunc(repos, byName) {
+		slices.SortFunc(repos, byName)
+	}
+	repos = slices.Compact(repos)
+	for i := 1; i < len(repos); i++ {
+		if repos[i-1].Name == repos[i].Name {
+			return nil, fmt.Errorf("conflicting package %s", repos[i].Name)
 		}
-		byName[r.Name] = r
 	}
-	out := make([]ebsv1.PackageRepo, 0, len(byName))
-	for _, r := range byName {
-		out = append(out, r)
-	}
-	slices.SortFunc(out, func(a, b ebsv1.PackageRepo) int { return strings.Compare(a.Name, b.Name) })
-	return out, nil
+	return repos, nil
 }
 
 func digest(value any) string {
@@ -109,37 +120,29 @@ func digest(value any) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// Both inputs are sorted and unique by name, so changes are emitted in name order.
 func difference(old, next []ebsv1.PackageRepo) Difference {
 	d := Difference{}
-	before, after := map[string]ebsv1.PackageRepo{}, map[string]ebsv1.PackageRepo{}
-	for _, r := range old {
-		before[r.Name] = r
-	}
-	for _, r := range next {
-		after[r.Name] = r
-	}
-	for name, r := range before {
-		n, exists := after[name]
-		if !exists {
+	for len(old) > 0 || len(next) > 0 {
+		switch {
+		case len(next) == 0 || len(old) > 0 && old[0].Name < next[0].Name:
+			before := old[0]
 			d.Removed++
-			d.Changes = append(d.Changes, Change{Name: name, Before: &r})
-		} else if r != n {
-			d.Modified++
-			d.Changes = append(d.Changes, Change{Name: name, Before: &r, After: &n})
-		}
-	}
-	for name, r := range after {
-		if _, exists := before[name]; !exists {
+			d.Changes = append(d.Changes, Change{Name: before.Name, Before: &before})
+			old = old[1:]
+		case len(old) == 0 || next[0].Name < old[0].Name:
+			after := next[0]
 			d.Added++
-			d.Changes = append(d.Changes, Change{Name: name, After: &r})
+			d.Changes = append(d.Changes, Change{Name: after.Name, After: &after})
+			next = next[1:]
+		default:
+			if old[0] != next[0] {
+				before, after := old[0], next[0]
+				d.Modified++
+				d.Changes = append(d.Changes, Change{Name: before.Name, Before: &before, After: &after})
+			}
+			old, next = old[1:], next[1:]
 		}
 	}
-	slices.SortFunc(d.Changes, func(a, b Change) int { return strings.Compare(a.Name, b.Name) })
 	return d
-}
-
-func equalList(a, b []ebsv1.PackageRepo) bool {
-	x, e1 := normalize(a)
-	y, e2 := normalize(b)
-	return e1 == nil && e2 == nil && reflect.DeepEqual(x, y)
 }

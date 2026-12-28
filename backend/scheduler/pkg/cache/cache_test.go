@@ -9,7 +9,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	ebsv1 "ebs-api/ebs/v1"
-	"scheduler/pkg/framework"
 )
 
 func testJob(name string, uid types.UID) *ebsv1.Job {
@@ -39,9 +38,10 @@ func TestAssumeIsAtomicAndGenerationProtectsForget(t *testing.T) {
 	c.UpsertJob(j1)
 	c.UpsertJob(j2)
 	c.UpsertRunner(testRunner())
-	snap, _ := c.Snapshot("p/a", "a")
-	req := framework.Resource{}
-	req, _ = framework.ParseRequests(j1.Spec.Resources)
+	snap, err := c.Snapshot("p/a", "a")
+	if err != nil {
+		t.Fatal(err)
+	}
 	var wg sync.WaitGroup
 	results := make(chan error, 2)
 	for _, j := range []*ebsv1.Job{j1, j2} {
@@ -55,7 +55,7 @@ func TestAssumeIsAtomicAndGenerationProtectsForget(t *testing.T) {
 				RunnerName:         "r",
 				RunnerUID:          "runner",
 				RunnerRevision:     snap.Runners["r"].Revision,
-				Requests:           req,
+				Requests:           snap.Requests,
 				JobResourceVersion: "1",
 			})
 			results <- err

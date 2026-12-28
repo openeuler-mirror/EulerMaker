@@ -82,8 +82,17 @@ func TestGatewayClientAnonymousGetAndAuthenticatedPATCH(t *testing.T) {
 	if len(tokens) != 2 || tokens[0] != "" || tokens[1] != "Bearer service-token" {
 		t.Fatal(tokens)
 	}
-	if string(p.Object["status"]) != `{"retained":true}` {
-		t.Fatal("building patch changed original object")
+}
+
+func TestDecodeProjectRequiresIdentityAndSpec(t *testing.T) {
+	for _, data := range []string{
+		`{"metadata":{"name":"demo","uid":"uid-demo","resourceVersion":"1"}}`,
+		`{"metadata":{"name":"demo","uid":"uid-demo"},"spec":{}}`,
+		`{"metadata":{"name":"demo","uid":"uid-demo","resourceVersion":"1"},"spec":{"packageRepos":{}}}`,
+	} {
+		if _, err := decodeProject([]byte(data)); err == nil || failureOf(err).Blocked {
+			t.Fatalf("expected retryable invalid Project response for %s, got %v", data, err)
+		}
 	}
 }
 

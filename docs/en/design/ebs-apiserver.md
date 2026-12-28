@@ -671,9 +671,9 @@ Frozen contents retain identity, creationTimestamp, generation, labels, business
 
 #### Archive commit and concurrent deletion
 
-Archive writes are create-only. On conflict, real-time GET confirms only matching UID and digest. Never overwrite an existing archive by CAS or reset its deletion marker/finalizers.
+Each archive attempt builds one normalized source snapshot, computes its digest, then adds the cleanup finalizer to that snapshot for a create-only ES write. After either a successful create or a conflict, a real-time GET must confirm the OldJob UID and digest. Never overwrite an existing archive's deletion marker or finalizers.
 
-For delete intent, conditionally DELETE OldJob and confirm the marker before finalizing the source. The source CAS rechecks current action and archive confirmation; source removal rechecks UID/resourceVersion. Other finalizers keep the source alive.
+For delete intent, conditionally DELETE OldJob before finalizing the source. Each source finalization request reads OldJob once to obtain its UID, digest, and deletion marker together. The source CAS checks the UID and digest and requires the marker if the current source intent is delete. Physical removal rechecks UID/resourceVersion. Other finalizers keep the source alive.
 
 Removing the source finalizer and physically deleting the source are separate writes. If only the first succeeds, an empty-finalizer source remains. Job Controller rereads current identity/version and calls the same finalizers endpoint; the server again checks archive and intent, then completes removal. Migration remains Stored until then; OldJob data cannot be cleaned early.
 

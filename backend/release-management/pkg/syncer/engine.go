@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -135,14 +136,11 @@ func (e *Engine) prepare(ctx context.Context, b Binding) (*Plan, error) {
 	if err := checkProject(b, project, ""); err != nil {
 		return nil, err
 	}
-	list, err := buildList(b, files, project.Spec.DefaultRef)
+	list, err := buildList(files, project.Spec.DefaultRef)
 	if err != nil {
 		return nil, blocked(err.Error())
 	}
-	for i := range list {
-		list[i].URL = ""
-	}
-	old, err := normalize(project.Spec.PackageRepos)
+	old, err := normalizeProjectRepos(project.Spec.PackageRepos)
 	if err != nil {
 		return nil, blocked("existing Project package list is invalid")
 	}
@@ -170,7 +168,7 @@ func (e *Engine) prepare(ctx context.Context, b Binding) (*Plan, error) {
 }
 
 func checkProject(b Binding, p *Project, expectedUID string) error {
-	if p == nil || p.Metadata.Name != b.Project || p.Metadata.UID == "" || p.Metadata.ResourceVersion == "" {
+	if p == nil || p.Spec == nil || p.Metadata.Name != b.Project || p.Metadata.UID == "" || p.Metadata.ResourceVersion == "" {
 		return blocked("Project response identity is invalid")
 	}
 	if p.Metadata.DeletionTimestamp != nil {
@@ -182,12 +180,25 @@ func checkProject(b Binding, p *Project, expectedUID string) error {
 	return nil
 }
 
+func (p *Plan) matchesPackages(project *Project) bool {
+	if project.Spec.PackageURLTemplate != p.PackageURLTemplate {
+		return false
+	}
+	repos := project.Spec.PackageRepos
+	if slices.Equal(repos, p.list) {
+		return true
+	}
+	// A reordered response or identical duplicates may still describe the same list.
+	repos, err := sortAndDeduplicate(repos)
+	return err == nil && slices.Equal(repos, p.list)
+}
+
 func (e *Engine) apply(ctx context.Context, b Binding, p *Plan) error {
 	if len(p.Difference.Changes) == 0 && p.PackageURLTemplate == p.PreviousPackageURLTemplate {
 		return nil
 	}
 	result, err := e.client.Patch(ctx, b, p.patch)
-	if err == nil && checkProject(b, result, p.ProjectUID) == nil && result.Spec.PackageURLTemplate == p.PackageURLTemplate && equalList(result.Spec.PackageRepos, p.list) {
+	if err == nil && checkProject(b, result, p.ProjectUID) == nil && p.matchesPackages(result) {
 		return nil
 	}
 	if err != nil {
@@ -217,7 +228,7 @@ func (e *Engine) apply(ctx context.Context, b Binding, p *Plan) error {
 	if checkErr := checkProject(b, current, p.ProjectUID); checkErr != nil {
 		return checkErr
 	}
-	if current.Spec.PackageURLTemplate == p.PackageURLTemplate && equalList(current.Spec.PackageRepos, p.list) {
+	if p.matchesPackages(current) {
 		return nil
 	}
 	if err != nil {

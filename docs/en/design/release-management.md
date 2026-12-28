@@ -65,7 +65,7 @@ Future callbacks have two steps: the Git platform notifies the plugin of a possi
 | Source URL/ref, directories, generation rules | Deployment configuration | Loaded on restart; external triggers cannot override |
 | Manifest files | This cycle's resolved source commit | Fixed reads within a cycle; file contents are not executable instructions |
 | Current Project identity/configuration | Existing Project returned by Gateway GET | UID/resourceVersion constrain this cycle only; preserve other fields |
-| Desired packageRepos | Complete normalized manifest/binding result | Only business field the plugin writes; reject empty results |
+| Desired packageRepos | Complete normalized manifest/binding result | Write atomically with packageURLTemplate; reject empty results |
 | Latest synchronization record | Binding record in dataDir | Audit/recovery hint, not a substitute for server state |
 | MachineAccount authorization | Current Gateway/API Server account state | Local bindings cannot expand permissions; Tokens are memory-only |
 
@@ -119,7 +119,7 @@ bindings:
 - Source ref must be a full `refs/...` reference, resolved to a commit every cycle before reading. Never read a floating worktree directly.
 - `paths` is a nonempty directory list. Require canonical repository-relative paths; reject absolute paths, `..`, symlinks, and submodules.
 - Read only immediate regular `.yaml`/`.yml` children, sorted by path, without implicit recursion. Missing directories or directories without manifest files are errors.
-- `packageURLTemplate` is an operator-configured HTTP(S) repository URL template permitting only `{name}`. Encode each package name as one path segment.
+- `packageURLTemplate` is an operator-configured HTTP(S) repository URL template with exactly one `{name}` placeholder in the path.
 - A path may set `packageRef: refs/heads/...` to explicitly override build refs for its packages. Otherwise leave PackageRepo.ref empty to use Project.defaultRef. If both are absent, stop rather than guess a default branch.
 - workers must be positive. Different bindings may run concurrently; each binding remains serial.
 - `webhook.enabled` defaults to false. Notification integration is unimplemented; true fails startup validation rather than being silently ignored. Keys, listener, and authentication settings are deferred until integration and are not prerequisites for periodic synchronization.
@@ -136,15 +136,11 @@ Input is a single YAML document with an object root and a `packages` array. Each
 Transformation order:
 
 1. Read and fully parse every configured manifest from the same pinned commit.
-2. Generate PackageRepo from name, the URL template, and path.packageRef.
-3. Merge by case-sensitive name. Deduplicate identical complete entries; report conflicts for differing URL/ref/commitID. Directory order never determines precedence; all input conflicts are errors.
-4. Sort by name, normalize optional fields, validate the complete candidate list, and calculate a SHA-256 content digest.
+2. Create each PackageRepo from its name and optional `path.packageRef`, without generating a URL or commitID. If ref is absent, leave it empty and validate Project.defaultRef.
+3. Sort and deduplicate the candidate and existing Project lists separately by case-sensitive name. Within each list, same-name entries must be identical or synchronization fails. Directory order never determines precedence.
+4. Compute the SHA-256 digest over the desired `packageURLTemplate` and normalized candidate list. Reuse that list for the diff, write, and confirmation.
 
-The candidate list comes entirely from configured manifest directories. There is no per-package exclusion, addition, or override entry point. URLs come from the template; refs come from path.packageRef or remain empty; no commitID is generated. Change package scope through upstream manifests or selected directories.
-
-Synchronization omits package-level URLs and atomically writes the binding's `packageURLTemplate` with the package list. Build Controller expands URLs when creating Snapshot. Plan reports the previous and desired templates; digests and success confirmation include the template, and template-only changes trigger a write.
-
-The digest covers the desired packageURLTemplate and normalized PackageRepo contents, excluding time, synchronization count, or Webhook delivery ID. If the source commit changes but neither template nor list changes, update only the plugin record without writing Project.
+Upstream manifests and selected directories determine package scope. Plan reports both templates. A template-only change triggers a write; a source-commit-only change updates just the synchronization record. Build Controller expands URLs when creating a Snapshot.
 
 ### 4.2 Authoritative Synchronization Scope
 
@@ -154,7 +150,7 @@ Before first enablement, preview differences and confirm acceptance of manual co
 
 A plan is not an applicable transaction. If the source ref or Project changes afterward, startup synchronization rereads inputs, recalculates differences, and reapplies safeguards; the actual write need not equal the preview. Repeat preview before restarting with new bindings or changed sources, directories, or URL/ref generation rules.
 
-The plugin does not change Project distro, buildArches, defaultRef, buildPayload, bootstrapRepos, labels, annotations, or status. Added/removed items are determined from old/new name sets; URL/ref/commitID changes appear separately as modifications.
+The plugin does not change Project distro, buildArches, defaultRef, buildPayload, bootstrapRepos, labels, annotations, or status. A single merge of the two ordered lists emits additions, removals, and modifications in name order. A URL/ref/commitID change for the same name counts as a modification.
 
 Safeguards:
 
@@ -209,10 +205,10 @@ These phases are plugin records, not Project.status. Enqueue coalesces wake sign
 ### 5.3 Processing Order per Cycle
 
 1. Acquire the binding's exclusive execution right; fetch the configured source ref, resolve commit C, and record the cycle's configuration digest.
-2. GET Project by configured name. Validate matching name, nonempty UID/resourceVersion, and no deletion. Pin UID U and version V for this cycle and read defaultRef. NotFound never creates a Project.
+2. GET Project by configured name. Decode only identity, version, deletion timestamp, defaultRef, template, and package list. Validate matching name, nonempty UID/resourceVersion, and no deletion. Pin UID U and version V for this cycle. NotFound never creates a Project.
 3. Read C, generate complete list L, and compare normalized current packageRepos. Any failure prevents writing.
 4. Stop for an empty candidate. If both template and list match, record verified C and digest; otherwise compute differences and build the PATCH.
-5. PATCH with U, V, the desired template, and L. Record success only if the response matches U and its template matches the binding and its list is semantically equal to L.
+5. PATCH with U, V, the desired template, and L. Require the response to match U, the template, and L. Compare lists directly first. On mismatch, sort and deduplicate only the returned list before comparing again, allowing reordered entries and identical duplicates.
 6. For unknown outcomes such as timeout/disconnection, confirm with GET. Name and UID must match this cycle, the object must not be deleting, and both template and list must match the desired values. Changed UID cannot confirm the old write even if lists match; reread/recalculate next cycle.
 7. After a version conflict, GET, regenerate/compare, and repeat safeguards. Never substitute a new resourceVersion into an old request. Re-resolve the source ref next cycle; retain no indefinitely replayable PATCH.
 
@@ -407,7 +403,7 @@ Distinguish plugin-version rollback from package-list rollback. The former requi
 ### 11.1 Protocol and Failure Scenarios
 
 1. Merge two directories from one commit; allow unrelated valid YAML fields; deduplicate identical entries and reject conflicts.
-2. Validate defaultRef/packageRef selection, complete upstream output, URL templates, deterministic ordering/digests.
+2. Validate defaultRef/packageRef selection, omitted package URLs, separate template writes, deterministic diff order and digests.
 3. Missing directories/YAML, malformed files, duplicate keys, traversal, symlinks, or oversized input never update Project.
 4. Unchanged templates and lists cause no writes; empty results are blocked; nonempty candidates may remove many packages without count/percentage limits. First plan shows manual deletions and URL/ref/commitID replacement, writes no Project/checkpoint, and is never replayed directly at startup.
 5. Configuration needs only Project name; PATCH carries this cycle's UID/resourceVersion and preserves other fields. Cover recreation, restart with old checkpoints, UID changes during confirmation, and safeguards on recreated Projects.

@@ -335,6 +335,34 @@ func TestSynchronizationAllowsLargeRemoval(t *testing.T) {
 	}
 }
 
+func TestConfirmPackageListAfterInterruptedWrite(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		extra     ebsv1.PackageRepo
+		confirmed bool
+	}{
+		{"identical duplicate", ebsv1.PackageRepo{Name: "gcc"}, true},
+		{"conflicting duplicate", ebsv1.PackageRepo{Name: "gcc", Ref: "refs/heads/other"}, false},
+		{"unexpected package", ebsv1.PackageRepo{Name: "make"}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			e, reader, client := testEngine(t)
+			reader.files = []Manifest{manifest("gcc", "zlib")}
+			plan, err := e.Plan(context.Background(), "demo")
+			if err != nil {
+				t.Fatal(err)
+			}
+			repos := []ebsv1.PackageRepo{{Name: "zlib"}, test.extra, {Name: "gcc"}}
+			client.data = projectWithTemplate(projectBytes(plan.ResourceVersion, repos), plan.PackageURLTemplate)
+			client.patchErr = retry("connection interrupted")
+			err = e.apply(context.Background(), e.bindings["demo"].binding, plan)
+			if (err == nil) != test.confirmed || client.patches != 1 || client.gets != 2 {
+				t.Fatalf("confirmation err=%v patches=%d gets=%d", err, client.patches, client.gets)
+			}
+		})
+	}
+}
+
 func TestWriteResultConfirmation(t *testing.T) {
 	for _, test := range []struct {
 		name                     string
@@ -367,6 +395,20 @@ func TestWriteResultConfirmation(t *testing.T) {
 				t.Fatal("unexpected request count", client.patches, client.gets)
 			}
 		})
+	}
+}
+
+func TestInvalidProjectPackagesBlockSync(t *testing.T) {
+	for _, repos := range [][]ebsv1.PackageRepo{
+		{{Name: "gcc", URL: "file:///gcc.git"}},
+		{{Name: "gcc"}, {Name: "zlib"}, {Name: "gcc", Ref: "refs/heads/other"}},
+	} {
+		e, _, client := testEngine(t)
+		client.data = projectBytes("1", repos)
+		err := e.sync(context.Background(), e.bindings["demo"])
+		if err == nil || !failureOf(err).Blocked || client.patches != 0 {
+			t.Fatalf("invalid Project packages: err=%v patches=%d", err, client.patches)
+		}
 	}
 }
 

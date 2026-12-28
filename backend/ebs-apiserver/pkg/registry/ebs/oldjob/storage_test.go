@@ -203,9 +203,16 @@ func TestOldJobsArchiveLifecycle(t *testing.T) {
 			Annotations: map[string]string{ebsv1.JobArchiveActionAnnotation: "retain"}},
 		Status: ebsv1.JobStatus{Phase: ebsv1.JobSucceeded, EndTime: now},
 	}
+	source := job.DeepCopy()
 	old, err := store.Archive(ctx, job)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(job, source) {
+		t.Fatal("archive changed the source Job")
+	}
+	if _, exists := old.Annotations[ebsv1.JobArchiveActionAnnotation]; exists {
+		t.Fatal("archive retained the source migration annotation")
 	}
 	if old.ResourceVersion != "v1:1:1" || old.DeletionTimestamp != nil || !reflect.DeepEqual(old.Finalizers, []string{ebsv1.JobCleanupFinalizer}) {
 		t.Fatalf("independent lifecycle: %+v", old.ObjectMeta)

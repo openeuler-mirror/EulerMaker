@@ -259,7 +259,9 @@ GET /apis/ebs/v1/runners/{runner}/jobs
 GET /apis/ebs/v1/runners/{runner}/jobs?watch=true
 ```
 
-`{runner}` 必须与 Runner token 的 `sub` 完全一致。该接口由 apiserver强制按 `status.runner={runner}` 过滤；客户端不能提供或覆盖 `fieldSelector`。list返回当前已分配 Job 和 `metadata.resourceVersion`，watch从该版本继续。
+`{runner}` 必须与 Runner Token 的 `sub` 完全一致。apiserver 强制按 `status.runner={runner}` 过滤，客户端不能提供或覆盖 `fieldSelector`。
+
+启动、重连和周期恢复的 List 通过 `includeFields` 只读取每个 Job 的 `metadata.namespace`、`metadata.name`、`metadata.uid`、`metadata.deletionTimestamp`、`status.phase` 和 `status.runner`。列表级 `metadata.resourceVersion` 保留，Watch 从启动或重连时的列表版本开始，不使用字段投影。执行登记后再 GET 完整 Job，按最新状态决定启动构建还是恢复收尾。
 
 Job 是 Project 级资源。Runner 从 list/watch 对象的 `metadata.namespace` 获取所属 Project，并通过 Project API回写 Job状态：
 

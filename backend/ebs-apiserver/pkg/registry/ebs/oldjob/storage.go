@@ -126,22 +126,23 @@ func (s *Storage) Finalize(ctx context.Context, name string, pre *metav1.Precond
 	return obj.(*ebsv1.Job), nil
 }
 
-func jobArchiveSnapshot(job *ebsv1.Job) *ebsv1.Job {
+func jobArchiveSnapshot(job *ebsv1.Job) (*ebsv1.Job, string, error) {
 	next := job.DeepCopy()
 	next.TypeMeta = metav1.TypeMeta{APIVersion: "ebs/v1", Kind: "Job"}
 	next.ResourceVersion, next.Finalizers, next.ManagedFields = "", nil, nil
 	next.DeletionTimestamp, next.DeletionGracePeriodSeconds = nil, nil
 	delete(next.Annotations, ebsv1.JobArchiveActionAnnotation)
-	return next
+	data, err := json.Marshal(next)
+	if err != nil {
+		return nil, "", err
+	}
+	return next, fmt.Sprintf("%x", sha256.Sum256(data)), nil
 }
 
 // SnapshotDigest identifies business content independently of lifecycle metadata and storage versions.
 func SnapshotDigest(job *ebsv1.Job) (string, error) {
-	data, err := json.Marshal(jobArchiveSnapshot(job))
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
+	_, digest, err := jobArchiveSnapshot(job)
+	return digest, err
 }
 
 // Archive creates or confirms a frozen snapshot without overwriting its deletion lifecycle.
@@ -151,11 +152,10 @@ func (s *Storage) Archive(ctx context.Context, job *ebsv1.Job) (*ebsv1.Job, erro
 		!job.Status.Phase.IsTerminal() || job.Status.EndTime.IsZero() {
 		return nil, apierrors.NewConflict(ebsv1.Resource("oldjobs"), job.Name, fmt.Errorf("Job snapshot has not been frozen"))
 	}
-	digest, err := SnapshotDigest(job)
+	next, digest, err := jobArchiveSnapshot(job)
 	if err != nil {
 		return nil, apierrors.NewInternalError(err)
 	}
-	next := jobArchiveSnapshot(job)
 	next.Finalizers = []string{ebsv1.JobCleanupFinalizer}
 	if err := s.store.CreateSnapshot(ctx, next); err != nil && !apierrors.IsAlreadyExists(err) {
 		return nil, err

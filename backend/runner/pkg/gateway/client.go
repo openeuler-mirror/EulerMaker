@@ -152,8 +152,9 @@ func (c *Client) UpdateJobStatus(ctx context.Context, job JobResource, status Jo
 }
 
 func (c *Client) ListAssignedJobs(ctx context.Context, runner string) (*JobList, error) {
+	const fields = "metadata.namespace,metadata.name,metadata.uid,metadata.deletionTimestamp,status.phase,status.runner"
 	var list JobList
-	path := apiPrefix + "/runners/" + url.PathEscape(runner) + "/jobs"
+	path := apiPrefix + "/runners/" + url.PathEscape(runner) + "/jobs?includeFields=" + fields
 	if err := c.doJSON(ctx, http.MethodGet, path, nil, &list); err != nil {
 		return nil, err
 	}

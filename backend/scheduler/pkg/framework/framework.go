@@ -2,7 +2,6 @@ package framework
 
 import (
 	"context"
-	"time"
 
 	"k8s.io/apimachinery/pkg/types"
 
@@ -20,21 +19,17 @@ type RunnerSnapshot struct {
 }
 
 type Snapshot struct {
-	Job       *ebsv1.Job
-	Requests  Resource
-	Runners   map[string]*RunnerSnapshot
-	CreatedAt time.Time
-	Invalid   error
+	Job      *ebsv1.Job
+	Requests Resource
+	Runners  map[string]*RunnerSnapshot
+	Invalid  error
 }
 
 type Session struct {
-	CycleID       string
-	Job           *ebsv1.Job
-	Requests      Resource
-	Runners       map[string]*RunnerSnapshot
-	OpenedAt      time.Time
-	FilterPlugins []FilterPlugin
-	ScorePlugins  []ScorePlugin
+	Snapshot
+	TolerationError error
+	FilterPlugins   []FilterPlugin
+	ScorePlugins    []ScorePlugin
 }
 
 type StatusCode string

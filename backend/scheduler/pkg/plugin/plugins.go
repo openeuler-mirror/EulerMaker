@@ -81,13 +81,9 @@ func NodeSelector() framework.FilterPlugin {
 	}}
 }
 
-func validateTolerations(items []ebsv1.Toleration) error {
+func ValidateTolerations(items []ebsv1.Toleration) error {
 	for _, t := range items {
-		op := t.Operator
-		if op == "" {
-			op = ebsv1.TolerationEqual
-		}
-		if !op.IsValid() {
+		if t.Operator != "" && !t.Operator.IsValid() {
 			return fmt.Errorf("invalid toleration operator %q", t.Operator)
 		}
 		if t.Effect != "" && !t.Effect.IsValid() {
@@ -118,8 +114,8 @@ func tolerated(t ebsv1.RunnerTaint, items []ebsv1.Toleration) bool {
 
 func Taint() framework.FilterPlugin {
 	return filter{"TaintFilter", func(s *framework.Session, r *framework.RunnerSnapshot) *framework.Status {
-		if err := validateTolerations(s.Job.Spec.Tolerations); err != nil {
-			return fail("TaintFilter", err)
+		if s.TolerationError != nil {
+			return fail("TaintFilter", s.TolerationError)
 		}
 		for _, t := range r.Runner.Spec.Taints {
 			if (t.Effect == ebsv1.TaintEffectNoSchedule || t.Effect == ebsv1.TaintEffectNoExecute) && !tolerated(t, s.Job.Spec.Tolerations) {
@@ -236,9 +232,6 @@ func BalancedJobs() framework.ScorePlugin {
 
 func TaintPreference() framework.ScorePlugin {
 	return scorer{"TaintPreference", 10, func(s *framework.Session, r *framework.RunnerSnapshot) (int64, error) {
-		if err := validateTolerations(s.Job.Spec.Tolerations); err != nil {
-			return 0, err
-		}
 		score := int64(100)
 		for _, t := range r.Runner.Spec.Taints {
 			if t.Effect == ebsv1.TaintEffectPreferNoSchedule && !tolerated(t, s.Job.Spec.Tolerations) {
