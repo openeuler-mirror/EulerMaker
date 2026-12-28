@@ -223,23 +223,6 @@ func TestSealSignsPrivateCopiesAndPublishesFinalMetadata(t *testing.T) {
 	}
 }
 
-func TestUploadReservesSigningDirectories(t *testing.T) {
-	s, err := NewStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range []string{".signed", ".signed/package.rpm", ".signing", ".signing/work.rpm", "packages/../.signed/package.rpm"} {
-		t.Run(path, func(t *testing.T) {
-			_, _, err := s.BeginUpload("project", "job", "key", UploadMetadata{
-				Category: CategoryArtifact, FileName: filepath.Base(path), RelativePath: path,
-			}, 1024)
-			if err == nil || err.Error() != "reserved signing path" {
-				t.Fatalf("upload into reserved signing directory: %v", err)
-			}
-		})
-	}
-}
-
 func TestSealDisabledAndLogOnly(t *testing.T) {
 	for _, key := range []string{"", "key"} {
 		t.Run(key, func(t *testing.T) {

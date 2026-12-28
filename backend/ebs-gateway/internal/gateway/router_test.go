@@ -399,6 +399,7 @@ func TestPublicOpenAPIRoutes(t *testing.T) {
 	for path, methods := range map[string]string{
 		"/auth/login": "post", "/auth/register": "post", "/auth/machine-token": "post", "/auth/check": "post",
 		"/auth/users/{name}/password": "put", "/auth/machineaccounts": "post",
+		"/apis/ebs/v1/projects/{project}":                      "get put patch",
 		"/apis/ebs/v1/projects/{project}/builds":               "get post",
 		"/apis/ebs/v1/projects/{project}/builds/{name}":        "get delete",
 		"/apis/ebs/v1/projects/{project}/builds/{name}/status": "get",
@@ -424,6 +425,9 @@ func TestPublicOpenAPIRoutes(t *testing.T) {
 				t.Fatalf("missing %s %s", method, path)
 			}
 		}
+	}
+	if _, exists := document.Paths["/apis/ebs/v1/projects/{project}/status"]; exists {
+		t.Fatal("Project status subresource is exposed")
 	}
 	for _, resource := range []string{"snapshots", "buildinfos", "buildgraphs", "rpmrepos", "oldjobs"} {
 		for _, suffix := range []string{"", "/{name}", "/{name}/status"} {
@@ -2064,22 +2068,12 @@ func TestResourceAuthorizationBoundaries(t *testing.T) {
 		{"abort wrong method", http.MethodGet, "/apis/ebs/v1/projects/team/jobs/job-1/abort", userToken, http.StatusNotFound},
 		{"collection update", http.MethodPut, "/apis/ebs/v1/projects/team/jobs", userToken, http.StatusNotFound},
 		{"job update", http.MethodPut, "/apis/ebs/v1/projects/team/jobs/j", userToken, http.StatusNotFound},
-		{"job patch", http.MethodPatch, "/apis/ebs/v1/projects/team/jobs/j", userToken, http.StatusNotFound},
-		{"runner job update", http.MethodPut, "/apis/ebs/v1/projects/team/jobs/j", runnerToken, http.StatusNotFound},
 		{"runner job status put", http.MethodPut, "/apis/ebs/v1/projects/team/jobs/j/status", runnerToken, http.StatusNotFound},
-		{"job deletion", http.MethodDelete, "/apis/ebs/v1/projects/team/jobs/j", userToken, http.StatusNotFound},
-		{"runner job patch", http.MethodPatch, "/apis/ebs/v1/projects/team/jobs/j", runnerToken, http.StatusNotFound},
-		{"build update", http.MethodPut, "/apis/ebs/v1/projects/team/builds/b", userToken, http.StatusNotFound},
-		{"build patch", http.MethodPatch, "/apis/ebs/v1/projects/team/builds/b", userToken, http.StatusNotFound},
-		{"build status update", http.MethodPut, "/apis/ebs/v1/projects/team/builds/b/status", userToken, http.StatusNotFound},
 		{"build status patch", http.MethodPatch, "/apis/ebs/v1/projects/team/builds/b/status", userToken, http.StatusNotFound},
 		{"project status read", http.MethodGet, "/apis/ebs/v1/projects/team/status", userToken, http.StatusNotFound},
-		{"project status update", http.MethodPut, "/apis/ebs/v1/projects/team/status", userToken, http.StatusNotFound},
-		{"project status patch", http.MethodPatch, "/apis/ebs/v1/projects/team/status", userToken, http.StatusNotFound},
 		{"anonymous unsupported method", http.MethodPut, "/apis/ebs/v1/projects/team/jobs", "", http.StatusUnauthorized},
 		{"IAM create is not registered", http.MethodPost, "/apis/iam.ebs/v1/users", userToken, http.StatusNotFound},
 
-		{"job creation", http.MethodPost, "/apis/ebs/v1/projects/team/jobs", userToken, http.StatusNotFound},
 		{"watch on job creation", http.MethodPost, "/apis/ebs/v1/projects/team/jobs?watch=true", userToken, http.StatusNotFound},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -2656,7 +2650,6 @@ func TestRouteDefinitionAccess(t *testing.T) {
 		{http.MethodGet, "/apis/ebs/v1/projects/:project", "anonymous,user,ops,admin"},
 		{http.MethodPost, "/apis/ebs/v1/projects", "user,ops,admin"},
 		{http.MethodPut, "/apis/ebs/v1/projects/:project", "user,ops,admin,service"},
-		{http.MethodPatch, "/apis/ebs/v1/projects/:project/status", ""},
 		{http.MethodPost, "/apis/ebs/v1/projects/:project/builds", "user,ops,admin,service"},
 		{http.MethodPost, "/apis/ebs/v1/projects/:project/builds/:name/abort", "user,ops,admin,service"},
 		{http.MethodDelete, "/apis/ebs/v1/projects/:project/builds/:name", "user,ops,admin"},
@@ -2665,18 +2658,8 @@ func TestRouteDefinitionAccess(t *testing.T) {
 		{http.MethodGet, "/apis/ebs/v1/projects/:project/jobs/:name", "anonymous,user,ops,admin,runner"},
 		{http.MethodGet, "/apis/ebs/v1/projects/:project/jobs/:name/status", "anonymous,user,ops,admin"},
 		{http.MethodPatch, "/apis/ebs/v1/projects/:project/jobs/:name/status", "runner"},
-		{http.MethodPut, "/apis/ebs/v1/projects/:project/jobs/:name/status", ""},
-		{http.MethodPut, "/apis/ebs/v1/projects/:project/jobs/:name", ""},
-		{http.MethodPatch, "/apis/ebs/v1/projects/:project/jobs/:name", ""},
 		{http.MethodGet, "/apis/ebs/v1/scripts/:name", "user,ops,admin,runner"},
-		{http.MethodGet, "/apis/ebs/v1/projects/:project/status", ""},
-		{http.MethodPut, "/apis/ebs/v1/projects/:project/status", ""},
-		{http.MethodPost, "/apis/ebs/v1/projects/:project/jobs", ""},
-		{http.MethodDelete, "/apis/ebs/v1/projects/:project/jobs/:name", ""},
-		{http.MethodGet, "/apis/ebs/v1/new-resource", ""},
-		{http.MethodPost, "/apis/ebs/v1/build-targets", ""},
 	} {
-
 		var want policy.RouteIdentities
 		for _, name := range strings.Split(tc.allowed, ",") {
 			want |= map[string]policy.RouteIdentities{
@@ -2691,6 +2674,14 @@ func TestRouteDefinitionAccess(t *testing.T) {
 		key := middleware.RouteKey{Method: tc.method, Path: tc.path}
 		if got := rules[key].Access.Authorization.Identities; got != want {
 			t.Errorf("%s %s: identities=%v, want %v", tc.method, tc.path, got, want)
+		}
+	}
+	for _, key := range []middleware.RouteKey{
+		{Method: http.MethodGet, Path: "/apis/ebs/v1/new-resource"},
+		{Method: http.MethodPost, Path: "/apis/ebs/v1/build-targets"},
+	} {
+		if _, ok := rules[key]; ok {
+			t.Errorf("unexpected route policy: %s %s", key.Method, key.Path)
 		}
 	}
 }

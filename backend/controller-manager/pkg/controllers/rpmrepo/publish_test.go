@@ -1045,82 +1045,37 @@ func TestReconcileReleasePollsCreatingOncePerRound(t *testing.T) {
 	}
 }
 
-func TestReconcileReleaseDefersReadyWithoutContentURL(t *testing.T) {
-	client := NewFakeClient()
-	repo := releasableRpmRepo(testBuild)
-	repo.Status.Release = &ebsv1.RpmRepoReleaseStatus{
-		Phase:      ebsv1.RpmRepoReleaseCreating,
-		Transition: &ebsv1.ReleaseTransition{SourceRepositoryUID: "repo-1"},
-	}
-	client.RpmRepos[key(testProject, testBuild)] = repo
-	client.RpmRepoSet[testProject] = []ebsv1.RpmRepo{*repo.DeepCopy()}
-	client.Builds[key(testProject, testBuild)] = newBuild(testBuild)
-
-	artifacts := NewFakeArtifactManager()
-	artifacts.GetReleaseFunc = func(_ context.Context, _ string, buildName string) (ReleaseResponse, error) {
-		return ReleaseResponse{BuildName: buildName, State: ReleaseReady, UpdatedAt: time.Now()}, nil
-	}
-	c := newTestController(t, client, artifacts, testConfig())
-
-	_, err := syncReleaseForTest(c, context.Background(), testProject, testArch)
-	if err == nil {
-		t.Fatalf("a ready release without contentURL must not be collected")
-	}
-	if len(client.StatusWrites) != 0 {
-		t.Fatalf("the incomplete response must not write status, got %d writes", len(client.StatusWrites))
-	}
-}
-
-func TestReconcileReleaseRejectsForeignReleaseResponse(t *testing.T) {
-	client := NewFakeClient()
-	repo := releasableRpmRepo(testBuild)
-	repo.Status.Release = &ebsv1.RpmRepoReleaseStatus{
-		Phase:      ebsv1.RpmRepoReleaseCreating,
-		Transition: &ebsv1.ReleaseTransition{SourceRepositoryUID: "repo-1"},
-	}
-	client.RpmRepos[key(testProject, testBuild)] = repo
-	client.RpmRepoSet[testProject] = []ebsv1.RpmRepo{*repo.DeepCopy()}
-	client.Builds[key(testProject, testBuild)] = newBuild(testBuild)
-
-	artifacts := NewFakeArtifactManager()
-	artifacts.GetReleaseFunc = func(context.Context, string, string) (ReleaseResponse, error) {
-		return ReleaseResponse{BuildName: "other-build", State: ReleaseReady, ContentURL: "/repositories/other/", UpdatedAt: time.Now()}, nil
-	}
-	c := newTestController(t, client, artifacts, testConfig())
-
-	if _, err := syncReleaseForTest(c, context.Background(), testProject, testArch); err == nil {
-		t.Fatalf("a foreign release response must not be collected")
-	}
-	if len(client.StatusWrites) != 0 {
-		t.Fatalf("a foreign response must not write status, got %d writes", len(client.StatusWrites))
-	}
-	if repo := client.RpmRepos[key(testProject, testBuild)]; repo.Status.Release.Transition == nil {
-		t.Fatalf("the checkpoint must survive a contract violation")
-	}
-}
-
-func TestReconcileReleaseRejectsResponseWithoutUpdatedAt(t *testing.T) {
-	client := NewFakeClient()
-	repo := releasableRpmRepo(testBuild)
-	repo.Status.Release = &ebsv1.RpmRepoReleaseStatus{
-		Phase:      ebsv1.RpmRepoReleaseCreating,
-		Transition: &ebsv1.ReleaseTransition{SourceRepositoryUID: "repo-1"},
-	}
-	client.RpmRepos[key(testProject, testBuild)] = repo
-	client.RpmRepoSet[testProject] = []ebsv1.RpmRepo{*repo.DeepCopy()}
-	client.Builds[key(testProject, testBuild)] = newBuild(testBuild)
-
-	artifacts := NewFakeArtifactManager()
-	artifacts.GetReleaseFunc = func(_ context.Context, _ string, buildName string) (ReleaseResponse, error) {
-		return ReleaseResponse{BuildName: buildName, State: ReleaseCreating, PollAfterSeconds: 5}, nil
-	}
-	c := newTestController(t, client, artifacts, testConfig())
-
-	if _, err := syncReleaseForTest(c, context.Background(), testProject, testArch); err == nil {
-		t.Fatalf("a release response without updatedAt must be rejected")
-	}
-	if len(client.StatusWrites) != 0 {
-		t.Fatalf("an incomplete response must not write status, got %d writes", len(client.StatusWrites))
+func TestReconcileReleaseRejectsInvalidResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		response ReleaseResponse
+	}{
+		{"missing content URL", ReleaseResponse{BuildName: testBuild, State: ReleaseReady, UpdatedAt: time.Now()}},
+		{"foreign build", ReleaseResponse{BuildName: "other-build", State: ReleaseReady, ContentURL: "/repositories/other/", UpdatedAt: time.Now()}},
+		{"missing update time", ReleaseResponse{BuildName: testBuild, State: ReleaseCreating, PollAfterSeconds: 5}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := NewFakeClient()
+			repo := inFlightReleaseRepo(testBuild)
+			client.RpmRepos[key(testProject, testBuild)] = repo
+			client.RpmRepoSet[testProject] = []ebsv1.RpmRepo{*repo.DeepCopy()}
+			client.Builds[key(testProject, testBuild)] = newBuild(testBuild)
+			artifacts := NewFakeArtifactManager()
+			artifacts.GetReleaseFunc = func(context.Context, string, string) (ReleaseResponse, error) {
+				return tc.response, nil
+			}
+			c := newTestController(t, client, artifacts, testConfig())
+			if _, err := syncReleaseForTest(c, context.Background(), testProject, testArch); err == nil {
+				t.Fatal("accepted invalid release response")
+			}
+			if len(client.StatusWrites) != 0 {
+				t.Fatalf("unexpected status writes: %d", len(client.StatusWrites))
+			}
+			release := client.RpmRepos[key(testProject, testBuild)].Status.Release
+			if release == nil || release.Transition == nil {
+				t.Fatal("lost release checkpoint")
+			}
+		})
 	}
 }
 

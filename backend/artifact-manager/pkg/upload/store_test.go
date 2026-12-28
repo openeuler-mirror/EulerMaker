@@ -161,21 +161,6 @@ func TestInterruptedUploadRecoversJobTemporaryFile(t *testing.T) {
 	}
 }
 
-func TestUploadReservesTemporaryDirectory(t *testing.T) {
-	store, err := upload.NewStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range []string{".uploads", ".uploads/file.tmp", "packages/../.uploads/file.tmp"} {
-		_, _, err := store.BeginUpload("project", "job", "key", upload.UploadMetadata{
-			Category: upload.CategoryArtifact, FileName: filepath.Base(path), RelativePath: path,
-		}, 1024)
-		if err == nil || err.Error() != "reserved upload path" {
-			t.Fatalf("upload into %s: %v", path, err)
-		}
-	}
-}
-
 func TestCorruptedUploadIsQuarantinedWithinJob(t *testing.T) {
 	root := t.TempDir()
 	store, err := upload.NewStore(root)
@@ -218,21 +203,6 @@ func TestCorruptedUploadIsQuarantinedWithinJob(t *testing.T) {
 			if _, err := os.Stat(store.ArtifactPath(a)); !os.IsNotExist(err) {
 				t.Fatalf("corrupted final path remains: %v", err)
 			}
-		}
-	}
-}
-
-func TestUploadReservesQuarantineDirectory(t *testing.T) {
-	store, err := upload.NewStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range []string{".quarantine", ".quarantine/file.corrupted", "packages/../.quarantine/file.corrupted"} {
-		_, _, err := store.BeginUpload("project", "job", "key", upload.UploadMetadata{
-			Category: upload.CategoryArtifact, FileName: filepath.Base(path), RelativePath: path,
-		}, 1024)
-		if err == nil || err.Error() != "reserved quarantine path" {
-			t.Fatalf("upload into %s: %v", path, err)
 		}
 	}
 }
@@ -586,47 +556,6 @@ func TestJobMetadataRecoverySkipsUploadedDirectories(t *testing.T) {
 	}
 	if _, err := store.ListArtifacts("project", "job", ""); err != nil {
 		t.Fatalf("lazy recovery inspected uploaded content: %v", err)
-	}
-}
-
-func TestUploadReservesArtifactMetadataDirectory(t *testing.T) {
-	store, err := upload.NewStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range []string{".artifacts", ".artifacts/example.json", ".artifacts/example.json.tmp-test", "packages/../.artifacts"} {
-		t.Run(path, func(t *testing.T) {
-			_, _, err := store.BeginUpload("project", "job", "key", upload.UploadMetadata{
-				Category: upload.CategoryArtifact, FileName: filepath.Base(path), RelativePath: path,
-			}, 1024)
-			if err == nil || err.Error() != "reserved metadata path" {
-				t.Fatalf("upload into reserved directory: %v", err)
-			}
-		})
-	}
-}
-
-func TestUploadReservesJobManifestAndSealPaths(t *testing.T) {
-	store, err := upload.NewStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, test := range []struct {
-		name, message string
-	}{
-		{".manifest.json", "reserved manifest path"},
-		{".seal.json", "reserved seal path"},
-	} {
-		for _, path := range []string{test.name, test.name + "/child", test.name + ".tmp-test", "packages/../" + test.name} {
-			t.Run(path, func(t *testing.T) {
-				_, _, err := store.BeginUpload("project", "job", "key", upload.UploadMetadata{
-					Category: upload.CategoryArtifact, FileName: filepath.Base(path), RelativePath: path,
-				}, 1024)
-				if err == nil || err.Error() != test.message {
-					t.Fatalf("upload into reserved path: %v", err)
-				}
-			})
-		}
 	}
 }
 

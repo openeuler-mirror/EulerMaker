@@ -54,16 +54,21 @@ func TestLoadConfig(t *testing.T) {
 	}
 }
 
-func TestLoadConfigRejectsOwnerTokenFile(t *testing.T) {
+func TestLoadConfigRejectsUnknownField(t *testing.T) {
 	c := testConfig(t)
-	data, _ := json.Marshal(c)
-	data = []byte(strings.ReplaceAll(string(data), "machineCredentialFile", "ownerTokenFile"))
+	data, err := json.Marshal(struct {
+		Config
+		Unknown bool `json:"unknown"`
+	}{Config: c, Unknown: true})
+	if err != nil {
+		t.Fatal(err)
+	}
 	filename := filepath.Join(c.DataDir, "config.yaml")
 	if err := os.WriteFile(filename, data, 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := LoadConfig(filename); err == nil {
-		t.Fatal("removed ownerTokenFile configuration accepted")
+		t.Fatal("unknown config field accepted")
 	}
 }
 
@@ -120,15 +125,5 @@ func TestDecodeYAML(t *testing.T) {
 	value, err := decodeYAML([]byte("packages: [{name: gcc}]\nsource_dir: ignored\n"))
 	if err != nil || value.(map[string]any)["source_dir"] != "ignored" {
 		t.Fatal(value, err)
-	}
-	c := testConfig(t)
-	data, _ := json.Marshal(c)
-	data = []byte(strings.TrimSuffix(string(data), "}") + `,"unknown":true}`)
-	filename := filepath.Join(c.DataDir, "bad.yaml")
-	if err := os.WriteFile(filename, data, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := LoadConfig(filename); err == nil {
-		t.Fatal("unknown config field accepted")
 	}
 }

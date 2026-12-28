@@ -382,33 +382,6 @@ func TestJobLogLayoutSurvivesRestartAndCompletion(t *testing.T) {
 	}
 }
 
-func TestUploadReservesManagedLogPaths(t *testing.T) {
-	s, err := NewStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range []string{
-		"logs", "logs/combined.log", "logs/container.log", "logs/combined.log/child",
-		"logs/container.log/child", "packages/../logs/combined.log",
-		"logs/.combined.json", "logs/.combined.index.jsonl", "logs/.combined.json/child",
-		"logs/.combined.index.jsonl/child", "packages/../logs/.combined.json", "logs/.combined.json.tmp-test",
-	} {
-		t.Run(path, func(t *testing.T) {
-			_, _, err := s.BeginUpload("project", "job", "key", UploadMetadata{
-				Category: CategoryLog, FileName: filepath.Base(path), RelativePath: path,
-			}, 1024)
-			if err == nil || err.Error() != "reserved log path" {
-				t.Fatalf("upload into managed log path: %v", err)
-			}
-		})
-	}
-	if _, _, err := s.BeginUpload("project", "job", "custom", UploadMetadata{
-		Category: CategoryLog, FileName: "custom.log", RelativePath: "logs/custom.log",
-	}, 1024); err != nil {
-		t.Fatalf("upload custom log: %v", err)
-	}
-}
-
 func TestLogMetadataReadOnDemand(t *testing.T) {
 	s, err := NewStore(t.TempDir())
 	if err != nil {

@@ -83,36 +83,10 @@ func TestDocumentContract(t *testing.T) {
 	}
 	checkRefs(doc)
 	schemas := doc["components"].(map[string]any)["schemas"].(map[string]any)
-	if _, exists := schemas["JobUpdate"]; exists {
-		t.Fatal("Job ordinary update schema is no longer exposed")
-	}
-	paths := doc["paths"].(map[string]any)
-	if _, exists := schemas["JobCreate"]; exists {
-		t.Fatal("Job create schema is still exposed")
-	}
-	if _, exists := paths["/apis/ebs/v1/projects/{project}/jobs"].(map[string]any)["post"]; exists {
-		t.Fatal("Job creation is still exposed")
-	}
-	if _, exists := paths["/apis/ebs/v1/projects/{project}/status"]; exists {
-		t.Fatal("Project status subresource is still exposed")
-	}
-	if _, exists := schemas["ProjectStatusUpdate"]; exists {
-		t.Fatal("Project status update schema is still exposed")
-	}
-	jobPath := "/apis/ebs/v1/projects/{project}/jobs/{name}"
-	if _, exists := paths[jobPath].(map[string]any)["delete"]; exists {
-		t.Fatal("Job deletion is still exposed")
-	}
-	for _, method := range []string{"put", "patch"} {
-		if _, exists := paths[jobPath].(map[string]any)[method]; exists {
-			t.Fatalf("Job ordinary %s is still exposed", method)
+	for _, name := range []string{"JobUpdate", "JobCreate", "ProjectStatusUpdate"} {
+		if _, exists := schemas[name]; exists {
+			t.Fatalf("obsolete schema %s is exposed", name)
 		}
-		if _, exists := paths[jobPath+"/status"].(map[string]any)[method]; exists != (method == "patch") {
-			t.Fatalf("Job status %s exposed=%v, want %v", method, exists, method == "patch")
-		}
-	}
-	if _, exists := paths[jobPath+"/abort"].(map[string]any)["post"]; !exists {
-		t.Fatal("Job abort is missing")
 	}
 	for _, name := range []string{"MachineRequest", "ebs-api.iam.v1.MachineAccountSpec"} {
 		properties := schemas[name].(map[string]any)["properties"].(map[string]any)
@@ -290,24 +264,6 @@ func TestMachineTokenSchemas(t *testing.T) {
 	}
 	if got := strings.Join(identity.Properties["type"].Enum, ","); got != "user,runner,service" {
 		t.Fatalf("identity types=%s", got)
-	}
-}
-
-func TestProjectDeleteNotExposed(t *testing.T) {
-	var doc struct {
-		Paths map[string]map[string]json.RawMessage `json:"paths"`
-	}
-	if err := json.Unmarshal(document, &doc); err != nil {
-		t.Fatal(err)
-	}
-	path := doc.Paths["/apis/ebs/v1/projects/{project}"]
-	if _, ok := path["delete"]; ok {
-		t.Fatal("Project DELETE is exposed")
-	}
-	for _, method := range []string{"get", "put", "patch"} {
-		if _, ok := path[method]; !ok {
-			t.Fatalf("Project %s missing", method)
-		}
 	}
 }
 

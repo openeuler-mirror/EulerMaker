@@ -12,6 +12,59 @@ import (
 	"artifact-manager/pkg/fileutil"
 )
 
+func TestBeginUploadReservedPaths(t *testing.T) {
+	s, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		category Category
+		wantErr  string
+		paths    []string
+	}{
+		{CategoryArtifact, "reserved upload path", []string{
+			".uploads", ".uploads/file.tmp", "packages/../.uploads/file.tmp",
+		}},
+		{CategoryArtifact, "reserved quarantine path", []string{
+			".quarantine", ".quarantine/file.corrupted", "packages/../.quarantine/file.corrupted",
+		}},
+		{CategoryArtifact, "reserved metadata path", []string{
+			".artifacts", ".artifacts/example.json", ".artifacts/example.json.tmp-test", "packages/../.artifacts",
+		}},
+		{CategoryArtifact, "reserved manifest path", []string{
+			".manifest.json", ".manifest.json/child", ".manifest.json.tmp-test", "packages/../.manifest.json",
+		}},
+		{CategoryArtifact, "reserved seal path", []string{
+			".seal.json", ".seal.json/child", ".seal.json.tmp-test", "packages/../.seal.json",
+		}},
+		{CategoryArtifact, "reserved signing path", []string{
+			".signed", ".signed/package.rpm", ".signing", ".signing/work.rpm", "packages/../.signed/package.rpm",
+		}},
+		{CategoryLog, "reserved log path", []string{
+			"logs", "logs/combined.log", "logs/container.log", "logs/combined.log/child",
+			"logs/container.log/child", "packages/../logs/combined.log",
+			"logs/.combined.json", "logs/.combined.index.jsonl", "logs/.combined.json/child",
+			"logs/.combined.index.jsonl/child", "packages/../logs/.combined.json", "logs/.combined.json.tmp-test",
+		}},
+	} {
+		for _, path := range tc.paths {
+			t.Run(path, func(t *testing.T) {
+				_, _, err := s.BeginUpload("project", "job", "key", UploadMetadata{
+					Category: tc.category, FileName: filepath.Base(path), RelativePath: path,
+				}, 1024)
+				if err == nil || err.Error() != tc.wantErr {
+					t.Fatalf("upload to %q: got %v, want %s", path, err, tc.wantErr)
+				}
+			})
+		}
+	}
+	if _, _, err := s.BeginUpload("project", "job", "custom", UploadMetadata{
+		Category: CategoryLog, FileName: "custom.log", RelativePath: "logs/custom.log",
+	}, 1024); err != nil {
+		t.Fatalf("upload custom log: %v", err)
+	}
+}
+
 func pendingJob(t *testing.T, s *Store, job string) *Artifact {
 	t.Helper()
 	a, _, err := s.BeginUpload("project", job, "key", UploadMetadata{
