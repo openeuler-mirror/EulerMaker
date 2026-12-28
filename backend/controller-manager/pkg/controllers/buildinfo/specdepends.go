@@ -477,30 +477,16 @@ func stringList(value any) []string {
 
 // --- Build-set determination ---
 
-// determineBuildSet filters this round's full assembly into the build set per build type. Single builds use their
-// assembled specs directly.
-func (c *Controller) determineBuildSet(
-	round *reconcileRound,
-	asm *specAssembly,
-	repoLayer *rpmver.RpmMetaSource,
-) (map[string]specparse.SpecDepend, map[string][]string, error) {
-	switch round.build.Spec.BuildType {
-	case ebsv1.BuildTypeFull:
-		// Full builds use the complete assembly without expansion.
-		return asm.depends, nil, nil
-	case ebsv1.BuildTypeIncremental, ebsv1.BuildTypeSpecified:
-		seeds := map[string]specparse.SpecDepend{}
-		for name, depend := range asm.depends {
-			files, selected := asm.selected[depend.RepoName]
-			if selected && (files == nil || files[depend.SpecFileName]) {
-				seeds[name] = depend
-			}
+// expandSelectedSpecs resolves repository and file seeds for incremental and specified builds.
+func (asm *specAssembly) expandSelectedSpecs(repoLayer *rpmver.RpmMetaSource) (map[string]specparse.SpecDepend, map[string][]string) {
+	seeds := map[string]specparse.SpecDepend{}
+	for name, depend := range asm.depends {
+		files, selected := asm.selected[depend.RepoName]
+		if selected && (files == nil || files[depend.SpecFileName]) {
+			seeds[name] = depend
 		}
-		selected, triggers := expandBuildSet(seeds, asm.depends, repoLayer)
-		return selected, triggers, nil
-	default:
-		return nil, nil, fmt.Errorf("unknown buildType %q", round.build.Spec.BuildType)
 	}
+	return expandBuildSet(seeds, asm.depends, repoLayer)
 }
 
 // expandBuildSet selects only specs directly depending on a seed. BuildRequires is checked against the full assembly,

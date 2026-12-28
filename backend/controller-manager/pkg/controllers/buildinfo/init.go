@@ -54,9 +54,8 @@ func (c *Controller) initBuildInfo(ctx context.Context, round *reconcileRound) (
 		return result, err
 	}
 
-	buildSet, triggers, err := c.determineBuildSet(round, asm, sources.RepoLayer)
-	if err != nil {
-		return controller.ReconcileResult{}, err
+	if !round.build.Spec.BuildType.IsValid() {
+		return controller.ReconcileResult{}, fmt.Errorf("unknown buildType %q", round.build.Spec.BuildType)
 	}
 
 	// Backfill Jobs that may have been created before a lost status write.
@@ -67,19 +66,25 @@ func (c *Controller) initBuildInfo(ctx context.Context, round *reconcileRound) (
 	arch := round.build.Spec.Arch
 
 	// Persist the graph before caching it or creating graph-based Jobs.
-	dcg, result, err := c.obtainDcg(ctx, round, buildSet, triggers, sources)
+	dcg, result, err := c.obtainDcg(ctx, round, asm, sources)
 	if err != nil || result != (controller.ReconcileResult{}) || dcg == nil {
 		return result, err
 	}
 	// Once persisted, the graph defines the build set even if current repository metadata has changed.
-	buildSet = make(map[string]specparse.SpecDepend, dcg.Len())
 	order := dcg.SortedNodes()
+	buildSet := asm.depends
+	subset := len(order) != len(asm.depends)
+	if subset {
+		buildSet = make(map[string]specparse.SpecDepend, len(order))
+	}
 	for _, name := range order {
 		dep, ok := asm.depends[name]
 		if !ok {
 			return controller.ReconcileResult{}, fmt.Errorf("BuildGraph node %s has no parsed spec", name)
 		}
-		buildSet[name] = dep
+		if subset {
+			buildSet[name] = dep
+		}
 	}
 	if len(buildSet) == 0 {
 		return c.completeInitEmpty(ctx, round, asm.degraded)
@@ -257,14 +262,18 @@ func (c *Controller) checkBuildRequires(
 func (c *Controller) obtainDcg(
 	ctx context.Context,
 	round *reconcileRound,
-	buildSet map[string]specparse.SpecDepend,
-	triggers map[string][]string,
+	asm *specAssembly,
 	sources *rpmver.RpmMetaSources,
 ) (*DcgDict, controller.ReconcileResult, error) {
 	if d, stop, result, err := c.loadGraph(ctx, round); stop {
 		return d, result, err
 	}
-	// First build requires the held RpmRepo and ready metadata (the caller refreshed the sources this round).
+	// Only first creation may select downstream specs from current repository metadata.
+	buildSet := asm.depends
+	var triggers map[string][]string
+	if round.build.Spec.BuildType != ebsv1.BuildTypeFull {
+		buildSet, triggers = asm.expandSelectedSpecs(sources.RepoLayer)
+	}
 	nodes := BuildDcgNodes(buildSet, sources, round.prefer)
 	for name, seeds := range triggers {
 		nodes[name].TriggerSeeds = seeds
@@ -425,13 +434,13 @@ func (c *Controller) handleArtifactURLFailure(ctx context.Context, round *reconc
 	return c.escalateStop(ctx, round, ConditionRpmRepoUnavailable, ReasonRpmRepoConfigInvalid, err.Error())
 }
 
-// listRoundJobs pages every Job of this Build.
+// listRoundJobs keeps the payload for source identity and the script result for backfill.
 func (c *Controller) listRoundJobs(ctx context.Context, round *reconcileRound) ([]ebsv1.Job, error) {
 	if round.jobsLoaded {
 		return round.jobs, nil
 	}
 	selector := labels.SelectorFromSet(labels.Set{ebsv1.JobBuildNameLabel: round.current.Name})
-	jobs, err := c.client.ListJobs(ctx, round.current.Namespace, selector)
+	jobs, err := c.client.ListJobs(ctx, round.current.Namespace, selector, jobResultFields)
 	if err != nil {
 		return nil, err
 	}

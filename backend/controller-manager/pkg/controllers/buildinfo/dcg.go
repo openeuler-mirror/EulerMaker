@@ -37,12 +37,12 @@ func (n *DcgNode) upstreams(yield func(string) bool) {
 	}
 }
 
-// DcgDict is the in-memory spec dependency graph. cycleNodes is derived state: a pure function of the edge set,
-// recomputed lazily via ensureCycleDetection and after runtime edge appends; bootstrap break points are persisted on
-// the nodes (BootstrapBreak) and never re-selected on load.
+// DcgDict derives cycle membership and traversal order from its edges. Only the bootstrap
+// break points are persisted on nodes and never re-selected on load.
 type DcgDict struct {
 	nodes      map[string]*DcgNode
 	cycleNodes map[string]struct{}
+	order      []string
 }
 
 // NewDcgDict builds the initial graph: runs SCC decomposition and selects bootstrap break points by iterative peeling,
@@ -144,24 +144,13 @@ func (d *DcgDict) GetBootstrapBreaks() []string {
 	return breaks
 }
 
-// DispatchRequirements returns the required dispatch count per spec: 2 for cycle nodes, 1 for normal nodes.
-func (d *DcgDict) DispatchRequirements() map[string]int64 {
-	d.ensureCycleDetection()
-	out := make(map[string]int64, len(d.nodes))
-	for name := range d.nodes {
-		if _, ok := d.cycleNodes[name]; ok {
-			out[name] = 2
-		} else {
-			out[name] = 1
-		}
-	}
-	return out
-}
-
-// SortedNodes returns a deterministic topological-style traversal order used by advanceDownstream: Kahn over the merged
+// SortedNodes returns the graph's cached, read-only traversal order: Kahn over the merged
 // build/install graph, dictionary-smallest first among ready nodes; on cycle remainder the dictionary-smallest
 // unvisited node is force-emitted. Upstreams precede downstreams wherever the edge set allows.
 func (d *DcgDict) SortedNodes() []string {
+	if d.order != nil {
+		return d.order
+	}
 	indeg := make(map[string]int, len(d.nodes))
 	ready := &stringHeap{}
 	for name, n := range d.nodes {
@@ -204,7 +193,8 @@ func (d *DcgDict) SortedNodes() []string {
 			}
 		}
 	}
-	return out
+	d.order = out
+	return d.order
 }
 
 // AddInstallEdge appends a runtime install edge spec -> provider on this
@@ -226,6 +216,7 @@ func (d *DcgDict) AddInstallEdge(spec, provider string, vc ebsv1.VersionConstrai
 	p.OutDep = append(p.OutDep, spec)
 	sort.Strings(p.OutDep)
 	d.cycleNodes = nil
+	d.order = nil
 	return true
 }
 

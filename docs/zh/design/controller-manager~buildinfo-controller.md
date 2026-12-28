@@ -306,11 +306,11 @@ ebs-apiserver (REST API)
 
 本节只定义执行顺序；各步骤失败按 6.5 返回，写入按 8.2.2/8.2.3 处理。single 的差异以 6.2.3 为准。
 
-0. **组装与构建集判定**：读取当前 Snapshot 和父 Build 已固化的 `spec.packages`，按 6.2.2 判定构建集；不查询历史 Build、BuildInfo 或 Snapshot。specDepends 补源和缓存见 B.11。当前 Snapshot 查询失败计数见 4.4/E-30；触发停止条件立即转 5.5。瞬态补源失败不进入后续步骤；确定性失败按 E-23/E-24 分流。
-1. **读取既有 Job**：按 build-name 完整 List，供首次建图判定及后续回填共用。List 失败结束本轮。
+0. **组装 specDepends**：读取当前 Snapshot 和父 Build 已固化的 `spec.packages`，按 6.2.2 组装当前视图；不查询历史 Build、BuildInfo 或 Snapshot。specDepends 补源和缓存见 B.11。当前 Snapshot 查询失败计数见 4.4/E-30；触发停止条件立即转 5.5。瞬态补源失败不进入后续步骤；确定性失败按 E-23/E-24 分流。
+1. **读取既有 Job**：按 build-name 分页读取，全部成功后在本轮复用投影结果，供首次建图判定及后续回填共用。List 失败结束本轮。
 1.5. **确定目标架构**：复用 parentAbortGuard 持有的 Build；arch 为空时的防御行为见 E-19。
-2. **取得并持久化 DCG**：按 B.9 核对或创建 BuildGraph；首次建图要求本轮持有 RpmRepo 且所需元数据就绪。建边算法见 C.1、选点见 6.2.1。构图异常记录 DcgBuildFailed 并等待；持久化失败不更新缓存、不创建 Job。获取成功清除 DcgBuildFailed；图对象不可用按 B.9 记录 BuildGraphUnavailable。single 跳过此步。
-3. **预建、回填并派发无上游 spec**：DCG 落盘后仅计算一次 `SortedNodes()`，构建集确定与无上游派发共用该顺序；先持久化 Prepared 条目，再按 Job 的 payload 来源 key 回填，不覆盖已确认状态和派发计数。写入失败不派发。对无上游候选执行架构、依赖和资源校验后派发，每轮最多 20 次 CreateJob 请求，使用 BuildInfo.spec.image。
+2. **取得并持久化 DCG**：按 B.9 核对或创建 BuildGraph；首次建图要求本轮持有 RpmRepo 且所需元数据就绪，此时才按 6.2.2 筛选构建集。建边算法见 C.1、选点见 6.2.1。构图异常记录 DcgBuildFailed 并等待；持久化失败不更新缓存、不创建 Job。获取成功清除 DcgBuildFailed；图对象不可用按 B.9 记录 BuildGraphUnavailable。single 跳过此步。
+3. **预建、回填并派发无上游 spec**：按已确认图的 `SortedNodes()` 顺序核对构建集和派发无上游节点；先持久化 Prepared 条目，再按 Job 的 payload 来源 key 回填，不覆盖已确认状态和派发计数。写入失败不派发。对无上游候选执行架构、依赖和资源校验后派发，每轮最多 20 次 CreateJob 请求，使用 BuildInfo.spec.image。
    Pending 重入时先比对已有条目，仅在补齐构建集、增改准备失败记录或清除已恢复的失败时复制并写回 BuildInfo。输入不完整时保留尚未确认恢复的失败记录。
 4. **派发 bootstrap**：按 6.2.1 的破环点和 6.4.5 第 3 条门禁执行首次下发；已下发的不重复 bootstrap。破环异常记录 DcgBuildFailed 并等待。
 5. **完成初始化**：构建集为空且未被步骤 0 的确定性失败分支截获时，直接 Completed。构建集非空时，只有步骤 3、4 的派发遍历完成后才置 Processing；未派发条目已在步骤 3 预建，作为 5.4 完成判定的遍历基准。
@@ -335,12 +335,12 @@ ebs-apiserver (REST API)
 
 选点不删除实际依赖边；首次 bootstrap、二次重建和失败放宽规则见 6.4.2，派发门禁见 6.4.5。
 
-#### 6.2.2 specDepends 全量组装与构建集判定（步骤 0） <a id="722-specdepends-全量组装与构建集判定步骤-0"></a>
+#### 6.2.2 specDepends 全量组装与构建集判定（步骤 0、2） <a id="722-specdepends-全量组装与构建集判定步骤-0"></a>
 
 specDepends 的组装与缓存见 B.11；构建集只在 Pending 阶段判定，分为全量解析和构建集筛选两阶段：
 
 - **阶段一：specDepends 全量组装**——per-BuildInfo 缓存（B.11）命中且 phase=Processing → 直接复用全量视图（本轮不下载不解析）；Pending 重入 / miss（首次组装 / 进程重启后）→ 遍历当前 Snapshot `packageRepoStatuses`（构建门禁为 build 级判断、恒通过无 repo 级过滤，见下文），逐仓经 git-server 下载解析补源（spec 文件内容经全局 `Cache.specFileCache` 去重：命中不下载，miss 经 git show 下载写入 LRU，B.11），按下述 `unparsable_spec` 规则覆盖依赖后写回全量视图缓存，得到**当前 Snapshot 全部包仓库的 spec 依赖全集**（纯内存视图，不落库；`full`/`incremental`/`specified` 适用；`single` 直通组装 `packages` 全部指定包仓库条目，即构建集语义；指定包仓库集直组装见 6.2.3）。
-- **阶段二：构建集判定**——按构建类型的"构建选 spec 规则"从本轮组装的全量 specDepends 中筛选需要构建的 spec 集合（**构建集**）。构建集为派生概念：内存中按确定性规则重算、不落库，DCG（BuildGraph.status.nodes）仅覆盖已解析构建集；`status.specResults` 还包含准备失败条目；步骤 2 建图与步骤 3 下发的输入均为构建集筛选后的 specDepends 条目。
+- **阶段二：构建集判定**——仅首次建图时按构建类型选取 spec，增量和指定增量此时才从种子扩散到直接依赖方。Pending 重入已有图时，以 `BuildGraph.status.nodes` 为准，不按最新仓库元数据重新扩散。逐个核对节点与本轮解析结果，任一节点缺失则结束本轮，不派发 Job。`status.specResults` 另保留准备失败条目。
 
 **`unparsable_spec` 规则**：`BuildInfo.spec.buildPayload.unparsable_spec` 是 spec 名列表，按 `specDepends` 的 map key 精确匹配（区分大小写），不按 `repoName` 匹配。每次重新组装时，先正常下载和解析所有 spec、按 specName 合并，再对命中的条目将内存视图中的 `BuildRequires` 置为空 map，最后写入 per-BuildInfo 缓存；全局 specFileCache 只保存原始文件，不受覆盖影响。Processing 缓存命中直接复用已覆盖的视图；重启后按已固化的 BuildInfo payload 重组装，得到相同结果。列表缺失或为空时不覆盖；键值不是列表时记录 warning 且整体不生效；列表中的非字符串项记录 warning 并忽略，其余有效项仍参与匹配；列表中不存在的 spec 名无效果。
 
@@ -455,8 +455,8 @@ buildSet = buildSet ∪ direct                                                # 
 **4. Processing 简化路径（advanceBuildInfo）**：
 
 - 仅执行：ListJobs 回填（步骤 1/2，按 6.4.3 选择最新 Job；按 6.4.2 将 DispatchCount 回填为当前值与已核验 Job 最大派发代次的较大值）+ 完成度检查（步骤 5）；
-- 跳过：步骤 2.1/2.2（Project 复用确认 / Snapshot / RpmRepo 获取——无建图与 payload 注入需求）、步骤 3（不读取 BuildGraph，`DispatchRequirements` 不被调用）、步骤 3.1（**install 运行期补边不适用**——无图；install 失败仅回填状态）、步骤 4（构建集 spec 已在 init 直通下发完毕，本步骤无操作）；
-- 完成度判定：全部 spec 有效 required **恒为 1**（无环无重建语义；无 dcgDict/`DispatchRequirements` 调用，`required` 缺省按 1 判定），allTerminal 语义同 5.4。
+- 跳过：步骤 2.1/2.2（Project 复用确认 / Snapshot / RpmRepo 获取——无建图与 payload 注入需求）、步骤 3（不读取 BuildGraph）、步骤 3.1（**install 运行期补边不适用**——无图；install 失败仅回填状态）、步骤 4（构建集 spec 已在 init 直通下发完毕，本步骤无操作）；
+- 完成度判定：全部 spec 有效 required **恒为 1**（不建图、不重建），allTerminal 语义同 5.4。
 
 **5. 失败与幂等**：
 
@@ -475,7 +475,7 @@ buildSet = buildSet ∪ direct                                                # 
 2.2. **准备派发数据**：读取当前 Snapshot（失败计数见 4.4/E-30），按 B.11 获取完整 specDepends；复用前置守卫的 RpmRepo，按 B.10 刷新 RPM 元数据。缺失与下载失败分别按 E-16/E-29 处理，达到停止条件转 5.5；不基于不完整视图继续派发。
 3. **取得 DCG**：按 4.4/B.9 获取持久化图；失败不推进。
 3.1. **处理 install 补边**：按 6.4.6 生成候选图、追加新环破环点并持久化；写入成功后才替换内存图。无边变更不写入，写入失败不得基于候选图派发。
-4. **推进下游**：按 `SortedNodes()` 遍历。就绪队列为空时，按字典序选取尚未访问的最小节点；同一次遍历复用有序候选列表。派发与完成检查共用补边确认后计算的派发次数要求。上游门禁合并遍历构建和安装依赖，对同一上游只判断一次，读取本轮最新状态，不缓存判定结果。跳过已达有效 required 或已有进行中 Job 的 spec；按 6.4.2 处理失败上游，执行 E-19 架构校验、6.4.5 门禁及 6.4.1 依赖裁决，再按 B.3.1 创建 Job。本轮新 Job 复用 BuildInfo.spec.image；初始或运行期追加的未派发破环点均走 bootstrap 豁免。
+4. **推进下游**：按 `SortedNodes()` 遍历。就绪队列为空时，按字典序选取尚未访问的最小节点；同一次遍历复用有序候选列表。派发和完成检查直接查询已确认图的环成员集合，按当前上游状态判断有效派发次数，不逐轮生成全图次数表。上游门禁合并遍历构建和安装依赖，对同一上游只判断一次，读取本轮最新状态，不缓存判定结果。跳过已达有效 required 或已有进行中 Job 的 spec；按 6.4.2 处理失败上游，执行 E-19 架构校验、6.4.5 门禁及 6.4.1 依赖裁决，再按 B.3.1 创建 Job。本轮新 Job 复用 BuildInfo.spec.image；初始或运行期追加的未派发破环点均走 bootstrap 豁免。
 5. **完成检查**：按 5.4 判定；未完成只回写进展，完成则置 Completed，保留各条目的统一结果；父 Build 据此汇总结果。等待由下一轮 PollingSource Update 驱动。
 
 **回写约定（init/advance 共用）**：按 phase、conditions 和 specResults 做语义比较，无变化不 PUT；提交前独立保存写入意图，确认后以服务端返回对象作为下一批的基准；写入失败不输出成功日志。Conflict 与 Unknown 分别按 8.2.2/8.2.3 处理。
@@ -506,11 +506,11 @@ buildSet = buildSet ∪ direct                                                # 
 - 首次下发（bootstrap）：`initBuildInfo` 阶段，破环点 `DispatchCount` 0 → 1（破环的死锁解开）。
 - 第二次下发（重建）：`Processing` 阶段，环内节点（含破环点与非破环节点）上游全部 `Succeeded` 且 `DispatchCount < required` 时再次创建 Job，`DispatchCount` 1 → 2，状态回到 `Running`。
 
-破环的**选点**只发生在 `initBuildInfo` 阶段（见 6.2.1）；`advanceBuildInfo` 阶段不再重新选点破环（G-09；**唯一例外**：运行期 install 补边引入的新环按同一选点规则追加破环点、初始已选破环点不重选，见 6.4.6/G-09），仅按已确定的 `DispatchRequirements()` 推进第二次下发。Job 下发次数的幂等边界由 `DispatchCount` 承担（G-03）；重建/普通下发后退出终态回到 `Running`，等待新 Job 回写，避免被误判为仍 `Succeeded`。
+破环的**选点**只发生在 `initBuildInfo` 阶段（见 6.2.1）；`advanceBuildInfo` 阶段不再重新选点破环（G-09；**唯一例外**：运行期 install 补边引入的新环按同一选点规则追加破环点、初始已选破环点不重选，见 6.4.6/G-09），按有效派发次数推进第二次下发。Job 下发次数的幂等边界由 `DispatchCount` 承担（G-03）；重建/普通下发后退出终态回到 `Running`，等待新 Job 回写，避免被误判为仍 `Succeeded`。
 
 **失败场景的两条放宽规则（G-03 例外）**：
 
-1. **重建取消（有效 required）**：定义 `effectiveRequired(S) = 1` 当 S 的任一直接上游（`inDep ∪ installInDep`）为 `BuildFailed`、`RpmDependsMissing`、`PrepareFailed`、`Skipped` 或 `ArchUnsupported`，否则 `DispatchRequirements(S)`（环内 2 / 普通 1）。任一上游构建失败或架构不支持 ⟹ S 的重建（第 2 次下发）取消、v1 即终——重建的目的是"基于上游最终产物重建"，Failed 上游不会再产出新产物，重建无意义；已 `Succeeded` 未达 required 的节点**不翻转 Failed**。allTerminal（5.4）、6.3 步骤 4 的"未达下发次数"判断、6.4.5 一致性门禁均按**有效 required** 判定。
+1. **重建取消（有效 required）**：定义 `effectiveRequired(S) = 1` 当 S 的任一直接上游（`inDep ∪ installInDep`）为 `BuildFailed`、`RpmDependsMissing`、`PrepareFailed`、`Skipped` 或 `ArchUnsupported`，否则环内为 2、环外为 1。任一上游构建失败或架构不支持 ⟹ S 的重建（第 2 次下发）取消、v1 即终——重建的目的是"基于上游最终产物重建"，Failed 上游不会再产出新产物，重建无意义；已 `Succeeded` 未达 required 的节点**不翻转 Failed**。allTerminal（5.4）、6.3 步骤 4 的"未达下发次数"判断、6.4.5 一致性门禁均按**有效 required** 判定。
 2. **best-effort 末代**：重建 Job 自身失败（`DispatchCount >= required` 的末代）且存在前代 `Succeeded` 产物 → 统一结果 **以最后一个 Job 为准标 `BuildFailed`**（spec 状态无"保持前代"例外），首次和重建失败均在 message 中记录失败 Job（见 6.4.4/8.1.1）；下游按 E-17 自判——构建依赖统一存在性裁决（6.4.1 条件 2）见 v1 产物已发布可用则照常下发（best-effort 效果由依赖存在性裁决承担）。发布确认门禁（6.4.5）从本轮 Job 列表取得最新一代 Job 名称，不依赖 `specResults` 保存名称。
 
 `backfillJobs` 回填时将 `DispatchCount` 提升到当前值与同 spec 已核验 Job 最大派发代次的较大值，避免状态写入丢失后重复下发；Job 缺少派发代次 annotation 时不参与回填。
@@ -605,9 +605,9 @@ Controller 在 applyJobPhase 中回填最新一代 Job：
    - P 的统一结果 **非终态**（所有终态均跳过——已终态不补边不重发，提供方产物凭据已定，交由依赖存在性裁决/第二层兜底表达）；
    - P ∉ S 的现有 `installInDep[S]`（真漏边；幂等判据——已补过的边自然跳过）。
 4. **补边计算（候选图，不动内存图）**：`installInDep[S][P] = versionRequests`、`outDep[P] += S`（**出度入度统一补入**，环内/环外 S 一视同仁）；**不写 condition、不提升有效 required**——补边仅修正图，重发与否由图语义决定（补边成环 → 环内节点 required=2 经重建重发，见第 5 条；不成环 → 环外不重发，见第 7 条）。
-5. **新环处理**：图变更后对 build/install 合并图**重跑 SCC**（`cycleNodes` 为边集确定性纯函数，重算即得初始环 ∪ 新环）；对**新出现**的环按 B.9 同一选点规则（环内 outDep 最大、并列字典序最大者）**追加破环点**，以 `BuildGraphNode.BootstrapBreak` 标记持久化；**初始已选破环点不重选**（G-09——重选会漂移已按 0→1 下发过的初始破环点）。新环内节点 `DispatchRequirements()` 自然返回 2；追加破环点的 bootstrap 下发适用 6.4.5 第 3 条豁免（破环点已下发过则 required 升 2 后经正常门禁再下发一次）。
+5. **新环处理**：图变更后对 build/install 合并图**重跑 SCC**（`cycleNodes` 为边集确定性纯函数，重算即得初始环 ∪ 新环）；对**新出现**的环按 B.9 同一选点规则（环内 outDep 最大、并列字典序最大者）**追加破环点**，以 `BuildGraphNode.BootstrapBreak` 标记持久化；**初始已选破环点不重选**（G-09——重选会漂移已按 0→1 下发过的初始破环点）。新环内节点的基础派发次数为 2；追加破环点的 bootstrap 下发适用 6.4.5 第 3 条豁免（破环点已下发过则 required 升 2 后经正常门禁再下发一次）。
 6. **落盘与推进顺序**：补边候选经 `ToState()` 写入 BuildGraph `/status`（无图变更不写）；按 B.9 确认成功后才更新内存 DcgDict 并进入步骤 4 下发。失败按图写入错误分类返回，不更新内存、不基于候选图下发；Conflict 后丢弃候选并基于最新图重算。
-7. **S 的重发（完全由图语义决定，无 install 专属重发路径）**：补边引入新环 → 环内节点（含 S 及新追加破环点）`DispatchRequirements()` 返回 2，`DispatchCount` 1 → 2 经步骤 4 正常门禁推进（上游全终态——新补 install 边上游 P 未终态则自然等待，语义正确：P 构建完成才重发 S；发布确认；依赖裁决），创建 Job 后 status 回 Running、jobName 覆盖（与 6.4.2 重建路径同机制）。补边不成环（环外 S）→ required 仍为 1、`DispatchCount` 已达，**不重发**。
+7. **S 的重发（完全由图语义决定，无 install 专属重发路径）**：补边引入新环 → 环内节点（含 S 及新追加破环点）基础派发次数为 2，`DispatchCount` 1 → 2 经步骤 4 正常门禁推进（上游全终态——新补 install 边上游 P 未终态则自然等待，语义正确：P 构建完成才重发 S；发布确认；依赖裁决），创建 Job 后 status 回 Running、jobName 覆盖（与 6.4.2 重建路径同机制）。补边不成环（环外 S）→ required 仍为 1、`DispatchCount` 已达，**不重发**。
 8. **无边可补**（提供方不可寻/已终态/不在 specDepends）→ 不补边、不重发。
 9. **图变更边界**：初始建图仍冻结（不随 RpmRepo/prefer 变化重建），install 补边为唯一受控增量（G-02）。
 
@@ -993,7 +993,7 @@ type Client interface {
 
 资源访问路径与用途统一见 B.1。HTTP 实现复用共享 client 的 `Get` / `GetWithFields` / `ListPage` / `ListProjectPage` / `Create` / `UpdateStatus` / `PostSubresource` 等能力；写请求使用对象 `metadata.resourceVersion` 触发乐观锁。Config 的业务内容由 apiserver 在创建、更新时完整校验，类型化适配方法负责读取、响应校验和反序列化，本轮新 Job 共享已解析配置。
 
-`ListJobs` 与 `ListOldJobs` 共用分页读取和响应校验；不传字段选择时返回完整对象。`cleanup.go` 按第 3 节的字段投影和完整分页规则组合清理目标，保留列表对象供条件写入使用。
+`ListJobs` 与 `ListOldJobs` 共用分页读取和响应校验；不传字段选择时返回完整对象。调谐回填的 Job LIST 和创建冲突、结果未知时的确认 GET 使用 `includeFields=metadata,spec.payload,status.phase,status.result`，保留来源、代次、最新 Job 判定与安装缺依赖信息。`cleanup.go` 按第 3 节的字段投影和完整分页规则组合清理目标，保留列表对象供条件写入使用。
 
 删除清理复用 `AbortJob`，传入列表中 Job 的 Project、名称、UID 和 `reason=BuildDeleted`，沿用响应身份与终态校验；中止后下一轮重新 List，确认终态再删除。中止失败或结果未知时保留清理 finalizer，并基于下一轮列表的最新状态继续处理。
 
@@ -1349,8 +1349,9 @@ DcgDict 派生状态（供流程消费）：
 
 | 成员 | 语义 |
 |------|------|
-| `cycleNodes: map[string]struct{}` | 环内节点集合（build/install 合并图上原图 SCC>1 全体 ∪ 自环节点）；`DispatchRequirements()` 据此返回 required=2，普通节点 required=1；**纯函数可惰性重算**（边集确定，加载后经 `ensureCycleDetection` 重算，install 补边后重跑 SCC 即得初始环 ∪ 新环） |
-| `bootstrapBreaks: []string` | 破环点集合——**持久化为准**（`BuildGraphNode.BootstrapBreak` 标记，初始建图 `ToState()` 写入、运行期新环追加写入、加载直读**不重选**）；选点规则：每 SCC 增量 Kahn 推进至僵局时取未处理节点中 outDep 最大、并列字典序最大者，标记后继续推进直至全部处理，去重字典序稳定 |
+| `cycleNodes: map[string]struct{}` | 合并构建和安装依赖后，属于多节点强连通分量或带自环的节点。加载后按需计算，补边后重新计算；环内基础派发 2 次，环外 1 次。 |
+| `order: []string` | `SortedNodes()` 按需计算并只读复用拓扑遍历顺序。换图或缓存丢失后重新计算；新增安装边使候选图的顺序失效，写入确认后才替换已确认图。 |
+| `GetBootstrapBreaks()` | 破环点集合——**持久化为准**（`BuildGraphNode.BootstrapBreak` 标记，初始建图 `ToState()` 写入、运行期新环追加写入、加载直读**不重选**）；选点规则：每 SCC 增量 Kahn 推进至僵局时取未处理节点中 outDep 最大、并列字典序最大者，标记后继续推进直至全部处理，去重字典序稳定 |
 
 > 环数据处理分为两类：`cycleNodes` **不持久化**——SCC 为边集确定性纯函数，处理序（各 SCC 最小节点名字典序）与选点全序规则（outDep 最大、并列 spec 名字典序最大）保证跨进程确定，加载后经 `ensureCycleDetection` 惰性重算，与重建等价（install 补边后重跑 SCC 即得初始环 ∪ 新环）；`bootstrapBreaks` **持久化**（`BuildGraphNode.BootstrapBreak`）——运行期新环追加选点后，全图重选会漂移初始已选破环点（已按 0→1 下发过），故以持久化标记为准、加载直读不重选（G-09）。install 边（installInDep）**随 BuildGraphNode 持久化**——其输入含 RpmMetaSources RpmRepo 层继承版本的 RpmMeta.requires（B.10），该数据会被本轮构建产物覆盖，重启后重建将得到不同结果、破坏幂等（G-02）。构建依赖统一校验的输入取自本轮组装的 specDepends 的 buildRequires（B.2.2/B.11），不依赖 BuildGraph.status.nodes，单层节点集持久化充分。
 
