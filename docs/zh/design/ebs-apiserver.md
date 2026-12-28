@@ -384,6 +384,7 @@ BuildGraph 复用通用资源 mapping，别名 `ebs-buildgraphs` 指向初始索
 - Create/Update 使用 `refresh=wait_for`，保证写请求成功后紧随其后的 List/Search 能看到结果。
 - ES-only 对象的 `metadata.resourceVersion` 由 ES `_seq_no` 和 `_primary_term` 编码生成；OldJob 同样使用 ES 编码，归档快照通过 UID 和摘要确认，见归档章节。
 - Update、Patch、Delete 使用 `if_seq_no` 和 `if_primary_term` 做乐观并发控制，版本不匹配返回 `409 Conflict`。
+- 普通更新只比较更新策略处理后的新旧 `spec`，不转换完整对象。仅 `spec` 变化时递增 `metadata.generation`；省略与空集合等价，可选字段显式设置的 `false`、`0` 与省略不同。`/status` 更新和没有 `spec` 的资源跳过比较，保留原 generation。
 - `resourceVersion` 只用于单对象并发控制，不承诺 etcd watch revision 语义；ES-only 资源不接受基于 resourceVersion 的 watch。
 - ES 批量查询应使用 Point in Time 与 `search_after` 保持同一分页过程的一致视图；PIT 标识封装在 continue token 中并设置有限有效期。
 
@@ -393,10 +394,11 @@ GET/LIST 的 `includeFields` 先选择、`excludeFields` 再排除，路径相�
 
 安全的投影下推到 ES `_source` filtering，响应端仍执行最终裁剪：
 
-1. 请求进入存储前解析只读投影计划。无投影及写入、删除、校验所用读取保持完整；Job/Runner 的 etcd 读取与 IAM 资源暂不下推。
+1. 只读请求进入存储前解析投影计划。无投影的请求、写入和删除时读取的目标对象保持完整；Job/Runner 的 etcd 读取与 IAM 资源暂不下推。
 2. API 字段映射到 `data.*`，GET 使用 `_source_includes/excludes`，PIT Search 使用 `_source.includes/excludes`。ES 版本、排序值、总数和分页 token 不受投影影响。
 3. 保留解码所需的类型与身份字段，resourceVersion 仍由 ES 版本生成。响应端移除仅为解码而读取的字段，不将排除字段重新输出为零值；不修改 ES 原始文档。
-4. 支持下推顶层 `spec` 排除，以及 `apiVersion`、`kind`、`metadata`、顶层 `spec/status` 和 `status.phase/stage` 的选择。`metadata` 完整读取后再裁剪；数组内对象、含点号的 map key、其他嵌套路径及不安全组合回退为完整读取。
+4. 支持排除 `spec`、`status.specResults`，以及选择完整的 `spec`、`status` 或已知安全路径，如 Build 的类型、架构与基线，Snapshot 的仓库状态，RpmRepo 的过程仓与发布检查点，OldJob 的 payload 与结果。
+5. `metadata` 和选中的 `spec.packageRepos` 整体读取后再裁剪，避免子字段缺失导致数组错位。选择未支持的路径或动态 map 子键时回退到完整读取；未下推的排除项仍在响应端处理。
 
 扩展下推范围须验证与完整读取后的响应等价，覆盖空值、数组、组合投影、Config、分页和选择器，并确认写入路径不受影响。`_source` filtering 减少响应传输及解码量，不承诺减少 ES 对完整 `_source` 的加载和解析。
 
@@ -463,7 +465,7 @@ Runner `/status` 支持 `Evicted` 驱逐状态。该状态禁止 Scheduler 分�
 - Build 创建时根据默认化后的 spec 补齐缺失的 `ebs.io/target-arch`、`ebs.io/build-type` 标签；显式提供但与 spec 不一致的标签返回 `422 Invalid`。创建后除 Build Controller 在 `incremental` 的 Pending 阶段固化 `spec.packages` 外，Build `spec` 不可修改；普通 Update 不能改变受保护的标签，`/status` 更新保留原对象 metadata。
 - Job 创建时若带有 `ebs.io/build-name`（由 BuildInfo Controller 创建的构建 Job），还必须带有 `ebs.io/spec-name` 和 `ebs.io/package-name` label；apiserver 校验标签存在且值符合 Kubernetes label 规则，缺失或非法返回 `422 Invalid`。包名标签由 BuildInfo Controller 按[标签约定](labels.md#7-job-构建归属标签)从 BuildInfo Controller 本轮解析结果 `specDepends[specName].repoName` 计算。普通更新不得修改已有归属标签，`/status` 更新保留原 metadata。没有 `ebs.io/build-name` 的通用 Job 不强制要求这些字段；存量构建 Job 即使缺少包名标签，普通更新和状态更新仍允许，且不会自动回填。
 - Snapshot 的 `status.packageRepoStatuses` 由 Snapshot Controller 根据 `spec.packageRepos` 写入：`cloneURL` 记录 Git Server 客户端在同步确认后由 `clone_path` 生成的 `git-server:///git/...` 逻辑地址；包解析成功时记录 commitID，失败时记录包级 error。原始仓库地址始终从 `spec.packageRepos[].url` 读取，不在 status 中重复保存。创建请求不能直接设置该字段。Snapshot conditions 记录整体级异常。
-- 创建 Build 时，apiserver 使用同一次读取的 Project 校验目标 arch 属于 `spec.buildArches`，并以 `Project.spec.distro + Build.spec.arch` 检查 Config 镜像映射。Build 不包含 distro 字段。上述输入和 Config 映射检查均在申请非 single 目标占用之前完成；Project 不存在或读取失败时返回对应 API 错误，不创建 Build、不申请占用。
+- 创建 Build 时只读取一次 Project，选择 labels、`spec.distro`、`spec.buildArches`；仅 single 和 specified 额外读取 `spec.packageRepos.name` 用于集合校验，不依赖数组位置。校验目标 arch 属于工程，并以 `Project.spec.distro + Build.spec.arch` 检查 Config 镜像映射。Build 不包含 distro 字段。上述检查在申请非 single 目标占用之前完成；Project 不存在或读取失败时返回对应 API 错误，不创建 Build、不申请占用。
 - Build 必须包含 `buildType` 和非空的 `arch`；`packages` 的要求按下述构建类型区分。创建和普通更新时，`metadata.name` 必须为标准小写、带连字符的 UUID（`8-4-4-4-12`，不限定 v4）；缺失或格式非法返回 `422 Invalid`，错误字段为 `metadata.name`。UUID 格式校验不替代调用方对名称不复用的保证。
 - **单包 Git ref 覆盖**：`metadata.annotations["ebs.io/git-ref"]` 仅允许用于 `buildType=single` 且 `len(spec.packages)==1` 的 Build，按数组长度判断，不按去重后的数量判断；未设置该 annotation 的 single 仍允许多个包仓库。值必须非空、以 `refs/` 开头并符合完整 Git ref 名称规则，不接受 refspec、通配符、revision 表达式或前后空白，不自动规范化。违反类型、包数量或引用格式规则返回 `422 Invalid`，字段定位到该 annotation；包名是否存在复用下面的 Project 校验，不为同一请求重复读取 Project。准入只校验输入，不联网确认引用是否存在。
 - 普通 Build Update 比较旧、新 `ebs.io/git-ref` annotation 的键存在性和值，增加、删除或修改均返回 `422 Invalid`；PATCH 合并后的对象执行同一校验。`/status` 保留旧 metadata，不能绕过保护。其他 annotation 的更新规则不变。

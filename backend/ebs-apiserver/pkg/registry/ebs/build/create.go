@@ -101,7 +101,14 @@ func PrepareBuildInputs(configs, projects rest.Getter) func(context.Context, run
 		if !ok || name == "" {
 			return apierrors.NewBadRequest("project namespace is required")
 		}
-		parent, err := projects.Get(request.WithNamespace(ctx, ""), name, &metav1.GetOptions{})
+		checkPackages := build.Spec.BuildType == ebsv1.BuildTypeSingle || build.Spec.BuildType == ebsv1.BuildTypeSpecified
+		includes := []string{"data.metadata.labels", "data.spec.distro", "data.spec.buildArches"}
+		if checkPackages {
+			// Membership checks need only the name set, not array positions.
+			includes = append(includes, "data.spec.packageRepos.name")
+		}
+		projectCtx := esstore.WithSourceFilter(request.WithNamespace(ctx, ""), es.SourceFilter{Includes: includes})
+		parent, err := projects.Get(projectCtx, name, &metav1.GetOptions{})
 		if err != nil {
 			return err
 		}
@@ -122,7 +129,7 @@ func PrepareBuildInputs(configs, projects rest.Getter) func(context.Context, run
 			return apierrors.NewServiceUnavailable("invalid build-target Config content")
 		}
 		errs := validation.ValidateBuildTarget(build, project, &content)
-		if build.Spec.BuildType == ebsv1.BuildTypeSingle || build.Spec.BuildType == ebsv1.BuildTypeSpecified {
+		if checkPackages {
 			errs = append(errs, validation.ValidateBuildPackages(build, project)...)
 		}
 		if len(errs) > 0 {

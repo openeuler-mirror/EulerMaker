@@ -142,7 +142,31 @@ func TestFieldProjectionSourceFilter(t *testing.T) {
 		{path: "/apis/ebs/v1/builds?includeFields=metadata.name,status.phase,status.stage", want: es.SourceFilter{Includes: []string{"data.apiVersion", "data.kind", "data.metadata", "data.status.phase", "data.status.stage"}}, push: true},
 		{path: "/apis/ebs/v1/projects/demo/buildinfos/build-a?includeFields=status.phase,status.conditions,status.specResults", want: es.SourceFilter{Includes: []string{"data.apiVersion", "data.kind", "data.metadata", "data.status.conditions", "data.status.phase", "data.status.specResults"}}, push: true},
 		{path: "/apis/ebs/v1/oldjobs?includeFields=metadata,status.phase,status.endTime", want: es.SourceFilter{Includes: []string{"data.apiVersion", "data.kind", "data.metadata", "data.status.endTime", "data.status.phase"}}, push: true},
-		{path: "/apis/ebs/v1/projects?includeFields=spec.packageRepos.name", push: false},
+		{
+			path: "/apis/ebs/v1/projects/demo/builds?includeFields=metadata.labels,spec.buildType,spec.arch,spec.publish,status.phase,status.baseBuildRef",
+			want: es.SourceFilter{Includes: []string{"data.apiVersion", "data.kind", "data.metadata",
+				"data.spec.arch", "data.spec.buildType", "data.spec.publish", "data.status.baseBuildRef", "data.status.phase"}},
+			push: true,
+		},
+		{
+			path: "/apis/ebs/v1/projects/demo/snapshots/a?includeFields=spec.packageRepos.name,spec.packageRepos.url,status.packageRepoStatuses",
+			want: es.SourceFilter{Includes: []string{"data.apiVersion", "data.kind", "data.metadata", "data.spec.packageRepos", "data.status.packageRepoStatuses"}},
+			push: true,
+		},
+		{
+			path: "/apis/ebs/v1/projects/demo/rpmrepos?includeFields=metadata,status.repository.transition,status.release.phase,status.release.transition",
+			want: es.SourceFilter{Includes: []string{"data.apiVersion", "data.kind", "data.metadata",
+				"data.status.release.phase", "data.status.release.transition", "data.status.repository.transition"}},
+			push: true,
+		},
+		{
+			path: "/apis/ebs/v1/projects/demo/oldjobs?includeFields=metadata,spec.payload,status.phase,status.result",
+			want: es.SourceFilter{Includes: []string{"data.apiVersion", "data.kind", "data.metadata", "data.spec.payload", "data.status.phase", "data.status.result"}},
+			push: true,
+		},
+		{path: "/apis/ebs/v1/projects?includeFields=spec.distro,metadata.labels.ebs.io/project-type", push: false},
+		{path: "/apis/ebs/v1/projects/demo/buildinfos?includeFields=metadata,status.specResults.gcc", push: false},
+		{path: "/apis/ebs/v1/projects/demo/rpmrepos?includeFields=status.release.phase,status.repository.transition.inputs.jobName", push: false},
 		{path: "/apis/ebs/v1/projects?excludeFields=spec.packageRepos.name", push: false},
 	}
 	for _, tt := range tests {
@@ -155,6 +179,46 @@ func TestFieldProjectionSourceFilter(t *testing.T) {
 			got, push := projection.sourceFilter()
 			if push != tt.push || (push && !reflect.DeepEqual(got, tt.want)) {
 				t.Fatalf("filter = %#v, push = %t; want %#v, %t", got, push, tt.want, tt.push)
+			}
+		})
+	}
+}
+
+func TestSourceFilterMatchesFullRead(t *testing.T) {
+	for _, tc := range []struct {
+		query, full, filtered string
+	}{
+		{
+			query:    "includeFields=spec.packageRepos.url,status.phase&excludeFields=status.phase",
+			full:     `{"kind":"Snapshot","spec":{"defaultRef":"main","packageRepos":[{"name":"a"},{"name":"b","url":"b.git"}]},"status":{"phase":"Ready","packageRepoStatuses":{"a":{}}}}`,
+			filtered: `{"kind":"Snapshot","spec":{"packageRepos":[{"name":"a"},{"name":"b","url":"b.git"}]},"status":{"phase":"Ready"}}`,
+		},
+		{
+			query:    "includeFields=metadata.labels,spec.publish,status.baseBuildRef,status.endTime",
+			full:     `{"kind":"BuildList","metadata":{"continue":"next"},"items":[{"metadata":{"labels":{"ebs.io/key":"value"}},"spec":{"arch":"arch","publish":false},"status":{"phase":"Processing","endTime":null}}]}`,
+			filtered: `{"kind":"BuildList","metadata":{"continue":"next"},"items":[{"metadata":{"labels":{"ebs.io/key":"value"}},"spec":{"publish":false},"status":{"endTime":null}}]}`,
+		},
+		{
+			query:    "includeFields=status.repository.transition,status.release.phase",
+			full:     `{"kind":"RpmRepo","status":{"repository":{"repositoryUID":"id"},"release":{"phase":"Ready","contentURL":"url"}}}`,
+			filtered: `{"kind":"RpmRepo","status":{"release":{"phase":"Ready"}}}`,
+		},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			p, _, err := parseFieldProjection(httptest.NewRequest(http.MethodGet, "/apis/ebs/v1/?"+tc.query, nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := p.sourceFilter(); !ok {
+				t.Fatal("expected ES source filtering")
+			}
+			want, err := p.apply([]byte(tc.full))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := p.apply([]byte(tc.filtered))
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("projected response = %s, err = %v, want %s", got, err, want)
 			}
 		})
 	}
