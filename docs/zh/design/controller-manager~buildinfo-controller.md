@@ -991,7 +991,7 @@ type Client interface {
 }
 ```
 
-资源访问路径与用途统一见 B.1。HTTP 实现复用共享 client 的 `Get` / `GetWithFields` / `ListPage` / `ListProjectPage` / `Create` / `UpdateStatus` / `PostSubresource` 等能力；写请求使用对象 `metadata.resourceVersion` 触发乐观锁。Config 的业务内容由 apiserver 在创建、更新时完整校验，类型化适配方法负责读取、响应校验和反序列化，本轮新 Job 共享已解析配置。
+资源访问路径与用途统一见 B.1。HTTP 实现复用共享 client 的 `Get` / `GetWithFields` / `ListPage` / `ListProjectPageWithFields` / `Create` / `UpdateStatus` / `PostSubresource` 等能力；写请求使用对象 `metadata.resourceVersion` 触发乐观锁。Config 的业务内容由 apiserver 在创建、更新时完整校验，类型化适配方法负责读取、响应校验和反序列化，本轮新 Job 共享已解析配置。
 
 `ListJobs` 与 `ListOldJobs` 共用分页读取和响应校验；不传字段选择时返回完整对象。调谐回填的 Job LIST 和创建冲突、结果未知时的确认 GET 使用 `includeFields=metadata,spec.payload,status.phase,status.result`，保留来源、代次、最新 Job 判定与安装缺依赖信息。`cleanup.go` 按第 3 节的字段投影和完整分页规则组合清理目标，保留列表对象供条件写入使用。
 

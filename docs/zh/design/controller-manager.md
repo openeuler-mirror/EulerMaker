@@ -98,8 +98,8 @@ BuildInfo 的 spec 解析在 Controller Manager 容器内执行，当前没有�
 | 状态或数据 | 归属与用途 | 重启与恢复边界 |
 | --- | --- | --- |
 | 工作队列、dirty/processing、延迟入队与慢速退避记录 | 各 Controller 的进程内状态 | 不持久化；重启后由事件源重新发现对象，不恢复原队列顺序和重试计数 |
-| Watch cache、索引与 resourceVersion | Source 的只读本地视图 | 重新 List/Watch 建立，不能作为业务检查点或数据库备份 |
-| Polling 快照、最后成功时间、同步状态 | Source 检测变化和计算 readiness | 重新完整扫描；失败或不完整分页不能覆盖成功快照、推断删除 |
+| Watch cache 与 resourceVersion | Source 的只读本地视图 | 重新 List/Watch 建立，不能作为业务检查点或数据库备份 |
+| Polling 快照与最近成功时间 | Source 检测变化和计算 readiness | 重新完整扫描；失败或不完整分页不能覆盖成功快照、推断删除 |
 | 业务资源 spec/status、UID、resourceVersion | API Server 持久化，具体 Controller 按字段所有权读写 | 是对象身份、并发保护和业务恢复依据；同名不同 UID 不能沿用旧意图 |
 | 检查点、ownerReferences 与 finalizer | 保存在业务资源中，由资源所属 Controller 解释 | 进程停止不撤销已发出的任务，也不自动移除清理责任 |
 | 外部任务、源码与产物 | Git Server、Artifact Manager、Runner 等对应组件 | Manager 无法单独回滚或备份；恢复时按业务协议查询确认 |
@@ -201,7 +201,6 @@ type Source interface {
 type CachedSource interface {
     Source
     GetByKey(key string) (obj runtime.Object, exists bool, err error)
-    ByIndex(indexName, indexedValue string) ([]runtime.Object, error)
 }
 
 type ResourceEventHandler interface {
@@ -277,7 +276,7 @@ Manager 合并两个 Factory 的 `Sources`，只启动已被启用 Controller �
 
 ### 3.3 Job 和 Runner WatchSource
 
-`Job`、`Runner` 使用 `client-go` 的 Reflector/SharedIndexInformer 语义：
+`Job`、`Runner` 使用 `client-go` 的 Reflector/SharedInformer 语义：
 
 - 首次 List 成功并完成本地 cache 替换后，`HasSynced` 才可返回 true；
 - Watch 断开后从最近的 `resourceVersion` 恢复；版本过期时重新 List；
@@ -292,7 +291,7 @@ Manager 合并两个 Factory 的 `Sources`，只启动已被启用 Controller �
 
 #### 3.3.1 只读缓存接口
 
-Controller 只能通过 `CachedSource` 读取 WatchSource 的本地缓存，不得依赖 `*source.WatchSource` 具体类型，也不得直接取得 SharedIndexInformer、Indexer 或 Store。这样可以把缓存所有权、对象复制和同步状态检查统一留在 Source 内部。
+Controller 只能通过 `CachedSource` 读取 WatchSource 的本地缓存，不得依赖 `*source.WatchSource` 具体类型，也不得直接取得 SharedInformer、Indexer 或 Store。这样可以把缓存所有权、对象复制和同步状态检查统一留在 Source 内部。
 
 `GetByKey` 的 key 使用 `cache.MetaNamespaceKeyFunc` 约定：
 
@@ -306,60 +305,12 @@ cluster-scoped:   {name}
 - 命中时返回对象的 `DeepCopyObject()`、`true` 和 `nil`；
 - 未命中时返回 `nil`、`false` 和 `nil`，未命中不是错误；
 - Source 尚未完成首次同步时返回 `ErrCacheNotSynced`；
-- key 非法或底层 Indexer 读取失败时返回可包装的明确错误；
+- 底层 Store 读取失败时返回错误，缓存对象类型错误时明确报错；
 - 返回对象永远不与 informer cache 共享可变内存，Controller 可以安全地修改副本。
 
-`ByIndex` 用于按已经注册的索引读取对象：
+共享缓存只按主键查询，不维护命名空间索引。Job Controller 等需要反向查询的订阅者在事件处理器中维护自己的业务索引。
 
-- `indexName` 不存在时返回明确错误，不能退化为全量扫描；
-- 没有匹配对象时返回非 nil 空切片和 nil；
-- 返回列表及其中每个对象都是新的副本；
-- 返回顺序不构成接口保证，调用方需要稳定顺序时自行排序；
-- Source 尚未完成首次同步时同样返回 `ErrCacheNotSynced`。
-
-```go
-var ErrCacheNotSynced = errors.New("source cache has not synced")
-
-func (s *WatchSource) GetByKey(key string) (runtime.Object, bool, error) {
-    if !s.HasSynced() {
-        return nil, false, ErrCacheNotSynced
-    }
-    obj, exists, err := s.informer.GetIndexer().GetByKey(key)
-    if err != nil || !exists {
-        return nil, exists, err
-    }
-    value, ok := obj.(runtime.Object)
-    if !ok {
-        return nil, false, fmt.Errorf("cached object %T is not runtime.Object", obj)
-    }
-    return value.DeepCopyObject(), true, nil
-}
-
-func (s *WatchSource) ByIndex(indexName, indexedValue string) ([]runtime.Object, error) {
-    if !s.HasSynced() {
-        return nil, ErrCacheNotSynced
-    }
-    values, err := s.informer.GetIndexer().ByIndex(indexName, indexedValue)
-    if err != nil {
-        return nil, err
-    }
-    result := make([]runtime.Object, 0, len(values))
-    for _, obj := range values {
-        value, ok := obj.(runtime.Object)
-        if !ok {
-            return nil, fmt.Errorf("cached object %T is not runtime.Object", obj)
-        }
-        result = append(result, value.DeepCopyObject())
-    }
-    return result, nil
-}
-```
-
-以上代码表达接口语义；实际实现需要为错误补充 Source 名称、key 或索引上下文。读取期间只持有 Indexer 自身的读锁，不得调用 API、Handler 或业务代码。
-
-首版 WatchSource 固定注册 `cache.NamespaceIndex`。业务 Controller 若需要其他反向关系，应像 Job Controller 一样在事件处理器中维护自己的并发安全索引；首版不开放运行时动态注册 Indexer，避免共享 Source 的索引名称冲突和启动竞态。
-
-WatchSource 在 `Run` 内启动底层 SharedIndexInformer 并等待 context 取消。List/Watch 临时失败交由 Reflector 的退避和 relist 机制恢复，普通 Watch 断线不导致 `Run` 返回错误。与 Kubernetes informer 一致，首次同步后 `Ready` 保持 true；底层 Reflector 没有把安静但健康的 Watch 与断连重试区分为可靠的 stale 信号，因此不对 WatchSource 应用时间阈值。仅当 informer 主 goroutine 在 context 未取消时意外结束，`Run` 才返回带 Source 名称的不可恢复错误。
+WatchSource 在 `Run` 中直接运行 SharedInformer，`HasSynced` 和 `Ready` 复用 informer 的首次同步状态。临时 List/Watch 失败由 Reflector 退避重试或重新 List，普通断连不改变首次同步状态，也不按时间判定陈旧。context 取消时正常退出；未取消时 informer 意外退出则返回带 Source 名称的错误。
 
 <a id="44-非-watch-资源-pollingsource"></a>
 
@@ -383,32 +334,18 @@ type ListFunc func(
 ) (ListPage, error)
 ```
 
-`PollingSourceFactory` 从共享 API Client 构造 `ListFunc`。Source 在每一页请求中保留注册时指定的 `labelSelector` 和 `fieldSelector`，使用响应中的 `continue` 请求下一页，直到返回空 token；`limit` 默认 500，可配置。Build/BuildInfo/RpmRepo/Snapshot 轮询 List 使用 `includeFields=metadata`，仅用于事件映射；Worker 的 GET 仍读取完整对象。Job 历史摘要 List 的投影规则见共享 Client 契约，其余资源不设置 `includeFields`。对象元数据统一通过 `meta.Accessor` 读取，无法读取 name、namespace、UID 或 resourceVersion 的对象使整轮扫描失败。
+每一页保留注册时的 `labelSelector` 和 `fieldSelector`，使用响应中的 `continue` 请求下一页，直到 token 为空。`limit` 默认 500，可配置。Build、BuildInfo、RpmRepo 和 Snapshot 轮询使用 `includeFields=metadata`，仅用于事件映射。
 
-PollingSource 每轮执行：
+1. API Client 为每次请求单独解码 List，`ListFunc` 将对象所有权交给扫描循环，后续请求不得复用或修改这些对象。分页提取和构建快照不再复制对象。
+2. 仅扫描循环持有快照。通过 `meta.Accessor` 读取元数据；无法访问元数据、缺少 name、UID 或 resourceVersion、同轮出现重复 key 均为不可恢复的数据错误。分页请求失败不替换旧快照、不发事件、不刷新成功时间。
+3. 全部分页成功后替换快照，按 key 和 UID 与上一轮比较。进入或离开过滤范围分别发 Add 或 Delete；同名换 UID 先发旧对象 Delete，再发新对象 Add。相同 UID 每轮都发 Update，即使 resourceVersion 未变化，以便补偿遗漏事件。分发时对每个订阅者单独深拷贝新旧对象。
+4. 分发完成后原子记录最近成功时间，供 `HasSynced` 和 `Ready` 判断。空列表也算成功。
 
-1. 调用 List 获取全量对象并处理分页；
-2. 用 `UID` 标识对象身份，用 `resourceVersion` 判断同一对象是否变化；
-3. 与上一次成功快照比较，产生 Add、Update 和 Delete 通知；
-4. 原子替换本地只读快照；
-5. 记录成功时间并等待下一轮。
+临时 List 错误按独立的指数退避持续重试，超过陈旧阈值时 `Ready` 返回 false，`HasSynced` 保持首次同步结果。完整扫描成功后恢复就绪和正常轮询周期。取消 context 时停止等待，进行中的 HTTP 请求使用同一 context。轮询通知不提供 Watch 的实时性保证。
 
-约束如下：
+默认轮询周期为 10 秒。相同资源和过滤条件的订阅者共享一个数据源，启动前使用同一把锁冻结订阅列表和最短轮询周期。上轮扫描完成后才开始等待下一轮，不并发扫描。
 
-- 首次完整 List 成功后 `HasSynced` 才返回 true；空列表也是一次成功同步；
-- 任一分页失败则整轮失败，不替换快照，也不产生 Delete 通知；
-- 同名对象 UID 改变必须表现为旧对象 Delete 和新对象 Add；
-- 快照内对象必须 DeepCopy，禁止订阅方修改；
-- 每次成功扫描可以选择对全部对象产生周期 resync 通知，默认开启，以修复遗漏事件和外部副作用；
-- List 失败按独立的指数退避重试，成功后恢复正常轮询周期；
-- `ctx` 取消必须中止等待和后续扫描；已经发出的 HTTP 请求必须携带该 context；
-- PollingSource 不能把轮询结果称为 Watch 事件，也不能提供强实时性保证。
-
-PollingSource 对临时 List 失败持续退避重试；超过 stale threshold 时将 readiness 置为 false，成功完成一轮扫描后恢复。临时失败不终止 `Run`，且不得用失败或不完整的 List 结果覆盖旧快照。只有固定配置错误、响应无法按契约解析，或者轮询主循环在 context 未取消时意外结束，`Run` 才返回不可恢复错误。
-
-默认轮询周期为 10 秒，允许按资源和 Controller 配置。相同资源和过滤条件的共享 PollingSource 使用所有订阅者要求的最短周期，避免重复 List。同一 Source 不允许并发执行两轮扫描；上一次扫描完成后才计算下一次等待时间。对象进入过滤范围产生 Add，匹配期间发生变化产生 Update，离开过滤范围产生 Delete。
-
-对于非 Watch 资源，Worker 收到 key 后应通过 API `Get` 读取最新对象；PollingSource 快照只用于变化检测、索引和事件映射，不作为业务写入的并发前提。若 API 不提供对应 Get，业务 Controller 才可读取快照，并必须在设计中明确其最终一致性限制。
+Worker 收到 key 后通过 API GET 按需读取最新字段。轮询快照不对外提供查询，不能作为业务写入的并发前提。
 
 <a id="5-workqueue-与-worker"></a>
 
@@ -508,9 +445,9 @@ type DeletePreconditions struct {
 
 共享接口的完整签名见 [apiserver client](../../../backend/controller-manager/pkg/clients/apiserver/client.go)。它提供分页 List、字段投影 GET、Watch 解析、Create/Update/UpdateStatus、子资源 POST 和条件 DELETE；业务适配器只暴露自身需要的方法。
 
-`ListPage` 读取资源的集群范围集合路径；`ListProjectPage` 仅接受 namespace-scoped 资源和非空 Project，并读取 `/projects/{project}/{resource}`。两者都完整传递分页和 selector 相关的 `ListOptions`。
+`ListPage` 读取资源的集群范围集合路径；`ListProjectPageWithFields` 仅接受 namespace-scoped 资源和非空 Project，并读取 `/projects/{project}/{resource}`。两者都完整传递分页和 selector 相关的 `ListOptions`。
 
-Job 的集群范围 `ListPage` 用于历史清理，投影 `metadata,status.phase,status.endTime`；Project-scoped Job List 仍返回完整对象。Job 的 Watch 初始 List 和增量 Watch 均过滤掉 `Succeeded`、`Failed`、`Aborted`，不缓存历史对象。历史清理独立按日分页执行，见 Job Controller 设计。
+Job 的集群范围 `ListPage` 用于历史清理，投影 `metadata,status.phase,status.endTime`；Project 范围内的 Job List 按调用方指定的字段投影，未指定时返回完整对象。Job 的 Watch 初始 List 和增量 Watch 均过滤掉 `Succeeded`、`Failed`、`Aborted`，不缓存历史对象。历史清理独立按日分页执行，见 Job Controller 设计。
 
 namespace-scoped 写资源要求 `namespace` 非空；cluster-scoped 写资源要求为空。`name`、GVR、对象类型和删除前置条件必须在发起请求前校验。Create 请求对象的 namespace 必须与目标一致，并且不得预填 UID 或 resourceVersion；Update 请求必须携带服务端返回的 UID 和 resourceVersion。首版 Controller 发起的删除必须同时提供非空 UID 和 resourceVersion，不提供无条件删除接口。
 
@@ -714,7 +651,8 @@ PollingSource 的有效 stale threshold 为 `max(--source-stale-threshold, 3 × 
 - panic 恢复和 Controller 意外退出；
 - tombstone Delete；
 - Polling 首次空列表同步；
-- Polling Add/Update/Delete、UID 替换、完整分页、分页失败不覆盖快照和单轮串行；
+- Polling 串行分页、同版本 Update、同名 UID 替换、订阅者副本隔离；
+- 分页失败不派发事件或覆盖快照，陈旧后完整扫描恢复就绪；
 - 停止时不再入队并等待 Worker 退出；
 - shutdown timeout 由 Manager 统一执行；
 - readiness 随初始化和同步状态变化。

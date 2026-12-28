@@ -3,7 +3,6 @@ package source
 import (
 	"context"
 	"fmt"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -11,16 +10,20 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 type ListPage struct {
 	Items                     []runtime.Object
 	Continue, ResourceVersion string
 }
+
+// ListFunc transfers ownership of each page's objects to the caller.
+// Subsequent calls must not reuse their backing storage.
 type ListFunc func(context.Context, schema.GroupVersionResource, metav1.ListOptions) (ListPage, error)
 
 // PollingIncludeFields returns only fields needed by polling event handlers.
-// Reconcile workers fetch the complete object with a separate GET.
+// Reconcile workers fetch the fields they need with a separate GET.
 func PollingIncludeFields(gvr schema.GroupVersionResource) string {
 	switch gvr {
 	case BuildsGVR, BuildInfosGVR, RpmReposGVR, SnapshotsGVR:
@@ -31,9 +34,10 @@ func PollingIncludeFields(gvr schema.GroupVersionResource) string {
 }
 
 type pollingEntry struct {
-	uid, resourceVersion string
-	object               runtime.Object
+	uid    types.UID
+	object runtime.Object
 }
+
 type pollingDataError struct{ err error }
 
 func (e *pollingDataError) Error() string { return e.err.Error() }
@@ -43,14 +47,11 @@ type PollingSource struct {
 	gvr           schema.GroupVersionResource
 	name          string
 	subscriptions subscriptions
-	configMu      sync.Mutex
 	period, stale time.Duration
 	pageSize      int64
 	listOptions   metav1.ListOptions
 	list          ListFunc
-	snapshotMu    sync.RWMutex
 	snapshot      map[string]pollingEntry
-	synced        atomic.Bool
 	lastSuccess   atomic.Int64
 }
 
@@ -58,40 +59,40 @@ func NewPollingSource(gvr schema.GroupVersionResource, period time.Duration, pag
 	if gvr.Empty() || period <= 0 || pageSize <= 0 || stale <= 0 || list == nil {
 		return nil, fmt.Errorf("valid GVR, period, page size, stale threshold and list function are required")
 	}
-	if minimum := 3 * period; stale < minimum {
-		stale = minimum
-	}
-	return &PollingSource{gvr: gvr, name: pollingSourceName(gvr, listOptions), period: period, stale: stale, pageSize: pageSize, listOptions: listOptions, list: list, snapshot: make(map[string]pollingEntry)}, nil
+	return &PollingSource{
+		gvr:         gvr,
+		name:        pollingSourceName(gvr, listOptions),
+		period:      period,
+		stale:       max(stale, 3*period),
+		pageSize:    pageSize,
+		listOptions: listOptions,
+		list:        list,
+	}, nil
 }
+
 func (s *PollingSource) Name() string { return s.name }
+
 func (s *PollingSource) AddEventHandler(handler ResourceEventHandler) error {
 	return s.subscriptions.add(handler)
 }
-func (s *PollingSource) HasSynced() bool { return s.synced.Load() }
+
+func (s *PollingSource) HasSynced() bool { return s.lastSuccess.Load() != 0 }
+
 func (s *PollingSource) Ready() bool {
-	if !s.HasSynced() {
-		return false
-	}
-	return time.Since(time.Unix(0, s.lastSuccess.Load())) <= s.stale
+	last := s.lastSuccess.Load()
+	return last != 0 && time.Since(time.Unix(0, last)) <= s.stale
 }
+
 func (s *PollingSource) shortenPeriod(period time.Duration) error {
 	if period <= 0 {
 		return fmt.Errorf("poll period must be positive")
 	}
-	s.subscriptions.mu.RLock()
-	started := s.subscriptions.started
-	s.subscriptions.mu.RUnlock()
-	if started {
+	s.subscriptions.mu.Lock()
+	defer s.subscriptions.mu.Unlock()
+	if s.subscriptions.started {
 		return ErrSourceStarted
 	}
-	s.configMu.Lock()
-	defer s.configMu.Unlock()
-	if period < s.period {
-		s.period = period
-		if minimum := 3 * period; s.stale < minimum {
-			s.stale = minimum
-		}
-	}
+	s.period = min(s.period, period)
 	return nil
 }
 
@@ -100,15 +101,12 @@ func (s *PollingSource) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	s.configMu.Lock()
-	period := s.period
-	s.configMu.Unlock()
 	backoff := time.Second
 	for {
 		err = s.scan(ctx, handlers)
 		if err == nil {
 			backoff = time.Second
-			if !waitContext(ctx, period) {
+			if !waitContext(ctx, s.period) {
 				return nil
 			}
 			continue
@@ -122,15 +120,12 @@ func (s *PollingSource) Run(ctx context.Context) error {
 		if !waitContext(ctx, backoff) {
 			return nil
 		}
-		backoff *= 2
-		if backoff > period {
-			backoff = period
-		}
+		backoff = min(backoff*2, s.period)
 	}
 }
 
 func (s *PollingSource) scan(ctx context.Context, handlers []ResourceEventHandler) error {
-	next := make(map[string]pollingEntry)
+	next := make(map[string]pollingEntry, len(s.snapshot))
 	continueToken := ""
 	for {
 		options := s.listOptions
@@ -158,20 +153,17 @@ func (s *PollingSource) scan(ctx context.Context, handlers []ResourceEventHandle
 			if _, exists := next[key]; exists {
 				return &pollingDataError{fmt.Errorf("duplicate key %s in %s list", key, s.name)}
 			}
-			next[key] = pollingEntry{uid: string(accessor.GetUID()), resourceVersion: accessor.GetResourceVersion(), object: obj.DeepCopyObject()}
+			next[key] = pollingEntry{uid: accessor.GetUID(), object: obj}
 		}
 		if page.Continue == "" {
 			break
 		}
 		continueToken = page.Continue
 	}
-	s.snapshotMu.Lock()
 	old := s.snapshot
 	s.snapshot = next
-	s.snapshotMu.Unlock()
 	s.dispatch(old, next, handlers)
 	s.lastSuccess.Store(time.Now().UnixNano())
-	s.synced.Store(true)
 	return nil
 }
 
@@ -195,12 +187,13 @@ func (s *PollingSource) dispatch(old, next map[string]pollingEntry, handlers []R
 		})
 	}
 }
+
 func (s *PollingSource) notify(handlers []ResourceEventHandler, fn func(ResourceEventHandler)) {
 	for index, handler := range handlers {
-		i, h := index, handler
-		safeCall(s.name, i, func() { fn(h) })
+		safeCall(s.name, index, func() { fn(handler) })
 	}
 }
+
 func waitContext(ctx context.Context, delay time.Duration) bool {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()

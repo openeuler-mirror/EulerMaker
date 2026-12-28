@@ -69,7 +69,7 @@ func main() {
 func runControllers(ctx context.Context, o options.Options, apiClient *apiserver.Client, healthServer *health.Server) error {
 	watchFactory := source.NewWatchSourceFactory(func(gvr schema.GroupVersionResource) (source.WatchResource, error) {
 		return apiClient.ResolveWatch(ctx, gvr)
-	}, o.Source.ResyncPeriod, o.Source.SourceStaleThreshold)
+	}, o.Source.ResyncPeriod)
 	pollingFactory := source.NewPollingSourceFactory(apiClient.ListPage, int64(o.Source.PollPageSize), o.Source.SourceStaleThreshold)
 	services := serviceconfig.New(apiClient, gitserver.Config{Timeout: o.GitServer.Timeout, Retries: o.GitServer.Retries, CacheTTL: o.GitServer.CacheTTL})
 	initializers := map[string]manager.InitFunc{

@@ -15,7 +15,6 @@ var (
 	ErrSourceStarted    = errors.New("source already started")
 	ErrWatchUnsupported = errors.New("resource does not support watch")
 	ErrCacheNotSynced   = errors.New("source cache is not synced")
-	ErrIndexNotFound    = errors.New("source index does not exist")
 )
 
 type ResourceEventHandler interface {
@@ -35,11 +34,13 @@ func (f ResourceEventHandlerFuncs) OnAdd(obj runtime.Object) {
 		f.AddFunc(obj)
 	}
 }
+
 func (f ResourceEventHandlerFuncs) OnUpdate(oldObj, newObj runtime.Object) {
 	if f.UpdateFunc != nil {
 		f.UpdateFunc(oldObj, newObj)
 	}
 }
+
 func (f ResourceEventHandlerFuncs) OnDelete(obj runtime.Object) {
 	if f.DeleteFunc != nil {
 		f.DeleteFunc(obj)
@@ -57,11 +58,10 @@ type Source interface {
 type CachedSource interface {
 	Source
 	GetByKey(string) (runtime.Object, bool, error)
-	ByIndex(string, string) ([]runtime.Object, error)
 }
 
 type subscriptions struct {
-	mu       sync.RWMutex
+	mu       sync.Mutex
 	started  bool
 	handlers []ResourceEventHandler
 }
@@ -86,7 +86,7 @@ func (s *subscriptions) start() ([]ResourceEventHandler, error) {
 		return nil, ErrSourceStarted
 	}
 	s.started = true
-	return append([]ResourceEventHandler(nil), s.handlers...), nil
+	return s.handlers, nil
 }
 
 func safeCall(sourceName string, index int, fn func()) {

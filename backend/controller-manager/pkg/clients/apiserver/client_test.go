@@ -76,15 +76,6 @@ func TestResourceObjectsAndListPages(t *testing.T) {
 			if itemMeta.GetName() != "item" || itemMeta.GetLabels()["key"] != "original" {
 				t.Fatalf("unexpected item: %+v", page.Items[0])
 			}
-			itemMeta.GetLabels()["key"] = "changed"
-			unchanged, err := listPage(list)
-			if err != nil {
-				t.Fatal(err)
-			}
-			originalMeta, err := apiMeta.Accessor(unchanged.Items[0])
-			if err != nil || originalMeta.GetLabels()["key"] != "original" {
-				t.Fatalf("list item shares mutable labels with page: %v", err)
-			}
 			if err := apiMeta.SetList(list, nil); err != nil {
 				t.Fatal(err)
 			}
@@ -101,7 +92,7 @@ func TestListScripts(t *testing.T) {
 		if r.Method != http.MethodGet || r.URL.Path != "/apis/ebs/v1/scripts" || r.URL.Query().Get("continue") != "cursor" {
 			t.Fatalf("request=%s %s", r.Method, r.URL)
 		}
-		return jsonResponse(r, []byte(`{"apiVersion":"ebs/v1","kind":"ScriptList","metadata":{"continue":"next","resourceVersion":"123"},"items":[{"metadata":{"name":"rpmbuild"},"spec":{"content":"echo build"}}]}`)), nil
+		return jsonResponse(r, []byte(`{"apiVersion":"ebs/v1","kind":"ScriptList","metadata":{"continue":"next","resourceVersion":"123"},"items":[{"metadata":{"name":"rpmbuild","labels":{"key":"original"}},"spec":{"content":"echo build"}}]}`)), nil
 	})
 	client, err := New(testRESTConfig(transport), time.Second)
 	if err != nil {
@@ -114,6 +105,11 @@ func TestListScripts(t *testing.T) {
 	script, ok := page.Items[0].(*ebsv1.Script)
 	if !ok || script.Name != "rpmbuild" || script.Spec.Content != "echo build" {
 		t.Fatalf("script=%+v", page.Items[0])
+	}
+	script.Labels["key"] = "changed"
+	again, err := client.ListPage(context.Background(), source.ScriptsGVR, metav1.ListOptions{Continue: "cursor"})
+	if err != nil || len(again.Items) != 1 || again.Items[0].(*ebsv1.Script).Labels["key"] != "original" {
+		t.Fatalf("list requests must return independent items: page=%+v err=%v", again, err)
 	}
 }
 
@@ -442,18 +438,11 @@ func TestListProjectPageUsesScopedPathAndOptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = client.ListProjectPage(context.Background(), schema.GroupVersionResource{Group: "ebs", Version: "v1", Resource: "jobs"}, "project", metav1.ListOptions{
-		LabelSelector: "team=a", FieldSelector: "status.phase=Pending", Continue: "next", Limit: 25,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	includeFields = "metadata"
-	_, err = client.ListProjectPageWithFields(context.Background(), source.JobsGVR, "project", metav1.ListOptions{
-		LabelSelector: "team=a", FieldSelector: "status.phase=Pending", Continue: "next", Limit: 25,
-	}, includeFields)
-	if err != nil {
-		t.Fatal(err)
+	options := metav1.ListOptions{LabelSelector: "team=a", FieldSelector: "status.phase=Pending", Continue: "next", Limit: 25}
+	for _, includeFields = range []string{"", "metadata"} {
+		if _, err := client.ListProjectPageWithFields(context.Background(), source.JobsGVR, "project", options, includeFields); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -462,7 +451,7 @@ func TestListProjectPageRejectsClusterScopedResource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = client.ListProjectPage(context.Background(), schema.GroupVersionResource{Group: "ebs", Version: "v1", Resource: "runners"}, "project", metav1.ListOptions{})
+	_, err = client.ListProjectPageWithFields(context.Background(), source.RunnersGVR, "project", metav1.ListOptions{}, "")
 	if err == nil {
 		t.Fatal("project-scoped Runner List was accepted")
 	}

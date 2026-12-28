@@ -818,7 +818,7 @@ type Client interface {
 }
 ```
 
-Reuse shared Get/GetWithFields/ListPage/ListProjectPage/Create/UpdateStatus/PostSubresource capabilities and object resourceVersion for optimistic locking. Apiserver validates Config business content on creation/update; typed adapters read, validate responses, and deserialize. New Jobs in a round share parsed configuration.
+Reuse shared Get/GetWithFields/ListPage/ListProjectPageWithFields/Create/UpdateStatus/PostSubresource capabilities and object resourceVersion for optimistic locking. Apiserver validates Config business content on creation/update; typed adapters read, validate responses, and deserialize. New Jobs in a round share parsed configuration.
 
 ListJobs/ListOldJobs share pagination/response validation and return full objects without field selection. Job backfill LIST and confirmation GET after creation conflicts or unknown writes use `includeFields=metadata,spec.payload,status.phase,status.result` to retain source identity, generation, latest Job ordering and missing install dependencies. cleanup.go uses 7.1's projections and complete pagination, retaining listed objects for conditional writes. Cleanup reuses AbortJob with listed Project/name/UID and reason=BuildDeleted, including response identity/terminal validation; relist next round to confirm terminal state before deletion. Failed/Unknown abort retains the cleanup finalizer.
 

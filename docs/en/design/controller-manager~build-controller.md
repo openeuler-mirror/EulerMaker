@@ -70,7 +70,7 @@ Snapshot/BuildInfo/RpmRepo         reconcile (package-local Client) ──▶ eb
 **Framework interfaces and registration**
 
 - Inject the paginated List fieldSelector through `PollingSourceFactory.ForResource(gvr, period, options)`.
-- Use the shared client's `ListProjectPage` and `Create` for project-scoped listing and child creation.
+- Use the shared client's `ListProjectPageWithFields` and `Create` for project-scoped listing and child creation.
 - Register `build.Initializer(...)` in the `initializers` map in `backend/controller-manager/cmd/controller-manager/main.go`.
 
 ### 2.3 PollingSource assembly semantics
@@ -678,7 +678,7 @@ Deletion reuses GetBuildInfo, GetSnapshot, GetRpmRepo and GetBuildResult, adding
 - Build status: `PUT /apis/ebs/v1/projects/{project}/builds/{name}/status`.
 - Incremental seeds: `PUT /apis/ebs/v1/projects/{project}/builds/{name}` updates only Pending Build.spec.packages under resourceVersion optimistic locking; packages freeze after Prepared.
 
-The HTTP adapter reuses the shared client's Get / ListProjectPage / Create / Update / UpdateStatus. Write requests use object metadata.resourceVersion for optimistic locking.
+The HTTP adapter reuses the shared client's Get / ListProjectPageWithFields / Create / Update / UpdateStatus. Write requests use object metadata.resourceVersion for optimistic locking.
 
 ### A.3 Fake
 

@@ -53,7 +53,6 @@ func (s *fakeCachedSource) GetByKey(key string) (runtime.Object, bool, error) {
 	}
 	return obj.DeepCopyObject(), true, nil
 }
-func (s *fakeCachedSource) ByIndex(string, string) ([]runtime.Object, error) { return nil, nil }
 func (s *fakeCachedSource) set(key string, obj runtime.Object) {
 	s.mu.Lock()
 	s.objects[key] = obj
