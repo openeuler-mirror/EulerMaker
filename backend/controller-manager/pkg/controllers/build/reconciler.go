@@ -30,7 +30,7 @@ func (c *Controller) sync(ctx context.Context, key string) (controller.Reconcile
 	if !ok {
 		return controller.ReconcileResult{}, controller.NewPermanentError(fmt.Errorf("invalid Build key %q", key))
 	}
-	build, err := c.client.GetBuild(ctx, project, name)
+	build, err := c.client.GetBuild(ctx, project, name, fullBuildFields)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return controller.ReconcileResult{}, nil

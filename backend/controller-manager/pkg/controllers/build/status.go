@@ -120,7 +120,7 @@ func (r *reconciler) commit(intent writeIntent) (bool, controller.ReconcileResul
 	if err := r.ctx.Err(); err != nil {
 		return false, controller.ReconcileResult{}, err
 	}
-	latest, err := r.controller.client.GetBuild(r.ctx, r.project, r.current.Name)
+	latest, err := r.controller.client.GetBuild(r.ctx, r.project, r.current.Name, fullBuildFields)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return false, controller.ReconcileResult{}, nil
@@ -160,7 +160,7 @@ func (r *reconciler) handleWriteError(intent writeIntent, err error) (bool, cont
 	switch writeErr.Outcome {
 	case clientpkg.WriteUnknown:
 		statusUpdateUnknowns.Inc()
-		latest, getErr := r.controller.client.GetBuild(r.ctx, r.project, r.current.Name)
+		latest, getErr := r.controller.client.GetBuild(r.ctx, r.project, r.current.Name, fullBuildFields)
 		if apierrors.IsNotFound(getErr) {
 			return false, controller.ReconcileResult{}, nil
 		}

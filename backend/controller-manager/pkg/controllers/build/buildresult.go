@@ -49,7 +49,8 @@ func (r *reconciler) resultBaseline(metadataOnly bool) (*ebsv1.BuildResult, stri
 	if ref == nil || ref.Name == "" {
 		return nil, ReasonBuildResultMissing, nil
 	}
-	base, err := r.controller.client.GetBuild(r.ctx, r.project, ref.Name)
+	base, err := r.controller.client.GetBuild(r.ctx, r.project, ref.Name,
+		"metadata,spec.buildType,spec.arch,spec.publish,status.phase,status.stage")
 	if namedNotFound(err, source.BuildsGVR, ref.Name) {
 		return nil, ReasonBuildResultMissing, nil
 	}
@@ -71,18 +72,6 @@ func (r *reconciler) resultBaseline(metadataOnly bool) (*ebsv1.BuildResult, stri
 		return nil, ReasonBuildResultInvalid, nil
 	}
 	return result, "", nil
-}
-
-func (r *reconciler) failResultBaseline(reason string) (controller.ReconcileResult, error) {
-	target := r.current.DeepCopy()
-	target.Status.Phase = ebsv1.BuildFailed
-	target.Status.EndTime = r.now
-	conditions, intent := r.withCondition(target.Status.Conditions, ConditionBuildSucceed, metav1.ConditionFalse, reason)
-	target.Status.Conditions = conditions
-	return r.apply(target, writeIntent{
-		uid: target.UID, phase: target.Status.Phase, setEndTime: true, endTime: r.now,
-		setConditions: true, conditions: conditions, conditionIntents: []conditionIntent{intent},
-	}, controller.NewPermanentError(fmt.Errorf("%s: Build %s baseline %q", reason, r.key, target.Status.BaseBuildRef.Name)))
 }
 
 func (r *reconciler) ensureBuildResult() (outcome ensureOutcome) {
@@ -122,7 +111,7 @@ func (r *reconciler) ensureBuildResult() (outcome ensureOutcome) {
 
 func (r *reconciler) createBuildResult(expected *ebsv1.BuildResult) (*ebsv1.BuildResult, ensureOutcome) {
 	client, build := r.controller.client, r.current
-	latest, err := client.GetBuild(r.ctx, r.project, build.Name)
+	latest, err := client.GetBuild(r.ctx, r.project, build.Name, "metadata,status.phase,status.stage")
 	if namedNotFound(err, source.BuildsGVR, build.Name) {
 		return nil, ensureOutcome{}
 	}
@@ -159,7 +148,7 @@ func (r *reconciler) createBuildResult(expected *ebsv1.BuildResult) (*ebsv1.Buil
 
 func (r *reconciler) expectedBuildResult() (*ebsv1.BuildResult, error) {
 	build := r.current
-	info, err := r.controller.client.GetBuildInfo(r.ctx, r.project, build.Name)
+	info, err := r.controller.client.GetBuildInfo(r.ctx, r.project, build.Name, buildInfoResultFields)
 	if err != nil {
 		return nil, classifyReadError(err)
 	}
@@ -178,7 +167,7 @@ func (r *reconciler) expectedBuildResult() (*ebsv1.BuildResult, error) {
 		if reason != "" {
 			return nil, controller.NewPermanentError(errors.New(reason))
 		}
-		snapshot, err = r.controller.client.GetResultSnapshot(r.ctx, r.project, build.Name)
+		snapshot, err = r.controller.client.GetSnapshot(r.ctx, r.project, build.Name, "metadata,status.phase,spec.packageRepos.name")
 		if err != nil {
 			return nil, classifyReadError(err)
 		}

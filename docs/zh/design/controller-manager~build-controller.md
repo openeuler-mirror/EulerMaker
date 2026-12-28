@@ -175,7 +175,11 @@ Processing/build GET BuildInfo 或 Processing/publish GET RpmRepo 返回 NotFoun
 
 本版本不巡检前序子资源，不增加 annotation 或低频全链路检查；phase/stage 仅说明此前已完成相关步骤，不保证子资源现在仍存在。子 Controller 仍需检查自身运行时依赖。
 
-Snapshot 的创建需要先读 Project：仅当 Snapshot NotFound 时才 `GetProject(Build.metadata.namespace)`，并以同一返回对象的 `spec.defaultRef` 和按 B.2 筛选后的 `spec.packageRepos` 构造 Snapshot spec 后创建；已有 Snapshot 时不读 Project、不覆盖 spec。`GetProject` 返回 NotFound 时按永久错误处理，不创建子资源、不写 `Build.status`。
+只读请求通过 `includeFields` 按用途取字段，保留 metadata 用于核对身份、删除标记和版本。更新 Build 前及确认 Build 写入结果未知时仍读取完整 Build。
+
+- 创建 Snapshot 时从同一次 Project 读取中取得 `defaultRef`、`packageURLTemplate` 和 `packageRepos`（筛选见 B.2）；创建 BuildInfo 时只取 `distro`、`bootstrapRepos` 和 `buildPayload`。子资源已存在则不重读 Project；Project 缺失按永久错误处理，不创建子资源、不写 Build 状态。
+- 轮询 Snapshot 和 BuildInfo 只读 metadata 和阶段。仅 incremental 在 Snapshot Active 后补读仓库名、URL 和解析状态；汇总时在 BuildInfo Completed 后补读 `specResults`。补读必须核对 UID 和阶段，不拼接不同对象的数据。历史种子计算和 BuildResult 合并直接读取所需输入。
+- 查询最近发布的 Build、确认 RpmRepo/BuildInfo 是否存在和删除子资源时只取 metadata。继承过程仓只取仓库 UID 和内容地址，等待发布只取 `release.phase`，检查删除就绪只取 conditions（均保留 metadata）。
 
 <a id="七reconcile-流程"></a>
 
@@ -258,34 +262,10 @@ Build Controller 的增量种子比较从仅比较主包 commit，改为比较�
 ### 5.4 Processing/build
 
 - 按第 4 节 Processing/build 行读取 BuildInfo，缺失时按第 4 节写 Failed/build 并结束；存在且为 Pending/Processing 时等待。若 `BuildInfo.status.phase=Failed`，优先于 specResults 汇总，一次 status 写入 `Build.status.phase=Failed`、`stage=build`、`endTime` 与 `BuildSucceed=False/reason=BuildPayloadParseFailed`，message 使用同名固定短语；配置错误详情留在 BuildInfo 的 condition message。single 与非 single 均不进入 publish，不以已有成功 spec 或 `publish` 覆盖该结果；写入遵守第 7 节并发规则，不覆盖外部 Aborted。
-- 统一汇总规则（single 与非 single 共用）：`specResults` 非空，且全部条目的 `status == Succeeded` 才判定成功；构建集为空、任一结果缺失或非 `Succeeded` 均判定失败。结果不依赖 map 遍历顺序，目标 spec 的完整性由 B.4 的 Completed 契约保证。
-- 若 `Build.spec.buildType=single`：
-  - 结果汇总失败（build 或 install 非 Succeeded）：
-    - 写：
-      - `Build.status.phase=Failed`
-      - `Build.status.stage=build`
-      - `Build.status.endTime`
-      - `BuildSucceed=False/BuildFailed`
-  - 结果汇总成功（直接结束构建）：
-    - 写：
-      - `Build.status.phase=Success`
-      - `Build.status.stage=build`
-      - `Build.status.endTime`
-      - `BuildSucceed=True/BuildSucceeded`
-- 否则：
-  - 按上述汇总结果写 `BuildSucceed`：成功为 `True/BuildSucceeded`，失败为 `False/BuildFailed`。
-  - `BuildSucceed` 记录所有目标 spec 的构建与安装依赖是否全部成功，不作为发布门禁。
-  - 若 `Build.spec.publish=false`（跳过发布），写：
-    - `Build.status.phase=Success`（`BuildSucceed=True`）或 `Failed`（`BuildSucceed=False`）
-    - `Build.status.stage=build`
-    - `Build.status.endTime`
-    - `BuildSucceed`（取上一步计算结果）
-  - 否则写：
-    - `Build.status.stage=publish`
-    - `BuildSucceed`（取上一步计算结果）
-    - `Build.status.phase` 保持 `Processing`，等待 RpmRepo 发布收口。
-
-single 与非 single 的 `publish=false` 分支均不写 `PublishSucceed`，不等待发布收口；阶段入口的依赖读取与缺失处理仍遵循第 4 节。
+- 按 B.4 的 Completed 契约，`specResults` 必须非空且所有条目均为 `Succeeded` 才算成功。单次遍历，不排序；`Skipped` 不算成功，但不作为失败诊断。诊断取非成功、非跳过条目中字典序最小的键对应的 `specName`，名称缺失时用键；没有此类条目时留空。
+- 统一写入 `BuildSucceed`：成功为 `True/BuildSucceeded`，失败为 `False/BuildFailed`。
+  - single 或 `publish=false`：保持 `stage=build`，按汇总结果写 `phase=Success` 或 `Failed` 和 `endTime`，不写 `PublishSucceed`，不等待发布。
+  - 开启发布的非 single：无论汇总成功与否，保持 `phase=Processing`，转入 `stage=publish`，等待 RpmRepo 发布结果。
 
 <a id="75-processingpublish"></a>
 
@@ -481,7 +461,7 @@ BaseController 保证同一队列键 `{namespace}/{name}` 在任一时刻只由�
 
 本节的终态/删除中守卫适用于正常业务状态写入；删除 finalizer 的 metadata 更新使用 5.7 的专用确认条件，不能被该守卫提前跳过。
 
-Build、子控制器与外部中止流程都可能更新同一对象。本控制器必须：
+构建、发布和前置条件失败共用终态写入逻辑：保留当前 stage，一次提交 phase、endTime 和对应的 Condition。需要返回业务永久错误时，先确认终态写入成功；写入未确认时按原有冲突或异常恢复规则处理。
 
 - 每次 Build status 写入前，再 GET 最新 Build，与本轮入口 GET 后用于计算决策的对象比较；依次执行以下检查：
   - NotFound、UID 不同、已处于终态或 `metadata.deletionTimestamp` 非空：放弃本轮写入并结束旧周期，返回零值 + `nil`。
@@ -730,19 +710,18 @@ package build
 type Client interface {
     // Project 级资源读取
     // GetProject 读取 Project；用于构造 Snapshot 输入与 BuildInfo 的镜像解析、bootstrapRepos、buildPayload。
-    GetProject(ctx context.Context, project string) (*v1.Project, error)
+    GetProject(ctx context.Context, project, fields string) (*v1.Project, error)
     // GetBuildTargetContent 读取创建 BuildInfo 所需的镜像映射。
     GetBuildTargetContent(ctx context.Context) (*v1.BuildTargetContent, error)
-    GetBuild(ctx context.Context, project, name string) (*v1.Build, error)
+    GetBuild(ctx context.Context, project, name, fields string) (*v1.Build, error)
     // GetLastPublishedBuild 返回最后一个发布成功的 Build。
     // 项目作用域与过滤契约见 A.2。
     GetLastPublishedBuild(ctx context.Context, project, arch string) (*v1.Build, error)
     // incremental 在 Snapshot Active 后读取 baseBuildRef 指向的子资源，计算仓库和 spec 种子。
     UpdateBuild(ctx context.Context, obj *v1.Build) (*v1.Build, error)
-    GetSnapshot(ctx context.Context, project, name string) (*v1.Snapshot, error)
-    GetRpmRepo(ctx context.Context, project, name string) (*v1.RpmRepo, error)
-    GetBuildInfo(ctx context.Context, project, name string) (*v1.BuildInfo, error)
-    GetResultSnapshot(ctx context.Context, project, name string) (*v1.Snapshot, error)
+    GetSnapshot(ctx context.Context, project, name, fields string) (*v1.Snapshot, error)
+    GetRpmRepo(ctx context.Context, project, name, fields string) (*v1.RpmRepo, error)
+    GetBuildInfo(ctx context.Context, project, name, fields string) (*v1.BuildInfo, error)
     GetBuildResult(ctx context.Context, project, name string, metadataOnly bool) (*v1.BuildResult, error)
 
     // 子资源创建（create-only）

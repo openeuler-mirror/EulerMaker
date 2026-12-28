@@ -81,14 +81,14 @@ func (r *reconciler) ensureSnapshot() (*ebsv1.Snapshot, ensureOutcome) {
 	if err := r.ctx.Err(); err != nil {
 		return nil, ensureOutcome{err: err}
 	}
-	current, err := r.controller.client.GetSnapshot(r.ctx, r.project, r.current.Name)
+	current, err := r.controller.client.GetSnapshot(r.ctx, r.project, r.current.Name, phaseFields)
 	if err == nil {
 		return current, r.reuseExisting("Snapshot", current)
 	}
 	if !apierrors.IsNotFound(err) {
 		return nil, ensureOutcome{err: classifyReadError(err)}
 	}
-	project, err := r.controller.client.GetProject(r.ctx, r.project)
+	project, err := r.controller.client.GetProject(r.ctx, r.project, "metadata,spec.defaultRef,spec.packageURLTemplate,spec.packageRepos")
 	if err != nil {
 		return nil, ensureOutcome{err: classifyProjectError(err)}
 	}
@@ -100,7 +100,7 @@ func (r *reconciler) ensureSnapshot() (*ebsv1.Snapshot, ensureOutcome) {
 	if !confirm {
 		return nil, outcome
 	}
-	existing, err := r.controller.client.GetSnapshot(r.ctx, r.project, r.current.Name)
+	existing, err := r.controller.client.GetSnapshot(r.ctx, r.project, r.current.Name, phaseFields)
 	if err != nil {
 		return nil, confirmationReadError(err, outcome)
 	}
@@ -111,7 +111,7 @@ func (r *reconciler) ensureRpmRepo() (*ebsv1.RpmRepo, ensureOutcome) {
 	if err := r.ctx.Err(); err != nil {
 		return nil, ensureOutcome{err: err}
 	}
-	current, err := r.controller.client.GetRpmRepo(r.ctx, r.project, r.current.Name)
+	current, err := r.controller.client.GetRpmRepo(r.ctx, r.project, r.current.Name, "metadata")
 	if err == nil {
 		return current, r.reuseExisting("RpmRepo", current)
 	}
@@ -130,7 +130,7 @@ func (r *reconciler) ensureRpmRepo() (*ebsv1.RpmRepo, ensureOutcome) {
 	if !confirm {
 		return nil, outcome
 	}
-	existing, err := r.controller.client.GetRpmRepo(r.ctx, r.project, r.current.Name)
+	existing, err := r.controller.client.GetRpmRepo(r.ctx, r.project, r.current.Name, "metadata")
 	if err != nil {
 		return nil, confirmationReadError(err, outcome)
 	}
@@ -154,7 +154,8 @@ func (r *reconciler) baseRepository(ctx context.Context) (repositoryBase, error)
 	if reference == nil || reference.Name == "" {
 		return repositoryBase{}, nil
 	}
-	previous, err := r.controller.client.GetRpmRepo(ctx, r.project, reference.Name)
+	previous, err := r.controller.client.GetRpmRepo(ctx, r.project, reference.Name,
+		"metadata,status.repository.repositoryUID,status.repository.contentURL")
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return repositoryBase{}, ctxErr
@@ -185,14 +186,14 @@ func (r *reconciler) ensureBuildInfo() (*ebsv1.BuildInfo, ensureOutcome) {
 	if err := r.ctx.Err(); err != nil {
 		return nil, ensureOutcome{err: err}
 	}
-	current, err := r.controller.client.GetBuildInfo(r.ctx, r.project, r.current.Name)
+	current, err := r.controller.client.GetBuildInfo(r.ctx, r.project, r.current.Name, "metadata")
 	if err == nil {
 		return current, r.reuseExisting("BuildInfo", current)
 	}
 	if !apierrors.IsNotFound(err) {
 		return nil, ensureOutcome{err: classifyReadError(err)}
 	}
-	project, err := r.controller.client.GetProject(r.ctx, r.project)
+	project, err := r.controller.client.GetProject(r.ctx, r.project, "metadata,spec.distro,spec.bootstrapRepos,spec.buildPayload")
 	if err != nil {
 		return nil, ensureOutcome{err: classifyProjectError(err)}
 	}
@@ -217,7 +218,7 @@ func (r *reconciler) ensureBuildInfo() (*ebsv1.BuildInfo, ensureOutcome) {
 	if !confirm {
 		return nil, outcome
 	}
-	existing, err := r.controller.client.GetBuildInfo(r.ctx, r.project, r.current.Name)
+	existing, err := r.controller.client.GetBuildInfo(r.ctx, r.project, r.current.Name, "metadata")
 	if err != nil {
 		return nil, confirmationReadError(err, outcome)
 	}

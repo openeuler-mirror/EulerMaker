@@ -320,8 +320,8 @@ func (f *fakeAPI) commitBuild(request *ebsv1.Build) (*ebsv1.Build, error) {
 	return next.DeepCopy(), nil
 }
 
-func (f *fakeAPI) GetProject(_ context.Context, project string) (*ebsv1.Project, error) {
-	f.record("GetProject " + project)
+func (f *fakeAPI) GetProject(_ context.Context, project, fields string) (*ebsv1.Project, error) {
+	f.record("GetProject " + project + " " + fields)
 	if f.hooks.getProject != nil {
 		return f.hooks.getProject(project)
 	}
@@ -332,8 +332,8 @@ func (f *fakeAPI) GetProject(_ context.Context, project string) (*ebsv1.Project,
 	return value, nil
 }
 
-func (f *fakeAPI) GetBuild(_ context.Context, project, name string) (*ebsv1.Build, error) {
-	f.record("GetBuild " + key(project, name))
+func (f *fakeAPI) GetBuild(_ context.Context, project, name, fields string) (*ebsv1.Build, error) {
+	f.record("GetBuild " + key(project, name) + " " + fields)
 	if f.hooks.getBuild != nil {
 		return f.hooks.getBuild(project, name)
 	}
@@ -352,8 +352,8 @@ func (f *fakeAPI) GetLastPublishedBuild(_ context.Context, project, targetArch s
 	return nil, nil
 }
 
-func (f *fakeAPI) GetSnapshot(_ context.Context, project, name string) (*ebsv1.Snapshot, error) {
-	f.record("GetSnapshot " + key(project, name))
+func (f *fakeAPI) GetSnapshot(_ context.Context, project, name, fields string) (*ebsv1.Snapshot, error) {
+	f.record("GetSnapshot " + key(project, name) + " " + fields)
 	if f.hooks.getSnapshot != nil {
 		return f.hooks.getSnapshot(project, name)
 	}
@@ -364,8 +364,8 @@ func (f *fakeAPI) GetSnapshot(_ context.Context, project, name string) (*ebsv1.S
 	return value, nil
 }
 
-func (f *fakeAPI) GetRpmRepo(_ context.Context, project, name string) (*ebsv1.RpmRepo, error) {
-	f.record("GetRpmRepo " + key(project, name))
+func (f *fakeAPI) GetRpmRepo(_ context.Context, project, name, fields string) (*ebsv1.RpmRepo, error) {
+	f.record("GetRpmRepo " + key(project, name) + " " + fields)
 	if f.hooks.getRpmRepo != nil {
 		return f.hooks.getRpmRepo(project, name)
 	}
@@ -376,8 +376,8 @@ func (f *fakeAPI) GetRpmRepo(_ context.Context, project, name string) (*ebsv1.Rp
 	return value, nil
 }
 
-func (f *fakeAPI) GetBuildInfo(_ context.Context, project, name string) (*ebsv1.BuildInfo, error) {
-	f.record("GetBuildInfo " + key(project, name))
+func (f *fakeAPI) GetBuildInfo(_ context.Context, project, name, fields string) (*ebsv1.BuildInfo, error) {
+	f.record("GetBuildInfo " + key(project, name) + " " + fields)
 	if f.hooks.getBuildInfo != nil {
 		return f.hooks.getBuildInfo(project, name)
 	}
@@ -663,8 +663,4 @@ func (f *fakeAPI) CreateBuildResult(_ context.Context, project string, request *
 
 func (f *fakeAPI) DeleteBuildResult(_ context.Context, obj *ebsv1.BuildResult) error {
 	return f.deleteResource(source.BuildResultsGVR, obj.Namespace, obj.Name, clientpkg.DeletePreconditions{UID: obj.UID, ResourceVersion: obj.ResourceVersion})
-}
-
-func (f *fakeAPI) GetResultSnapshot(ctx context.Context, project, name string) (*ebsv1.Snapshot, error) {
-	return f.GetSnapshot(ctx, project, name)
 }
