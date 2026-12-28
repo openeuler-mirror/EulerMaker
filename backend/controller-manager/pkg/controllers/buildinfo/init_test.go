@@ -646,6 +646,46 @@ func TestInitRetryableSnapshotRepoErrorStaysPending(t *testing.T) {
 	}
 }
 
+func TestPendingResultReentry(t *testing.T) {
+	c, client, _, _ := newTestController(t)
+	info := testBuildInfoObj(ebsv1.BuildInfoPending)
+	running := ebsv1.SpecResult{SpecName: "a", Status: ebsv1.SpecRunning, DispatchCount: 1}
+	failed := ebsv1.SpecResult{Status: ebsv1.SpecPrepareFailed, Message: "parse failed"}
+	info.Status.SpecResults = ebsv1.SpecResults{"repo1/a.spec": running, "repo1/b.spec": failed}
+	round := &reconcileRound{current: client.SeedBuildInfo(info)}
+	ctx := context.Background()
+	set := map[string]specparse.SpecDepend{"a": dependEntry("a")}
+	if _, err := c.persistBuildSetResults(ctx, round, set); err != nil {
+		t.Fatal(err)
+	}
+	for _, asm := range []*specAssembly{
+		{incomplete: true},
+		{failures: ebsv1.SpecResults{"repo1/b.spec": failed, "repo1/a.spec": failed}},
+	} {
+		if _, err := c.persistAssemblyFailures(ctx, round, asm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if client.statusWrites != 0 || !specResultsMatches(round.current.Status.SpecResults, info.Status.SpecResults) {
+		t.Fatal("re-entry must retain running and unresolved results without a status write")
+	}
+	before := round.current
+	if _, err := c.persistAssemblyFailures(ctx, round, &specAssembly{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(round.current.Status.SpecResults) != 1 || len(before.Status.SpecResults) != 2 {
+		t.Fatal("complete assembly must drop stale failures without mutating the confirmed object")
+	}
+	set["b"] = dependEntry("b")
+	if _, err := c.persistBuildSetResults(ctx, round, set); err != nil {
+		t.Fatal(err)
+	}
+	want := ebsv1.SpecResults{"repo1/a.spec": running, "repo1/b.spec": {SpecName: "b", Status: ebsv1.SpecPrepared}}
+	if client.statusWrites != 2 || !specResultsMatches(round.current.Status.SpecResults, want) {
+		t.Fatalf("unexpected recovered results: %v", round.current.Status.SpecResults)
+	}
+}
+
 func TestInitSpecParseFailuresStayInSpecResults(t *testing.T) {
 	for _, buildType := range []string{"full", "single"} {
 		for _, diagnostic := range []string{

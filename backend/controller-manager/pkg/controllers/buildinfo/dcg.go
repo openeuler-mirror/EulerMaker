@@ -2,6 +2,7 @@ package buildinfo
 
 import (
 	"container/heap"
+	"slices"
 	"sort"
 
 	"controller-manager/pkg/controllers/buildinfo/rpmver"
@@ -51,7 +52,6 @@ func NewDcgDict(nodes map[string]*DcgNode) *DcgDict {
 	for _, pick := range d.selectBreaks(nil) {
 		d.nodes[pick].BootstrapBreak = true
 	}
-	d.refreshCycleNodes()
 	return d
 }
 
@@ -225,11 +225,12 @@ func (d *DcgDict) AddInstallEdge(spec, provider string, vc ebsv1.VersionConstrai
 	s.InstallInDep[provider] = vc
 	p.OutDep = append(p.OutDep, spec)
 	sort.Strings(p.OutDep)
+	d.cycleNodes = nil
 	return true
 }
 
 // RefreshCyclesAndBreaks recomputes cycles on the (candidate) graph after runtime edge appends and appends break points
-// for newly appeared cycles Existing BootstrapBreak marks are treated as already removed for the peeling computation
+// for newly appeared cycles. Existing BootstrapBreak marks are treated as already removed for the peeling computation
 // and are never re-selected. Returns the newly added break points (dictionary ordered).
 func (d *DcgDict) RefreshCyclesAndBreaks() []string {
 	preRemoved := map[string]bool{}
@@ -242,7 +243,6 @@ func (d *DcgDict) RefreshCyclesAndBreaks() []string {
 	for _, pick := range picks {
 		d.nodes[pick].BootstrapBreak = true
 	}
-	d.refreshCycleNodes()
 	sort.Strings(picks)
 	return picks
 }
@@ -284,8 +284,10 @@ func BuildDcgNodes(
 			}
 			node.InDep[provider] = vc
 		}
+		// The caller visits specs in sorted order, including parallel build and install edges.
 		nodes[provider].OutDep = append(nodes[provider].OutDep, spec)
 	}
+	repoRequires := sources.RepoRequiresBySpec(names)
 	for _, name := range names {
 		depend := buildSet[name]
 		for _, reqName := range sortedConstKeys(depend.BuildRequires, depend.BuildRemoves) {
@@ -299,7 +301,7 @@ func BuildDcgNodes(
 			}
 			addEdge(name, selection.Provider.SpecName, vc, false)
 		}
-		installDeps := mergedInstallDeps(depend.Requires, sources.RepoRequires(name))
+		installDeps := mergedInstallDeps(depend.Requires, repoRequires[name])
 		for _, reqName := range sortedConstKeys(installDeps, nil) {
 			vc := installDeps[reqName]
 			selection, ok := sources.FindProvider(reqName, vc, prefer)
@@ -315,9 +317,6 @@ func BuildDcgNodes(
 			}
 			addEdge(name, provider, vc, true)
 		}
-	}
-	for _, node := range nodes {
-		sort.Strings(node.OutDep)
 	}
 	return nodes
 }
@@ -340,8 +339,11 @@ func sortedConstKeys(constraints map[string]ebsv1.VersionConstraint, exclude map
 // the explicit SpecDepend.requires ∪ the spec's own RpmRepo-layer rpm requires. Same-name entries merge per field so
 // both constraints apply; a field conflict resolves to the RpmMeta.requires value.
 func mergedInstallDeps(explicit, rpm map[string]ebsv1.VersionConstraint) map[string]ebsv1.VersionConstraint {
-	if len(explicit) == 0 && len(rpm) == 0 {
-		return nil
+	if len(explicit) == 0 {
+		return rpm
+	}
+	if len(rpm) == 0 {
+		return explicit
 	}
 	out := make(map[string]ebsv1.VersionConstraint, len(explicit)+len(rpm))
 	for name, vc := range explicit {
@@ -386,25 +388,21 @@ func (d *DcgDict) ensureCycleDetection() {
 	d.refreshCycleNodes()
 }
 
-func (d *DcgDict) refreshCycleNodes() {
-	cycle := map[string]struct{}{}
-	for _, members := range d.sccs() {
-		if len(members) > 1 {
-			for _, m := range members {
-				cycle[m] = struct{}{}
-			}
+// refreshCycleNodes returns only cyclic SCCs so peeling can reuse the same decomposition.
+func (d *DcgDict) refreshCycleNodes() [][]string {
+	groups := d.sccs()
+	cycles := groups[:0]
+	d.cycleNodes = map[string]struct{}{}
+	for _, members := range groups {
+		if len(members) == 1 && !slices.Contains(d.nodes[members[0]].OutDep, members[0]) {
 			continue
 		}
-		// Single-node SCC: cycle only on a self-loop (outDep contains itself).
-		m := members[0]
-		for _, down := range d.nodes[m].OutDep {
-			if down == m {
-				cycle[m] = struct{}{}
-				break
-			}
+		cycles = append(cycles, members)
+		for _, name := range members {
+			d.cycleNodes[name] = struct{}{}
 		}
 	}
-	d.cycleNodes = cycle
+	return cycles
 }
 
 // Trigger matches can add waits absent from the provider graph. Ignore only waits
@@ -518,10 +516,10 @@ func (d *DcgDict) sccs() [][]string {
 // within an SCC, incremental Kahn over intra-SCC edges advances to deadlock, then the unprocessed node with the largest
 // outDep (tie: dictionary-largest spec name) is picked, and peeling continues until the whole SCC is processed.
 // preRemoved marks nodes treated as already peeled (existing break points on runtime refresh); they are never picked
-// again. Bookkeeping only: the actual graph is not modified.
+// again. Only the derived cycle membership is updated here.
 func (d *DcgDict) selectBreaks(preRemoved map[string]bool) []string {
 	var picks []string
-	for _, members := range d.sccs() {
+	for _, members := range d.refreshCycleNodes() {
 		picks = append(picks, d.peelSCC(members, preRemoved)...)
 	}
 	return picks

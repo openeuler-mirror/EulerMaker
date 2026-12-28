@@ -2,6 +2,7 @@
 package rpmver
 
 import (
+	"maps"
 	"sort"
 	"strings"
 
@@ -124,26 +125,35 @@ func (s *RpmMetaSources) Available(name string, constraint ebsv1.VersionConstrai
 	return false
 }
 
-// RepoRequires merges requirements from the spec's RPMs in the RpmRepo layer. It returns nil when none are present and
-// processes RPMs in name order.
-func (s *RpmMetaSources) RepoRequires(spec string) map[string]ebsv1.VersionConstraint {
-	if s.RepoLayer == nil {
+// RepoRequiresBySpec indexes the current RpmRepo layer for one graph build. Callers must treat the maps as read-only.
+func (s *RpmMetaSources) RepoRequiresBySpec(specs []string) map[string]map[string]ebsv1.VersionConstraint {
+	if len(specs) == 0 || s.RepoLayer == nil || len(s.RepoLayer.RpmByName) == 0 {
 		return nil
 	}
-	names := make([]string, 0, len(s.RepoLayer.RpmByName))
+	bySpec := make(map[string][]string, len(specs))
+	for _, spec := range specs {
+		bySpec[spec] = nil
+	}
 	for name, rpm := range s.RepoLayer.RpmByName {
-		if rpm.SpecName == spec {
-			names = append(names, name)
+		if names, ok := bySpec[rpm.SpecName]; ok && len(rpm.Requires) != 0 {
+			bySpec[rpm.SpecName] = append(names, name)
 		}
 	}
-	sort.Strings(names)
-	var out map[string]ebsv1.VersionConstraint
-	for _, name := range names {
-		for reqName, vc := range s.RepoLayer.RpmByName[name].Requires {
-			if out == nil {
-				out = map[string]ebsv1.VersionConstraint{}
+	out := make(map[string]map[string]ebsv1.VersionConstraint, len(specs))
+	for spec, names := range bySpec {
+		switch len(names) {
+		case 0:
+			continue
+		case 1:
+			out[spec] = s.RepoLayer.RpmByName[names[0]].Requires
+		default:
+			// For duplicate requirements the lexicographically last RPM wins.
+			sort.Strings(names)
+			merged := make(map[string]ebsv1.VersionConstraint)
+			for _, name := range names {
+				maps.Copy(merged, s.RepoLayer.RpmByName[name].Requires)
 			}
-			out[reqName] = vc
+			out[spec] = merged
 		}
 	}
 	return out

@@ -121,7 +121,7 @@ PollingSource polls every 10s by default (`--poll-period`), covering lost events
 
 B.9 defines DCG, B.10 RPM metadata, and B.11 specDepends/spec-file caches. They share these lifecycle rules.
 
-**DCG acquisition:** whenever a graph is needed, check BuildGraph metadata first. Reuse memory only for matching UID/resourceVersion; otherwise GET the full graph. Only initial-creation NotFound permits creation (B.9). On load, recompute cycleNodes and read persisted bootstrapBreak flags without reselecting break nodes.
+**DCG acquisition:** read the full BuildGraph directly without a cache entry for this BuildInfo UID. Otherwise check metadata first. Only an initial-creation NotFound permits creation (B.9). On recovery, derive `cycleNodes` lazily and keep the persisted break flags.
 
 **Invalidation:** dcgDict, rpmMetaSources, and specDependsCache are scoped by namespace/name. Invalidate immediately when reconciliation observes terminal state or GET 404. OnDelete only marks a tombstone; Add/Update clears it during the grace period. A sweeper or lazy event cleanup removes expired entries. The grace period in 9.1.1 prevents a temporary empty list from causing a reconstruction storm. Global specFileCache uses LRU only and is not invalidated with BuildInfo terminal state.
 
@@ -257,6 +257,7 @@ This section defines order; classify failures under 6.5 and writes under 8.2.2/8
 1.5. **Architecture:** reuse the parent-guard Build; E-19 defines empty-arch defense.
 2. **Acquire/persist DCG:** verify/create BuildGraph under B.9. Initial creation requires a held RpmRepo and ready required metadata. C.1 defines edges and 6.2.1 selection. Graph construction errors record DcgBuildFailed and wait; persistence failure permits neither cache update nor Job creation. Clear DcgBuildFailed on acquisition success; unavailable graph objects record BuildGraphUnavailable. Single skips this step.
 3. **Precreate/backfill/dispatch upstream-free specs:** compute `SortedNodes()` once on the persisted graph and reuse the order for build-set selection and initial dispatch, persist Prepared entries, then backfill by Job payload source key without overwriting confirmed states/counts. No dispatch after write failure. Validate architecture/dependencies/resources and create at most 20 Jobs per round using BuildInfo.spec.image.
+   On Pending re-entry, copy and write BuildInfo for build-set registration and preparation failures only when entries must be added, updated, or cleared. Incomplete inputs retain failures whose recovery is not yet confirmed.
 4. **Bootstrap:** apply selected breaks and gate 3 of 6.4.5 for first dispatch; do not repeat bootstrap. Cycle-breaking errors record DcgBuildFailed and wait.
 5. **Finish initialization:** an empty set not intercepted by step 0's deterministic failures becomes Completed. A nonempty set becomes Processing only after dispatch traversal in steps 3/4 finishes. Prepared entries created in step 3 define the completion baseline (5.4).
 6. **Write:** PUT only real changes (6.3); subsequent Processing rounds advance the build.
@@ -267,7 +268,7 @@ Pending, Processing, and single share the 20-CreateJob budget. If another candid
 
 Cache.dcgDict holds the in-process DcgDict concrete struct/methods in pkg/controllers/buildinfo. Persist its result to BuildGraph.status.nodes (G-02); memory is only acceleration. See B.9 for acquisition, first creation, and restart loading. Node fields are in B.9; indegree is len(InDep)+len(InstallInDep), not a separate field.
 
-**Cycle detection:** Kosaraju computes SCCs rather than enumerating elementary cycles. An SCC is cyclic if it has more than one node or a singleton self-edge in outDep. cycleNodes is the union of all original-graph SCC members with size >1 and all self-loop nodes, exactly the set of nodes on any elementary cycle.
+**Cycle detection:** run Kosaraju once on initial graph construction and once per batch of runtime edges. Both cycle membership and break selection use the same strongly connected components (SCCs): include multi-node components and singleton self-loops, skipping acyclic singletons. Reuse candidate membership only after confirming the persisted edge set. Recovery and AlreadyExists always use the persisted graph. The trigger wait graph has different edges and requires a separate computation.
 
 **Break selection by iterative peeling:**
 
@@ -1118,7 +1119,7 @@ BuildGraph has the same Project and name as BuildInfo and is persisted separatel
 #### Acquisition and caching
 
 - `DcgCache` is protected by `sync.RWMutex`, keyed by `<namespace>/<buildinfo.name>`. Each entry holds the BuildInfo UID, BuildGraph UID/resourceVersion, and parsed DcgDict. I/O and graph computation run outside the lock. The cache is not persistence; invalidation follows 4.4.
-- Each round requiring the graph calls `GetBuildGraph(metadataOnly=true)` with `includeFields=metadata` and checks ownership, deletion, UID, and resourceVersion. Reuse a cache entry at the same version; otherwise perform a full GET, validate it, and replace the cache. Subsequent steps share that graph snapshot. A projected response is never used for full graph validation or writes.
+- On a cache miss or a different BuildInfo UID, issue a single full GET. Otherwise request `includeFields=metadata` to check ownership, deletion, graph UID and resourceVersion. Reuse a matching entry; fetch the full graph if its UID or version changed. Validate identity and nodes before replacing the cache. Projected metadata never supplies nodes. On recovery, copy BuildInfo only if `BuildGraphUnavailable` or `DcgBuildFailed` needs clearing. Do not rewrite identical unavailability diagnostics.
 - Initial creation is permitted only when BuildInfo is Pending, parsed specResults is empty (PrepareFailed entries do not prevent creation), all dispatchCount values are zero, the complete Job List is empty, and neither a confirmed graph cache entry nor `BuildGraphUnavailable` exists. Only then may GET NotFound trigger construction from current inputs. An empty initial build set may persist empty nodes; `len(nodes)==0` does not mean uncreated.
 - NotFound outside those conditions, wrong ownership, deletion, or an invalid full graph pauses dispatch with `BuildGraphUnavailable`. Do not rebuild from current RpmRepo metadata. A cached graph cannot mask confirmed loss. Earlier parent-abort/configuration guards retain priority so graph failure cannot block their terminal paths.
 - If a newly created graph is externally deleted before any BuildInfo build state is written, followed by process restart, existing state cannot prove that it previously existed. This narrow window permits initial creation again; G-02 guarantees no Job has yet been dispatched. Once the build set is written or Processing begins, automatic reconstruction is forbidden.
@@ -1292,7 +1293,7 @@ If the selected provider specName belongs to this build set, add `outDep[provide
 
 **Install edges:**
 
-1. For S, union parsed `SpecDepend.requires` with `RpmMeta.requires` from every RepoLayer RPM whose specName is S, including inherited outputs and generated soname requirements absent from the spec. Bootstrap metadata does not participate. A new package without inherited entries uses only explicit requirements. Intersect constraints for shared names; on contradiction, RpmMeta.requires wins.
+1. On initial graph construction, scan the current RepoLayer's `RpmByName` once to index `RpmMeta.requires` by specName within the build set. Include inherited outputs and generated soname requirements, excluding bootstrap layers. For duplicate requirements the lexicographically last RPM wins. Merge with `SpecDepend.requires` field by field, preferring RPM values on conflict. Without inherited entries use only explicit requirements. Discard this index after graph construction.
 2. Apply the same four-step layered provider selection.
 3. A provider in the build set adds `installInDep[S][provider] = versionConst` and appends S to the shared outDep. Filter self-install edges: subpackages from one spec can depend on one another within one build. This differs from build-time self-provision. Missing install providers add neither edges nor dispatch gates; runtime install validation supplies the fallback (6.4.6).
 4. RpmMeta.requires comes from standard repository XML (B.10). The two-stage static/runtime treatment of remaining dependencies, newly formed cycles, and convergence is defined in 6.4.6.

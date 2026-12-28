@@ -3,6 +3,7 @@ package buildinfo
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -107,17 +108,21 @@ func TestBuildGraphCacheAndRecovery(t *testing.T) {
 	if err != nil || !stop || result.RequeueAfter != 0 || dcg == nil {
 		t.Fatalf("load: %v %v", result, err)
 	}
-	reads := len(client.graphReads)
+	if !slices.Equal(client.graphReads, []bool{false}) {
+		t.Fatalf("cold load must read the full graph once: %v", client.graphReads)
+	}
+	client.graphReads = nil
 	got, _, _, err := c.loadGraph(context.Background(), round)
-	if err != nil || got != dcg || len(client.graphReads) != reads+1 || !client.graphReads[reads] {
+	if err != nil || got != dcg || !slices.Equal(client.graphReads, []bool{true}) {
 		t.Fatal("cache hit must only read metadata")
 	}
 	graph.Status.Nodes["a"] = ebsv1.BuildGraphNode{Version: "changed", OutDep: []string{"b"}}
 	if _, err := client.UpdateBuildGraphStatus(context.Background(), graph); err != nil {
 		t.Fatal(err)
 	}
+	client.graphReads = nil
 	got, _, _, err = c.loadGraph(context.Background(), round)
-	if err != nil || got.Node("a").Version != "changed" {
+	if err != nil || got.Node("a").Version != "changed" || !slices.Equal(client.graphReads, []bool{true, false}) {
 		t.Fatal("new version not loaded")
 	}
 	delete(client.graphs, round.key)
@@ -129,11 +134,16 @@ func TestBuildGraphCacheAndRecovery(t *testing.T) {
 	if cond == nil || cond.Reason != "BuildGraphMissing" {
 		t.Fatalf("condition: %v", cond)
 	}
+	unavailable := round.current
+	if got, stop, _, err = c.loadGraph(context.Background(), round); err != nil || !stop || got != nil || round.current != unavailable {
+		t.Fatal("persistent loss must not rewrite the same condition")
+	}
+	client.graphReads = nil
 	client.SeedBuildGraph(round.current, dcgStateAB())
 	if got, _, _, err = c.loadGraph(context.Background(), round); err != nil || got == nil {
 		t.Fatal("recovery failed", err)
 	}
-	if findCondition(round.current.Status.Conditions, conditionBuildGraphUnavailable) != nil {
+	if !slices.Equal(client.graphReads, []bool{false}) || findCondition(round.current.Status.Conditions, conditionBuildGraphUnavailable) != nil {
 		t.Fatal("recovery must clear condition")
 	}
 }
@@ -208,7 +218,10 @@ func TestBuildGraphUpdateConfirmation(t *testing.T) {
 			}
 			stored := testGraph(t, client, bi)
 			if tc.persist {
-				if got == nil || result.RequeueAfter != 0 || !dcgStateMatches(stored.Status.Nodes, candidate.ToState()) {
+				if got == nil || len(got.cycleNodes) != 2 {
+					t.Fatal("confirmed update must retain computed cycle membership")
+				}
+				if result.RequeueAfter != 0 || !dcgStateMatches(stored.Status.Nodes, candidate.ToState()) {
 					t.Fatal("confirmed graph update not accepted")
 				}
 			} else if got != nil || result.RequeueAfter == 0 || !dcgStateMatches(stored.Status.Nodes, dcg.ToState()) {
@@ -223,7 +236,10 @@ func TestBuildGraphAlreadyExistsUsesPersistedGraph(t *testing.T) {
 	bi := client.SeedBuildInfo(testBuildInfoObj(ebsv1.BuildInfoPending))
 	stored := client.SeedBuildGraph(bi, dcgStateAB())
 	round := &reconcileRound{key: cacheKey(bi.Namespace, bi.Name), current: bi}
-	got, result, err := c.writeGraph(context.Background(), round, DcgDictFromState(map[string]ebsv1.BuildGraphNode{}))
+	got, result, err := c.writeGraph(context.Background(), round, NewDcgDict(graphWith(edge{"a", "a"})))
+	if got != nil && got.IsCycleNode("a") {
+		t.Fatal("AlreadyExists must not reuse the discarded candidate's cycle membership")
+	}
 	if err != nil || result.RequeueAfter != 0 || got == nil || !dcgStateMatches(got.ToState(), stored.Status.Nodes) {
 		t.Fatalf("must adopt existing graph, not the newly computed candidate: %v %v", result, err)
 	}

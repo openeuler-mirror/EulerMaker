@@ -19,9 +19,10 @@ import (
 const conditionBuildGraphUnavailable = "BuildGraphUnavailable"
 
 type graphCacheEntry struct {
-	ownerUID types.UID
-	metadata metav1.ObjectMeta
-	dcg      *DcgDict
+	ownerUID        types.UID
+	graphUID        types.UID
+	resourceVersion string
+	dcg             *DcgDict
 }
 
 func newBuildGraph(info *ebsv1.BuildInfo, nodes map[string]ebsv1.BuildGraphNode) *ebsv1.BuildGraph {
@@ -40,9 +41,22 @@ func newBuildGraph(info *ebsv1.BuildInfo, nodes map[string]ebsv1.BuildGraphNode)
 // loadGraph validates the persisted version before reusing a cached graph. A nil result without a stop permits creation.
 func (c *Controller) loadGraph(ctx context.Context, round *reconcileRound) (*DcgDict, bool, controller.ReconcileResult, error) {
 	cached, hit := c.dcgDict.Get(round.key)
-	meta, err := c.client.GetBuildGraph(ctx, round.current.Namespace, round.current.Name, true)
+	useCache := hit && cached.ownerUID == round.current.UID
+	graph, err := c.client.GetBuildGraph(ctx, round.current.Namespace, round.current.Name, useCache)
+	if useCache && err == nil {
+		if reason := graphIdentityReason(graph, round.current); reason != "" {
+			result, writeErr := c.graphUnavailable(ctx, round, reason)
+			return nil, true, result, writeErr
+		}
+		if cached.graphUID == graph.UID && cached.resourceVersion == graph.ResourceVersion {
+			round.graph = graph
+			result, err := c.clearGraphConditions(ctx, round)
+			return cached.dcg, true, result, err
+		}
+		graph, err = c.client.GetBuildGraph(ctx, round.current.Namespace, round.current.Name, false)
+	}
 	if errors.Is(err, ErrNotFound) {
-		if !(hit && cached.ownerUID == round.current.UID) && firstGraphState(round.current) {
+		if !useCache && firstGraphState(round.current) {
 			jobs, listErr := c.listRoundJobs(ctx, round)
 			if listErr != nil {
 				return nil, true, controller.ReconcileResult{}, listErr
@@ -57,25 +71,7 @@ func (c *Controller) loadGraph(ctx context.Context, round *reconcileRound) (*Dcg
 	if err != nil {
 		return nil, true, controller.ReconcileResult{}, graphReadError(err)
 	}
-	if reason := graphIdentityReason(meta, round.current); reason != "" {
-		result, writeErr := c.graphUnavailable(ctx, round, reason)
-		return nil, true, result, writeErr
-	}
-	if hit && cached.ownerUID == round.current.UID && cached.metadata.UID == meta.UID &&
-		cached.metadata.ResourceVersion == meta.ResourceVersion {
-		round.graph = meta
-		result, err := c.clearGraphConditions(ctx, round)
-		return cached.dcg, true, result, err
-	}
-	graph, err := c.client.GetBuildGraph(ctx, round.current.Namespace, round.current.Name, false)
-	if errors.Is(err, ErrNotFound) {
-		result, writeErr := c.graphUnavailable(ctx, round, "BuildGraphMissing")
-		return nil, true, result, writeErr
-	}
-	if err != nil {
-		return nil, true, controller.ReconcileResult{}, graphReadError(err)
-	}
-	dcg, result, err := c.acceptGraph(ctx, round, graph)
+	dcg, result, err := c.acceptGraph(ctx, round, graph, nil)
 	return dcg, true, result, err
 }
 
@@ -83,11 +79,11 @@ func firstGraphState(info *ebsv1.BuildInfo) bool {
 	if findCondition(info.Status.Conditions, conditionBuildGraphUnavailable) != nil {
 		return false
 	}
-	if info.Status.Phase != ebsv1.BuildInfoPending || len(info.Status.SpecResults.Entries()) != 0 {
+	if info.Status.Phase != ebsv1.BuildInfoPending {
 		return false
 	}
 	for _, result := range info.Status.SpecResults {
-		if result.DispatchCount != 0 {
+		if result.DispatchCount != 0 || (result.SpecName != "" && result.Status != ebsv1.SpecPrepareFailed) {
 			return false
 		}
 	}
@@ -147,9 +143,14 @@ func graphNodesValid(nodes map[string]ebsv1.BuildGraphNode) bool {
 	return true
 }
 
-func (c *Controller) acceptGraph(ctx context.Context, round *reconcileRound, graph *ebsv1.BuildGraph) (*DcgDict, controller.ReconcileResult, error) {
+func (c *Controller) acceptGraph(
+	ctx context.Context,
+	round *reconcileRound,
+	graph *ebsv1.BuildGraph,
+	confirmed *DcgDict,
+) (*DcgDict, controller.ReconcileResult, error) {
 	reason := graphIdentityReason(graph, round.current)
-	if reason == "" && !graphNodesValid(graph.Status.Nodes) {
+	if reason == "" && confirmed == nil && !graphNodesValid(graph.Status.Nodes) {
 		reason = "BuildGraphInvalid"
 	}
 	if reason != "" {
@@ -157,10 +158,17 @@ func (c *Controller) acceptGraph(ctx context.Context, round *reconcileRound, gra
 		return nil, result, err
 	}
 	dcg := DcgDictFromState(graph.Status.Nodes)
+	if confirmed != nil {
+		// graphWriteMatches validated the persisted nodes and confirmed the same edge set.
+		dcg.cycleNodes = confirmed.cycleNodes
+	}
 	// Cache only one graph representation; round.graph holds the optimistic-lock metadata, not a second nodes map.
-	round.graph = &ebsv1.BuildGraph{ObjectMeta: *graph.ObjectMeta.DeepCopy(), TypeMeta: graph.TypeMeta}
+	round.graph = &ebsv1.BuildGraph{ObjectMeta: graph.ObjectMeta, TypeMeta: graph.TypeMeta}
 	c.dcgDict.Set(round.key, &graphCacheEntry{
-		ownerUID: round.current.UID, metadata: *graph.ObjectMeta.DeepCopy(), dcg: dcg,
+		ownerUID:        round.current.UID,
+		graphUID:        graph.UID,
+		resourceVersion: graph.ResourceVersion,
+		dcg:             dcg,
 	})
 	result, err := c.clearGraphConditions(ctx, round)
 	return dcg, result, err
@@ -168,16 +176,25 @@ func (c *Controller) acceptGraph(ctx context.Context, round *reconcileRound, gra
 
 func (c *Controller) graphUnavailable(ctx context.Context, round *reconcileRound, reason string) (controller.ReconcileResult, error) {
 	c.dcgDict.Invalidate(round.key)
+	message := "BuildGraph " + round.key + " is unavailable"
+	if existing := findCondition(round.current.Status.Conditions, conditionBuildGraphUnavailable); existing != nil &&
+		existing.Status == metav1.ConditionTrue && existing.Reason == reason && existing.Message == sanitizeMessage(message) {
+		return controller.ReconcileResult{}, nil
+	}
 	next := round.current.DeepCopy()
-	upsertCondition(&next.Status.Conditions, conditionBuildGraphUnavailable, reason, "BuildGraph "+round.key+" is unavailable")
-	return c.writeStatusIfChanged(ctx, round, next)
+	upsertCondition(&next.Status.Conditions, conditionBuildGraphUnavailable, reason, message)
+	return c.writeStatus(ctx, round, next)
 }
 
 func (c *Controller) clearGraphConditions(ctx context.Context, round *reconcileRound) (controller.ReconcileResult, error) {
+	conditions := round.current.Status.Conditions
+	if findCondition(conditions, conditionBuildGraphUnavailable) == nil && findCondition(conditions, ConditionDcgBuildFailed) == nil {
+		return controller.ReconcileResult{}, nil
+	}
 	next := round.current.DeepCopy()
 	removeCondition(&next.Status.Conditions, conditionBuildGraphUnavailable)
 	removeCondition(&next.Status.Conditions, ConditionDcgBuildFailed)
-	return c.writeStatusIfChanged(ctx, round, next)
+	return c.writeStatus(ctx, round, next)
 }
 
 func graphWriteMatches(graph, intent *ebsv1.BuildGraph) bool {
@@ -209,7 +226,7 @@ func (c *Controller) writeGraph(ctx context.Context, round *reconcileRound, cand
 		graph, err = c.client.UpdateBuildGraphStatus(ctx, intent.DeepCopy())
 	}
 	if err == nil && graphWriteMatches(graph, intent) {
-		return c.acceptGraph(ctx, round, graph)
+		return c.acceptGraph(ctx, round, graph, candidate)
 	}
 	if err == nil {
 		err = unknownWrite("write-graph", source.BuildGraphsGVR, fmt.Errorf("invalid BuildGraph response"))
@@ -234,7 +251,7 @@ func (c *Controller) writeGraph(ctx context.Context, round *reconcileRound, cand
 			if err != nil {
 				return nil, controller.ReconcileResult{}, graphReadError(err)
 			}
-			return c.acceptGraph(ctx, round, graph)
+			return c.acceptGraph(ctx, round, graph, nil)
 		}
 		switch writeErr.StatusCode {
 		case 404, 409:
@@ -265,7 +282,7 @@ func (c *Controller) writeGraph(ctx context.Context, round *reconcileRound, cand
 		c.dcgDict.Invalidate(round.key)
 		return nil, graphRequeue(), nil
 	}
-	return c.acceptGraph(ctx, round, graph)
+	return c.acceptGraph(ctx, round, graph, candidate)
 }
 
 func graphRequeue() controller.ReconcileResult {
