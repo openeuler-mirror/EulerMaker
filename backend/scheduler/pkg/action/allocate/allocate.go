@@ -9,21 +9,29 @@ import (
 	"scheduler/pkg/cache"
 	"scheduler/pkg/client"
 	"scheduler/pkg/framework"
+	"scheduler/pkg/plugin"
 	"scheduler/pkg/statement"
 )
 
 type Action struct {
-	cache cache.Interface
-	jobs  client.JobInterface
+	cache   cache.Interface
+	jobs    client.JobInterface
+	filters []framework.FilterPlugin
+	scores  []framework.ScorePlugin
 }
 
-func New(c cache.Interface, jobs client.JobInterface) *Action { return &Action{cache: c, jobs: jobs} }
-
-func (a *Action) Name() string { return "Allocate" }
+func New(c cache.Interface, jobs client.JobInterface) *Action {
+	return &Action{
+		cache:   c,
+		jobs:    jobs,
+		filters: plugin.DefaultFilters(),
+		scores:  plugin.DefaultScores(),
+	}
+}
 
 func (a *Action) Execute(ctx context.Context, s *framework.Session) *framework.CycleResult {
 	base := &framework.CycleResult{
-		JobKey:      s.Job.Namespace + "/" + s.Job.Name,
+		JobKey:      s.Job.Key,
 		JobUID:      s.Job.UID,
 		QueueAction: framework.QueueAddBackoff,
 	}
@@ -39,7 +47,7 @@ func (a *Action) Execute(ctx context.Context, s *framework.Session) *framework.C
 	hadError := false
 	for name, runner := range s.Runners {
 		accepted := true
-		for _, p := range s.FilterPlugins {
+		for _, p := range a.filters {
 			status := p.Filter(ctx, s, runner)
 			if status == nil || status.Code == framework.Error {
 				hadError = true
@@ -55,7 +63,7 @@ func (a *Action) Execute(ctx context.Context, s *framework.Session) *framework.C
 			continue
 		}
 		weighted, total := int64(0), int64(0)
-		for _, p := range s.ScorePlugins {
+		for _, p := range a.scores {
 			score, status := p.Score(ctx, s, runner)
 			if status == nil || status.Code != framework.Success {
 				hadError = true
@@ -85,11 +93,11 @@ func (a *Action) Execute(ctx context.Context, s *framework.Session) *framework.C
 		return base
 	}
 	runner := s.Runners[best]
-	st, err := statement.New(a.cache, a.jobs, statement.Request{
+	st, err := statement.New(a.cache, a.jobs, cache.AssumeRequest{
 		JobKey:             base.JobKey,
 		JobUID:             s.Job.UID,
 		RunnerName:         best,
-		RunnerUID:          runner.Runner.UID,
+		RunnerUID:          runner.UID,
 		RunnerRevision:     runner.Revision,
 		Requests:           s.Requests,
 		JobResourceVersion: s.Job.ResourceVersion,

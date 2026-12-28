@@ -3,7 +3,9 @@ package cache
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -17,11 +19,8 @@ import (
 var ErrStaleSnapshot = errors.New("stale scheduler snapshot")
 
 type Interface interface {
-	Snapshot(jobKey string, uid types.UID) (*framework.Snapshot, error)
 	Assume(AssumeRequest) (uint64, error)
 	Forget(jobKey string, uid types.UID, generation uint64) bool
-	GetAssumed(jobKey string, uid types.UID) (*AssumedJob, bool)
-	ClaimExpiredAssumed(now time.Time, retryAfter time.Duration, limit int) []*AssumedJob
 }
 
 type AssumeRequest struct {
@@ -37,18 +36,27 @@ type AssumeRequest struct {
 type AssumedJob struct {
 	AssumeRequest
 	Generation  uint64
-	AssumedAt   time.Time
 	NextCheckAt time.Time
 }
 
+type assumedUsage struct {
+	requests framework.Resource
+	count    int64
+}
+
 type jobState struct {
-	job      *ebsv1.Job
+	framework.JobSnapshot
+	phase    ebsv1.JobPhase
+	runner   string
 	requests framework.Resource
 	invalid  error
 }
 
 type runnerState struct {
-	runner      *ebsv1.Runner
+	uid         types.UID
+	labels      map[string]string
+	spec        ebsv1.RunnerSpec
+	phase       ebsv1.RunnerPhase
 	allocatable framework.Resource
 	invalid     error
 	revision    uint64
@@ -63,7 +71,7 @@ type SchedulerCache struct {
 	runningJobCount map[string]int64
 	runningInvalid  map[string]int64
 	assumedByJob    map[string]*AssumedJob
-	assumedByRunner map[string]map[string]*AssumedJob
+	assumedByRunner map[string]assumedUsage
 	nextGeneration  uint64
 	now             func() time.Time
 	assumeTimeout   time.Duration
@@ -81,7 +89,7 @@ func New(assumeTimeout ...time.Duration) *SchedulerCache {
 		runningJobCount: map[string]int64{},
 		runningInvalid:  map[string]int64{},
 		assumedByJob:    map[string]*AssumedJob{},
-		assumedByRunner: map[string]map[string]*AssumedJob{},
+		assumedByRunner: map[string]assumedUsage{},
 		now:             time.Now,
 		assumeTimeout:   timeout,
 	}
@@ -89,39 +97,45 @@ func New(assumeTimeout ...time.Duration) *SchedulerCache {
 
 func JobKey(job *ebsv1.Job) string { return job.Namespace + "/" + job.Name }
 
-func schedulable(job *ebsv1.Job) bool {
-	return job != nil && job.Status.Phase == ebsv1.JobPending && job.Status.Runner == ""
+func (j *jobState) schedulable() bool {
+	return j.phase == ebsv1.JobPending && j.runner == ""
 }
 
-func running(job *ebsv1.Job) bool {
-	return job != nil && job.Status.Phase == ebsv1.JobRunning && job.Status.Runner != ""
+func (j *jobState) running() bool {
+	return j.phase == ebsv1.JobRunning && j.runner != ""
 }
 
 func (c *SchedulerCache) UpsertJob(job *ebsv1.Job) {
 	if job == nil {
 		return
 	}
-	copy := job.DeepCopy()
-	requests, invalid := framework.ParseRequests(copy.Spec.Resources)
-	key := JobKey(copy)
+	key := JobKey(job)
+	next := &jobState{
+		JobSnapshot: framework.JobSnapshot{Key: key, UID: job.UID, ResourceVersion: job.ResourceVersion},
+		phase:       job.Status.Phase,
+		runner:      job.Status.Runner,
+	}
+	if next.schedulable() {
+		next.Runtime = job.Spec.Runtime
+		next.NodeSelector = maps.Clone(job.Spec.NodeSelector)
+		next.Tolerations = slices.Clone(job.Spec.Tolerations)
+	}
+	next.requests, next.invalid = framework.ParseRequests(job.Spec.Resources)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	old := c.jobs[key]
-	changed := old == nil || old.job.UID != copy.UID || old.job.Status.Phase != copy.Status.Phase ||
-		old.job.Status.Runner != copy.Status.Runner || !old.requests.Equal(requests) || !sameError(old.invalid, invalid)
+	changed := old == nil || old.UID != next.UID || old.phase != next.phase ||
+		old.runner != next.runner || !old.requests.Equal(next.requests) || !sameError(old.invalid, next.invalid)
 	if old != nil && changed {
 		c.removeRunningLocked(old)
 	}
-	c.jobs[key] = &jobState{job: copy, requests: requests, invalid: invalid}
+	c.jobs[key] = next
 	if changed {
 		// Transfer occupancy to Running before releasing the assumption under the same lock.
-		c.addRunningLocked(c.jobs[key])
+		c.addRunningLocked(next)
 	}
-	if assumed := c.assumedByJob[key]; assumed != nil {
-		if assumed.JobUID != copy.UID ||
-			(copy.Status.Runner != "" && copy.Status.Runner != assumed.RunnerName) || !schedulable(copy) {
-			c.forgetLocked(assumed)
-		}
+	if assumed := c.assumedByJob[key]; assumed != nil && (assumed.JobUID != next.UID || !next.schedulable()) {
+		c.forgetLocked(assumed)
 	}
 }
 
@@ -129,7 +143,7 @@ func (c *SchedulerCache) DeleteJob(key string, uid types.UID) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	old := c.jobs[key]
-	if old == nil || old.job.UID != uid {
+	if old == nil || old.UID != uid {
 		return
 	}
 	c.removeRunningLocked(old)
@@ -140,10 +154,10 @@ func (c *SchedulerCache) DeleteJob(key string, uid types.UID) {
 }
 
 func (c *SchedulerCache) addRunningLocked(state *jobState) {
-	if !running(state.job) {
+	if !state.running() {
 		return
 	}
-	name := state.job.Status.Runner
+	name := state.runner
 	c.runningUsage[name] = c.runningUsage[name].Add(state.requests)
 	c.runningJobCount[name]++
 	if state.invalid != nil {
@@ -155,10 +169,10 @@ func (c *SchedulerCache) addRunningLocked(state *jobState) {
 }
 
 func (c *SchedulerCache) removeRunningLocked(state *jobState) {
-	if !running(state.job) {
+	if !state.running() {
 		return
 	}
-	name := state.job.Status.Runner
+	name := state.runner
 	c.runningUsage[name] = c.runningUsage[name].Sub(state.requests)
 	c.runningJobCount[name]--
 	if state.invalid != nil {
@@ -166,6 +180,7 @@ func (c *SchedulerCache) removeRunningLocked(state *jobState) {
 	}
 	if c.runningJobCount[name] <= 0 {
 		delete(c.runningJobCount, name)
+		delete(c.runningUsage, name)
 	}
 	if c.runningInvalid[name] <= 0 {
 		delete(c.runningInvalid, name)
@@ -179,24 +194,24 @@ func (c *SchedulerCache) UpsertRunner(runner *ebsv1.Runner) {
 	if runner == nil {
 		return
 	}
-	copy := runner.DeepCopy()
-	allocatable, invalid := framework.ParseAllocatable(copy.Status.Allocatable)
+	next := &runnerState{
+		uid:      runner.UID,
+		labels:   maps.Clone(runner.Labels),
+		spec:     *runner.Spec.DeepCopy(),
+		phase:    runner.Status.Phase,
+		revision: 1,
+	}
+	next.allocatable, next.invalid = framework.ParseAllocatable(runner.Status.Allocatable)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	revision := uint64(1)
-	if old := c.runners[copy.Name]; old != nil {
-		revision = old.revision
-		if runnerSchedulingChanged(old.runner, copy) ||
-			!old.allocatable.Equal(allocatable) || !sameError(old.invalid, invalid) {
-			revision++
+	if old := c.runners[runner.Name]; old != nil {
+		next.revision = old.revision
+		if old.uid != next.uid || old.phase != next.phase || !reflect.DeepEqual(old.labels, next.labels) ||
+			!reflect.DeepEqual(old.spec, next.spec) || !old.allocatable.Equal(next.allocatable) || !sameError(old.invalid, next.invalid) {
+			next.revision++
 		}
 	}
-	c.runners[copy.Name] = &runnerState{runner: copy, allocatable: allocatable, invalid: invalid, revision: revision}
-}
-
-func runnerSchedulingChanged(a, b *ebsv1.Runner) bool {
-	return a.UID != b.UID || !reflect.DeepEqual(a.Labels, b.Labels) ||
-		!reflect.DeepEqual(a.Spec, b.Spec) || a.Status.Phase != b.Status.Phase
+	c.runners[runner.Name] = next
 }
 
 func sameError(a, b error) bool { return fmt.Sprint(a) == fmt.Sprint(b) }
@@ -204,7 +219,7 @@ func sameError(a, b error) bool { return fmt.Sprint(a) == fmt.Sprint(b) }
 func (c *SchedulerCache) DeleteRunner(name string, uid types.UID) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if old := c.runners[name]; old != nil && old.runner.UID == uid {
+	if old := c.runners[name]; old != nil && old.uid == uid {
 		delete(c.runners, name)
 	}
 }
@@ -213,31 +228,33 @@ func (c *SchedulerCache) Snapshot(jobKey string, uid types.UID) (*framework.Snap
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	job := c.jobs[jobKey]
-	if job == nil || job.job.UID != uid || !schedulable(job.job) {
+	if job == nil || job.UID != uid || !job.schedulable() {
 		return nil, ErrStaleSnapshot
 	}
 	result := &framework.Snapshot{
-		Job:      job.job.DeepCopy(),
+		Job:      job.JobSnapshot,
 		Requests: job.requests.DeepCopy(),
 		Invalid:  job.invalid,
 		Runners:  make(map[string]*framework.RunnerSnapshot, len(c.runners)),
 	}
+	result.Job.NodeSelector = maps.Clone(job.NodeSelector)
+	result.Job.Tolerations = slices.Clone(job.Tolerations)
 	for name, runner := range c.runners {
-		assumedUsage := framework.Resource{}
-		for _, assumed := range c.assumedByRunner[name] {
-			assumedUsage = assumedUsage.Add(assumed.Requests)
-		}
-		available := runner.allocatable.Sub(c.runningUsage[name]).Sub(assumedUsage).ClampZero()
+		assumed := c.assumedByRunner[name]
+		available := runner.allocatable.Sub(c.runningUsage[name]).Sub(assumed.requests).ClampZero()
 		invalid := runner.invalid
 		if invalid == nil && c.runningInvalid[name] > 0 {
 			invalid = fmt.Errorf("runner has Running Job with invalid resource requests")
 		}
 		result.Runners[name] = &framework.RunnerSnapshot{
-			Runner:          runner.runner.DeepCopy(),
+			UID:             runner.uid,
+			Labels:          maps.Clone(runner.labels),
+			Spec:            *runner.spec.DeepCopy(),
+			Phase:           runner.phase,
 			Allocatable:     runner.allocatable.DeepCopy(),
 			Available:       available,
 			RunningJobCount: c.runningJobCount[name],
-			AssumedJobCount: int64(len(c.assumedByRunner[name])),
+			AssumedJobCount: assumed.count,
 			Revision:        runner.revision,
 			Invalid:         invalid,
 		}
@@ -250,8 +267,8 @@ func (c *SchedulerCache) Assume(request AssumeRequest) (uint64, error) {
 	defer c.mu.Unlock()
 	job := c.jobs[request.JobKey]
 	runner := c.runners[request.RunnerName]
-	if job == nil || job.job.UID != request.JobUID || job.job.ResourceVersion != request.JobResourceVersion ||
-		!schedulable(job.job) || runner == nil || runner.runner.UID != request.RunnerUID ||
+	if job == nil || job.UID != request.JobUID || job.ResourceVersion != request.JobResourceVersion ||
+		!job.schedulable() || runner == nil || runner.uid != request.RunnerUID ||
 		runner.revision != request.RunnerRevision || runner.invalid != nil {
 		return 0, ErrStaleSnapshot
 	}
@@ -263,26 +280,22 @@ func (c *SchedulerCache) Assume(request AssumeRequest) (uint64, error) {
 		}
 		return 0, ErrStaleSnapshot
 	}
-	used := c.runningUsage[request.RunnerName]
-	for _, assumed := range c.assumedByRunner[request.RunnerName] {
-		used = used.Add(assumed.Requests)
-	}
+	usage := c.assumedByRunner[request.RunnerName]
+	used := c.runningUsage[request.RunnerName].Add(usage.requests)
 	if !runner.allocatable.Sub(used).Fits(request.Requests) {
 		return 0, ErrStaleSnapshot
 	}
 	c.nextGeneration++
-	now := c.now()
+	request.Requests = request.Requests.DeepCopy()
 	assumed := &AssumedJob{
 		AssumeRequest: request,
 		Generation:    c.nextGeneration,
-		AssumedAt:     now,
-		NextCheckAt:   now.Add(c.assumeTimeout),
+		NextCheckAt:   c.now().Add(c.assumeTimeout),
 	}
 	c.assumedByJob[request.JobKey] = assumed
-	if c.assumedByRunner[request.RunnerName] == nil {
-		c.assumedByRunner[request.RunnerName] = map[string]*AssumedJob{}
-	}
-	c.assumedByRunner[request.RunnerName][request.JobKey] = assumed
+	usage.requests = usage.requests.Add(request.Requests)
+	usage.count++
+	c.assumedByRunner[request.RunnerName] = usage
 	return assumed.Generation, nil
 }
 
@@ -299,29 +312,14 @@ func (c *SchedulerCache) Forget(key string, uid types.UID, generation uint64) bo
 
 func (c *SchedulerCache) forgetLocked(a *AssumedJob) {
 	delete(c.assumedByJob, a.JobKey)
-	delete(c.assumedByRunner[a.RunnerName], a.JobKey)
-	if len(c.assumedByRunner[a.RunnerName]) == 0 {
+	usage := c.assumedByRunner[a.RunnerName]
+	usage.count--
+	if usage.count == 0 {
 		delete(c.assumedByRunner, a.RunnerName)
+		return
 	}
-}
-
-func cloneAssumed(a *AssumedJob) *AssumedJob {
-	if a == nil {
-		return nil
-	}
-	copy := *a
-	copy.Requests = a.Requests.DeepCopy()
-	return &copy
-}
-
-func (c *SchedulerCache) GetAssumed(key string, uid types.UID) (*AssumedJob, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	a := c.assumedByJob[key]
-	if a == nil || a.JobUID != uid {
-		return nil, false
-	}
-	return cloneAssumed(a), true
+	usage.requests = usage.requests.Sub(a.Requests)
+	c.assumedByRunner[a.RunnerName] = usage
 }
 
 func (c *SchedulerCache) ClaimExpiredAssumed(now time.Time, retryAfter time.Duration, limit int) []*AssumedJob {
@@ -330,21 +328,21 @@ func (c *SchedulerCache) ClaimExpiredAssumed(now time.Time, retryAfter time.Dura
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	keys := make([]string, 0, len(c.assumedByJob))
-	for key := range c.assumedByJob {
-		keys = append(keys, key)
+	var keys []string
+	for key, a := range c.assumedByJob {
+		if a.NextCheckAt.IsZero() || !a.NextCheckAt.After(now) {
+			keys = append(keys, key)
+		}
 	}
 	sort.Strings(keys)
-	result := make([]*AssumedJob, 0, limit)
+	keys = keys[:min(limit, len(keys))]
+	result := make([]*AssumedJob, 0, len(keys))
 	for _, key := range keys {
 		a := c.assumedByJob[key]
-		if len(result) == limit {
-			break
-		}
-		if a.NextCheckAt.IsZero() || !a.NextCheckAt.After(now) {
-			a.NextCheckAt = now.Add(retryAfter)
-			result = append(result, cloneAssumed(a))
-		}
+		a.NextCheckAt = now.Add(retryAfter)
+		record := *a
+		record.Requests = a.Requests.DeepCopy()
+		result = append(result, &record)
 	}
 	return result
 }

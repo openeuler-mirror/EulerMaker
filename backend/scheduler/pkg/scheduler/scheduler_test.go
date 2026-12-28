@@ -77,6 +77,7 @@ func TestWorkerRetriesAfterMetadataOnlyUpdate(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		job := &ebsv1.Job{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "p", Name: "j", UID: "u", ResourceVersion: "1"},
+			Spec:       ebsv1.JobSpec{Payload: `{"package_name":"demo"}`},
 			Status:     ebsv1.JobStatus{Phase: ebsv1.JobPending},
 		}
 		latest := job.DeepCopy()
@@ -109,6 +110,9 @@ func TestWorkerRetriesAfterMetadataOnlyUpdate(t *testing.T) {
 			t.Fatalf("got %d binds, want one", len(jobs.writes))
 		}
 		bound := jobs.writes[0]
+		if bound.Spec.Payload != latest.Spec.Payload || bound.Annotations["note"] != "updated" {
+			t.Fatal("binding did not preserve fields outside the scheduling snapshot")
+		}
 		if bound.ResourceVersion != latest.ResourceVersion || bound.Status.Phase != ebsv1.JobRunning || bound.Status.Runner != "node" {
 			t.Fatalf("unexpected binding: version=%s status=%+v", bound.ResourceVersion, bound.Status)
 		}

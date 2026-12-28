@@ -109,7 +109,7 @@ Static plugin scheduling, snapshots, local Assume, conditional Bind, queue backo
 
 | Area | Current implementation and verification boundary |
 |------|-------------------------------------------------|
-| Startup checks | `pkg/scheduler/scheduler.go` waits for Informers and handlers, but does not perform section 4's separate cache-invariant check |
+| Startup checks | `pkg/scheduler/scheduler.go` waits for Informers and handlers but does not independently check resource totals against individual records |
 | Confirmation errors | `confirmOne` counts all GET errors as error and retains the record; section 8's NotFound cleanup and 401/403 confirmation stop/readiness withdrawal are not distinguished |
 | Probes | `/healthz` does not check individual workers; `/readyz` does not continuously verify Watch freshness, Lease connectivity, or all authentication failures |
 | Metrics | Basic cycle, queue, Bind, and confirmation counts exist; plugin duration, filter rejection, and overcommit metrics are fixed-zero placeholders. Unknown-release counts include all confirmation releases, not precisely the BindUnknown window |
@@ -296,20 +296,18 @@ Tests inject thread-safe fake clients through the same interfaces, supporting co
 
 Cache mirrors API objects using `client-go/tools/cache`:
 
-- Separate Job and Runner ListWatch, SharedIndexInformer, and Indexer.
-- Job keys are `{namespace}/{name}`; status.runner and status.phase indexes support Running usage accounting.
-- Runners use the default name index.
+- Job and Runner each use a `ListWatch` and `SharedIndexInformer` with default keys only (`{namespace}/{name}` and Runner name). Event handlers track Running usage by delta, without secondary indexes.
 - Informer objects are read-only; DeepCopy before modification.
 
 Do not implement another Reflector, DeltaFIFO, or generic Indexer.
 
 Active Scheduler startup (start Informers only after acquiring the Lease when election is enabled):
 
-1. Create empty SchedulerCache and SchedulingQueue.
+1. Create an empty `SchedulerCache` and `queue.Queue`.
 2. Register event handlers before starting Informers; retain both ResourceEventHandlerRegistration values.
 3. Start both Informers. Initial List events incrementally populate SchedulerCache and enqueue unbound Pending Jobs.
 4. Wait for both Informer HasSynced and both registration HasSynced checks. Registration sync means initial events reached the handler, not merely the Indexer.
-5. Verify cache indexes and usage invariants; start the assumed confirmer and workers.
+5. Start the assumption confirmer and scheduling workers after synchronization.
 6. Report readiness.
 
 An active Scheduler must never start workers or report ready before all four sync checks pass. Waiting honors lifecycle cancellation; cancellation/sync failure exits without using incomplete Cache. The separate invariant check remains an implementation gap noted above.
@@ -320,55 +318,15 @@ Do not rebuild from Indexer and replace SchedulerCache wholesale at startup, or 
 
 Scheduling cycles read Scheduler's own tables, not Informer Indexer directly. Event handlers populate those tables; snapshots and assumptions use them. Pure models live in `pkg/framework`; `pkg/cache` defines internal/assumed state and operation arguments and constructs `framework.Snapshot`. Some examples omit the framework prefix for brevity.
 
-```go
-type SchedulerCache struct {
-    mu sync.RWMutex
+`SchedulerCache` parses resources on events and keeps only scheduling fields. Each Job entry stores its UID, resourceVersion, phase, binding and requests. Only unbound Pending Jobs retain runtime, selectors and tolerations. Runner entries store UID, labels, spec, phase and allocatable resources by name. Copy mutable fields both on insertion and on snapshot creation, not entire API objects.
 
-    jobs            map[string]*JobState
-    runners         map[string]*RunnerState
-    runningUsage    map[string]framework.Resource
-    runningJobCount map[string]int64
-    assumedByJob    map[string]*AssumedJob
-    assumedByRunner map[string]map[string]*AssumedJob
-    nextAssumeGeneration uint64
-}
-
-type JobState struct {
-    Job      *ebsv1.Job
-    Requests framework.Resource
-    Invalid  error
-}
-
-type RunnerState struct {
-    Runner      *ebsv1.Runner
-    Allocatable framework.Resource
-    Invalid     error
-    Revision    uint64
-}
-
-```
-
-RunnerSnapshot/Snapshot appear in 4.2; Resource in 5.2. JobState and RunnerState parse resources on insertion instead of every cycle. DeepCopy on insertion and snapshot return; callers must never retain mutable pointers to internal objects.
-
-RunnerState.Revision is process-local and never written to API. Increment it for scheduling-related changes to phase, spec, labels, allocatable, or the Runner's Running Job set. Heartbeat/address-only changes do not increment it. Assumed changes use atomic capacity checks rather than Revision increments.
+runnerState.revision is process-local and never written to API. Increment it for scheduling-related changes to phase, spec, labels, allocatable, or the Runner's Running Job set. Heartbeat/address-only changes do not increment it. Assumed changes use atomic capacity checks rather than Revision increments.
 
 #### Cache interface
 
-Expose only synchronous operations:
+The Scheduler calls `Snapshot` and `ClaimExpiredAssumed` directly. Allocate passes the selected Runner and Job information to Statement as a `cache.AssumeRequest`. The `cache.Interface` contract covers only `Assume` and `Forget`.
 
 ```go
-type Cache interface {
-    Snapshot(jobKey string, uid types.UID) (*framework.Snapshot, error)
-    Assume(request AssumeRequest) (generation uint64, err error)
-    Forget(jobKey string, uid types.UID, generation uint64) bool
-    GetAssumed(jobKey string, uid types.UID) (*AssumedJob, bool)
-    ClaimExpiredAssumed(
-        now time.Time,
-        retryAfter time.Duration,
-        limit int,
-    ) []*AssumedJob
-}
-
 type AssumeRequest struct {
     JobKey                string
     JobUID                types.UID
@@ -380,14 +338,14 @@ type AssumeRequest struct {
 }
 ```
 
-Snapshot checks Job Key/UID and copies the Job, all Runners, Running usage, and assumed usage under RLock. The result is a consistent read-only view at that instant. Informers need not share API resourceVersion, but all events already applied to SchedulerCache share one lock boundary.
+Snapshot checks Job Key/UID and copies scheduling fields for the Job and all Runners, computing available capacity from per-Runner totals under RLock. The result is a consistent read-only view at that instant. Informers need not share API resourceVersion, but all events already applied to SchedulerCache share one lock boundary.
 
 Assume executes within one write-lock critical section:
 
 1. Validate cached Job Key, UID, resourceVersion, phase, and runner. Version must equal JobResourceVersion; Job must remain Pending and unbound.
 2. Require Runner existence and matching RunnerUID/RunnerRevision; otherwise return ErrStaleSnapshot for a new complete Filter/Score cycle.
-3. Recompute available from current allocatable, Running usage, and all assumptions.
-4. If capacity fits, allocate a new Generation and insert both assumedByJob/assumedByRunner indexes; otherwise return ErrStaleSnapshot.
+3. Recheck capacity against current allocatable resources, Running usage and the Runner's aggregate reservations without scanning individual assumptions.
+4. If capacity fits, assign and return a new Generation, store the Job record and increment the Runner's reserved resources and count. Otherwise return `ErrStaleSnapshot`.
 
 An existing assumption for the same Job UID is idempotent only with identical Runner UID, Revision, requests, and Job resourceVersion; return its Generation. Any difference is ErrStaleSnapshot. Forget deletes only matching Job Key, UID, and Generation and returns true, preventing old cycles from deleting newer assumptions. Informer handlers use internal cleanup under the write lock based on observed state, rather than external Forget.
 
@@ -403,7 +361,7 @@ A Job handler atomically, under one Lock:
 - Clears old assumptions on deletion, UID change, or binding to another Runner.
 - Increments affected Runner Revisions when Running Job sets change.
 
-Runner handlers update/delete runners under one Lock and increment Revision only for relevant changes. Deletion retains existing assumptions for in-flight Bind/confirmation. Records retain Runner UID; never transfer reserved capacity to a same-name recreated Runner.
+Deleting a Runner retains pending assumptions until Bind or confirmation resolves them. Records keep the original UID. A recreated Runner with the same name still accounts for that reserved capacity until release.
 
 If deletion happens after Assume, a Statement already entering REST Bind may continue. The handler does not proactively Forget it. Definite failure releases through Statement; success/unknown outcome uses normal Watch/confirmation. New cycles no longer select a deleted Runner.
 
@@ -421,57 +379,28 @@ All writes use idempotent old/new deltas, including resync. Lock order is Queue 
 
 | Operation | Lock | Work inside lock |
 |-----------|------|------------------|
-| Snapshot, GetAssumed | RLock | Find and copy; no internal pointers returned |
-| Job/Runner handler | Lock | Apply deltas; update state, usage, Revision, and indexes |
-| Assume | Lock | Validate versions, recalculate capacity, allocate Generation, insert both indexes |
-| Forget | Lock | Match UID/Generation and delete both indexes |
+| Snapshot | RLock | Copy scheduling fields and read per-Runner totals |
+| Job/Runner handler | Lock | Apply deltas to state, usage and Revision |
+| Assume | Lock | Verify versions and capacity, record a new assumption and update totals |
+| Forget | Lock | Match UID and Generation, remove the record and subtract its usage |
 | ClaimExpiredAssumed | Lock | Claim expired records, advance NextCheckAt, return copies |
 | Filter, Score, REST, Queue, metrics | No Cache lock | Operate on snapshots or external components |
 
 ### 4.2 Session
 
-A Session is a read-only view of one Job's scheduling cycle, analogous to a Volcano scheduling session but limited to one Job:
+Each cycle creates a read-only `Session` for one Job:
 
-```go
-type RunnerSnapshot struct {
-    Runner          *ebsv1.Runner
-    Allocatable     Resource
-    Available       Resource
-    RunningJobCount int64
-    AssumedJobCount int64
-    Revision        uint64
-    Invalid         error
-}
-
-type Snapshot struct {
-    Job      *ebsv1.Job
-    Requests Resource
-    Runners  map[string]*RunnerSnapshot
-    Invalid  error
-}
-
-type Session struct {
-    Snapshot
-    TolerationError error
-    FilterPlugins   []FilterPlugin
-    ScorePlugins    []ScorePlugin
-}
-```
-
-The Session uses the cache snapshot directly, including parsed `Requests` and any parse error in `Invalid`. Validate Job tolerations once when creating the Session and store the result in `TolerationError`. Filter and Score use the same snapshot without rereading informer objects.
+- `JobSnapshot` contains the Job key, UID, resourceVersion, runtime, node selector and tolerations. Requests and parse errors come from the cache.
+- Each `RunnerSnapshot` includes scheduling fields, allocatable and available resources, Running and assumed counts, Revision and resource errors.
+- Validate tolerations once per cycle and store the result in `TolerationError`. Filter and Score use the same snapshot without reading the informer.
 
 Do not retain objects after Session closure. Before Bind, reread Job and validate UID, phase, runner, and resourceVersion; Statement Commit atomically verifies Runner identity/version/capacity through Assume.
 
 ### 4.3 Action
 
-Action orchestrates; plugins decide algorithms. Initially only the fixed Allocate Action exists:
+`allocate.New` initializes the ordered Filter and Score plugins once. Workers share these stateless plugins; no plugin retains cycle data. `Action.Execute` runs the cycle and returns a queue action:
 
 ```go
-type Action interface {
-    Name() string
-    Execute(context.Context, *Session) *CycleResult
-}
-
 type QueueAction string
 
 const (
@@ -537,49 +466,7 @@ Unschedulable means this snapshot cannot satisfy requirements and may recover af
 
 ### 4.5 Statement
 
-`pkg/statement` manages local assumptions and Job status submission using Commit/Discard semantics inspired by Volcano. It only calls Cache Assume/Forget and Job GET/UpdateStatus, never SchedulingQueue. Constructor-injected cache.Cache and client.JobInterface avoid dependence on Scheduler, Action, Plugin, or Queue:
-
-```go
-type Request struct {
-    JobKey             string
-    JobUID             types.UID
-    RunnerName         string
-    RunnerUID          types.UID
-    RunnerRevision     uint64
-    Requests           framework.Resource
-    JobResourceVersion string
-}
-
-type State string
-
-const (
-    StateNew       State = "New"
-    StateAssumed   State = "Assumed"
-    StateCommitted State = "Committed"
-    StateUnknown   State = "Unknown"
-    StateDiscarded State = "Discarded"
-)
-
-type Statement struct {
-    cache            cache.Cache
-    jobs             client.JobInterface
-    request          Request
-    assumeGeneration uint64
-    state            State
-    commitErr        error
-}
-
-func (s *Statement) Commit(ctx context.Context) error
-func (s *Statement) Discard()
-
-func New(
-    schedulerCache cache.Cache,
-    jobs client.JobInterface,
-    request Request,
-) (*Statement, error)
-```
-
-New validates dependencies and required Request fields, returning nil/error on failure or StateNew on success. Only the creating cycle goroutine uses a Statement serially; no internal mutex is needed.
+`pkg/statement` uses `cache.Interface` to manage the cycle's assumption and `client.JobInterface` to read Jobs and submit status. It never operates on the queue. `New` validates dependencies and required `cache.AssumeRequest` fields and returns a Statement in `StateNew`. Only the creating cycle calls `Commit` and `Discard`, serially, so no internal mutex is needed.
 
 | State | Assumed owner | Repeated Commit | Discard |
 |-------|---------------|-----------------|---------|
@@ -593,7 +480,7 @@ Transitions are New → Assumed or Discarded, then Assumed → Committed, Unknow
 
 Commit order:
 
-1. Only StateNew begins. Assume atomically checks Job, Runner UID/Revision, and capacity and inserts both indexes. Save Generation and enter Assumed; failure enters Discarded with ErrStaleSnapshot.
+1. Only StateNew begins. Assume atomically checks Job, Runner UID/Revision, and capacity and updates the reservation record and totals. Save Generation and enter Assumed; failure enters Discarded with ErrStaleSnapshot.
 2. After unlocking the cache, GET the latest Job. Return `ErrJobNoLongerSchedulable` if the UID changed or the Job is no longer Pending or is already bound. If the same Job is still Pending and unbound but its `resourceVersion` differs from the snapshot, return `ErrConflictRetryable`, release the assumption and select again after backoff. Metadata-only changes refresh the cache without re-enqueuing the Job.
 3. Update status using the returned Job only if its version also matches.
 4. GET/validation failure or a definite write rejection invokes Forget with Generation and enters Discarded with the error. False from Forget means already cleaned/replaced; do not reclassify or clean again.
@@ -724,16 +611,6 @@ type QueuedJob struct {
     ReadyAt     time.Time
     Schedulable bool
 }
-
-type SchedulingQueue interface {
-    Add(*ebsv1.Job)
-    AddBackoff(*QueuedJob, error)
-    ActivateAll()
-    Delete(key string, uid types.UID)
-    Pop() (*QueuedJob, bool)
-    Done(*QueuedJob)
-    ShutDown()
-}
 ```
 
 AddBackoff finalizes one Pop: under a single Queue lock, remove the matching Key/UID inFlight entry and choose activeQ, backoffQ, or completion based on dirty/activated state. Do not call Done afterward. Done and AddBackoff are mutually exclusive; every successful Pop must finish through exactly one. Both are idempotent no-ops for finalized entries or stale mismatched UIDs.
@@ -850,29 +727,7 @@ Repeated ActivateAll is idempotent: no duplicate active entries or duplicate inF
 
 ## 8. Assumed Cache and concurrency
 
-```go
-type AssumedJob struct {
-    JobKey             string
-    JobUID             types.UID
-    RunnerName         string
-    RunnerUID          types.UID
-    RunnerRevision     uint64
-    Requests           framework.Resource
-    JobResourceVersion string
-    Generation         uint64
-    AssumedAt          time.Time
-    NextCheckAt        time.Time
-}
-```
-
-Assumed state is part of SchedulerCache, protected by the same mutex, indexed by Job Key and Runner name. Read available, check capacity, allocate Generation, and insert both indexes within one write lock. Monotonically increasing nextAssumeGeneration prevents old confirmations deleting newer assumptions.
-
-Initial Assume sets:
-
-```text
-AssumedAt   = now
-NextCheckAt = now + assumeTimeout
-```
+`assumedByJob` stores the `AssumeRequest`, monotonically increasing `Generation` and `NextCheckAt` (initially `now + assumeTimeout`) for each Job key. `assumedByRunner` stores only resource totals and counts per Runner. Creation, release and handoff to Running update records and totals under the same lock. Idempotent retries do not add usage twice, and the last release removes the aggregate.
 
 Lifecycle:
 
@@ -892,7 +747,7 @@ ClaimExpiredAssumed(now, retryAfter, limit)
 
 Under one SchedulerCache.mu write lock:
 
-1. Select NextCheckAt <= now.
+1. Scan `assumedByJob` and sort only records with `NextCheckAt <= now` by ascending Job key.
 2. Claim at most limit; limit <= 0 returns empty. Startup validation must ensure assumeBatchSize > 0 and assumeRetryInterval > 0.
 3. Set claimed NextCheckAt to now + retryAfter.
 4. Return DeepCopy records, never internal pointers.
@@ -1063,9 +918,8 @@ Dependency direction:
 ```text
 cmd -> scheduler -> action/framework
                 -> cache/client
-                -> queue
-                -> statement
-action -> framework/statement
+                -> queue/statement/plugin
+action/allocate -> framework/statement/cache/client/plugin
 statement -> cache/client/framework
 plugin -> framework
 cache -> framework/API types
@@ -1086,6 +940,7 @@ These are verification scenarios and acceptance criteria, not evidence of comple
 - activeQ priority, FIFO, deduplication, dirty handling, and shutdown; backoff growth, cap, jitter, and ActivateAll.
 - Pop waits for earliest ReadyAt, advances expired batches, resets for earlier entries, and all waiting Pops wake on shutdown.
 - Concurrent Pops neither lose nor duplicate expired entries; remaining active work wakes more workers.
+- Snapshot isolation, Revision behavior for heartbeats and scheduling changes, and aggregate consistency on retries, Running handoff and stale releases.
 - Atomic Assume, confirmation, timeout, UID changes; ClaimExpiredAssumed limits, nonpositive-limit empty results, advanced NextCheckAt, and DeepCopy.
 - A batch finishes before another claim; no record is confirmed concurrently by two workers.
 - During confirmation GET, handler deletion/replacement prevents old Generation from cleaning Queue/new records.

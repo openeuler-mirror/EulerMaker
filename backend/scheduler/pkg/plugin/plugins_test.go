@@ -4,8 +4,6 @@ import (
 	"context"
 	"testing"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
 	ebsv1 "ebs-api/ebs/v1"
 	"scheduler/pkg/framework"
 )
@@ -33,8 +31,8 @@ func TestTaintMatching(t *testing.T) {
 	}
 	for _, effect := range []ebsv1.TaintEffect{ebsv1.TaintEffectNoSchedule, ebsv1.TaintEffectNoExecute, ebsv1.TaintEffectPreferNoSchedule} {
 		taint.Effect = effect
-		runner := &framework.RunnerSnapshot{Runner: &ebsv1.Runner{Spec: ebsv1.RunnerSpec{Taints: []ebsv1.RunnerTaint{taint}}}}
-		session := &framework.Session{Snapshot: framework.Snapshot{Job: &ebsv1.Job{}}}
+		runner := &framework.RunnerSnapshot{Spec: ebsv1.RunnerSpec{Taints: []ebsv1.RunnerTaint{taint}}}
+		session := &framework.Session{}
 		want := framework.Unschedulable
 		if effect == ebsv1.TaintEffectPreferNoSchedule {
 			want = framework.Success
@@ -47,7 +45,7 @@ func TestTaintMatching(t *testing.T) {
 				t.Fatalf("untolerated preference: score=%d status=%+v", score, status)
 			}
 		}
-		session.Job.Spec.Tolerations = []ebsv1.Toleration{{Operator: ebsv1.TolerationExists, Effect: effect}}
+		session.Job.Tolerations = []ebsv1.Toleration{{Operator: ebsv1.TolerationExists, Effect: effect}}
 		if got := Taint().Filter(context.Background(), session, runner); got.Code != framework.Success {
 			t.Fatalf("tolerated effect %q: %+v", effect, got)
 		}
@@ -60,11 +58,11 @@ func TestTaintMatching(t *testing.T) {
 func TestGatingPoolIsolation(t *testing.T) {
 	for _, gatingJob := range []bool{false, true} {
 		for _, gatingRunner := range []bool{false, true} {
-			job := &ebsv1.Job{Spec: ebsv1.JobSpec{NodeSelector: map[string]string{"ebs.io/runner-arch": "aarch64"}}}
-			runner := &ebsv1.Runner{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"ebs.io/runner-arch": "aarch64"}}}
+			job := framework.JobSnapshot{NodeSelector: map[string]string{"ebs.io/runner-arch": "aarch64"}}
+			runner := &framework.RunnerSnapshot{Labels: map[string]string{"ebs.io/runner-arch": "aarch64"}}
 			if gatingJob {
-				job.Spec.NodeSelector[ebsv1.RunnerPoolLabel] = ebsv1.BuildPurposeGating
-				job.Spec.Tolerations = []ebsv1.Toleration{{Key: ebsv1.RunnerDedicatedTaint, Value: ebsv1.BuildPurposeGating,
+				job.NodeSelector[ebsv1.RunnerPoolLabel] = ebsv1.BuildPurposeGating
+				job.Tolerations = []ebsv1.Toleration{{Key: ebsv1.RunnerDedicatedTaint, Value: ebsv1.BuildPurposeGating,
 					Operator: ebsv1.TolerationEqual, Effect: ebsv1.TaintEffectNoSchedule}}
 			}
 			if gatingRunner {
@@ -73,9 +71,8 @@ func TestGatingPoolIsolation(t *testing.T) {
 					Effect: ebsv1.TaintEffectNoSchedule}}
 			}
 			session := &framework.Session{Snapshot: framework.Snapshot{Job: job}}
-			snapshot := &framework.RunnerSnapshot{Runner: runner}
-			matches := NodeSelector().Filter(context.Background(), session, snapshot).Code == framework.Success &&
-				Taint().Filter(context.Background(), session, snapshot).Code == framework.Success
+			matches := NodeSelector().Filter(context.Background(), session, runner).Code == framework.Success &&
+				Taint().Filter(context.Background(), session, runner).Code == framework.Success
 			if matches != (gatingJob == gatingRunner) {
 				t.Fatalf("gating Job=%t Runner=%t matches=%t", gatingJob, gatingRunner, matches)
 			}
@@ -87,9 +84,9 @@ func TestExecutionTypeMatching(t *testing.T) {
 	values := []ebsv1.ExecutionType{"", ebsv1.ExecutionTypeContainer, ebsv1.ExecutionTypeVM, ebsv1.ExecutionTypeHardware}
 	for _, jobType := range values {
 		for _, runnerType := range values {
-			job := &ebsv1.Job{Spec: ebsv1.JobSpec{Runtime: jobType}}
+			job := framework.JobSnapshot{Runtime: jobType}
 			session := &framework.Session{Snapshot: framework.Snapshot{Job: job}}
-			runner := &framework.RunnerSnapshot{Runner: &ebsv1.Runner{Spec: ebsv1.RunnerSpec{Type: runnerType}}}
+			runner := &framework.RunnerSnapshot{Spec: ebsv1.RunnerSpec{Type: runnerType}}
 			effectiveJob, effectiveRunner := jobType, runnerType
 			if effectiveJob == "" {
 				effectiveJob = ebsv1.ExecutionTypeContainer
@@ -114,18 +111,14 @@ func TestFiltersAndLeastAllocated(t *testing.T) {
 	})
 	alloc, _ := framework.ParseAllocatable(map[string]string{"cpu": "4", "memory": "4Gi"})
 	runner := &framework.RunnerSnapshot{
-		Runner: &ebsv1.Runner{
-			ObjectMeta: metav1.ObjectMeta{Name: "r", Labels: map[string]string{"arch": "x86_64"}},
-			Spec:       ebsv1.RunnerSpec{Type: "ct"},
-			Status:     ebsv1.RunnerStatus{Phase: ebsv1.RunnerOnline},
-		},
+		Labels:      map[string]string{"arch": "x86_64"},
+		Spec:        ebsv1.RunnerSpec{Type: "ct"},
+		Phase:       ebsv1.RunnerOnline,
 		Allocatable: alloc,
 		Available:   alloc,
 	}
 	session := &framework.Session{Snapshot: framework.Snapshot{
-		Job: &ebsv1.Job{
-			Spec: ebsv1.JobSpec{Runtime: "ct", NodeSelector: map[string]string{"arch": "x86_64"}},
-		},
+		Job:      framework.JobSnapshot{Runtime: "ct", NodeSelector: map[string]string{"arch": "x86_64"}},
 		Requests: requests,
 	}}
 	for _, f := range DefaultFilters() {
@@ -145,7 +138,7 @@ func TestPhaseFilterOnlyAcceptsOnline(t *testing.T) {
 		ebsv1.RunnerOnline, ebsv1.RunnerOffline, ebsv1.RunnerEvicted, "Idle", "Running", "",
 	} {
 		t.Run(string(phase), func(t *testing.T) {
-			runner := &framework.RunnerSnapshot{Runner: &ebsv1.Runner{Status: ebsv1.RunnerStatus{Phase: phase}}}
+			runner := &framework.RunnerSnapshot{Phase: phase}
 			status := filter.Filter(context.Background(), &framework.Session{}, runner)
 			if phase == ebsv1.RunnerOnline && status.Code != framework.Success {
 				t.Fatalf("Online Runner rejected: %+v", status)

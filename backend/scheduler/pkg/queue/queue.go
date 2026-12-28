@@ -22,16 +22,6 @@ type QueuedJob struct {
 	index       int
 }
 
-type SchedulingQueue interface {
-	Add(*ebsv1.Job)
-	AddBackoff(*QueuedJob, error)
-	ActivateAll()
-	Delete(string, types.UID)
-	Pop() (*QueuedJob, bool)
-	Done(*QueuedJob)
-	ShutDown()
-}
-
 type jobHeap struct {
 	items  []*QueuedJob
 	active bool
