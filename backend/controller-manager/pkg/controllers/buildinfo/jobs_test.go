@@ -561,6 +561,59 @@ func TestJobForSpecConstruction(t *testing.T) {
 	}
 }
 
+func TestJobPayloadYAMLValues(t *testing.T) {
+	c, _, _, _ := newTestController(t)
+	round := &reconcileRound{current: testBuildInfoObj(ebsv1.BuildInfoProcessing), build: testBuildObj("full")}
+	round.current.Spec.BuildPayload = "preinstall: null\nmacros: ['%dist .oe2403', {1: [true, '001']}]\nskip_check: [a]"
+	mustParseBuildPayload(t, round)
+	snapshot := readyJobSnapshot()
+	for _, name := range []string{"a", "b"} {
+		depend := dependEntry(name)
+		payload := payloadFields(t, c.jobPayload(round, name, &depend, snapshot, "", nil))
+		if value, ok := payload["preinstall"]; !ok || value != nil {
+			t.Fatalf("explicit null preinstall lost: %v", payload)
+		}
+		want := []any{"%dist .oe2403", map[string]any{"1": []any{true, "001"}}}
+		if !reflect.DeepEqual(payload["macros"], want) {
+			t.Fatalf("macros = %v, want %v", payload["macros"], want)
+		}
+		if _, skip := payload["skip_check"]; skip != (name == "a") || payload["spec_name"] != name {
+			t.Fatalf("incorrect per-spec fields for %s: %v", name, payload)
+		}
+	}
+}
+
+func TestJobPayloadRejectsUnencodableValues(t *testing.T) {
+	c, _, _, _ := newTestController(t)
+	round := &reconcileRound{current: testBuildInfoObj(ebsv1.BuildInfoProcessing), build: testBuildObj("full")}
+	round.current.Spec.BuildPayload = "preinstall: [gcc]\nmacros: [.nan]"
+	mustParseBuildPayload(t, round)
+	snapshot := readyJobSnapshot()
+	for _, name := range []string{"a", "b"} {
+		depend := dependEntry(name)
+		if got := c.jobPayload(round, name, &depend, snapshot, "", nil); got != "" {
+			t.Fatalf("Job %s received a partial payload: %s", name, got)
+		}
+	}
+}
+
+func BenchmarkJobPayload(b *testing.B) {
+	c := &Controller{}
+	round := &reconcileRound{current: testBuildInfoObj(ebsv1.BuildInfoProcessing), build: testBuildObj("full")}
+	round.current.Spec.BuildPayload = "preinstall: [rpm-build, make, gcc]\nmacros: ['%_vendor openEuler', '%dist .oe2403']"
+	if err := round.parseBuildPayload(); err != nil {
+		b.Fatal(err)
+	}
+	snapshot := readyJobSnapshot()
+	depend := dependEntry("a")
+	b.ReportAllocs()
+	for b.Loop() {
+		if c.jobPayload(round, "a", &depend, snapshot, testRepoURL, nil) == "" {
+			b.Fatal("empty Job payload")
+		}
+	}
+}
+
 func TestJobPayloadOrigin(t *testing.T) {
 	const originURL = "https://atomgit.com/src-openeuler/example.git"
 	const cloneURL = "git-server:///git/atomgit.com/src-openeuler/example.git"
