@@ -105,6 +105,21 @@ func (j *jobState) running() bool {
 	return j.phase == ebsv1.JobRunning && j.runner != ""
 }
 
+// RefreshJobVersion reuses unchanged scheduling inputs only if the cache matches the previous event.
+func (c *SchedulerCache) RefreshJobVersion(old *ebsv1.Job, version string) bool {
+	key := JobKey(old)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	state := c.jobs[key]
+	if state == nil || state.UID != old.UID || state.ResourceVersion != old.ResourceVersion {
+		return false
+	}
+	if state.ResourceVersion != version {
+		state.ResourceVersion = version
+	}
+	return true
+}
+
 func (c *SchedulerCache) UpsertJob(job *ebsv1.Job) {
 	if job == nil {
 		return
@@ -139,18 +154,20 @@ func (c *SchedulerCache) UpsertJob(job *ebsv1.Job) {
 	}
 }
 
-func (c *SchedulerCache) DeleteJob(key string, uid types.UID) {
+// DeleteJob reports whether the removed Job was Running, even if the event carries a terminal phase.
+func (c *SchedulerCache) DeleteJob(key string, uid types.UID) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	old := c.jobs[key]
 	if old == nil || old.UID != uid {
-		return
+		return false
 	}
 	c.removeRunningLocked(old)
 	delete(c.jobs, key)
 	if assumed := c.assumedByJob[key]; assumed != nil && assumed.JobUID == uid {
 		c.forgetLocked(assumed)
 	}
+	return old.phase == ebsv1.JobRunning
 }
 
 func (c *SchedulerCache) addRunningLocked(state *jobState) {

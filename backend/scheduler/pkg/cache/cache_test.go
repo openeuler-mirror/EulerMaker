@@ -227,6 +227,29 @@ func TestAssumedUsageAndRecovery(t *testing.T) {
 	}
 }
 
+func TestRefreshJobVersion(t *testing.T) {
+	c := New()
+	job := testJob("j", "uid")
+	if c.RefreshJobVersion(job, "2") {
+		t.Fatal("missing entry must be rebuilt")
+	}
+	c.UpsertRunner(testRunner())
+	c.UpsertJob(job)
+	gen := assumeJob(t, c, job)
+	state := c.jobs["p/j"]
+	if !c.RefreshJobVersion(job, "2") || state != c.jobs["p/j"] || state.ResourceVersion != "2" {
+		t.Fatal("version refresh did not reuse the cached Job")
+	}
+	replacement := testJob("j", "other")
+	replacement.ResourceVersion = "2"
+	if c.RefreshJobVersion(job, "3") || c.RefreshJobVersion(replacement, "3") {
+		t.Fatal("unexpected cache hit for a stale version or UID")
+	}
+	if state.ResourceVersion != "2" || !c.Forget("p/j", "uid", gen) {
+		t.Fatal("version refresh changed the assumption or accepted a stale version")
+	}
+}
+
 func TestResyncDoesNotDoubleCountRunningJob(t *testing.T) {
 	c := New()
 	r := testRunner()

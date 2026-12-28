@@ -7,7 +7,10 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/watch"
+	kcache "k8s.io/client-go/tools/cache"
 
 	ebsv1 "ebs-api/ebs/v1"
 	"scheduler/pkg/action/allocate"
@@ -19,8 +22,19 @@ import (
 
 type bindingJobs struct {
 	client.JobInterface
-	current *ebsv1.Job
-	writes  []*ebsv1.Job
+	current             *ebsv1.Job
+	writes              []*ebsv1.Job
+	listOpts, watchOpts metav1.ListOptions
+}
+
+func (j *bindingJobs) List(_ context.Context, opts metav1.ListOptions) (*ebsv1.JobList, error) {
+	j.listOpts = opts
+	return &ebsv1.JobList{}, nil
+}
+
+func (j *bindingJobs) Watch(_ context.Context, opts metav1.ListOptions) (watch.Interface, error) {
+	j.watchOpts = opts
+	return watch.NewEmptyWatch(), nil
 }
 
 func (j *bindingJobs) Get(context.Context, string, string, metav1.GetOptions) (*ebsv1.Job, error) {
@@ -30,6 +44,37 @@ func (j *bindingJobs) Get(context.Context, string, string, metav1.GetOptions) (*
 func (j *bindingJobs) UpdateStatus(_ context.Context, _, _ string, job *ebsv1.Job, _ metav1.UpdateOptions) (*ebsv1.Job, error) {
 	j.writes = append(j.writes, job)
 	return job.DeepCopy(), nil
+}
+
+func TestJobListWatchFiltersTerminalJobs(t *testing.T) {
+	jobs := &bindingJobs{}
+	lw := jobListWatch(t.Context(), jobs)
+	opts := metav1.ListOptions{FieldSelector: "metadata.namespace=p", ResourceVersion: "17"}
+	if _, err := lw.List(opts); err != nil {
+		t.Fatal(err)
+	}
+	stream, err := lw.Watch(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Stop()
+	if jobs.listOpts.FieldSelector != jobs.watchOpts.FieldSelector ||
+		jobs.listOpts.ResourceVersion != "17" || jobs.watchOpts.ResourceVersion != "17" {
+		t.Fatalf("list=%+v watch=%+v", jobs.listOpts, jobs.watchOpts)
+	}
+	selector, err := fields.ParseSelector(jobs.listOpts.FieldSelector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, phase := range ebsv1.JobPhaseValues() {
+		match := selector.Matches(fields.Set{"metadata.namespace": "p", "status.phase": phase})
+		if match == ebsv1.JobPhase(phase).IsTerminal() {
+			t.Fatalf("unexpected selector result for %s: %t", phase, match)
+		}
+	}
+	if selector.Matches(fields.Set{"metadata.namespace": "other", "status.phase": "Pending"}) {
+		t.Fatal("existing selector was lost")
+	}
 }
 
 func TestWorkerSelectsHighestScoreThenSmallestRunnerName(t *testing.T) {
@@ -104,6 +149,10 @@ func TestWorkerRetriesAfterMetadataOnlyUpdate(t *testing.T) {
 
 		// This event refreshes the cache but does not enqueue the Job.
 		s.onJobUpdate(job, latest)
+		s.onJobUpdate(latest, latest)
+		if active, backoff, _ := s.queue.Depths(); active != 0 || backoff != 1 {
+			t.Fatalf("metadata update or resync canceled backoff: active=%d backoff=%d", active, backoff)
+		}
 		time.Sleep(2 * time.Second)
 		synctest.Wait()
 		if len(jobs.writes) != 1 {
@@ -115,6 +164,95 @@ func TestWorkerRetriesAfterMetadataOnlyUpdate(t *testing.T) {
 		}
 		if bound.ResourceVersion != latest.ResourceVersion || bound.Status.Phase != ebsv1.JobRunning || bound.Status.Runner != "node" {
 			t.Fatalf("unexpected binding: version=%s status=%+v", bound.ResourceVersion, bound.Status)
+		}
+	})
+}
+
+func TestJobUpdateAndFilteredDeletion(t *testing.T) {
+	s := &Scheduler{cache: cache.New(), queue: queue.New(time.Hour, time.Hour)}
+	defer s.queue.ShutDown()
+	s.onRunnerAdd(&ebsv1.Runner{
+		ObjectMeta: metav1.ObjectMeta{Name: "node", UID: "runner"},
+		Status:     ebsv1.RunnerStatus{Phase: ebsv1.RunnerOnline, Allocatable: map[string]string{"cpu": "4"}},
+	})
+	pending := &ebsv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "p", Name: "pending", UID: "pending"},
+		Status:     ebsv1.JobStatus{Phase: ebsv1.JobPending},
+	}
+	job := &ebsv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "p", Name: "running", UID: "current", ResourceVersion: "1"},
+		Spec:       ebsv1.JobSpec{Resources: ebsv1.ResourceRequirements{Requests: map[string]string{"cpu": "1"}}},
+		Status:     ebsv1.JobStatus{Phase: ebsv1.JobRunning, Runner: "node"},
+	}
+	s.onJobAdd(pending)
+	check := func(cpu int64, running int64, backoff int) {
+		t.Helper()
+		snap, err := s.cache.Snapshot("p/pending", pending.UID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		node := snap.Runners["node"]
+		active, waiting, _ := s.queue.Depths()
+		if node.Available.CPU.Value() != cpu || node.RunningJobCount != running || waiting != backoff || active+waiting != 1 {
+			t.Fatalf("node=%+v active=%d backoff=%d", node, active, waiting)
+		}
+	}
+	// A resync can repair a missing entry without an Add event.
+	s.onJobUpdate(job, job)
+	check(3, 1, 0)
+	item, _ := s.queue.Pop()
+	s.queue.AddBackoff(item, nil)
+	progress := job.DeepCopy()
+	progress.ResourceVersion, progress.Status.Message = "2", "building"
+	s.onJobUpdate(job, progress)
+	stale := job.DeepCopy()
+	stale.UID = "old"
+	s.onJobDelete(stale)
+	check(3, 1, 1)
+	resized := progress.DeepCopy()
+	resized.ResourceVersion, resized.Spec.Resources.Requests["cpu"] = "3", "2"
+	s.onJobUpdate(progress, resized)
+	check(2, 1, 0)
+	item, _ = s.queue.Pop()
+	s.queue.AddBackoff(item, nil)
+	terminal := resized.DeepCopy()
+	terminal.Status.Phase = ebsv1.JobSucceeded
+	s.onJobDelete(kcache.DeletedFinalStateUnknown{Key: "p/running", Obj: terminal})
+	check(4, 0, 0)
+
+	// A direct terminal update must also retire a Pending Job, even before binding.
+	aborted := pending.DeepCopy()
+	aborted.Status.Phase = ebsv1.JobAborted
+	s.onJobUpdate(pending, aborted)
+	s.onJobAdd(aborted)
+	if active, waiting, _ := s.queue.Depths(); active+waiting != 0 || s.cache.RefreshJobVersion(aborted, "4") {
+		t.Fatal("terminal Job remained queued or cached")
+	}
+}
+
+func BenchmarkJobUpdate(b *testing.B) {
+	s := &Scheduler{cache: cache.New(), queue: queue.New(time.Second, time.Second)}
+	defer s.queue.ShutDown()
+	job := &ebsv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "p", Name: "j", UID: "u", ResourceVersion: "1"},
+		Spec: ebsv1.JobSpec{
+			NodeSelector: map[string]string{"arch": "aarch64"},
+			Resources:    ebsv1.ResourceRequirements{Requests: map[string]string{"cpu": "2", "memory": "8Gi"}},
+		},
+		Status: ebsv1.JobStatus{Phase: ebsv1.JobPending},
+	}
+	s.onJobAdd(job)
+	next := job.DeepCopy()
+	next.ResourceVersion = "2"
+	b.Run("resync", func(b *testing.B) {
+		for b.Loop() {
+			s.onJobUpdate(job, job)
+		}
+	})
+	b.Run("version", func(b *testing.B) {
+		for b.Loop() {
+			s.onJobUpdate(job, next)
+			job, next = next, job
 		}
 	})
 }

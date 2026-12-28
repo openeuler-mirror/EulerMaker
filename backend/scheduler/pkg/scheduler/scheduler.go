@@ -66,15 +66,28 @@ func New(o options.Options, c client.Interface) (*Scheduler, error) {
 	return s, nil
 }
 
-func (s *Scheduler) initInformers(ctx context.Context) error {
-	c, o := s.client, s.options
-	jlw := &listerWatcher{
+func jobListWatch(ctx context.Context, jobs client.JobInterface) *listerWatcher {
+	nonTerminal := func(opts metav1.ListOptions) metav1.ListOptions {
+		if opts.FieldSelector != "" {
+			opts.FieldSelector += ","
+		}
+		opts.FieldSelector += "status.phase!=Succeeded,status.phase!=Failed,status.phase!=Aborted"
+		return opts
+	}
+	return &listerWatcher{
 		ctx: ctx,
 		list: func(ctx context.Context, o metav1.ListOptions) (runtime.Object, error) {
-			return c.Jobs().List(ctx, o)
+			return jobs.List(ctx, nonTerminal(o))
 		},
-		watch: c.Jobs().Watch,
+		watch: func(ctx context.Context, o metav1.ListOptions) (watch.Interface, error) {
+			return jobs.Watch(ctx, nonTerminal(o))
+		},
 	}
+}
+
+func (s *Scheduler) initInformers(ctx context.Context) error {
+	c, o := s.client, s.options
+	jlw := jobListWatch(ctx, c.Jobs())
 	rlw := &listerWatcher{
 		ctx: ctx,
 		list: func(ctx context.Context, o metav1.ListOptions) (runtime.Object, error) {
@@ -103,7 +116,7 @@ func (s *Scheduler) initInformers(ctx context.Context) error {
 
 func (s *Scheduler) onJobAdd(obj any) {
 	job, ok := obj.(*ebsv1.Job)
-	if !ok {
+	if !ok || job == nil || job.Status.Phase.IsTerminal() {
 		return
 	}
 	s.cache.UpsertJob(job)
@@ -111,18 +124,26 @@ func (s *Scheduler) onJobAdd(obj any) {
 }
 
 func schedulingJobChanged(a, b *ebsv1.Job) bool {
-	return a.UID != b.UID || !reflect.DeepEqual(a.Spec, b.Spec) ||
-		a.Status.Phase != b.Status.Phase || a.Status.Runner != b.Status.Runner
+	return a.UID != b.UID || a.Status.Phase != b.Status.Phase || a.Status.Runner != b.Status.Runner ||
+		!reflect.DeepEqual(&a.Spec, &b.Spec)
 }
 
 func (s *Scheduler) onJobUpdate(oldObj, newObj any) {
 	old, ok1 := oldObj.(*ebsv1.Job)
 	job, ok2 := newObj.(*ebsv1.Job)
-	if !ok1 || !ok2 {
+	if !ok1 || !ok2 || old == nil || job == nil {
+		return
+	}
+	if job.Status.Phase.IsTerminal() {
+		s.onJobDelete(job)
+		return
+	}
+	changed := schedulingJobChanged(old, job)
+	if !changed && s.cache.RefreshJobVersion(old, job.ResourceVersion) {
 		return
 	}
 	s.cache.UpsertJob(job)
-	if schedulingJobChanged(old, job) {
+	if changed {
 		s.queue.Add(job)
 		if old.Status.Phase == ebsv1.JobRunning || job.Status.Phase == ebsv1.JobRunning {
 			s.queue.ActivateAll()
@@ -140,13 +161,13 @@ func tombstone(obj any) any {
 func (s *Scheduler) onJobDelete(obj any) {
 	obj = tombstone(obj)
 	job, ok := obj.(*ebsv1.Job)
-	if !ok {
+	if !ok || job == nil {
 		return
 	}
 	key := schedcache.JobKey(job)
-	s.cache.DeleteJob(key, job.UID)
+	wasRunning := s.cache.DeleteJob(key, job.UID)
 	s.queue.Delete(key, job.UID)
-	if job.Status.Phase == ebsv1.JobRunning {
+	if wasRunning {
 		s.queue.ActivateAll()
 	}
 }
