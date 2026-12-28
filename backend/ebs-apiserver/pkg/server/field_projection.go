@@ -178,39 +178,42 @@ func withFieldProjection(next http.Handler) http.Handler {
 	})
 }
 
-// sourceFilter is deliberately conservative. The response projector still
-// enforces exact field semantics; unsafe nested paths retain a full ES read.
+// Read packageRepos as a whole even for nested selections. ES may drop array
+// elements with missing fields, but the response must preserve their positions.
+func includeSourceFields(filter *es.SourceFilter, path string, node *fieldPathNode) bool {
+	if node.terminal || path == "spec.packageRepos" {
+		switch path {
+		case "apiVersion", "kind", "metadata", "metadata.name", "metadata.namespace", "metadata.uid",
+			"metadata.resourceVersion", "metadata.labels", "metadata.annotations", "metadata.deletionTimestamp":
+			// Always read type and full metadata, then trim them in the response.
+			return true
+		case "spec", "spec.buildType", "spec.arch", "spec.publish", "spec.packages", "spec.payload",
+			"spec.distro", "spec.buildArches", "spec.defaultRef", "spec.packageURLTemplate",
+			"spec.packageRepos", "spec.bootstrapRepos", "spec.buildPayload",
+			"status", "status.phase", "status.stage", "status.endTime", "status.specResults", "status.conditions",
+			"status.baseBuildRef", "status.packageRepoStatuses", "status.result",
+			"status.repository.repositoryUID", "status.repository.contentURL", "status.repository.transition",
+			"status.repository.sourceJobNames", "status.repository.skippedJobNames",
+			"status.release.phase", "status.release.transition":
+			filter.Includes = append(filter.Includes, "data."+path)
+			return true
+		}
+		return false
+	}
+	for name, child := range node.children {
+		if !includeSourceFields(filter, path+"."+name, child) {
+			return false
+		}
+	}
+	return true
+}
+
 func (p fieldProjection) sourceFilter() (es.SourceFilter, bool) {
 	filter := es.SourceFilter{}
 	if p.include != nil {
 		filter.Includes = []string{"data.apiVersion", "data.kind", "data.metadata"}
 		for field, node := range p.include.children {
-			switch field {
-			case "apiVersion", "kind", "metadata":
-				// The full metadata is required to decode a valid object.
-				if field == "metadata" && !node.terminal {
-					for child := range node.children {
-						if child != "name" && child != "namespace" && child != "uid" && child != "resourceVersion" {
-							return es.SourceFilter{}, false
-						}
-					}
-				}
-			case "spec", "status":
-				if node.terminal {
-					filter.Includes = append(filter.Includes, "data."+field)
-					continue
-				}
-				if field != "status" {
-					return es.SourceFilter{}, false
-				}
-				for child, nested := range node.children {
-					if nested.terminal && (child == "phase" || child == "stage" || child == "endTime" || child == "specResults" || child == "conditions") {
-						filter.Includes = append(filter.Includes, "data.status."+child)
-						continue
-					}
-					return es.SourceFilter{}, false
-				}
-			default:
+			if !includeSourceFields(&filter, field, node) {
 				return es.SourceFilter{}, false
 			}
 		}

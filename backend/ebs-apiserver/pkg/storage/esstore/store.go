@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/internalversion"
@@ -49,9 +50,9 @@ func WithSourceFilter(ctx context.Context, filter es.SourceFilter) context.Conte
 	return context.WithValue(ctx, sourceFilterKey{}, filter)
 }
 
-func sourceFilter(ctx context.Context) (es.SourceFilter, bool) {
-	filter, ok := ctx.Value(sourceFilterKey{}).(es.SourceFilter)
-	return filter, ok
+func sourceFilter(ctx context.Context) es.SourceFilter {
+	filter, _ := ctx.Value(sourceFilterKey{}).(es.SourceFilter)
+	return filter
 }
 
 type Store struct {
@@ -152,13 +153,7 @@ func (s *Store) ConvertToTable(ctx context.Context, obj runtime.Object, opts run
 }
 
 func (s *Store) Get(ctx context.Context, name string, _ *metav1.GetOptions) (runtime.Object, error) {
-	var hit *es.Hit
-	var err error
-	if filter, ok := sourceFilter(ctx); ok {
-		hit, err = s.client.GetWithSourceFilter(ctx, s.resourceName, s.documentID(ctx, name), filter)
-	} else {
-		hit, err = s.client.Get(ctx, s.resourceName, s.documentID(ctx, name))
-	}
+	hit, err := s.client.GetWithSourceFilter(ctx, s.resourceName, s.documentID(ctx, name), sourceFilter(ctx))
 	if err != nil {
 		return nil, s.apiError(err, name)
 	}
@@ -314,10 +309,10 @@ func (s *Store) Update(ctx context.Context, name string, objInfo rest.UpdatedObj
 			return s.updateHook(ctx, newObj, oldObj)
 		}
 	}
-	return s.update(ctx, name, objInfo, createValidation, updateValidation, forceAllowCreate, options, s.updateStrategy)
+	return s.update(ctx, name, objInfo, createValidation, updateValidation, forceAllowCreate, options, s.updateStrategy, false)
 }
 
-func (s *Store) update(ctx context.Context, name string, objInfo rest.UpdatedObjectInfo, createValidation rest.ValidateObjectFunc, updateValidation rest.ValidateObjectUpdateFunc, forceAllowCreate bool, options *metav1.UpdateOptions, strategy rest.RESTUpdateStrategy) (runtime.Object, bool, error) {
+func (s *Store) update(ctx context.Context, name string, objInfo rest.UpdatedObjectInfo, createValidation rest.ValidateObjectFunc, updateValidation rest.ValidateObjectUpdateFunc, forceAllowCreate bool, options *metav1.UpdateOptions, strategy rest.RESTUpdateStrategy, statusOnly bool) (runtime.Object, bool, error) {
 	if options == nil {
 		options = &metav1.UpdateOptions{}
 	}
@@ -355,7 +350,6 @@ func (s *Store) update(ctx context.Context, name string, objInfo rest.UpdatedObj
 	if newMeta.GetResourceVersion() != "" && newMeta.GetResourceVersion() != oldMeta.GetResourceVersion() {
 		return nil, false, apierrors.NewConflict(s.resource, name, fmt.Errorf("resourceVersion does not match"))
 	}
-	oldSpec := objectField(oldObj, "spec")
 	if err := rest.BeforeUpdate(strategy, ctx, newObj, oldObj); err != nil {
 		return nil, false, err
 	}
@@ -368,10 +362,9 @@ func (s *Store) update(ctx context.Context, name string, objInfo rest.UpdatedObj
 			return nil, false, err
 		}
 	}
-	if !reflect.DeepEqual(oldSpec, objectField(newObj, "spec")) {
+	// BeforeUpdate restores generation, and status strategies preserve the stored spec.
+	if !statusOnly && specChanged(oldObj, newObj) {
 		newMeta.SetGeneration(oldMeta.GetGeneration() + 1)
-	} else {
-		newMeta.SetGeneration(oldMeta.GetGeneration())
 	}
 	return s.persistUpdate(ctx, name, hit, newObj, oldMeta.GetDeletionTimestamp() != nil, dryrun.IsDryRun(options.DryRun))
 }
@@ -556,10 +549,10 @@ func (s *Store) List(ctx context.Context, options *internalversion.ListOptions) 
 	if err != nil {
 		return nil, apierrors.NewBadRequest(err.Error())
 	}
+	filter := sourceFilter(ctx)
 	fingerprint := queryFingerprint(s.resourceName, namespace, options)
 	if s.resourceName == "oldjob" {
 		// Bind archive cursors to projection as well as resource and selectors.
-		filter, _ := sourceFilter(ctx)
 		encoded, _ := json.Marshal(filter)
 		query, _ := ctx.Value(projectionQueryKey{}).(string)
 		sum := sha256.Sum256([]byte(fingerprint + "\x00" + query + "\x00" + string(encoded)))
@@ -589,13 +582,7 @@ func (s *Store) List(ctx context.Context, options *internalversion.ListOptions) 
 		if size == 0 {
 			size = scanBatchSize
 		}
-		var result *es.SearchResult
-		var searchErr error
-		if filter, ok := sourceFilter(ctx); ok {
-			result, searchErr = s.client.SearchPITWithSourceFilter(ctx, pitID, pitKeepAlive, query, size, searchAfter, filter)
-		} else {
-			result, searchErr = s.client.SearchPIT(ctx, pitID, pitKeepAlive, query, size, searchAfter)
-		}
+		result, searchErr := s.client.SearchPITWithSourceFilter(ctx, pitID, pitKeepAlive, query, size, searchAfter, filter)
 		if searchErr != nil {
 			return nil, s.apiError(searchErr, "")
 		}
@@ -652,7 +639,7 @@ func (s *StatusStore) Get(ctx context.Context, name string, options *metav1.GetO
 	return s.parent.Get(ctx, name, options)
 }
 func (s *StatusStore) Update(ctx context.Context, name string, objInfo rest.UpdatedObjectInfo, createValidation rest.ValidateObjectFunc, updateValidation rest.ValidateObjectUpdateFunc, forceAllowCreate bool, options *metav1.UpdateOptions) (runtime.Object, bool, error) {
-	return s.parent.update(ctx, name, objInfo, createValidation, updateValidation, forceAllowCreate, options, s.updateStrategy)
+	return s.parent.update(ctx, name, objInfo, createValidation, updateValidation, forceAllowCreate, options, s.updateStrategy, true)
 }
 
 func (s *Store) documentID(ctx context.Context, name string) string {
@@ -767,9 +754,14 @@ func encodeVersion(seqNo, primaryTerm int64) string {
 	return "v1:" + strconv.FormatInt(seqNo, 10) + ":" + strconv.FormatInt(primaryTerm, 10)
 }
 
-func objectField(obj runtime.Object, field string) interface{} {
-	data, _ := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
-	return data[field]
+func specChanged(oldObj, newObj runtime.Object) bool {
+	oldSpec := reflect.ValueOf(oldObj).Elem().FieldByName("Spec")
+	if !oldSpec.IsValid() {
+		return false
+	}
+	newSpec := reflect.ValueOf(newObj).Elem().FieldByName("Spec")
+	// Match omitempty for nil and empty collections without traversing status.
+	return !apiequality.Semantic.DeepEqual(oldSpec.Interface(), newSpec.Interface())
 }
 
 type continueToken struct {

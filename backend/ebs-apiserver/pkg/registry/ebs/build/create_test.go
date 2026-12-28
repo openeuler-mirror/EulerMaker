@@ -22,6 +22,7 @@ import (
 	"k8s.io/apiserver/pkg/registry/rest"
 
 	ebsv1 "ebs-api/ebs/v1"
+	projectstore "ebs-apiserver/pkg/registry/ebs/project"
 	"ebs-apiserver/pkg/storage/es"
 	"ebs-apiserver/pkg/storage/esstore"
 )
@@ -514,6 +515,41 @@ func TestCreateBuildResolvedInputs(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestPrepareBuildInputsProjectProjection(t *testing.T) {
+	for _, typ := range []ebsv1.BuildType{"full", "incremental", "single", "specified"} {
+		t.Run(string(typ), func(t *testing.T) {
+			build := &ebsv1.Build{Spec: ebsv1.BuildSpec{BuildType: typ, Arch: "arch"}}
+			want := "data.metadata.labels,data.spec.distro,data.spec.buildArches"
+			repos := ""
+			if typ == "single" || typ == "specified" {
+				want += ",data.spec.packageRepos.name"
+				repos = `,"packageRepos":[{"name":"gcc"}]`
+				build.Spec.Packages = []string{"gcc/gcc.spec"}
+			}
+			client := es.NewClientForTesting("http://elasticsearch", &http.Client{Transport: admissionRoundTripper(
+				func(req *http.Request) (*http.Response, error) {
+					if got := req.URL.Query().Get("_source_includes"); got != want {
+						t.Fatalf("project fields = %q, want %q", got, want)
+					}
+					body := fmt.Sprintf(`{"_source":{"data":{
+						"metadata":{"labels":{"%s":"community","%s":"gating"}},
+						"spec":{"distro":"os","buildArches":["arch"]%s}
+					}}}`, ebsv1.ProjectTypeLabel, ebsv1.BuildPurposeLabel, repos)
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+				},
+			)})
+			projects := esstore.New(client, "project", "Project", projectstore.NewStorage().Resource.(*genericregistry.Store))
+			ctx := request.WithNamespace(context.Background(), "project-a")
+			if err := PrepareBuildInputs(defaultConfigGetter(t), projects)(ctx, build); err != nil {
+				t.Fatal(err)
+			}
+			if build.Spec.Priority == nil || *build.Spec.Priority != 5 || build.Labels[ebsv1.BuildPurposeLabel] != ebsv1.BuildPurposeGating {
+				t.Fatal("projected Project lost priority or purpose")
+			}
+		})
 	}
 }
 

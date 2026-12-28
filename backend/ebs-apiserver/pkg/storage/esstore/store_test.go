@@ -457,10 +457,24 @@ func TestCreateUpdateAndStatusPreserveKubernetesSemantics(t *testing.T) {
 		t.Fatalf("unexpected updated object: %#v", updated)
 	}
 
+	next = updated.DeepCopy()
+	next.Generation = 99
+	next.Annotations = map[string]string{"note": "metadata only"}
+	next.Spec.PackageRepos = []ebsv1.PackageRepo{}
+	updatedObj, _, err = store.Update(ctx, created.Name, rest.DefaultUpdatedObjectInfo(next), nil, nil, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated = updatedObj.(*ebsv1.Project)
+	if updated.Generation != 2 || updated.ResourceVersion != "v1:2:1" {
+		t.Fatalf("metadata update changed generation or did not advance version: %#v", updated)
+	}
+
 	statusInput := &ebsv1.Project{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: updated.Name, ResourceVersion: updated.ResourceVersion,
+			Name: updated.Name, ResourceVersion: updated.ResourceVersion, Generation: 99,
 		},
+		Spec:   ebsv1.ProjectSpec{Description: "ignored"},
 		Status: ebsv1.ProjectStatus{Phase: ebsv1.ProjectTerminating},
 	}
 	statusObj, _, err := statusStore.Update(
@@ -473,6 +487,21 @@ func TestCreateUpdateAndStatusPreserveKubernetesSemantics(t *testing.T) {
 	status := statusObj.(*ebsv1.Project)
 	if status.Spec.Description != "updated" || status.Status.Phase != ebsv1.ProjectTerminating || status.Generation != 2 {
 		t.Fatalf("status update crossed spec/status boundary: %#v", status)
+	}
+}
+
+func TestSpecChangedPreservesExplicitZeroValues(t *testing.T) {
+	build := &ebsv1.Build{}
+	updatedBuild := build.DeepCopy()
+	updatedBuild.Spec.Publish = new(bool)
+	if !specChanged(build, updatedBuild) || specChanged(updatedBuild, updatedBuild.DeepCopy()) {
+		t.Fatal("publish=false must differ from an omitted publish, not from another false")
+	}
+	user := &iamv1.User{Spec: iamv1.UserSpec{Quota: &iamv1.UserQuota{}}}
+	updatedUser := user.DeepCopy()
+	updatedUser.Spec.Quota.Projects = new(int32)
+	if !specChanged(user, updatedUser) {
+		t.Fatal("a zero project quota must differ from an unlimited quota")
 	}
 }
 
@@ -691,8 +720,8 @@ func TestBuildGraphStorage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(obj.(*ebsv1.BuildGraph).Status, saved.Status) {
-		t.Fatal("ordinary update overwrote graph")
+	if obj.(*ebsv1.BuildGraph).Generation != created.Generation || !reflect.DeepEqual(obj.(*ebsv1.BuildGraph).Status, saved.Status) {
+		t.Fatal("ordinary update changed generation or overwrote graph")
 	}
 	owner.UID = "recreated-owner"
 	if _, err = store.Create(ctx, graph.DeepCopy(), nil, nil); !apierrors.IsInvalid(err) {
@@ -1022,8 +1051,9 @@ func TestFinalizerCompletionNotifiesDeletion(t *testing.T) {
 }
 
 func TestOldJobsProjectedPagination(t *testing.T) {
-	filter := es.SourceFilter{Includes: []string{"data.metadata", "data.status.phase"}}
+	filter := es.SourceFilter{Includes: []string{"data.metadata", "data.spec.payload", "data.status.phase", "data.status.result"}}
 	ctx := WithSourceFilter(genericapirequest.WithNamespace(context.Background(), "project"), filter)
+	ctx = WithProjectionQuery(ctx, "includeFields=metadata,spec.payload,status.phase,status.result")
 	searches := 0
 	opts := &internalversion.ListOptions{Limit: 1, LabelSelector: labels.SelectorFromSet(labels.Set{"ebs.io/build-name": "build"}), FieldSelector: fields.ParseSelectorOrDie("status.runner=runner,status.stage!=Pending,status.phase=Succeeded")}
 	wantQuery, err := selectorQuery("oldjob", "project", opts)
@@ -1046,7 +1076,7 @@ func TestOldJobsProjectedPagination(t *testing.T) {
 			if string(queryJSON) != string(wantJSON) {
 				t.Fatalf("query=%s want=%s", queryJSON, wantJSON)
 			}
-			if !reflect.DeepEqual(body["_source"].(map[string]any)["includes"], []any{"data.metadata", "data.status.phase"}) {
+			if !reflect.DeepEqual(body["_source"].(map[string]any)["includes"], []any{"data.metadata", "data.spec.payload", "data.status.phase", "data.status.result"}) {
 				t.Fatalf("projection=%v", body["_source"])
 			}
 			if searches > 0 && body["search_after"] == nil {
@@ -1056,7 +1086,11 @@ func TestOldJobsProjectedPagination(t *testing.T) {
 			return jsonResponse(200, map[string]any{"pit_id": "pit", "hits": map[string]any{
 				"total": map[string]any{"value": 2}, "hits": []any{map[string]any{
 					"_id": "project/job", "_seq_no": 5, "_primary_term": 1, "sort": []any{100, "project/job", searches},
-					"_source": map[string]any{"data": map[string]any{"metadata": map[string]any{"name": "job", "namespace": "project", "uid": "uid", "resourceVersion": "123"}, "status": map[string]any{"phase": "Succeeded"}}},
+					"_source": map[string]any{"data": map[string]any{
+						"metadata": map[string]any{"name": "job", "namespace": "project", "uid": "uid", "resourceVersion": "123"},
+						"spec":     map[string]any{"payload": "payload"},
+						"status":   map[string]any{"phase": "Succeeded", "result": map[string]any{"status": "Succeeded"}},
+					}},
 				}},
 			}}), nil
 		default:
@@ -1079,6 +1113,12 @@ func TestOldJobsProjectedPagination(t *testing.T) {
 		t.Fatalf("list=%+v", first)
 	}
 	opts.Continue = first.Continue
+	if job := first.Items[0]; job.Spec.Payload != "payload" || job.Status.Result == nil || job.Status.Result.Status != "Succeeded" {
+		t.Fatal("lost projected job payload or result")
+	}
+	if _, err := store.List(WithProjectionQuery(ctx, "includeFields=metadata.name,spec.payload,status.phase,status.result"), opts); !apierrors.IsBadRequest(err) {
+		t.Fatalf("changed response projection should invalidate cursor: %v", err)
+	}
 	if _, err := store.List(WithSourceFilter(ctx, es.SourceFilter{}), opts); !apierrors.IsBadRequest(err) {
 		t.Fatalf("projection cursor mismatch=%v", err)
 	}
