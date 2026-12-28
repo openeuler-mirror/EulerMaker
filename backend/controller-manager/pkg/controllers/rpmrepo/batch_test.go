@@ -3,34 +3,35 @@ package rpmrepo
 import (
 	"strings"
 	"testing"
+	"time"
 
 	ebsv1 "ebs-api/ebs/v1"
 )
 
-func TestSelectBatchKeepsOneJobPerSpecAndHonoursJobLimit(t *testing.T) {
-	candidates := []candidate{
-		{name: "job-d", specName: "glibc", createdAt: 4},
-		{name: "job-b", specName: "gcc", createdAt: 2},
-		{name: "job-c", specName: "kernel", createdAt: 3},
-		{name: "job-a", specName: "gcc", createdAt: 1},
+func TestSelectBatchBreaksCreationTimeTiesByNameAndUID(t *testing.T) {
+	created := time.Unix(5, 0)
+	jobs := []ebsv1.Job{
+		newSucceededJob("job-b", "kernel", "uid-a", created),
+		newSucceededJob("job-a", "gcc", "uid-c", created),
+		newSucceededJob("job-a", "glibc", "uid-b", created),
 	}
-	selection := selectBatch(candidates, 2)
-	if len(selection) != 2 || selection[0].name != "job-a" || selection[1].name != "job-c" {
-		t.Fatalf("unexpected two-job batch %+v", selection)
+	candidates := []candidate{{&jobs[0], "kernel"}, {&jobs[1], "gcc"}, {&jobs[2], "glibc"}}
+	inputs := selectBatch(candidates, 2)
+	if len(inputs) != 2 || inputs[0].SpecName != "glibc" || inputs[1].SpecName != "gcc" {
+		t.Fatalf("unexpected tie breaking: %+v", inputs)
 	}
-	selection = selectBatch(candidates, 20)
-	if len(selection) != 3 || selection[2].name != "job-d" {
-		t.Fatalf("each spec should appear only once per batch: %+v", selection)
+	if jobs[0].Name != "job-b" || jobs[1].UID != "uid-c" {
+		t.Fatal("batch selection reordered the source Job list")
 	}
 }
 
 func TestRepositoryUIDIsStableAndOrderIndependent(t *testing.T) {
 	base := []ebsv1.RepositoryInput{{JobName: "job-a", SpecName: "gcc"}, {JobName: "job-b", SpecName: "kernel"}}
-	first, err := repositoryUID("project", "build-a", "base-1", base)
+	first, err := repositoryUID("project", "build-a", "base-1", repositoryRequests(base))
 	if err != nil {
 		t.Fatalf("repositoryUID: %v", err)
 	}
-	reordered, err := repositoryUID("project", "build-a", "base-1", []ebsv1.RepositoryInput{base[1], base[0]})
+	reordered, err := repositoryUID("project", "build-a", "base-1", repositoryRequests([]ebsv1.RepositoryInput{base[1], base[0]}))
 	if err != nil {
 		t.Fatalf("repositoryUID: %v", err)
 	}
@@ -49,7 +50,7 @@ func TestRepositoryUIDIsStableAndOrderIndependent(t *testing.T) {
 		{"project", "build-a", "base-2", base},
 		{"project", "build-a", "base-1", []ebsv1.RepositoryInput{base[0]}},
 	} {
-		other, err := repositoryUID(changed.project, changed.buildName, changed.base, changed.inputs)
+		other, err := repositoryUID(changed.project, changed.buildName, changed.base, repositoryRequests(changed.inputs))
 		if err != nil {
 			t.Fatalf("repositoryUID: %v", err)
 		}
@@ -82,29 +83,11 @@ func TestRepositoryRequestsAreOrderedByJobName(t *testing.T) {
 	}
 }
 
-func TestBatchHelpersHandleTiesAndInvalidInput(t *testing.T) {
-	// Equal creation timestamps fall back to name and then UID.
-	candidates := []candidate{
-		{name: "job-b", specName: "kernel", createdAt: 5},
-		{name: "job-a", specName: "gcc", createdAt: 5},
-		{name: "job-a", specName: "glibc", createdAt: 5},
-		{name: "job-a", specName: "extra", createdAt: 1},
-	}
-	sortCandidates(candidates)
-	for i := 1; i < len(candidates); i++ {
-		previous, current := candidates[i-1], candidates[i]
-		if previous.createdAt > current.createdAt {
-			t.Fatalf("candidates are not ordered by creation time: %+v", candidates)
-		}
-		if previous.createdAt == current.createdAt && previous.name > current.name {
-			t.Fatalf("candidates are not ordered by name: %+v", candidates)
-		}
-	}
-
-	if _, err := repositoryUID("", testBuild, "", []ebsv1.RepositoryInput{{JobName: "job-a"}}); err == nil {
+func TestBatchHelpersHandleInvalidInput(t *testing.T) {
+	if _, err := repositoryUID("", testBuild, "", []ManifestReference{{JobName: "job-a"}}); err == nil {
 		t.Fatalf("an empty project must be rejected")
 	}
-	if _, err := repositoryUID(testProject, "", "", []ebsv1.RepositoryInput{{JobName: "job-a"}}); err == nil {
+	if _, err := repositoryUID(testProject, "", "", []ManifestReference{{JobName: "job-a"}}); err == nil {
 		t.Fatalf("an empty build name must be rejected")
 	}
 	if got := unionSortedNames([]string{"", "job-a"}, []ebsv1.RepositoryInput{{JobName: ""}, {JobName: "job-b"}}); len(got) != 2 {

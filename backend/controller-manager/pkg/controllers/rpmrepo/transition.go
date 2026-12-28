@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"reflect"
-	"sort"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -34,16 +33,17 @@ func (r *reconciler) advanceRepository(repo *ebsv1.RpmRepo, build *ebsv1.Build, 
 		}
 		return r.observeRepository(repo, repository.Transition, build, info)
 	}
-	scan, err := r.scanCandidates(repo, build)
+	scan, err := r.scanCandidates(repo, build, false)
 	if err != nil {
 		return controller.ReconcileResult{}, err
 	}
 	if len(scan) == 0 {
 		return r.maybeTriggerRelease(repo, build, info)
 	}
-	inputs := repositoryInputs(selectBatch(scan, r.controller.config.MaxJobsPerBatch))
+	inputs := selectBatch(scan, r.controller.config.MaxJobsPerBatch)
+	manifests := repositoryRequests(inputs)
 	base := repository.RepositoryUID
-	uid, err := repositoryUID(r.project, repo.Name, base, inputs)
+	uid, err := repositoryUID(r.project, repo.Name, base, manifests)
 	if err != nil {
 		return controller.ReconcileResult{}, controller.NewPermanentError(err)
 	}
@@ -63,7 +63,7 @@ func (r *reconciler) advanceRepository(repo *ebsv1.RpmRepo, build *ebsv1.Build, 
 	if err != nil || confirmed == nil {
 		return controller.ReconcileResult{}, err
 	}
-	return r.submitRepository(confirmed, transition, build, info)
+	return r.submitRepository(confirmed, transition, build, info, manifests)
 }
 
 // observeRepository recovers an in-flight or abandoned batch from its frozen checkpoint.
@@ -76,7 +76,7 @@ func (r *reconciler) observeRepository(repo *ebsv1.RpmRepo, transition *ebsv1.Re
 }
 
 // submitRepository submits the frozen checkpoint exactly once per round.
-func (r *reconciler) submitRepository(repo *ebsv1.RpmRepo, transition *ebsv1.RepositoryTransition, build *ebsv1.Build, info *ebsv1.BuildInfo) (controller.ReconcileResult, error) {
+func (r *reconciler) submitRepository(repo *ebsv1.RpmRepo, transition *ebsv1.RepositoryTransition, build *ebsv1.Build, info *ebsv1.BuildInfo, manifests []ManifestReference) (controller.ReconcileResult, error) {
 	request := CreateRepositoryRequest{
 		RepositoryUID:     transition.RepositoryUID,
 		RepositoryName:    repo.Name,
@@ -84,7 +84,7 @@ func (r *reconciler) submitRepository(repo *ebsv1.RpmRepo, transition *ebsv1.Rep
 		BuildName:         repo.Name,
 		TargetArch:        build.Spec.Arch,
 		BaseRepositoryUID: transition.BaseRepositoryUID,
-		Manifests:         repositoryRequests(transition.Inputs),
+		Manifests:         manifests,
 	}
 	response, err := r.artifactClient().SubmitRepository(r.ctx, request)
 	if err != nil {
@@ -159,7 +159,7 @@ func (r *reconciler) retryRepository(repo *ebsv1.RpmRepo, transition *ebsv1.Repo
 	}
 	materializeRetries.Inc()
 	log.Printf("controller=%s key=%q uid=%q repository_uid=%q attempt=%d requeue_after=%s reason=%s", Name, r.key, repo.UID, transition.RepositoryUID, response.Attempt, delay, ebsv1.RpmRepoReasonRepositoryCreationFailed)
-	return r.submitRepository(repo, transition, build, info)
+	return r.submitRepository(repo, transition, build, info, repositoryRequests(transition.Inputs))
 }
 
 func (r *reconciler) handleRepositoryError(repo *ebsv1.RpmRepo, transition *ebsv1.RepositoryTransition, build *ebsv1.Build, info *ebsv1.BuildInfo, err error) (controller.ReconcileResult, error) {
@@ -173,7 +173,7 @@ func (r *reconciler) handleRepositoryError(repo *ebsv1.RpmRepo, transition *ebsv
 			log.Printf("controller=%s key=%q uid=%q repository_uid=%q result=ReplayDeferred reason=%s", Name, r.key, repo.UID, transition.RepositoryUID, ebsv1.RpmRepoReasonRepositoryCreationFailed)
 			return controller.ReconcileResult{RequeueAfter: r.backoffDelay(1)}, nil
 		}
-		return r.submitRepository(repo, transition, build, info)
+		return r.submitRepository(repo, transition, build, info, repositoryRequests(transition.Inputs))
 	case isArtifactDeleting(err):
 		log.Printf("controller=%s key=%q uid=%q repository_uid=%q code=%s reason=%s", Name, r.key, repo.UID, transition.RepositoryUID, artifactErrorCode(err), ebsv1.RpmRepoReasonRepositoryCreationFailed)
 		return r.collectRepositoryFailure(repo, transition)
@@ -325,7 +325,7 @@ func (r *reconciler) finishRepository(repo *ebsv1.RpmRepo, build *ebsv1.Build, i
 		}
 		return controller.ReconcileResult{}, classifyReadError(err)
 	}
-	scan, err := r.scanCandidates(fresh, build)
+	scan, err := r.scanCandidates(fresh, build, true)
 	if err != nil {
 		return controller.ReconcileResult{}, err
 	}
@@ -353,33 +353,36 @@ func (r *reconciler) maybeTriggerRelease(repo *ebsv1.RpmRepo, build *ebsv1.Build
 }
 
 // scanCandidates lists Succeeded Jobs without reading manifests; Artifact Manager validates batch inputs.
-func (r *reconciler) scanCandidates(repo *ebsv1.RpmRepo, build *ebsv1.Build) ([]candidate, error) {
+// Existence checks may stop at the first match only after all pages have succeeded.
+func (r *reconciler) scanCandidates(repo *ebsv1.RpmRepo, build *ebsv1.Build, firstOnly bool) ([]candidate, error) {
 	jobs, err := r.controller.client.ListJobs(r.ctx, r.project, metav1.ListOptions{
 		LabelSelector: labels.Set{ebsv1.JobBuildNameLabel: repo.Name}.String(),
+		FieldSelector: "status.phase=" + string(ebsv1.JobSucceeded),
 	})
 	if err != nil {
 		return nil, classifyReadError(err)
 	}
-	consumed := make(map[string]struct{})
-	if repo.Status.Repository != nil {
-		for _, name := range repo.Status.Repository.SourceJobNames {
+	if len(jobs) == 0 {
+		return nil, nil
+	}
+	var consumed map[string]struct{}
+	if repository := repo.Status.Repository; repository != nil {
+		consumed = make(map[string]struct{}, len(repository.SourceJobNames)+len(repository.SkippedJobNames))
+		for _, name := range repository.SourceJobNames {
 			consumed[name] = struct{}{}
 		}
-		for _, name := range repo.Status.Repository.SkippedJobNames {
+		for _, name := range repository.SkippedJobNames {
 			consumed[name] = struct{}{}
 		}
-		if repo.Status.Repository.Transition != nil {
-			for _, input := range repo.Status.Repository.Transition.Inputs {
+		if repository.Transition != nil {
+			for _, input := range repository.Transition.Inputs {
 				consumed[input.JobName] = struct{}{}
 			}
 		}
 	}
 	var scan []candidate
-	ordered := append([]ebsv1.Job(nil), jobs...)
-	sortJobs(ordered)
-	selectedSpecs := make(map[string]struct{})
-	for i := range ordered {
-		job := &ordered[i]
+	for i := range jobs {
+		job := &jobs[i]
 		if job.Status.Phase != ebsv1.JobSucceeded {
 			continue
 		}
@@ -391,30 +394,10 @@ func (r *reconciler) scanCandidates(repo *ebsv1.RpmRepo, build *ebsv1.Build) ([]
 			log.Printf("controller=%s key=%q uid=%q job_name=%q reason=InputLabelMismatch", Name, r.key, repo.UID, job.Name)
 			continue
 		}
-		scan = append(scan, candidate{
-			name:      job.Name,
-			specName:  specName,
-			createdAt: job.CreationTimestamp.UnixNano(),
-		})
-		if _, exists := selectedSpecs[specName]; exists {
-			continue
-		}
-		selectedSpecs[specName] = struct{}{}
-		if len(selectedSpecs) >= r.controller.config.MaxJobsPerBatch {
-			return scan, nil
+		scan = append(scan, candidate{job: job, specName: specName})
+		if firstOnly {
+			break
 		}
 	}
 	return scan, nil
-}
-
-func sortJobs(jobs []ebsv1.Job) {
-	sort.SliceStable(jobs, func(i, j int) bool {
-		if !jobs[i].CreationTimestamp.Equal(&jobs[j].CreationTimestamp) {
-			return jobs[i].CreationTimestamp.Before(&jobs[j].CreationTimestamp)
-		}
-		if jobs[i].Name != jobs[j].Name {
-			return jobs[i].Name < jobs[j].Name
-		}
-		return string(jobs[i].UID) < string(jobs[j].UID)
-	})
 }

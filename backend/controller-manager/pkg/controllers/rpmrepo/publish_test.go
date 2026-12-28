@@ -1140,7 +1140,13 @@ func TestReconcileReleaseKeepsOnlyOneInFlightRelease(t *testing.T) {
 	}
 	client.RpmRepos[key(testProject, testBuild)] = earlier
 	client.RpmRepos[key(testProject, "build-b")] = later
-	client.RpmRepoSet[testProject] = []ebsv1.RpmRepo{*later.DeepCopy(), *earlier.DeepCopy()}
+	// An older ordinary candidate must not outrank a checkpoint, even if the
+	// in-flight list entry has no source ledger. Resume reloads the full object.
+	inflight := earlier.DeepCopy()
+	inflight.Status.Repository = nil
+	ordinary := releasableRpmRepo("build-0")
+	ordinary.CreationTimestamp = metav1.NewTime(time.Unix(0, 0))
+	client.RpmRepoSet[testProject] = []ebsv1.RpmRepo{*ordinary, *later.DeepCopy(), *inflight}
 	client.Builds[key(testProject, testBuild)] = newBuild(testBuild)
 	client.Builds[key(testProject, "build-b")] = newBuild("build-b")
 
