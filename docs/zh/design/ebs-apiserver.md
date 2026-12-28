@@ -760,9 +760,9 @@ DELETE 可将 retain 单向升级为 delete，不能反向降级。升级与源 
 
 #### 归档提交与删除并发
 
-ES 归档仅使用 create-only 写入。冲突后实时 GET，只有 UID 和快照摘要一致才确认原归档；不以 CAS 覆盖已有归档，不重置删除标记或 finalizer。
+每次归档只构建一次源 Job 的规范化快照，计算摘要后再为该快照设置 cleanup finalizer，以 create-only 方式写入 ES。写入成功或发生创建冲突后都实时 GET OldJob，只有 UID 和快照摘要一致才确认归档，不覆盖已有归档的删除标记或 finalizer。
 
-delete 意图先条件 DELETE OldJob 并确认删除标记，再通过源 finalizers 接口收尾。服务端在源 CAS 内检查当前 action 和归档确认；删除源时再次核对 UID/resourceVersion，避免标记升级与最后删除竞争。其它 finalizer 未完成时源对象继续保留。
+delete 意图先条件 DELETE OldJob，再通过源 finalizers 接口收尾。每次收尾请求实时读取一次 OldJob，从同一份数据取得 UID、摘要和删除标记。在源 Job 的 CAS 内核对 UID 和摘要；若源当前意图为 delete，还须确认 OldJob 已有删除标记。物理删除源 Job 时再次核对 UID/resourceVersion。其它 finalizer 未完成时源对象继续保留。
 
 源 finalizer 移除与物理删除是两次写入。若前者成功、后者失败，源 Job 会以空 finalizers 保留；Job Controller 重新读取最新 UID/resourceVersion 后调用同一 finalizers 接口，服务端仍校验归档及删除意图，再完成物理删除。此时归档阶段仍为 Stored，不能提前清理 OldJob 数据。
 

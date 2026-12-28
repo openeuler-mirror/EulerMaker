@@ -27,10 +27,10 @@ func (a *Action) Execute(ctx context.Context, s *framework.Session) *framework.C
 		JobUID:      s.Job.UID,
 		QueueAction: framework.QueueAddBackoff,
 	}
-	if _, err := framework.ParseRequests(s.Job.Spec.Resources); err != nil {
+	if s.Invalid != nil {
 		base.Code = framework.UnschedulableError
 		base.Reason = "invalid-job-resources"
-		base.Err = err
+		base.Err = s.Invalid
 		base.QueueAction = framework.QueueDone
 		return base
 	}

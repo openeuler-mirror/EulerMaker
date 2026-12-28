@@ -34,18 +34,17 @@ func blocked(message string) error { return &Failure{Message: message, Blocked: 
 func retry(message string) error { return &Failure{Message: message} }
 
 type Project struct {
-	Object   map[string]json.RawMessage
 	Metadata struct {
 		Name              string  `json:"name"`
 		UID               string  `json:"uid"`
 		ResourceVersion   string  `json:"resourceVersion"`
 		DeletionTimestamp *string `json:"deletionTimestamp"`
-	}
-	Spec struct {
+	} `json:"metadata"`
+	Spec *struct {
 		PackageURLTemplate string              `json:"packageURLTemplate"`
 		DefaultRef         string              `json:"defaultRef"`
 		PackageRepos       []ebsv1.PackageRepo `json:"packageRepos"`
-	}
+	} `json:"spec"`
 }
 
 type ProjectClient interface {
@@ -193,7 +192,7 @@ var diagnosticField = regexp.MustCompile(`^(spec|metadata)\.[A-Za-z0-9_.\[\]-]+$
 
 func decodeProject(data []byte) (*Project, error) {
 	p := &Project{}
-	if json.Unmarshal(data, &p.Object) != nil || p.Object == nil || json.Unmarshal(p.Object["metadata"], &p.Metadata) != nil || json.Unmarshal(p.Object["spec"], &p.Spec) != nil ||
+	if json.Unmarshal(data, p) != nil || p.Spec == nil ||
 		p.Metadata.Name == "" || p.Metadata.UID == "" || p.Metadata.ResourceVersion == "" {
 		return nil, retry("invalid Project response")
 	}

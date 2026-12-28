@@ -20,7 +20,6 @@ import (
 )
 
 type ArchiveStore interface {
-	rest.Getter
 	Archive(context.Context, *ebsv1.Job) (*ebsv1.Job, error)
 	ArchiveState(context.Context, string) (*ebsv1.JobArchiveState, error)
 	Finalize(context.Context, string, *metav1.Preconditions) (*ebsv1.Job, error)
@@ -187,19 +186,11 @@ func (s *Lifecycle) Finalize(ctx context.Context, name string, pre *metav1.Preco
 	if err != nil {
 		return nil, err
 	}
-	obj, err := s.oldJobs.Get(ctx, name, &metav1.GetOptions{})
-	if err != nil {
-		return nil, err
-	}
-	archived := obj.(*ebsv1.Job)
 	out, err := s.update(ctx, name, pre, false, func(job *ebsv1.Job) error {
-		if archived.UID != job.UID {
-			return apierrors.NewConflict(ebsv1.Resource("jobs"), name, fmt.Errorf("archive has not been confirmed"))
-		}
 		if err := confirmArchive(job, state); err != nil {
 			return err
 		}
-		if job.Annotations[ebsv1.JobArchiveActionAnnotation] == "delete" && archived.DeletionTimestamp == nil {
+		if job.Annotations[ebsv1.JobArchiveActionAnnotation] == "delete" && state.Action != "delete" {
 			return apierrors.NewConflict(ebsv1.Resource("jobs"), name, fmt.Errorf("OldJob deletion intent has not been recorded"))
 		}
 		job.Finalizers = slices.DeleteFunc(job.Finalizers, func(value string) bool { return value == ebsv1.JobArchiveFinalizer })
@@ -221,12 +212,14 @@ func (s *Lifecycle) Finalize(ctx context.Context, name string, pre *metav1.Preco
 }
 
 func confirmArchive(job *ebsv1.Job, state *ebsv1.JobArchiveState) error {
+	if state.UID != string(job.UID) {
+		return apierrors.NewConflict(ebsv1.Resource("jobs"), job.Name, fmt.Errorf("archive has not been confirmed"))
+	}
 	digest, err := oldjob.SnapshotDigest(job)
 	if err != nil {
 		return apierrors.NewInternalError(err)
 	}
-	if job.DeletionTimestamp == nil || !job.Status.Phase.IsTerminal() || job.Status.EndTime.IsZero() ||
-		state.UID != string(job.UID) || state.Digest != digest {
+	if job.DeletionTimestamp == nil || !job.Status.Phase.IsTerminal() || job.Status.EndTime.IsZero() || state.Digest != digest {
 		return apierrors.NewConflict(ebsv1.Resource("jobs"), job.Name, fmt.Errorf("archive identity or frozen snapshot conflicts"))
 	}
 	return nil

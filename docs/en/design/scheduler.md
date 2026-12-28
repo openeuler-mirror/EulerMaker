@@ -444,23 +444,23 @@ type RunnerSnapshot struct {
 }
 
 type Snapshot struct {
-    Job       *ebsv1.Job
-    Requests  Resource
-    Runners   map[string]*RunnerSnapshot
-    CreatedAt time.Time
+    Job      *ebsv1.Job
+    Requests Resource
+    Runners  map[string]*RunnerSnapshot
+    Invalid  error
 }
 
 type Session struct {
-    CycleID       string
-    Job           *ebsv1.Job
-    Runners       map[string]*RunnerSnapshot
-    OpenedAt      time.Time
-    FilterPlugins []FilterPlugin
-    ScorePlugins  []ScorePlugin
+    Snapshot
+    TolerationError error
+    FilterPlugins   []FilterPlugin
+    ScorePlugins    []ScorePlugin
 }
 ```
 
-Copy the current Job, Runners, and usage from Cache. Filter and Score use the same snapshot and never reread informer objects mid-plugin. Do not retain objects after Session closure. Before Bind, reread Job and validate UID, phase, runner, and resourceVersion; Statement Commit atomically verifies Runner identity/version/capacity through Assume.
+The Session uses the cache snapshot directly, including parsed `Requests` and any parse error in `Invalid`. Validate Job tolerations once when creating the Session and store the result in `TolerationError`. Filter and Score use the same snapshot without rereading informer objects.
+
+Do not retain objects after Session closure. Before Bind, reread Job and validate UID, phase, runner, and resourceVersion; Statement Commit atomically verifies Runner identity/version/capacity through Assume.
 
 ### 4.3 Action
 
@@ -494,7 +494,7 @@ JobUID and QueueAction are required. QueueAction is only QueueDone or QueueAddBa
 
 Allocate proceeds as follows:
 
-1. Validate scheduling input under 5.2; invalid input returns UnschedulableError/QueueDone.
+1. Check the cached resource parse error without parsing requests again. An error returns `UnschedulableError/QueueDone`.
 2. Iterate over the Runner snapshot directly. Neither snapshot creation nor allocation sorts Runner names.
 3. For each Runner, run Filter plugins in order and score it only if it passes.
 4. Keep the highest-scoring Runner seen so far. On ties, keep the lexicographically smallest name so the result is independent of iteration order.
@@ -634,7 +634,7 @@ type Resource struct {
 
 Zero requests are valid. Zero allocatable supports only Jobs requesting none of that resource.
 
-API Server validates CPU/memory requests and toleration formats/values, so invalid objects should not reach storage. Scheduler retains defensive checks for historical data or validation defects. Invalid Jobs cause no status write or backoff: QueueDone and scheduler_invalid_jobs_total{reason}. A scheduling-related update to the same UID, such as spec, triggers Watch Add and permits recovery after correction. Invalid Runner fields exclude only that Runner; if all are excluded, use Unschedulable backoff awaiting updates.
+The API Server validates requests and tolerations. For invalid resource requests, Scheduler increments `scheduler_invalid_jobs_total{reason="invalid-job-resources"}` and waits for a scheduling-related update to requeue the same UID. Invalid Runner fields exclude only that Runner. Toleration errors follow the filtering rules in section 6.1.
 
 ### 5.3 Available resources
 
@@ -668,7 +668,7 @@ TaintFilter rules:
 - NoSchedule and NoExecute are hard filters.
 - PreferNoSchedule reduces Score instead of filtering.
 - Support Kubernetes Equal and Exists semantics; empty operator means Equal.
-- Invalid operator/effect invalidates the entire cycle under 5.2: record invalid input without status write. Do not simply exclude one Runner and try another.
+- TaintFilter checks the session's validation result only for Runners that pass earlier filters. An invalid operator or effect returns a plugin error and leaves the Job Pending with backoff. If no Runner reaches TaintFilter, earlier filters still determine the outcome. TaintPreference scores only eligible Runners without revalidating tolerations.
 - Empty effect matches all effects for the key; Exists ignores value, while Equal requires both key and value equality.
 
 Gating pools reuse NodeSelectorFilter/TaintFilter without a dedicated purpose plugin. BuildInfo-generated gating Jobs match architecture and `ebs.io/pool=gating`, and tolerate `ebs.io/dedicated=gating:NoSchedule`; ordinary builds lack that toleration. No eligible Runner means ordinary Unschedulable waiting, not dropping pool constraints. See [label conventions 3.4](labels.md#34-gating-builds).
@@ -948,12 +948,13 @@ The following Queue action must be carried in CycleResult.QueueAction. ResultCod
 | Sent Bind has unknown outcome | BindUnknown | Retain/confirm under section 8 | No replay | Done | Unchanged |
 | No eligible Runner | Unschedulable | None | Keep Pending | AddBackoff | +1; early ActivateAll preserves history |
 | All Runner data invalid | Unschedulable | None | Keep Pending; metric | AddBackoff | +1 |
-| Invalid Job input | UnschedulableError | None | Log/count; no status write | Done | Unchanged; await relevant same-UID update |
+| Invalid Job resource request | UnschedulableError | None | Log/count; no status write | Done | Unchanged; await relevant same-UID update |
 | ErrStaleSnapshot | Conflict | Forget if Generation exists | No Bind | AddBackoff | +1; no separate immediate-retry path |
 | Pre-bind GET finds a new version of the same unbound Pending Job | Conflict | Forget | No status write or second GET | AddBackoff | +1 |
 | UpdateStatus returns a version conflict | Conflict | Forget | GET latest and reevaluate | AddBackoff if same UID and Pending/unbound, otherwise Done | +1 only for AddBackoff |
 | Explicit 429/5xx or network failure before sending | InternalError | Forget | No client replay | AddBackoff | +1 |
-| Plugin Error or transient internal error | InternalError | Forget if assumed | Record error | AddBackoff | +1 |
+| No eligible Runner and a plugin error, including invalid tolerations | Unschedulable | None | Keep Pending with reason `runner-or-plugin-error` | AddBackoff | +1 |
+| Transient internal error | InternalError | Forget if assumed | Record error | AddBackoff | +1 |
 | API 401/403 | InternalError | Forget if assumed | Fail readiness; stop taking new entries | Done current inFlight | Unchanged; restart required for recovery |
 | NotFound, changed UID, non-Pending, or bound Job | Conflict | Forget if assumed | Do not overwrite latest state | Done | Unchanged |
 | Context canceled or Queue closed | InternalError | Forget if assumed | No new requests | Done | Unchanged |
@@ -1103,7 +1104,7 @@ These are verification scenarios and acceptance criteria, not evidence of comple
 - Action returns CycleResult; Action, Plugin, and Statement never call Queue. Each Pop gets exactly one worker finalization.
 - Every result includes JobUID and valid QueueAction; worker performs no extra GET. Invalid action safely Dones inFlight and fails readiness.
 - Priority maps directly from spec.priority and follows event precedence in active/backoff/inFlight states.
-- Invalid requests/toleration operator/effect never write status and finish QueueDone; relevant same-UID updates can reactivate.
+- Invalid resource requests return QueueDone. Invalid tolerations do not override earlier filter results. Neither case writes status; correcting the same UID permits rescheduling.
 - Tombstone deletion handling.
 
 Run tests in the `backend/scheduler` module. `cmd/scheduler/leader_test.go` covers takeover, initial sync, usage recovery, and failed renewal with a fake Lease client. `pkg/statement/statement_test.go` checks cancellation before binding. Verify RBAC, Watch interruptions, and late writes from former leaders separately in a real cluster.

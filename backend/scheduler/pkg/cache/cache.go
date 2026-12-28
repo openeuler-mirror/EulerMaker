@@ -217,11 +217,10 @@ func (c *SchedulerCache) Snapshot(jobKey string, uid types.UID) (*framework.Snap
 		return nil, ErrStaleSnapshot
 	}
 	result := &framework.Snapshot{
-		Job:       job.job.DeepCopy(),
-		Requests:  job.requests.DeepCopy(),
-		Invalid:   job.invalid,
-		Runners:   make(map[string]*framework.RunnerSnapshot, len(c.runners)),
-		CreatedAt: c.now(),
+		Job:      job.job.DeepCopy(),
+		Requests: job.requests.DeepCopy(),
+		Invalid:  job.invalid,
+		Runners:  make(map[string]*framework.RunnerSnapshot, len(c.runners)),
 	}
 	for name, runner := range c.runners {
 		assumedUsage := framework.Resource{}

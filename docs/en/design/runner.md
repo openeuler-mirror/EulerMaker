@@ -241,7 +241,9 @@ GET /apis/ebs/v1/runners/{runner}/jobs
 GET /apis/ebs/v1/runners/{runner}/jobs?watch=true
 ```
 
-The path Runner must equal Token sub. Apiserver enforces status.runner filtering; clients cannot provide/override fieldSelector. List returns assigned Jobs and metadata.resourceVersion; watch continues from that version.
+The Runner name in the path must match the Token's `sub`. The API server enforces `status.runner={runner}`; clients cannot supply or override `fieldSelector`.
+
+Startup, reconnect and periodic recovery lists use `includeFields` to request only `metadata.namespace`, `metadata.name`, `metadata.uid`, `metadata.deletionTimestamp`, `status.phase` and `status.runner` per Job. The list retains its own `metadata.resourceVersion`. Watch starts from the startup or reconnect list version without field projection. After registering an execution, the Runner fetches the full Job to decide whether to start the build or resume finalization.
 
 Jobs are Project-scoped. Read project from metadata.namespace and update through:
 

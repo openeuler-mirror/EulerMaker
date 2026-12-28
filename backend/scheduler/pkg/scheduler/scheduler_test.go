@@ -13,6 +13,7 @@ import (
 	"scheduler/pkg/action/allocate"
 	"scheduler/pkg/cache"
 	"scheduler/pkg/client"
+	"scheduler/pkg/framework"
 	"scheduler/pkg/queue"
 )
 
@@ -112,4 +113,51 @@ func TestWorkerRetriesAfterMetadataOnlyUpdate(t *testing.T) {
 			t.Fatalf("unexpected binding: version=%s status=%+v", bound.ResourceVersion, bound.Status)
 		}
 	})
+}
+
+func TestScheduleInvalidJobInput(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		spec   ebsv1.JobSpec
+		reason string
+	}{
+		{"negative CPU", ebsv1.JobSpec{Resources: ebsv1.ResourceRequirements{Requests: map[string]string{"cpu": "-1"}}}, "invalid-job-resources"},
+		{"invalid operator", ebsv1.JobSpec{Tolerations: []ebsv1.Toleration{{Operator: "bad"}}}, "runner-or-plugin-error"},
+		{"invalid effect", ebsv1.JobSpec{Tolerations: []ebsv1.Toleration{{Effect: "bad"}}}, "runner-or-plugin-error"},
+		{"selector rejects before taint filter", ebsv1.JobSpec{
+			NodeSelector: map[string]string{"pool": "other"},
+			Tolerations:  []ebsv1.Toleration{{Operator: "bad"}},
+		}, "no-fit-runner"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := &ebsv1.Job{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "p", Name: "j", UID: "u", ResourceVersion: "1"},
+				Spec:       tc.spec,
+				Status:     ebsv1.JobStatus{Phase: ebsv1.JobPending},
+			}
+			jobs := &bindingJobs{current: job}
+			s := &Scheduler{cache: cache.New()}
+			s.action = allocate.New(s.cache, jobs)
+			s.cache.UpsertRunner(&ebsv1.Runner{
+				ObjectMeta: metav1.ObjectMeta{Name: "node", UID: "runner"},
+				Status:     ebsv1.RunnerStatus{Phase: ebsv1.RunnerOnline},
+			})
+			s.cache.UpsertJob(job)
+			item := &queue.QueuedJob{Key: cache.JobKey(job), UID: job.UID}
+			result := s.schedule(t.Context(), item)
+			code, action := framework.ResultUnschedulable, framework.QueueAddBackoff
+			if tc.reason == "invalid-job-resources" {
+				code, action = framework.UnschedulableError, framework.QueueDone
+			}
+			if result.Code != code || result.QueueAction != action || result.Reason != tc.reason || len(jobs.writes) != 0 {
+				t.Fatalf("result=%+v writes=%d", result, len(jobs.writes))
+			}
+			job.ResourceVersion = "2"
+			job.Spec = ebsv1.JobSpec{}
+			s.cache.UpsertJob(job)
+			if result := s.schedule(t.Context(), item); result.Code != framework.Scheduled || len(jobs.writes) != 1 {
+				t.Fatalf("corrected Job: result=%+v writes=%d", result, len(jobs.writes))
+			}
+		})
+	}
 }

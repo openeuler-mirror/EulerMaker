@@ -125,7 +125,7 @@ bindings:
 - source ref 必须是完整的 `refs/...`，每轮解析为 commit 后读取，禁止直接使用浮动工作区文件。
 - `paths` 为非空目录列表；目录必须是仓库内的规范相对路径，拒绝绝对路径、`..`、符号链接和子模块。
 - 每个目录只读取直接子级 `.yaml`、`.yml` 普通文件；按路径排序，不隐式递归。目录不存在或没有清单文件时报错。
-- `packageURLTemplate` 必须是经运维配置的 HTTP(S) 仓库地址模板，仅允许 `{name}` 占位；包名编码为单个路径段。
+- `packageURLTemplate` 必须是经运维配置的 HTTP(S) 仓库地址模板，路径中必须且只能有一个 `{name}` 占位符。
 - 每个 path 可选设置 `packageRef: refs/heads/...`，用于显式覆盖该来源包的构建引用；未设置时 PackageRepo.ref 留空，
   使用 Project.defaultRef。缺少显式 ref 且 Project.defaultRef 为空时停止同步，不猜测默认分支。
 - workers 为正整数，只允许不同绑定并发，同一绑定始终串行。
@@ -149,18 +149,11 @@ bindings:
 转换顺序：
 
 1. 从同一个固定 commit 读取绑定中的所有清单，完成全部解析。
-2. 根据 name、URL 模板及 path.packageRef 生成 PackageRepo。
-3. 按区分大小写的 name 合并；同名且完整字段相同则去重，URL/ref/commitID 不同则报冲突。
-   不以目录顺序决定覆盖关系；所有源数据冲突均报错。
-4. 按 name 排序，规范化可选字段，校验完整候选列表，计算 SHA-256 内容摘要。
+2. 直接用包名和可选的 `path.packageRef` 生成 PackageRepo，不生成逐包 URL 或 commitID。未指定 ref 时保留空值，并检查 Project.defaultRef 有效。
+3. 候选列表与现有工程列表分别按包名（区分大小写）排序、去重。同一列表内同名条目必须完全一致，否则报冲突，目录顺序不决定优先级。
+4. 用目标 `packageURLTemplate` 和规范化后的候选列表计算 SHA-256 摘要。复用该列表生成差异、写入和确认结果。
 
-候选列表完全来自配置目录中的清单，不提供包级排除、补充或覆盖入口。生成的 URL 由模板决定，ref 由
-path.packageRef 决定，未设置时留空；不生成 commitID。调整包范围需修改上游清单或绑定选择的目录。
-
-写入时省略包级 URL，将绑定的 `packageURLTemplate` 与包列表原子写入 Project；Build Controller 在创建 Snapshot 时补全 URL。plan 展示新旧模板，摘要和成功确认均包含模板，仅模板变化也会触发更新。
-
-摘要基于目标 packageURLTemplate 和规范化 PackageRepo 列表，不包含时间、同步次数或 Webhook delivery ID。模板和列表均一致但源 commit 改变时，
-仅更新插件同步记录，不产生 Project 写入。
+包范围由上游清单和绑定目录决定。plan 展示新旧模板，仅模板变化也会触发更新；只有来源 commit 变化时，仅更新同步记录。Build Controller 在创建 Snapshot 时展开 URL 模板。
 
 ### 4.2 同步权威范围
 
@@ -172,7 +165,7 @@ plan 不是可直接应用的事务，源 ref 或 Project 在预览后变化时�
 不保证实际写入与预览完全相同。新加绑定或调整来源、目录及 URL/ref 生成规则后重启服务，也应先执行相同预览流程。
 
 Project 的 distro、buildArches、defaultRef、buildPayload、bootstrapRepos、所有 labels/annotations 和 status
-均不由插件修改。新增与移除项按旧、新列表的包名集合计算；URL/ref/commitID 变化单独作为修改项展示。
+均不由插件修改。按包名顺序同时遍历新旧列表，直接输出有序的新增、移除和修改项。同名包的 URL/ref/commitID 变化计为修改。
 
 保护规则：
 
@@ -233,11 +226,11 @@ sync 返回成功不表示工程已经更新，须通过 status 确认最终结�
 ### 5.3 每轮处理顺序 <a id="63-每轮处理顺序"></a>
 
 1. 获取绑定的单写执行权；fetch 来源 ref，解析 commit C，并记录本轮配置摘要。
-2. 按配置名称 GET Project，核验返回名称一致、UID 和 resourceVersion 非空且未删除；
-   将本轮 UID 固定为 U、版本固定为 V，并读取 defaultRef。NotFound 不自动创建工程。
+2. 按配置名称 GET Project，只解码身份、版本、删除标记、defaultRef、模板和包列表。核验名称一致、UID 和 resourceVersion 非空且未删除；
+   将本轮 UID 固定为 U、版本固定为 V。NotFound 不自动创建工程。
 3. 从 C 读取并生成完整列表 L，与当前 packageRepos 归一比较；任一步失败都不写入。
 4. 候选列表为空时停止同步；若模板和列表均一致，记录已核对 C 与内容摘要；否则计算差异并生成 PATCH。
-5. PATCH 携带 U、V、目标模板和 L。成功响应须匹配本轮 U、目标模板，且返回列表与 L 语义一致，才记录成功。
+5. PATCH 携带 U、V、目标模板和 L。成功响应须匹配本轮 U、目标模板和 L。确认时先直接比较列表，不一致时只对返回列表排序去重后再比较，允许乱序和完全相同的重复项。
 6. 写入超时或连接中断等结果未知时，GET 确认：名称及 UID 匹配本轮目标、未删除、模板匹配且列表等于 L 才视为成功；
    UID 已变化时，即使列表相同也不能确认旧请求成功，下一轮重新读取并计算。
 7. 版本冲突后重新 GET、重新生成/比较并重新执行保护，不直接把新 resourceVersion 填入旧请求。
@@ -463,7 +456,7 @@ apiserver 写入版本冲突返回 409；Gateway 候选对象版本校验也可�
 ### 11.1 协议与故障场景 <a id="91-测试覆盖"></a>
 
 1. 两个目录从同一 commit 合并；合法未知 YAML 字段不影响输出；重复同值去重、重复冲突报错。
-2. defaultRef 与显式 packageRef 的选择、所有上游包合并后的完整输出、URL 模板生成、输出顺序及摘要稳定。
+2. defaultRef 与显式 packageRef 的选择、候选包省略 URL、模板独立写入、差异顺序及摘要稳定。
 3. 缺目录、无 YAML、坏文件、重复 YAML key、路径穿越、符号链接、过大输入时不更新工程。
 4. 模板和列表均不变时不写；空结果禁止写入；非空候选允许大量移除现有包，不受数量或比例限制。
    首次 plan 完整展示人工内容被删除或 URL/ref/commitID 被覆盖的差异，

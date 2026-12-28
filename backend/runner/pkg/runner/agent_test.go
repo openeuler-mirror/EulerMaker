@@ -376,7 +376,11 @@ func (f *assignedJobAPI) ListAssignedJobs(context.Context, string) (*gateway.Job
 	if f.failFirst && f.lists == 1 {
 		return nil, errors.New("list unavailable")
 	}
-	return &gateway.JobList{Items: []gateway.JobResource{f.listed}}, nil
+	job := f.listed
+	job.Metadata.ResourceVersion = ""
+	job.Spec = gateway.JobSpec{}
+	job.Status = gateway.JobStatus{Phase: job.Status.Phase, Runner: job.Status.Runner}
+	return &gateway.JobList{Items: []gateway.JobResource{job}}, nil
 }
 
 func (f *assignedJobAPI) GetJob(ctx context.Context, project, name string) (*gateway.JobResource, error) {

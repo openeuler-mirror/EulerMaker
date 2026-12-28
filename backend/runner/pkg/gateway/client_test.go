@@ -233,14 +233,23 @@ func TestClientUpdateRunnerUsesRestrictedMergePatch(t *testing.T) {
 
 func TestClientListAssignedJobs(t *testing.T) {
 	client := newTestClient(t, func(req *http.Request) (*http.Response, error) {
-		if req.URL.RequestURI() != apiPrefix+"/runners/runner-a/jobs" {
-			t.Fatalf("path = %s", req.URL.RequestURI())
+		const fields = "metadata.namespace,metadata.name,metadata.uid,metadata.deletionTimestamp,status.phase,status.runner"
+		if req.URL.Path != apiPrefix+"/runners/runner-a/jobs" || req.URL.Query().Get("includeFields") != fields {
+			t.Fatalf("unexpected list request: %s", req.URL.RequestURI())
 		}
-		return response(200, `{"metadata":{"resourceVersion":"10"},"items":[{"metadata":{"name":"job-a","namespace":"project-a"},"spec":{"priority":100}}]}`), nil
+		return response(200, `{"metadata":{"resourceVersion":"10"},"items":[{
+			"metadata":{"namespace":"project-a","name":"job-a","uid":"uid-a","deletionTimestamp":"2026-01-01T00:00:00Z"},
+			"status":{"phase":"Running","runner":"runner-a"}
+		}]}`), nil
 	})
 	list, err := client.ListAssignedJobs(context.Background(), "runner-a")
-	if err != nil || list.Metadata.ResourceVersion != "10" || len(list.Items) != 1 || list.Items[0].Spec.Priority != 100 {
+	if err != nil || list.Metadata.ResourceVersion != "10" || len(list.Items) != 1 {
 		t.Fatalf("unexpected list: %#v err=%v", list, err)
+	}
+	job := list.Items[0]
+	if job.Metadata.Namespace != "project-a" || job.Metadata.Name != "job-a" || job.Metadata.UID != "uid-a" ||
+		job.Metadata.DeletionTimestamp == nil || job.Status.Phase != "Running" || job.Status.Runner != "runner-a" {
+		t.Fatalf("unexpected assignment: %+v", job)
 	}
 }
 

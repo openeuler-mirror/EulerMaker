@@ -87,6 +87,7 @@ func (s *lifecycleMemory) Delete(_ context.Context, key string, out runtime.Obje
 type lifecycleArchive struct {
 	job     *ebsv1.Job
 	failure error
+	reads   int
 }
 
 func (s *lifecycleArchive) Archive(_ context.Context, job *ebsv1.Job) (*ebsv1.Job, error) {
@@ -101,6 +102,10 @@ func (s *lifecycleArchive) Archive(_ context.Context, job *ebsv1.Job) (*ebsv1.Jo
 }
 
 func (s *lifecycleArchive) ArchiveState(context.Context, string) (*ebsv1.JobArchiveState, error) {
+	s.reads++
+	if s.failure != nil {
+		return nil, s.failure
+	}
 	if s.job == nil {
 		return nil, apierrors.NewNotFound(ebsv1.Resource("oldjobs"), "job")
 	}
@@ -113,13 +118,6 @@ func (s *lifecycleArchive) ArchiveState(context.Context, string) (*ebsv1.JobArch
 		action = "delete"
 	}
 	return &ebsv1.JobArchiveState{UID: string(s.job.UID), Digest: digest, Action: action, Phase: "Stored"}, nil
-}
-
-func (s *lifecycleArchive) Get(context.Context, string, *metav1.GetOptions) (runtime.Object, error) {
-	if s.job == nil {
-		return nil, apierrors.NewNotFound(ebsv1.Resource("oldjobs"), "job")
-	}
-	return s.job.DeepCopy(), nil
 }
 
 func (s *lifecycleArchive) Finalize(context.Context, string, *metav1.Preconditions) (*ebsv1.Job, error) {
@@ -245,20 +243,35 @@ func TestArchiveConfirmationMatchesSnapshot(t *testing.T) {
 	if _, err := lifecycle.Archive(ctx, "job", archivePre(memory.job)); err != nil {
 		t.Fatal(err)
 	}
+	pre := archivePre(memory.job)
+	archived.failure = fmt.Errorf("ES unavailable")
+	if _, err := lifecycle.Finalize(ctx, "job", pre); err != archived.failure {
+		t.Fatalf("archive read failure: %v", err)
+	}
+	archived.failure = nil
+	archived.job.UID = "another-job"
+	if _, err := lifecycle.Finalize(ctx, "job", pre); !apierrors.IsConflict(err) {
+		t.Fatalf("mismatched archive UID: %v", err)
+	}
+	archived.job.UID = *pre.UID
 	message := archived.job.Status.Message
 	archived.job.Status.Message = "different-snapshot"
 	if _, err := lifecycle.ArchiveState(ctx, "job"); !apierrors.IsConflict(err) {
 		t.Fatalf("mismatched snapshot confirmation: %v", err)
 	}
-	if _, err := lifecycle.Finalize(ctx, "job", archivePre(memory.job)); !apierrors.IsConflict(err) {
+	if _, err := lifecycle.Finalize(ctx, "job", pre); !apierrors.IsConflict(err) {
 		t.Fatalf("mismatched snapshot finalization: %v", err)
 	}
 	if memory.job == nil || !slices.Contains(memory.job.Finalizers, ebsv1.JobArchiveFinalizer) {
 		t.Fatal("unconfirmed source lost its protection")
 	}
 	archived.job.Status.Message = message
-	if _, err := lifecycle.Finalize(ctx, "job", archivePre(memory.job)); err != nil {
+	archived.reads = 0
+	if _, err := lifecycle.Finalize(ctx, "job", pre); err != nil {
 		t.Fatal(err)
+	}
+	if archived.reads != 1 {
+		t.Fatalf("finalization read OldJob %d times, want 1", archived.reads)
 	}
 }
 

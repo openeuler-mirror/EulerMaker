@@ -477,23 +477,21 @@ type RunnerSnapshot struct {
 }
 
 type Snapshot struct {
-    Job       *ebsv1.Job
-    Requests  Resource
-    Runners   map[string]*RunnerSnapshot
-    CreatedAt time.Time
+    Job      *ebsv1.Job
+    Requests Resource
+    Runners  map[string]*RunnerSnapshot
+    Invalid  error
 }
 
 type Session struct {
-    CycleID       string
-    Job           *ebsv1.Job
-    Runners       map[string]*RunnerSnapshot
-    OpenedAt      time.Time
-    FilterPlugins []FilterPlugin
-    ScorePlugins  []ScorePlugin
+    Snapshot
+    TolerationError error
+    FilterPlugins   []FilterPlugin
+    ScorePlugins    []ScorePlugin
 }
 ```
 
-Session 创建时从 Cache 复制当前 Job、Runner 和资源占用。Filter、Score 在同一 Session 内必须读取相同快照，不能在插件执行过程中重新读取 informer 对象。
+Session 直接使用 Cache 返回的快照，包括已经解析的 `Requests` 和解析错误 `Invalid`。创建 Session 时只校验一次 Job 的容忍配置，结果保存在 `TolerationError`。Filter 和 Score 使用同一快照，不重新读取 informer 对象。
 
 Session 关闭后不得继续使用其中的对象。Bind 前必须重新读取最新 Job 验证 UID、phase、runner 和 resourceVersion；Runner 身份、版本和可用资源由 Statement Commit 调用 `SchedulerCache.Assume` 原子确认。
 
@@ -529,7 +527,7 @@ type CycleResult struct {
 
 Allocate 顺序：
 
-1. 按 5.2 节校验 Job 调度输入；非法输入返回 `UnschedulableError/QueueDone`。
+1. 检查快照中的资源解析错误；存在错误时返回 `UnschedulableError/QueueDone`，不再解析 Job 的 requests。
 2. 直接遍历快照中的 Runner。快照构造和分配均不预排 Runner 名称。
 3. 对每个 Runner 按顺序运行 Filter Plugin，通过后运行 Score Plugin。
 4. 遍历时保留总分最高的 Runner；同分时保留名称字典序最小的 Runner，选择结果不依赖遍历顺序。
@@ -673,7 +671,7 @@ type Resource struct {
 
 零 request 合法；零 allocatable 只能承载没有请求该资源的 Job。
 
-CPU、Memory request 以及 toleration 的格式和取值应由 ebs-apiserver 校验，非法对象原则上不能写入存储。Scheduler 仍执行防御性校验，以兼容历史数据或服务端校验缺陷；发现非法 Job 时不写 status、不退避重试，使用 `QueueDone` 结束本周期并增加 `scheduler_invalid_jobs_total{reason}`。同一 UID 的 spec 等调度相关字段更新会由 watch 再次 `Add`，从而允许用户修正后恢复调度。Runner 自身字段非法只淘汰该 Runner；当所有 Runner 都因此被淘汰时按 `Unschedulable` 退避，等待 Runner 更新。
+ebs-apiserver 校验资源请求和容忍配置。Scheduler 对非法资源请求增加 `scheduler_invalid_jobs_total{reason="invalid-job-resources"}`，等待同一 UID 的调度相关字段更新后重新入队。Runner 自身字段非法只淘汰该 Runner。容忍配置错误按 6.1 节的过滤规则处理。
 
 ### 5.3 可用资源
 
@@ -707,7 +705,7 @@ TaintFilter 规则：
 - `NoSchedule` 和 `NoExecute` 作为硬性过滤条件。
 - `PreferNoSchedule` 不在 Filter 阶段淘汰，在 Score 阶段降低分数。
 - Toleration 首版支持 Kubernetes 语义的 `Equal` 和 `Exists`；空 operator 按 `Equal`。
-- Job toleration 的非法 operator 或 effect 按 5.2 节终止整个周期并记录非法对象，不写 Job status，也不能只淘汰当前 Runner后继续选择其他 Runner。
+- 仅当 Runner 通过前置过滤时，TaintFilter 才使用本轮校验结果。非法 operator 或 effect 返回插件错误，Job 保持 Pending 并退避。若没有 Runner 进入 TaintFilter，结果仍由前置过滤决定。TaintPreference 只对通过过滤的 Runner 评分，不重复校验容忍配置。
 - toleration effect 为空时匹配该 key 对应的全部 effect；`Exists` 忽略 value，`Equal` 要求 key 和 value 都相等。
 
 门禁资源池复用 NodeSelectorFilter 与 TaintFilter，不增加用途专用插件。BuildInfo 生成的门禁 Job 同时匹配架构和 `ebs.io/pool=gating`，容忍 `ebs.io/dedicated=gating:NoSchedule`；普通构建 Job 不携带该容忍。无合适 Runner 时按现有 Unschedulable 流程等待，不取消资源池约束。部署约定见 [标签文档 3.4](labels.md#34-门禁构建用途)。
@@ -996,12 +994,13 @@ Action 对 Statement 错误的映射固定如下：`ErrConflictRetryable` 生成
 | Bind 请求发送后结果未知 | BindUnknown | 按第八节保留并确认 | 不重放 UpdateStatus | `Done` | 不增加 |
 | 当前没有满足条件的 Runner | Unschedulable | 无 | 保持 Job Pending | `AddBackoff` | 加一；ActivateAll 可提前激活但保留历史值 |
 | 所有 Runner 数据非法 | Unschedulable | 无 | 保持 Job Pending 并记录指标 | `AddBackoff` | 加一 |
-| 防御性发现非法 Job 输入 | UnschedulableError | 无 | 不写 status；记录日志和非法对象指标 | `Done` | 不增加；等待同一 UID 的调度相关更新 |
+| 非法 Job 资源请求 | UnschedulableError | 无 | 不写 status；记录日志和非法对象指标 | `Done` | 不增加；等待同一 UID 的调度相关更新 |
 | `ErrStaleSnapshot` | Conflict | 若已产生 Generation 则 `Forget` | 不执行 Bind | `AddBackoff` | 加一，不提供独立的立即重试终结路径 |
 | Bind 前 GET 发现同一未绑定 Pending Job 的版本变化 | Conflict | `Forget` | 不写 status，不重复 GET | `AddBackoff` | 加一 |
 | UpdateStatus 返回版本冲突 | Conflict | `Forget` | GET 最新 Job 并重新判断 | 同一 UID 仍为 Pending 且未绑定时 `AddBackoff`，否则 `Done` | AddBackoff 时加一 |
 | Bind 明确返回 429、5xx 或请求发送前发生网络错误 | InternalError | `Forget` | 不在客户端内部重放请求 | `AddBackoff` | 加一 |
-| Plugin 返回 Error 或 Scheduler 内部临时错误 | InternalError | 已 Assume 时 `Forget` | 记录错误 | `AddBackoff` | 加一 |
+| 无可选 Runner 且出现插件错误（含非法容忍配置） | Unschedulable | 无 | 保持 Pending，原因 `runner-or-plugin-error` | `AddBackoff` | 加一 |
+| Scheduler 内部临时错误 | InternalError | 已 Assume 时 `Forget` | 记录错误 | `AddBackoff` | 加一 |
 | API 401/403 | InternalError | 已 Assume 时 `Forget` | readiness 失败并停止获取新的 Queue 条目 | 当前 inFlight 调用 `Done` | 不增加；恢复依赖进程重启 |
 | Job NotFound、UID 改变、非 Pending 或已经绑定 | Conflict | 已 Assume 时 `Forget` | 不覆盖最新 Job | `Done` | 不增加 |
 | Scheduler context 取消或 Queue 关闭 | InternalError | 已 Assume 时 `Forget` | 不再发起新请求 | `Done` | 不增加 |
@@ -1160,7 +1159,7 @@ framework 不得导入 scheduler 内的任何其他包。plugin 和 queue 不得
 - 所有 `CycleResult` 都携带 Job UID。
 - 每个合法 `CycleResult` 都携带唯一有效的 `QueueAction`；worker 不重新 GET Job，并严格执行一次对应终结方法。非法 QueueAction 以 `Done` 释放 inFlight 并使 readiness 失败。
 - Job priority 固定映射自 `spec.priority`，priority 更新在 active、backoff 和 inFlight 状态下符合队列事件优先规则。
-- 非法 Job request、toleration operator 和 effect 不触发 status 写入，以 `QueueDone` 结束；同一 UID 的调度相关更新可以重新激活。
+- 非法资源请求返回 `QueueDone`；非法容忍配置不能改变前置过滤结果。两者都不写 status，修正后同一 UID 可以重新调度。
 - tombstone 删除事件。
 
 测试在 `backend/scheduler` 模块内运行。`cmd/scheduler/leader_test.go` 使用模拟 Lease 验证主备切换、初始同步、资源占用恢复和续租失败；`pkg/statement/statement_test.go` 覆盖取消后的绑定保护。真实集群中的 RBAC、Watch 中断和旧主晚到写入仍需单独验证。

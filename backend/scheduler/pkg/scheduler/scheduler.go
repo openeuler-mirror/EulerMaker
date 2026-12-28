@@ -51,7 +51,6 @@ type Scheduler struct {
 	action             *allocate.Action
 	ready              atomic.Bool
 	leader             atomic.Bool
-	cycles             atomic.Uint64
 	metrics            *metrics
 }
 
@@ -255,29 +254,7 @@ func (s *Scheduler) worker(ctx context.Context) error {
 			return nil
 		}
 		started := time.Now()
-		snapshot, err := s.cache.Snapshot(item.Key, item.UID)
-		var result *framework.CycleResult
-		if err != nil {
-			result = &framework.CycleResult{
-				Code:        framework.Conflict,
-				JobKey:      item.Key,
-				JobUID:      item.UID,
-				Reason:      "stale-queue-entry",
-				Err:         err,
-				QueueAction: framework.QueueDone,
-			}
-		} else {
-			session := &framework.Session{
-				CycleID:       fmt.Sprintf("%d", s.cycles.Add(1)),
-				Job:           snapshot.Job,
-				Requests:      snapshot.Requests,
-				Runners:       snapshot.Runners,
-				OpenedAt:      time.Now(),
-				FilterPlugins: plugin.DefaultFilters(),
-				ScorePlugins:  plugin.DefaultScores(),
-			}
-			result = s.action.Execute(ctx, session)
-		}
+		result := s.schedule(ctx, item)
 		if result == nil || result.JobUID == "" ||
 			(result.QueueAction != framework.QueueDone && result.QueueAction != framework.QueueAddBackoff) {
 			s.queue.Done(item)
@@ -290,6 +267,26 @@ func (s *Scheduler) worker(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (s *Scheduler) schedule(ctx context.Context, item *queue.QueuedJob) *framework.CycleResult {
+	snapshot, err := s.cache.Snapshot(item.Key, item.UID)
+	if err != nil {
+		return &framework.CycleResult{
+			Code:        framework.Conflict,
+			JobKey:      item.Key,
+			JobUID:      item.UID,
+			Reason:      "stale-queue-entry",
+			Err:         err,
+			QueueAction: framework.QueueDone,
+		}
+	}
+	return s.action.Execute(ctx, &framework.Session{
+		Snapshot:        *snapshot,
+		TolerationError: plugin.ValidateTolerations(snapshot.Job.Spec.Tolerations),
+		FilterPlugins:   plugin.DefaultFilters(),
+		ScorePlugins:    plugin.DefaultScores(),
+	})
 }
 
 func (s *Scheduler) finish(item *queue.QueuedJob, result *framework.CycleResult) {

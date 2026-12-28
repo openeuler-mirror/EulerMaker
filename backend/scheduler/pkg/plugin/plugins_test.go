@@ -23,7 +23,7 @@ func TestTaintMatching(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			items := []ebsv1.Toleration{tc.toleration}
-			if err := validateTolerations(items); err != nil {
+			if err := ValidateTolerations(items); err != nil {
 				t.Fatal(err)
 			}
 			if !tolerated(taint, items) {
@@ -34,7 +34,7 @@ func TestTaintMatching(t *testing.T) {
 	for _, effect := range []ebsv1.TaintEffect{ebsv1.TaintEffectNoSchedule, ebsv1.TaintEffectNoExecute, ebsv1.TaintEffectPreferNoSchedule} {
 		taint.Effect = effect
 		runner := &framework.RunnerSnapshot{Runner: &ebsv1.Runner{Spec: ebsv1.RunnerSpec{Taints: []ebsv1.RunnerTaint{taint}}}}
-		session := &framework.Session{Job: &ebsv1.Job{}}
+		session := &framework.Session{Snapshot: framework.Snapshot{Job: &ebsv1.Job{}}}
 		want := framework.Unschedulable
 		if effect == ebsv1.TaintEffectPreferNoSchedule {
 			want = framework.Success
@@ -42,9 +42,17 @@ func TestTaintMatching(t *testing.T) {
 		if got := Taint().Filter(context.Background(), session, runner); got.Code != want {
 			t.Fatalf("effect %q: %+v, want %v", effect, got, want)
 		}
+		if effect == ebsv1.TaintEffectPreferNoSchedule {
+			if score, status := TaintPreference().Score(t.Context(), session, runner); score != 80 || status.Code != framework.Success {
+				t.Fatalf("untolerated preference: score=%d status=%+v", score, status)
+			}
+		}
 		session.Job.Spec.Tolerations = []ebsv1.Toleration{{Operator: ebsv1.TolerationExists, Effect: effect}}
 		if got := Taint().Filter(context.Background(), session, runner); got.Code != framework.Success {
 			t.Fatalf("tolerated effect %q: %+v", effect, got)
+		}
+		if score, status := TaintPreference().Score(t.Context(), session, runner); score != 100 || status.Code != framework.Success {
+			t.Fatalf("tolerated effect %q: score=%d status=%+v", effect, score, status)
 		}
 	}
 }
@@ -64,7 +72,7 @@ func TestGatingPoolIsolation(t *testing.T) {
 				runner.Spec.Taints = []ebsv1.RunnerTaint{{Key: ebsv1.RunnerDedicatedTaint, Value: ebsv1.BuildPurposeGating,
 					Effect: ebsv1.TaintEffectNoSchedule}}
 			}
-			session := &framework.Session{Job: job}
+			session := &framework.Session{Snapshot: framework.Snapshot{Job: job}}
 			snapshot := &framework.RunnerSnapshot{Runner: runner}
 			matches := NodeSelector().Filter(context.Background(), session, snapshot).Code == framework.Success &&
 				Taint().Filter(context.Background(), session, snapshot).Code == framework.Success
@@ -79,7 +87,8 @@ func TestExecutionTypeMatching(t *testing.T) {
 	values := []ebsv1.ExecutionType{"", ebsv1.ExecutionTypeContainer, ebsv1.ExecutionTypeVM, ebsv1.ExecutionTypeHardware}
 	for _, jobType := range values {
 		for _, runnerType := range values {
-			session := &framework.Session{Job: &ebsv1.Job{Spec: ebsv1.JobSpec{Runtime: jobType}}}
+			job := &ebsv1.Job{Spec: ebsv1.JobSpec{Runtime: jobType}}
+			session := &framework.Session{Snapshot: framework.Snapshot{Job: job}}
 			runner := &framework.RunnerSnapshot{Runner: &ebsv1.Runner{Spec: ebsv1.RunnerSpec{Type: runnerType}}}
 			effectiveJob, effectiveRunner := jobType, runnerType
 			if effectiveJob == "" {
@@ -113,12 +122,12 @@ func TestFiltersAndLeastAllocated(t *testing.T) {
 		Allocatable: alloc,
 		Available:   alloc,
 	}
-	session := &framework.Session{
+	session := &framework.Session{Snapshot: framework.Snapshot{
 		Job: &ebsv1.Job{
 			Spec: ebsv1.JobSpec{Runtime: "ct", NodeSelector: map[string]string{"arch": "x86_64"}},
 		},
 		Requests: requests,
-	}
+	}}
 	for _, f := range DefaultFilters() {
 		if status := f.Filter(context.Background(), session, runner); status.Code != framework.Success {
 			t.Fatalf("%s: %+v", f.Name(), status)
